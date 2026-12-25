@@ -1,0 +1,31 @@
+#!/bin/bash
+# Host-side unit tests for the unzip/zip core + localization
+# self-check (no iOS SDK needed).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+CC="${CC:-clang}"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+"$CC" -O2 -Wall -Wextra -Werror -o "$WORK/test_zip" \
+    tests/test_zip.c unzip_min.c zip_min.c -lz
+"$CC" -O2 -Wall -Wextra -Werror -o "$WORK/test_unzip" \
+    tests/test_unzip.c unzip_min.c zip_min.c -lz
+mkdir -p "$WORK/ziptest"
+"$WORK/test_zip" "$WORK/ziptest"
+# v2 fixtures if present alongside (site/stored/gbk/evil).
+FIXTURES="${FIXTURES:-}"
+if [ -n "$FIXTURES" ] && [ -d "$FIXTURES" ]; then
+  for z in site stored gbk; do
+    rm -rf "$WORK/out-$z"
+    "$WORK/test_unzip" "$FIXTURES/$z.zip" "$WORK/out-$z"
+  done
+  rm -rf "$WORK/out-evil"
+  if "$WORK/test_unzip" "$FIXTURES/evil.zip" "$WORK/out-evil"; then
+    echo "FAIL: evil.zip (path traversal) was not rejected"
+    exit 1
+  else
+    echo "evil.zip correctly rejected"
+  fi
+fi
+python3 tools/check_localizations.py
+echo "ALL TESTS OK"

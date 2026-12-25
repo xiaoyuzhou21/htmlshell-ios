@@ -1,0 +1,6736 @@
+// HTMLShell v3.1 — WKWebView shell that runs your own HTML on iOS.
+// v3.1 fixes: permissive document picker (UTTypeData + asCopy), dock
+// capsule tap no longer cancels button touches, faded handle expands
+// on first tap, paste-HTML import, in-app operation log (Settings).
+//
+// 空壳默认是空的，不用预先打包。App 内导入 HTML / ZIP / 文件夹 / 链接 /
+// 剪贴板，整站全解析（app://p-<profile>/ 独立 origin，相对路径、fetch、
+// Range 视频、localStorage 全可用）；App 内多开多配置，每配置独立目录 +
+// 独立 WKWebsiteDataStore（iOS 17+）单独存储，互不串数据。
+//
+// v3 重点（用户反馈「页面设计布局按键显示与隐藏」最不完善）：
+//   * 星星坞按键系统：48pt 星标把手停靠侧边，展开六键胶囊
+//     （后退/前进/刷新停止/导入/多开角标/设置），自动隐藏状态机、
+//     边缘唤出、拖动换边、常显/自动隐藏/完全隐藏三模式、
+//     大小/透明度/位置可调持久化、横屏避灵动岛、全屏视频自动隐藏。
+//   * 引导/配置列表/导入 Sheet/设置页深色品牌重做；状态栏默认显示。
+//   * 审计必修：JS 弹窗队列不挂死、分享打开先确认+上一版回滚、
+//     脚本桥校验来源、WKDownload 下载、权限声明+delegate、
+//     WebContent 进程终止自动重载。
+//   * 保留 v2 做对的：staging 原子替换回滚、解压安全、独立 dataStore
+//     隔离、Range 流式、入口自动定位、中文具体反馈文案。
+//
+// 开源借鉴（只借思路/许可证兼容零件，出处见 README 与
+// THIRD_PARTY_NOTICES.md）：WebSpace (MIT) 的容器生命周期经验、
+// flutter_inappwebview fork (Apache-2.0) 的 dataStore 工程细节等。
+//
+// Localization: every user-facing string goes through NSLocalizedString
+// with the Simplified Chinese source text as the key; zh-Hans.lproj and
+// en.lproj Localizable.strings carry both languages. The system picks
+// Chinese for zh, English for en, and English for everything else
+// (CFBundleLocalizations + CFBundleDevelopmentRegion=en in Info.plist).
+// Existing profile names are stored data and are never renamed; only
+// newly created default names follow the current language.
+
+#import <UIKit/UIKit.h>
+#import <WebKit/WebKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreLocation/CoreLocation.h>
+#import <Security/Security.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#import "unzip_min.h"
+#import "zip_min.h"
+
+// iOS 17+ per-profile data stores (declared here; SDK may be older).
+@interface WKWebsiteDataStore (HTMLShellProfileStores)
++ (instancetype)dataStoreForIdentifier:(NSUUID *)identifier;
++ (void)removeDataStoreForIdentifier:(NSUUID *)identifier
+                   completionHandler:(void (^)(void))completionHandler;
++ (void)fetchAllDataStoreIdentifiersWithCompletionHandler:
+    (void (^)(NSArray<NSUUID *> *))completionHandler;
+@end
+
+// Geolocation permission delegate: public on newer iOS, SPI before that.
+// Both selectors are implemented; whichever WebKit calls gets an answer.
+@interface NSObject (HTMLShellGeolocationDecl)
+- (void)webView:(WKWebView *)webView
+    requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
+                        initiatedByFrame:(WKFrameInfo *)frame
+                         decisionHandler:(void (^)(WKPermissionDecision))decisionHandler;
+@end
+
+#pragma mark - Theme tokens (UI 设计规格 §1.2)
+
+static UIColor *HSColor(NSString *hex) {
+    unsigned v = 0;
+    [[NSScanner scannerWithString:[hex stringByReplacingOccurrencesOfString:@"#"
+                                                                 withString:@""]]
+        scanHexInt:&v];
+    return [UIColor colorWithRed:((v >> 16) & 0xFF) / 255.0
+                           green:((v >> 8) & 0xFF) / 255.0
+                            blue:(v & 0xFF) / 255.0 alpha:1.0];
+}
+// v3.1 Liquid Glass: semantic dynamic colors (iOS 13+ dynamic provider,
+// safe on the iOS 15 floor). Materials below adapt via traitCollection;
+// text/accent tokens adapt with them so contrast holds in both modes.
+static UIColor *HSDynamic(UIColor *light, UIColor *dark) {
+    return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *trait) {
+        return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? dark : light;
+    }];
+}
+static UIColor *HSBgBase(void) {
+    return HSDynamic(HSColor(@"EEF1F8"), HSColor(@"0B0D14"));
+}
+static UIColor *HSBgElevated(void) {
+    return HSDynamic(HSColor(@"F7F8FC"), HSColor(@"161B2E"));
+}
+static UIColor *HSCard(void) {
+    return HSDynamic([UIColor colorWithWhite:1 alpha:0.45],
+                     [UIColor colorWithWhite:1 alpha:0.055]);
+}
+static UIColor *HSCardStrong(void) {
+    return HSDynamic([UIColor colorWithWhite:1 alpha:0.65],
+                     [UIColor colorWithWhite:1 alpha:0.14]);
+}
+static UIColor *HSHairline(void) {
+    return HSDynamic([UIColor colorWithWhite:0 alpha:0.10],
+                     [UIColor colorWithWhite:1 alpha:0.14]);
+}
+static UIColor *HSTextPrimary(void) {
+    return HSDynamic(HSColor(@"1B1E2B"), HSColor(@"F2EAD2"));
+}
+static UIColor *HSTextSecondary(void) {
+    return HSDynamic(HSColor(@"454C63"), HSColor(@"B9C0D8"));
+}
+static UIColor *HSTextTertiary(void) {
+    return HSDynamic([HSColor(@"454C63") colorWithAlphaComponent:0.62],
+                     [HSColor(@"B9C0D8") colorWithAlphaComponent:0.60]);
+}
+static UIColor *HSCream(void)       { return HSColor(@"F5C95C"); }
+static UIColor *HSCreamInk(void)    { return HSColor(@"4A3503"); }
+static UIColor *HSAccentText(void) { // cream, darkened for light-mode text
+    return HSDynamic(HSColor(@"8A5E00"), HSColor(@"F5C95C"));
+}
+static UIColor *HSMint(void) {
+    return HSDynamic(HSColor(@"0B7A5C"), HSColor(@"8CE0C4"));
+}
+static UIColor *HSMintDeep(void) {
+    return HSDynamic(HSColor(@"0E8A68"), HSColor(@"70CDB0"));
+}
+static UIColor *HSDanger(void) {
+    return HSDynamic(HSColor(@"D92D20"), HSColor(@"FF6B6B"));
+}
+static UIColor *HSGlassBorder(void) { // bright top-edge / hairline rim
+    return HSDynamic([UIColor colorWithWhite:1 alpha:0.65],
+                     [UIColor colorWithWhite:1 alpha:0.28]);
+}
+
+static NSString *DocumentsDirectory(void) {
+    return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory,
+                                               NSUserDomainMask, YES).firstObject;
+}
+static NSError *ShellError(NSString *message) {
+    return [NSError errorWithDomain:@"HTMLShell" code:1
+                           userInfo:@{NSLocalizedDescriptionKey: message ?: NSLocalizedString(@"未知错误", nil)}];
+}
+static NSString *HSByteString(unsigned long long bytes) {
+    return [NSByteCountFormatter stringFromByteCount:(long long)bytes
+                                          countStyle:NSByteCountFormatterCountStyleFile];
+}
+static NSString *HSRelativeTime(NSTimeInterval t) {
+    if (t <= 0) return @"";
+    NSTimeInterval diff = NSDate.date.timeIntervalSince1970 - t;
+    if (diff < 60) return NSLocalizedString(@"刚刚", nil);
+    if (diff < 3600) return [NSString stringWithFormat:NSLocalizedString(@"%ld分钟前", nil), (long)(diff / 60)];
+    if (diff < 86400) return [NSString stringWithFormat:NSLocalizedString(@"%ld小时前", nil), (long)(diff / 3600)];
+    if (diff < 86400 * 30) return [NSString stringWithFormat:NSLocalizedString(@"%ld天前", nil), (long)(diff / 86400)];
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"yyyy-MM-dd";
+    return [f stringFromDate:[NSDate dateWithTimeIntervalSince1970:t]];
+}
+// Recent operation log (in-memory ring, shown in Settings > 操作日志).
+// Every HSLog line lands here too, so button taps / picker / import
+// outcomes are visible in-app and one-tap copyable for feedback.
+static NSMutableArray<NSString *> *HSRecentLogLines(void) {
+    static NSMutableArray<NSString *> *lines;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lines = [NSMutableArray array]; });
+    return lines;
+}
+static NSString *HSRecentLogText(void) {
+    NSMutableArray<NSString *> *lines = HSRecentLogLines();
+    @synchronized (lines) {
+        if (lines.count) return [lines componentsJoinedByString:@"\n"];
+    }
+    NSString *path = [DocumentsDirectory()
+        stringByAppendingPathComponent:@"HTMLShell-diagnostics.log"];
+    NSString *file = [NSString stringWithContentsOfFile:path
+                                               encoding:NSUTF8StringEncoding
+                                                  error:nil];
+    if (file.length) {
+        NSArray<NSString *> *all = [file componentsSeparatedByString:@"\n"];
+        NSUInteger from = all.count > 200 ? all.count - 200 : 0;
+        return [[all subarrayWithRange:NSMakeRange(from, all.count - from)]
+            componentsJoinedByString:@"\n"];
+    }
+    return NSLocalizedString(@"（暂无操作日志。点星星坞按键、打开导入、选择文件后，这里会记录每一步。）", nil);
+}
+static void HSLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void HSLog(NSString *format, ...) {
+    va_list ap; va_start(ap, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:ap];
+    va_end(ap);
+    NSLog(@"[HTMLShell] %@", msg);
+    {
+        NSDateFormatter *f = [[NSDateFormatter alloc] init];
+        f.dateFormat = @"MM-dd HH:mm:ss";
+        NSString *line = [NSString stringWithFormat:@"%@ %@",
+                          [f stringFromDate:NSDate.date], msg];
+        NSMutableArray<NSString *> *lines = HSRecentLogLines();
+        @synchronized (lines) {
+            [lines addObject:line];
+            while (lines.count > 300) [lines removeObjectAtIndex:0];
+        }
+    }
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("shell.log", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(q, ^{
+        NSString *path = [DocumentsDirectory()
+            stringByAppendingPathComponent:@"HTMLShell-diagnostics.log"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+        if ([attrs[NSFileSize] unsignedLongLongValue] > 512 * 1024) {
+            [fm removeItemAtPath:path error:nil];
+        }
+        NSDateFormatter *f = [[NSDateFormatter alloc] init];
+        f.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n",
+                          [f stringFromDate:NSDate.date], msg];
+        NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!h) {
+            [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            return;
+        }
+        [h seekToEndOfFile];
+        [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [h closeFile];
+    });
+}
+
+// Directory stats: file count + total bytes (recursive, follows no symlinks
+// beyond the root itself).
+static void HSDirectoryStats(NSString *dir, long long *countOut,
+                             unsigned long long *bytesOut) {
+    long long count = 0;
+    unsigned long long bytes = 0;
+    NSDirectoryEnumerator *en = [NSFileManager.defaultManager enumeratorAtPath:dir];
+    NSString *rel;
+    while ((rel = [en nextObject])) {
+        NSDictionary *attrs = en.fileAttributes;
+        if ([attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            count++;
+            bytes += [attrs[NSFileSize] unsignedLongLongValue];
+        }
+    }
+    if (countOut) *countOut = count;
+    if (bytesOut) *bytesOut = bytes;
+}
+// Recursive signature (count + size + newest mtime with sub-second) to
+// detect Files-app edits while in background.
+static NSString *DirectorySignature(NSString *dir) {
+    long long count = 0;
+    unsigned long long total = 0;
+    NSTimeInterval newest = 0;
+    NSDirectoryEnumerator *en = [NSFileManager.defaultManager enumeratorAtPath:dir];
+    if (!en) return nil;
+    NSString *rel;
+    while ((rel = [en nextObject])) {
+        NSDictionary *attrs = en.fileAttributes;
+        if ([attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            count++;
+            total += [attrs[NSFileSize] unsignedLongLongValue];
+            NSTimeInterval t = [attrs[NSFileModificationDate] timeIntervalSince1970];
+            if (t > newest) newest = t;
+        }
+    }
+    if (count == 0) return nil;
+    return [NSString stringWithFormat:@"%lld-%llu-%.3f", count, total, newest];
+}
+static unsigned long long HSFreeDiskBytes(void) {
+    NSDictionary *attrs = [NSFileManager.defaultManager
+        attributesOfFileSystemForPath:DocumentsDirectory() error:nil];
+    return [attrs[NSFileSystemFreeSize] unsignedLongLongValue];
+}
+static UIImage *HSSymbol(NSString *name, CGFloat size, UIColor *color) {
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
+        configurationWithPointSize:size weight:UIImageSymbolWeightMedium];
+    UIImage *img = [UIImage systemImageNamed:name withConfiguration:cfg];
+    if (color) img = [img imageWithTintColor:color
+                               renderingMode:UIImageRenderingModeAlwaysOriginal];
+    return img;
+}
+static UIImage *HSStarImage(void) {
+    static UIImage *img;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        img = [UIImage imageNamed:@"star"];
+        if (!img) img = HSSymbol(@"star.fill", 30, HSCream());
+    });
+    return img;
+}
+static UILabel *HSLabel(NSString *text, CGFloat size, UIFontWeight weight, UIColor *color) {
+    UILabel *l = [[UILabel alloc] init];
+    l.text = text;
+    l.font = [UIFont systemFontOfSize:size weight:weight];
+    l.textColor = color;
+    l.numberOfLines = 0;
+    return l;
+}
+// Runtime OS check (theos SDK has no compiler-rt for @available).
+static BOOL HSOSAtLeast(NSInteger major, NSInteger minor) {
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    if (v.majorVersion != major) return v.majorVersion > major;
+    return v.minorVersion >= minor;
+}
+static void HSApplyMaxContentSize(UIView *view) {
+    if ([view respondsToSelector:@selector(setMaximumContentSizeCategory:)]) {
+        view.maximumContentSizeCategory = UIContentSizeCategoryExtraExtraLarge;
+    }
+}
+
+// MARK: Liquid Glass material (v3.1)
+// iOS 15-safe approximation of Apple's Liquid Glass language using only
+// UIVisualEffectView + semantic UIBlurEffect styles (SystemMaterial /
+// SystemThinMaterial, iOS 13+) and UIVibrancyEffect. No iOS 26-only
+// APIs are used, so there is nothing to @available-guard; on the iOS 15
+// floor this is the native material, and newer systems render the same
+// semantic materials with their current look. Glass is ALWAYS a
+// background layer with userInteractionEnabled=NO, installed below
+// content, so it can never intercept a tap or cover a button.
+static UIVisualEffectView *HSGlassBackgroundView(CGFloat radius,
+                                                  UIBlurEffectStyle style) {
+    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:style];
+    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:blur];
+    glass.userInteractionEnabled = NO;
+    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleHeight;
+    glass.layer.cornerRadius = radius;
+    glass.layer.cornerCurve = kCACornerCurveContinuous;
+    glass.layer.masksToBounds = YES;
+    glass.layer.borderWidth = 0.5;
+    glass.layer.borderColor = HSGlassBorder().CGColor;
+    // Vibrancy layer: lets a soft highlight ride the material.
+    UIVibrancyEffect *vibrancy =
+        [UIVibrancyEffect effectForBlurEffect:blur
+                                        style:UIVibrancyEffectStyleFill];
+    UIVisualEffectView *vibrant =
+        [[UIVisualEffectView alloc] initWithEffect:vibrancy];
+    vibrant.userInteractionEnabled = NO;
+    vibrant.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                               UIViewAutoresizingFlexibleHeight;
+    vibrant.frame = glass.bounds;
+    UIView *sheen = [[UIView alloc] init];
+    sheen.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+    sheen.userInteractionEnabled = NO;
+    sheen.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleHeight;
+    sheen.frame = vibrant.bounds;
+    [vibrant.contentView addSubview:sheen];
+    [glass.contentView addSubview:vibrant];
+    return glass;
+}
+// Install glass as host's background (below existing/future content
+// added after this call) plus a 1pt top highlight rim. Host keeps its
+// own interaction; the glass itself never receives touches.
+static void HSInstallGlassBackground(UIView *host, CGFloat radius,
+                                     UIBlurEffectStyle style) {
+    host.backgroundColor = UIColor.clearColor;
+    host.layer.cornerRadius = radius;
+    host.layer.cornerCurve = kCACornerCurveContinuous;
+    host.layer.masksToBounds = YES;
+    UIVisualEffectView *glass = HSGlassBackgroundView(radius, style);
+    glass.frame = host.bounds;
+    [host insertSubview:glass atIndex:0];
+    UIView *rim = [[UIView alloc] initWithFrame:
+        CGRectMake(radius * 0.7, 0.5, MAX(0, host.bounds.size.width - radius * 1.4), 1)];
+    rim.backgroundColor = HSDynamic([UIColor colorWithWhite:1 alpha:0.85],
+                                    [UIColor colorWithWhite:1 alpha:0.35]);
+    rim.userInteractionEnabled = NO;
+    rim.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [host insertSubview:rim atIndex:1];
+}
+
+#pragma mark - MIME + charset sniffing
+
+static NSString *MIMETypeForPath(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    static NSDictionary<NSString *, NSString *> *map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"html": @"text/html", @"htm": @"text/html", @"xhtml": @"application/xhtml+xml",
+            @"css": @"text/css", @"js": @"text/javascript", @"mjs": @"text/javascript",
+            @"json": @"application/json", @"map": @"application/json",
+            @"txt": @"text/plain", @"md": @"text/plain", @"csv": @"text/csv",
+            @"xml": @"application/xml", @"svg": @"image/svg+xml",
+            @"png": @"image/png", @"jpg": @"image/jpeg", @"jpeg": @"image/jpeg",
+            @"gif": @"image/gif", @"webp": @"image/webp", @"avif": @"image/avif",
+            @"ico": @"image/x-icon", @"bmp": @"image/bmp", @"heic": @"image/heic",
+            @"heif": @"image/heif", @"cur": @"image/x-icon", @"tiff": @"image/tiff",
+            @"mp4": @"video/mp4", @"m4v": @"video/x-m4v", @"mov": @"video/quicktime",
+            @"webm": @"video/webm", @"mkv": @"video/x-matroska",
+            @"m3u8": @"application/vnd.apple.mpegurl", @"ts": @"video/mp2t",
+            @"mp3": @"audio/mpeg", @"m4a": @"audio/mp4", @"aac": @"audio/aac",
+            @"wav": @"audio/wav", @"ogg": @"audio/ogg", @"opus": @"audio/opus",
+            @"flac": @"audio/flac", @"vtt": @"text/vtt", @"srt": @"application/x-subrip",
+            @"woff": @"font/woff", @"woff2": @"font/woff2",
+            @"ttf": @"font/ttf", @"otf": @"font/otf",
+            @"pdf": @"application/pdf", @"wasm": @"application/wasm",
+            @"glb": @"model/gltf-binary", @"gltf": @"model/gltf+json",
+            @"zip": @"application/zip", @"gz": @"application/gzip",
+            @"webmanifest": @"application/manifest+json",
+        };
+    });
+    return map[ext] ?: @"application/octet-stream";
+}
+
+// Decide charset for text files without forcing utf-8 over a GBK page:
+// BOM > declared meta/@charset > valid-UTF8 sniff > gb18030 fallback.
+static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
+    if (![mime hasPrefix:@"text/"] && ![mime isEqualToString:@"application/json"] &&
+        ![mime isEqualToString:@"application/xml"] &&
+        ![mime isEqualToString:@"image/svg+xml"]) return nil;
+    NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!h) return nil;
+    NSData *head = [h readDataOfLength:4096];
+    [h closeFile];
+    const unsigned char *b = head.bytes;
+    if (head.length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) return @"utf-8";
+    if (head.length >= 2 && ((b[0] == 0xFF && b[1] == 0xFE) ||
+                             (b[0] == 0xFE && b[1] == 0xFF))) return @"utf-16";
+    NSString *latin = [[NSString alloc] initWithData:head
+                                            encoding:NSISOLatin1StringEncoding];
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"charset\\s*=\\s*[\"']?([A-Za-z0-9._-]+)"
+                             options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:latin options:0
+                                               range:NSMakeRange(0, latin.length)];
+    if (m && m.numberOfRanges > 1) {
+        NSString *declared = [[latin substringWithRange:[m rangeAtIndex:1]] lowercaseString];
+        if ([declared isEqualToString:@"gb2312"] || [declared isEqualToString:@"gbk"] ||
+            [declared isEqualToString:@"gb18030"]) return @"gb18030";
+        return declared;
+    }
+    if ([[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding]) return @"utf-8";
+    return @"gb18030";
+}
+
+#pragma mark - Scheme handler (app://p-<profile>/)
+
+@interface LocalSchemeHandler : NSObject <WKURLSchemeHandler>
+@property (nonatomic, copy) NSString *rootDirectory;
+@property (nonatomic, copy) NSString *expectedHost;
+@property (nonatomic, copy) NSString *guideToken;     // non-nil => guide page mode
+@property (nonatomic, copy) NSString *guideProfileName;
+@property (nonatomic, assign) BOOL spaFallback;
+@property (nonatomic, assign) BOOL crossOriginIsolation;
+@end
+
+@implementation LocalSchemeHandler {
+    NSMutableSet<NSValue *> *_stoppedTasks;
+    dispatch_queue_t _queue;
+}
+- (instancetype)init {
+    if ((self = [super init])) {
+        _stoppedTasks = [NSMutableSet set];
+        _queue = dispatch_queue_create("shell.scheme", DISPATCH_QUEUE_CONCURRENT);
+    }
+    return self;
+}
+- (BOOL)isStopped:(id<WKURLSchemeTask>)task {
+    @synchronized (_stoppedTasks) {
+        return [_stoppedTasks containsObject:[NSValue valueWithNonretainedObject:task]];
+    }
+}
+- (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)task {
+    @synchronized (_stoppedTasks) {
+        [_stoppedTasks addObject:[NSValue valueWithNonretainedObject:task]];
+    }
+}
+- (void)respond:(id<WKURLSchemeTask>)task url:(NSURL *)url status:(NSInteger)status
+        headers:(NSDictionary *)headers body:(NSData *)body {
+    if ([self isStopped:task]) return;
+    NSMutableDictionary *h = [headers mutableCopy];
+    if (!h[@"Content-Length"]) h[@"Content-Length"] = @(body.length).stringValue;
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc]
+        initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:h];
+    @try {
+        [task didReceiveResponse:response];
+        if (body.length) [task didReceiveData:body];
+        [task didFinish];
+    } @catch (NSException *e) {
+        HSLog(@"scheme respond exception: %@", e.reason);
+    }
+}
+- (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
+    // Serve off the main thread; large files must not jank the UI.
+    dispatch_async(_queue, ^{
+        @autoreleasepool { [self serveTask:task]; }
+    });
+}
+- (void)serveTask:(id<WKURLSchemeTask>)task {
+    NSURL *url = task.request.URL;
+    NSString *method = task.request.HTTPMethod.uppercaseString ?: @"GET";
+    // Host must be this profile's origin; cross-profile reads are refused.
+    if (self.expectedHost.length &&
+        ![url.host.lowercaseString isEqualToString:self.expectedHost.lowercaseString]) {
+        [self respond:task url:url status:403
+              headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
+                 body:[NSLocalizedString(@"403 已拒绝：跨配置访问", nil) dataUsingEncoding:NSUTF8StringEncoding]];
+        return;
+    }
+    if ([method isEqualToString:@"OPTIONS"]) {
+        [self respond:task url:url status:204 headers:@{
+            @"Access-Control-Allow-Origin": @"*",
+            @"Access-Control-Allow-Methods": @"GET, HEAD, POST, OPTIONS",
+            @"Access-Control-Allow-Headers": @"*",
+            @"Access-Control-Max-Age": @"86400",
+        } body:nil];
+        return;
+    }
+    NSString *relativePath = url.path ?: @"/";
+    relativePath = [relativePath stringByRemovingPercentEncoding] ?: relativePath;
+    if (relativePath.length == 0) relativePath = @"/";
+
+    NSString *root = [self.rootDirectory stringByStandardizingPath];
+    NSString *rootReal = [root stringByResolvingSymlinksInPath];
+    NSString *filePath = [[root stringByAppendingPathComponent:relativePath]
+        stringByStandardizingPath];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL isDirectory = NO;
+    BOOL insideRoot = [filePath isEqualToString:root] ||
+                      [filePath hasPrefix:[root stringByAppendingString:@"/"]];
+    BOOL exists = insideRoot && [fm fileExistsAtPath:filePath isDirectory:&isDirectory];
+
+    // Directory without trailing slash -> 301 so relative paths resolve.
+    if (exists && isDirectory && ![relativePath hasSuffix:@"/"]) {
+        NSString *location = [relativePath stringByAppendingString:@"/"];
+        if (url.query.length) location = [location stringByAppendingFormat:@"?%@", url.query];
+        NSString *encoded = [location stringByAddingPercentEncodingWithAllowedCharacters:
+            [NSCharacterSet URLPathAllowedCharacterSet]];
+        [self respond:task url:url status:301
+              headers:@{@"Location": encoded ?: location,
+                        @"Content-Type": @"text/plain; charset=utf-8"}
+                 body:nil];
+        return;
+    }
+    if (exists && isDirectory) {
+        filePath = [filePath stringByAppendingPathComponent:@"index.html"];
+        exists = [fm fileExistsAtPath:filePath isDirectory:&isDirectory] && !isDirectory;
+    }
+    if ([relativePath isEqualToString:@"/"]) {
+        filePath = [root stringByAppendingPathComponent:@"index.html"];
+        exists = [fm fileExistsAtPath:filePath isDirectory:&isDirectory] && !isDirectory;
+    }
+    // Symlink escape guard: resolved path must stay under resolved root.
+    if (exists) {
+        NSString *real = [filePath stringByResolvingSymlinksInPath];
+        if (![real isEqualToString:rootReal] &&
+            ![real hasPrefix:[rootReal stringByAppendingString:@"/"]]) {
+            [self respond:task url:url status:403
+                  headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
+                     body:[NSLocalizedString(@"403 已拒绝：路径超出站点目录", nil) dataUsingEncoding:NSUTF8StringEncoding]];
+            return;
+        }
+        filePath = real;
+    }
+    if (!exists) {
+        // SPA fallback: extensionless navigation -> index.html.
+        NSString *accept = [task.request valueForHTTPHeaderField:@"Accept"] ?: @"";
+        BOOL navigationLike = [accept containsString:@"text/html"];
+        if (self.spaFallback && navigationLike &&
+            relativePath.pathExtension.length == 0 &&
+            ![relativePath hasPrefix:@"/api/"]) {
+            NSString *indexPath = [root stringByAppendingPathComponent:@"index.html"];
+            if ([fm fileExistsAtPath:indexPath]) {
+                filePath = indexPath;
+                exists = YES;
+            }
+        }
+    }
+    if (!exists) {
+        NSString *accept = [task.request valueForHTTPHeaderField:@"Accept"] ?: @"";
+        if ([accept containsString:@"text/html"]) {
+            NSString *html = [NSString stringWithFormat:
+                NSLocalizedString(@"<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>找不到页面</title><style>body{font-family:-apple-system,sans-serif;background:#0b0d14;color:#f2ead2;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100dvh;margin:0;padding:24px;text-align:center}h1{font-size:22px}p{color:#b9c0d8;font-size:14px;word-break:break-all}button{margin:8px;padding:12px 22px;border-radius:14px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:#f2ead2;font-size:15px}</style></head><body><h1>404 · 找不到这个页面</h1><p>%@</p><div><button onclick=\"history.back()\">返回上一页</button><button onclick=\"location.href='/index.html'\">回站点首页</button></div></body></html>", nil),
+                [relativePath stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"]];
+            [self respond:task url:url status:404
+                  headers:@{@"Content-Type": @"text/html; charset=utf-8"}
+                     body:[html dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            [self respond:task url:url status:404
+                  headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
+                     body:[[NSString stringWithFormat:NSLocalizedString(@"404 Not Found: %@", nil), relativePath]
+                              dataUsingEncoding:NSUTF8StringEncoding]];
+        }
+        return;
+    }
+
+    NSDictionary *attrs = [fm attributesOfItemAtPath:filePath error:nil];
+    unsigned long long fileSize = [attrs[NSFileSize] unsignedLongLongValue];
+    NSDate *modified = attrs[NSFileModificationDate];
+    NSString *etag = [NSString stringWithFormat:@"\"%llu-%.0f\"",
+                      fileSize, modified.timeIntervalSince1970 * 1000];
+    NSString *mime = MIMETypeForPath(filePath);
+    BOOL isHTML = [mime isEqualToString:@"text/html"];
+
+    // Guide page: inject profile name + bridge token placeholders.
+    if (self.guideToken.length && isHTML &&
+        [filePath.lastPathComponent isEqualToString:@"index.html"]) {
+        NSString *html = [NSString stringWithContentsOfFile:filePath
+                                                   encoding:NSUTF8StringEncoding error:nil];
+        if (html) {
+            NSString *name = self.guideProfileName ?: NSLocalizedString(@"默认", nil);
+            name = [name stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+            html = [html stringByReplacingOccurrencesOfString:@"{{PROFILE_NAME}}"
+                                                    withString:name];
+            html = [html stringByReplacingOccurrencesOfString:@"{{SHELL_TOKEN}}"
+                                                    withString:self.guideToken];
+            // Guide page language: inject the bundle's preferred
+            // localization (zh-Hans/en); the page falls back to
+            // navigator.language when opened outside the app.
+            NSString *guideLang =
+                NSBundle.mainBundle.preferredLocalizations.firstObject ?: @"en";
+            html = [html stringByReplacingOccurrencesOfString:@"{{SHELL_LANG}}"
+                                                    withString:guideLang];
+            [self respond:task url:url status:200 headers:@{
+                @"Content-Type": @"text/html; charset=utf-8",
+                @"Cache-Control": @"no-store",
+            } body:[html dataUsingEncoding:NSUTF8StringEncoding]];
+            return;
+        }
+    }
+
+    // Conditional requests.
+    NSString *ifNoneMatch = [task.request valueForHTTPHeaderField:@"If-None-Match"];
+    if (ifNoneMatch && [ifNoneMatch containsString:etag]) {
+        [self respond:task url:url status:304
+              headers:@{@"ETag": etag} body:nil];
+        return;
+    }
+
+    // Range parsing (strict; malformed/unsatisfiable -> 416).
+    NSString *rangeHeader = [task.request valueForHTTPHeaderField:@"Range"];
+    unsigned long long start = 0;
+    unsigned long long end = fileSize > 0 ? fileSize - 1 : 0;
+    BOOL isRange = NO;
+    if (rangeHeader.length > 0 && fileSize > 0 &&
+        [rangeHeader hasPrefix:@"bytes="] &&
+        ![rangeHeader containsString:@","]) {
+        NSString *spec = [rangeHeader substringFromIndex:6];
+        NSArray<NSString *> *parts = [spec componentsSeparatedByString:@"-"];
+        BOOL valid = NO;
+        if (parts.count == 2) {
+            NSString *s = [parts[0] stringByTrimmingCharactersInSet:
+                           NSCharacterSet.whitespaceCharacterSet];
+            NSString *e = [parts[1] stringByTrimmingCharactersInSet:
+                           NSCharacterSet.whitespaceCharacterSet];
+            NSCharacterSet *digits = NSCharacterSet.decimalDigitCharacterSet;
+            BOOL sOK = s.length == 0 ||
+                [s rangeOfCharacterFromSet:digits.invertedSet].location == NSNotFound;
+            BOOL eOK = e.length == 0 ||
+                [e rangeOfCharacterFromSet:digits.invertedSet].location == NSNotFound;
+            if (sOK && eOK && (s.length || e.length)) {
+                if (s.length > 0) {
+                    start = strtoull(s.UTF8String, NULL, 10);
+                    end = e.length ? MIN(strtoull(e.UTF8String, NULL, 10), fileSize - 1)
+                                   : fileSize - 1;
+                    valid = start < fileSize && start <= end;
+                } else {
+                    unsigned long long suffix = strtoull(e.UTF8String, NULL, 10);
+                    if (suffix > 0) {
+                        start = fileSize > suffix ? fileSize - suffix : 0;
+                        end = fileSize - 1;
+                        valid = YES;
+                    }
+                }
+            }
+        }
+        if (!valid) {
+            [self respond:task url:url status:416 headers:@{
+                @"Content-Range": [NSString stringWithFormat:@"bytes */%llu", fileSize],
+                @"Content-Type": @"text/plain; charset=utf-8",
+            } body:[NSLocalizedString(@"416 Range 不可满足", nil) dataUsingEncoding:NSUTF8StringEncoding]];
+            return;
+        }
+        isRange = YES;
+    }
+
+    unsigned long long length = fileSize == 0 ? 0 : (end - start + 1);
+    NSString *contentType = mime;
+    NSString *charset = HSCharsetForFile(filePath, mime);
+    if (charset) contentType = [NSString stringWithFormat:@"%@; charset=%@", mime, charset];
+    NSMutableDictionary *headers = [@{
+        @"Content-Type": contentType,
+        @"Content-Length": @(length).stringValue,
+        @"Accept-Ranges": @"bytes",
+        @"ETag": etag,
+        @"Access-Control-Allow-Origin": @"*",
+        @"Cache-Control": isHTML ? @"no-cache" : @"public, max-age=3600",
+    } mutableCopy];
+    if (modified) {
+        static NSDateFormatter *rfc;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            rfc = [[NSDateFormatter alloc] init];
+            rfc.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+            rfc.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"GMT"];
+            rfc.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss 'GMT'";
+        });
+        headers[@"Last-Modified"] = [rfc stringFromDate:modified];
+    }
+    if (self.crossOriginIsolation) {
+        headers[@"Cross-Origin-Opener-Policy"] = @"same-origin";
+        headers[@"Cross-Origin-Embedder-Policy"] = @"require-corp";
+        headers[@"Cross-Origin-Resource-Policy"] = @"same-origin";
+    }
+    if ([url.query containsString:@"download=1"]) {
+        headers[@"Content-Disposition"] = [NSString stringWithFormat:
+            @"attachment; filename=\"%@\"", filePath.lastPathComponent];
+    }
+    NSInteger status = 200;
+    if (isRange) {
+        status = 206;
+        headers[@"Content-Range"] = [NSString stringWithFormat:
+            @"bytes %llu-%llu/%llu", start, end, fileSize];
+    }
+    if ([self isStopped:task]) return;
+    NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc]
+        initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
+    @try {
+        [task didReceiveResponse:response];
+        if (length > 0 && ![method isEqualToString:@"HEAD"]) {
+            NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:filePath];
+            if (handle) {
+                [handle seekToFileOffset:start];
+                unsigned long long remaining = length;
+                const NSUInteger chunkSize = 256 * 1024;
+                while (remaining > 0) {
+                    if ([self isStopped:task]) break;
+                    @autoreleasepool {
+                        NSUInteger toRead = (NSUInteger)MIN(remaining,
+                                                            (unsigned long long)chunkSize);
+                        NSData *chunk = [handle readDataOfLength:toRead];
+                        if (chunk.length == 0) { remaining = 0; break; }
+                        [task didReceiveData:chunk];
+                        remaining -= chunk.length;
+                    }
+                }
+                [handle closeFile];
+            }
+        }
+        if (![self isStopped:task]) [task didFinish];
+    } @catch (NSException *e) {
+        HSLog(@"scheme serve exception: %@", e.reason);
+    }
+}
+@end
+
+// Weak proxy so script-message handlers don't retain the VC.
+@interface WeakScriptHandler : NSObject <WKScriptMessageHandler>
+@property (nonatomic, weak) id<WKScriptMessageHandler> target;
+@end
+@implementation WeakScriptHandler
+- (void)userContentController:(WKUserContentController *)ucc
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    [self.target userContentController:ucc didReceiveScriptMessage:message];
+}
+@end
+
+#pragma mark - Import job (progress / cancel)
+
+@interface ImportJob : NSObject
+@property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, strong) NSURLSessionDownloadTask *downloadTask;
+@property (nonatomic, copy) void (^progress)(double fraction, NSString *detail);
+@end
+@implementation ImportJob
+@end
+
+static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
+                           uint64_t doneBytes, uint64_t totalBytes,
+                           const char *currentName) {
+    ImportJob *job = (__bridge ImportJob *)ctx;
+    if (job.cancelled) return 1;
+    if (job.progress) {
+        double fraction = totalBytes > 0 ? (double)doneBytes / (double)totalBytes
+                        : (totalFiles > 0 ? (double)doneFiles / totalFiles : 0);
+        NSString *name = currentName ? [NSString stringWithUTF8String:currentName] : @"";
+        NSString *detail = [NSString stringWithFormat:NSLocalizedString(@"已处理 %d / %d 个文件 · %@%@", nil),
+            doneFiles, totalFiles, HSByteString(doneBytes),
+            name.length ? [NSString stringWithFormat:@"\n%@", name.lastPathComponent] : @""];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (job.progress) job.progress(MIN(fraction, 1.0), detail);
+        });
+    }
+    return job.cancelled ? 1 : 0;
+}
+
+#pragma mark - Dock controls
+
+@class ShellViewController;
+
+// One key in the expanded capsule: icon over micro label, optional badge.
+@interface DockButton : UIControl
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *label;
+@property (nonatomic, strong) UILabel *badgeLabel;
+@property (nonatomic, strong) UIView *highlightView;
+@property (nonatomic, copy) NSString *symbolName;
+@property (nonatomic, assign) BOOL dimmed; // no-history look, still tappable
+- (void)setSymbol:(NSString *)name;
+- (void)setBadgeCount:(NSInteger)count;
+@end
+@implementation DockButton
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _highlightView = [[UIView alloc] init];
+        _highlightView.backgroundColor = HSCardStrong();
+        _highlightView.layer.cornerRadius = 14;
+        _highlightView.layer.cornerCurve = kCACornerCurveContinuous;
+        _highlightView.layer.borderWidth = 0.5;
+        _highlightView.layer.borderColor = HSGlassBorder().CGColor;
+        _highlightView.alpha = 0;
+        _highlightView.userInteractionEnabled = NO;
+        [self addSubview:_highlightView];
+        _iconView = [[UIImageView alloc] init];
+        _iconView.contentMode = UIViewContentModeCenter;
+        _iconView.userInteractionEnabled = NO;
+        [self addSubview:_iconView];
+        _label = HSLabel(@"", 10, UIFontWeightMedium, HSTextPrimary());
+        _label.textAlignment = NSTextAlignmentCenter;
+        _label.userInteractionEnabled = NO;
+        [self addSubview:_label];
+        _badgeLabel = HSLabel(@"", 10, UIFontWeightBold, HSCreamInk());
+        _badgeLabel.textAlignment = NSTextAlignmentCenter;
+        _badgeLabel.backgroundColor = HSCream();
+        _badgeLabel.layer.cornerRadius = 8;
+        _badgeLabel.layer.masksToBounds = YES;
+        _badgeLabel.hidden = YES;
+        _badgeLabel.userInteractionEnabled = NO;
+        [self addSubview:_badgeLabel];
+        self.isAccessibilityElement = YES;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+    }
+    return self;
+}
+- (void)setSymbol:(NSString *)name {
+    _symbolName = [name copy];
+    CGFloat size = self.bounds.size.width >= 68 ? 24
+                 : (self.bounds.size.width <= 54 ? 20 : 22);
+    self.iconView.image = HSSymbol(name, size, HSTextPrimary());
+}
+- (void)setBadgeCount:(NSInteger)count {
+    if (count <= 1) { self.badgeLabel.hidden = YES; return; }
+    self.badgeLabel.hidden = NO;
+    self.badgeLabel.text = count > 9 ? @"9+" : @(count).stringValue;
+    [self setNeedsLayout];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    self.highlightView.frame = CGRectInset(self.bounds, 4, 2);
+    CGFloat iconSize = w >= 68 ? 24 : (w <= 54 ? 20 : 22);
+    self.iconView.frame = CGRectMake((w - 32) / 2, h / 2 - iconSize / 2 - 8, 32, 32);
+    self.label.frame = CGRectMake(0, h / 2 + 8, w, 13);
+    self.badgeLabel.frame = CGRectMake(w - 22, 3, 18, 16);
+    if (self.symbolName) {
+        UIImage *img = HSSymbol(self.symbolName, iconSize, HSTextPrimary());
+        if (img && self.iconView.image != img) self.iconView.image = img;
+    }
+}
+- (void)setHighlighted:(BOOL)highlighted {
+    [super setHighlighted:highlighted];
+    [UIView animateWithDuration:0.12 animations:^{
+        self.highlightView.alpha = highlighted ? 1 : 0;
+        self.iconView.transform = highlighted
+            ? CGAffineTransformMakeScale(0.92, 0.92) : CGAffineTransformIdentity;
+    }];
+}
+- (void)setEnabled:(BOOL)enabled {
+    [super setEnabled:enabled];
+    self.alpha = enabled ? (self.dimmed ? 0.45 : 1.0) : 0.3;
+}
+- (void)setDimmed:(BOOL)dimmed {
+    _dimmed = dimmed;
+    self.alpha = dimmed ? 0.45 : 1.0;
+}
+// Click area is always at least 48x48pt, even in small/landscape sizes.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    CGFloat dx = MAX(0, (48 - self.bounds.size.width) / 2);
+    CGFloat dy = MAX(0, (48 - self.bounds.size.height) / 2);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -dx, -dy), point);
+}
+@end
+
+@protocol DockHandleDelegate <NSObject>
+- (void)dockHandleTapped;
+- (void)dockHandleLongPressed;
+- (void)dockHandleDragBegan;
+- (void)dockHandleDragMovedToPoint:(CGPoint)pointInSuperview;
+- (void)dockHandleDragEndedAtPoint:(CGPoint)pointInSuperview;
+@end
+
+// Collapsed star handle. Custom touch handling distinguishes tap (<=14pt,
+// <1.2s), drag (>14pt) and long-press hide (1.2s, v3.1: was 0.5s and
+// swallowed slow taps).
+@interface DockHandleView : UIView
+@property (nonatomic, weak) id<DockHandleDelegate> delegate;
+@property (nonatomic, assign) BOOL longPressEnabled;
+@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) UIImageView *starView;
+@property (nonatomic, strong) UIView *dotView;
+@end
+@implementation DockHandleView {
+    CGPoint _touchStart;
+    NSTimeInterval _touchStartTime;
+    BOOL _dragging;
+    BOOL _longPressFired;
+    NSTimer *_longPressTimer;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.layer.shadowColor = UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = 0.45;
+        self.layer.shadowRadius = 12;
+        self.layer.shadowOffset = CGSizeMake(0, 4);
+        _blurView = [[UIVisualEffectView alloc] initWithEffect:
+            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        _blurView.userInteractionEnabled = NO;
+        _blurView.layer.masksToBounds = YES;
+        _blurView.layer.borderWidth = 0.5;
+        _blurView.layer.borderWidth = 0.5;
+        _blurView.layer.borderColor = HSGlassBorder().CGColor;
+        UIView *tint = [[UIView alloc] init];
+        tint.backgroundColor = [HSBgBase() colorWithAlphaComponent:0.16];
+        tint.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                UIViewAutoresizingFlexibleHeight;
+        [_blurView.contentView addSubview:tint];
+        [self addSubview:_blurView];
+        _starView = [[UIImageView alloc] initWithImage:HSStarImage()];
+        _starView.contentMode = UIViewContentModeScaleAspectFit;
+        _starView.userInteractionEnabled = NO;
+        [self addSubview:_starView];
+        _dotView = [[UIView alloc] init];
+        _dotView.backgroundColor = HSMint();
+        _dotView.layer.cornerRadius = 4;
+        _dotView.userInteractionEnabled = NO;
+        [self addSubview:_dotView];
+        self.isAccessibilityElement = YES;
+        self.accessibilityLabel = NSLocalizedString(@"星星坞，点按展开按键，长按隐藏，可拖动", nil);
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+        _longPressEnabled = YES;
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat d = MIN(self.bounds.size.width, self.bounds.size.height);
+    self.blurView.frame = self.bounds;
+    self.blurView.layer.cornerRadius = d / 2;
+    CGFloat star = d * 0.62;
+    self.starView.frame = CGRectMake((self.bounds.size.width - star) / 2,
+                                     (self.bounds.size.height - star) / 2, star, star);
+    self.dotView.frame = CGRectMake(self.bounds.size.width - 13,
+                                    self.bounds.size.height - 13, 8, 8);
+}
+// Hot zone = diameter + 6pt each side.
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return CGRectContainsPoint(CGRectInset(self.bounds, -6, -6), point);
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _touchStart = [touches.anyObject locationInView:self.superview];
+    _touchStartTime = NSDate.date.timeIntervalSince1970;
+    _dragging = NO;
+    _longPressFired = NO;
+    [_longPressTimer invalidate];
+    if (self.longPressEnabled) {
+        __weak typeof(self) weakSelf = self;
+        _longPressTimer = [NSTimer scheduledTimerWithTimeInterval:1.2 repeats:NO
+            block:^(NSTimer *t) {
+                __strong typeof(weakSelf) self2 = weakSelf;
+                if (!self2 || self2->_dragging) return;
+                self2->_longPressFired = YES;
+                [self2.delegate dockHandleLongPressed];
+            }];
+    }
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    CGPoint p = [touches.anyObject locationInView:self.superview];
+    CGFloat dist = hypot(p.x - _touchStart.x, p.y - _touchStart.y);
+    if (!_dragging && dist > 14) {
+        _dragging = YES;
+        [_longPressTimer invalidate];
+        [self.delegate dockHandleDragBegan];
+    }
+    if (_dragging) [self.delegate dockHandleDragMovedToPoint:p];
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [_longPressTimer invalidate];
+    CGPoint p = [touches.anyObject locationInView:self.superview];
+    NSTimeInterval dt = NSDate.date.timeIntervalSince1970 - _touchStartTime;
+    if (_dragging) {
+        [self.delegate dockHandleDragEndedAtPoint:p];
+    } else if (!_longPressFired && dt < 1.2) {
+        [self.delegate dockHandleTapped];
+    }
+    _dragging = NO;
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [_longPressTimer invalidate];
+    if (_dragging) {
+        CGPoint p = [touches.anyObject locationInView:self.superview];
+        [self.delegate dockHandleDragEndedAtPoint:p];
+    }
+    _dragging = NO;
+}
+- (BOOL)accessibilityActivate {
+    [self.delegate dockHandleTapped];
+    return YES;
+}
+@end
+
+@protocol DockEdgeDelegate <NSObject>
+- (void)dockEdgeTapped;
+- (void)dockEdgeSwipedIn;
+@end
+
+// Transparent edge wake zone (16pt wide, handle Y ± 90pt). Only intercepts
+// touches while active (faded / fully hidden); otherwise passes through.
+@interface DockEdgeView : UIView
+@property (nonatomic, weak) id<DockEdgeDelegate> delegate;
+@property (nonatomic, assign) BOOL active;
+@property (nonatomic, assign) BOOL onLeftSide;
+@property (nonatomic, assign) BOOL tapWakeEnabled;
+@end
+@implementation DockEdgeView {
+    CGPoint _start;
+    NSTimeInterval _startTime;
+    BOOL _swipeFired;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.isAccessibilityElement = NO;
+    }
+    return self;
+}
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (!self.active) return NO;
+    return [super pointInside:point withEvent:event];
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _start = [touches.anyObject locationInView:self.superview];
+    _startTime = NSDate.date.timeIntervalSince1970;
+    _swipeFired = NO;
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_swipeFired) return;
+    CGPoint p = [touches.anyObject locationInView:self.superview];
+    CGFloat dx = p.x - _start.x, dy = p.y - _start.y;
+    CGFloat inward = self.onLeftSide ? dx : -dx;
+    if (inward >= 24 && fabs(dx) > fabs(dy) * 1.5) {
+        _swipeFired = YES;
+        [self.delegate dockEdgeSwipedIn];
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_swipeFired || !self.tapWakeEnabled) return;
+    CGPoint p = [touches.anyObject locationInView:self.superview];
+    CGFloat dist = hypot(p.x - _start.x, p.y - _start.y);
+    NSTimeInterval dt = NSDate.date.timeIntervalSince1970 - _startTime;
+    if (dist < 10 && dt < 0.3) [self.delegate dockEdgeTapped];
+}
+@end
+
+#pragma mark - Forward declarations
+
+@class ShellViewController;
+@interface ProfileListViewController : UIViewController
+@property (nonatomic, weak) ShellViewController *shell;
+@end
+@interface ImportViewController : UIViewController
+@property (nonatomic, weak) ShellViewController *shell;
+@property (nonatomic, copy) NSString *initialAction;
+@property (nonatomic, strong) NSURL *externalURL;
+@end
+@interface SettingsViewController : UIViewController
+@property (nonatomic, weak) ShellViewController *shell;
+@end
+@interface ToolsViewController : UIViewController
+@property (nonatomic, weak) ShellViewController *shell;
+@end
+@interface LogViewController : UIViewController
+@end
+@interface PasteImportViewController : UIViewController
+@property (nonatomic, copy) void (^onImport)(NSString *html);
+@end
+@interface PopupWebViewController : UIViewController
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, weak) ShellViewController *shell;
+- (instancetype)initWithConfiguration:(WKWebViewConfiguration *)configuration
+                                shell:(ShellViewController *)shell;
+@end
+
+typedef NS_ENUM(NSInteger, DockMode) {
+    DockModeAlways = 0, DockModeAuto = 1, DockModeHidden = 2,
+};
+typedef NS_ENUM(NSInteger, DockState) {
+    DockStateExpanded, DockStateBright, DockStateFaded, DockStateAllHidden,
+};
+
+@interface ShellViewController : UIViewController <
+    WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
+    UIDocumentPickerDelegate, WKScriptMessageHandler,
+    DockHandleDelegate, DockEdgeDelegate, CLLocationManagerDelegate,
+    UIGestureRecognizerDelegate>
+@property (nonatomic, strong) WKWebView *webView;
+@property (nonatomic, strong) LocalSchemeHandler *schemeHandler;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *profiles;
+@property (nonatomic, copy) NSString *currentProfileID;
+@property (nonatomic, copy) NSString *previousProfileID;
+@property (nonatomic, copy) NSString *guideToken;
+@property (nonatomic, assign) BOOL guideShowing;
+@property (nonatomic, assign) BOOL importInProgress;
+// Dock
+@property (nonatomic, strong) DockHandleView *dockHandle;
+@property (nonatomic, strong) UIView *dockCapsule;
+@property (nonatomic, strong) DockEdgeView *dockEdge;
+@property (nonatomic, strong) UIView *dockTeachLight;
+@property (nonatomic, strong) NSArray<DockButton *> *dockButtons;
+@property (nonatomic, assign) DockState dockState;
+@property (nonatomic, assign) BOOL dockTempHidden;
+@property (nonatomic, assign) BOOL dockDragging;
+// QA P1: a fired long-press on 多开/设置 must swallow the TouchUpInside
+// that follows finger-lift, or tap+long-press both run (double trigger).
+@property (nonatomic, assign) BOOL dockLongPressSuppressTap;
+@property (nonatomic, assign) NSInteger dockLongPressGeneration;
+@property (nonatomic, assign) BOOL videoFullscreen;
+@property (nonatomic, assign) BOOL videoPlaying;
+// Chrome bits
+@property (nonatomic, strong) UIProgressView *progressBar;
+@property (nonatomic, strong) UIView *toastView;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) UIImageView *toastIcon;
+@property (nonatomic, strong) UIView *errorCard;
+@property (nonatomic, strong) UIView *findBar;
+@property (nonatomic, strong) UITextField *findField;
+@property (nonatomic, strong) UILabel *domainPill;
+
+// Profiles / import API used by child VCs
+- (NSDictionary *)currentProfile;
+- (NSDictionary *)profileWithID:(NSString *)pid;
+- (NSString *)wwwDirectoryForProfileID:(NSString *)pid;
+- (NSString *)profileDirectoryForID:(NSString *)pid;
+- (BOOL)profileHasSite:(NSString *)pid;
+- (void)saveProfiles;
+- (NSMutableDictionary *)createProfileWithName:(NSString *)name;
+- (void)switchToProfileID:(NSString *)pid;
+- (void)deleteProfile:(NSDictionary *)profile;
+- (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name;
+- (void)duplicateProfile:(NSDictionary *)profile completion:(void (^)(BOOL ok))completion;
+- (void)exportProfile:(NSDictionary *)profile fromViewController:(UIViewController *)presenter;
+- (void)clearCacheForProfile:(NSDictionary *)profile allData:(BOOL)allData
+                  completion:(void (^)(void))completion;
+- (BOOL)profileHasBackup:(NSString *)pid;
+- (void)restoreBackupForProfile:(NSDictionary *)profile;
+- (void)presentImportSheet;
+- (void)presentImportSheetWithExternalURL:(NSURL *)url;
+- (void)presentProfileManager;
+- (void)presentSettings;
+- (void)presentTools;
+- (void)showToast:(NSString *)text;
+- (void)showToast:(NSString *)text success:(BOOL)success;
+- (void)showAlertWithTitle:(NSString *)title message:(NSString *)message;
+- (void)applyDockSettings;
+- (void)markPendingTeachLight;
+- (void)applyDesktopUA;
+- (void)applySchemeSettings;
+- (void)resetPermissionMemory;
+- (void)dockWakeBright;
+- (void)reloadCurrentPage;
+- (void)goHome;
+- (void)shareCurrentPageFrom:(UIViewController *)presenter;
+- (void)printCurrentPage;
+- (void)exportCurrentPagePDFFrom:(UIViewController *)presenter;
+- (void)showFindBar;
+- (void)applyPageZoom:(CGFloat)zoom;
+- (void)applyOrientationLock;
+- (NSDictionary *)directoryStatsForProfileID:(NSString *)pid; // sync, call off-main
+@end
+
+#pragma mark - Settings keys
+
+static NSString * const kDockMode = @"dock.mode";
+static NSString * const kDockSize = @"dock.size";
+static NSString * const kDockIdleOpacity = @"dock.idleOpacity";
+static NSString * const kDockSide = @"dock.side";
+static NSString * const kDockYRatio = @"dock.yRatio";
+static NSString * const kDockEdgeTap = @"dock.edgeTapWake";
+static NSString * const kDockTwoFinger = @"dock.twoFingerWake";
+static NSString * const kDockLongPress = @"dock.longPressHide";
+static NSString * const kDockDidTeach = @"dock.didTeach";
+static NSString * const kDockDidTeachHide = @"dock.didTeachHide";
+static NSString * const kStatusBarVisible = @"ui.statusBarVisible";
+static NSString * const kOrientationMode = @"ui.orientationMode"; // 0 free 1 portrait 2 landscape
+static NSString * const kFullBleed = @"ui.fullBleed";
+static NSString * const kPageZoom = @"ui.pageZoom";
+static NSString * const kDesktopUA = @"ui.desktopUA";
+static NSString * const kKeepAwake = @"ui.keepAwake";
+static NSString * const kAllowHTTP = @"ui.allowHTTP";
+static NSString * const kSPAFallback = @"ui.spaFallback";
+static NSString * const kCrossOriginIsolation = @"ui.crossOriginIsolation";
+static NSString * const kPermissionMemory = @"perm.memory";
+
+static void HSRegisterDefaults(void) {
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{
+        kDockMode: @(DockModeAuto),
+        kDockSize: @1, // M
+        kDockIdleOpacity: @0.35,
+        kDockSide: @"right",
+        kDockYRatio: @0.72,
+        kDockEdgeTap: @YES,
+        kDockTwoFinger: @NO,
+        kDockLongPress: @YES,
+        kStatusBarVisible: @YES,
+        kOrientationMode: @0,
+        kFullBleed: @NO,
+        kPageZoom: @1.0,
+        kDesktopUA: @NO,
+        kKeepAwake: @NO,
+        kAllowHTTP: @YES,
+        kSPAFallback: @YES,
+        kCrossOriginIsolation: @NO,
+    }];
+}
+
+@implementation ShellViewController {
+    NSString *_v1SyncSignature;
+    NSString *_wwwSignature;
+    NSTimer *_dockTimer;
+    NSMutableArray<NSDictionary *> *_toastQueue;
+    BOOL _toastShowing;
+    NSMutableArray *_modalQueue;
+    BOOL _modalBusy;
+    CGFloat _keyboardHeight;
+    CLLocationManager *_locationManager;
+    NSMutableArray<void (^)(BOOL)> *_geoWaiters;
+    NSMutableDictionary<NSString *, WKDownload *> *_downloads;
+    NSMutableDictionary<NSString *, NSURL *> *_downloadDestinations;
+    NSInteger _contentTerminateCount;
+    NSTimeInterval _lastTerminateTime;
+    NSTimeInterval _lastShareTime;
+    NSTimeInterval _lastPrintTime;
+    BOOL _pendingTeachLight;
+    BOOL _statusBarDarkContent;
+    ImportJob *_activeImportJob;
+    void (^_pickerCompletion)(NSURL *);
+    NSString *_pickerPurpose;
+    UIScrollView *_observedScrollView;
+    BOOL _scrollFadeArmed;
+}
+
+#pragma mark Status bar / orientation
+
+- (BOOL)prefersStatusBarHidden {
+    return ![NSUserDefaults.standardUserDefaults boolForKey:kStatusBarVisible];
+}
+- (UIStatusBarStyle)preferredStatusBarStyle {
+    return _statusBarDarkContent ? UIStatusBarStyleDarkContent
+                                 : UIStatusBarStyleLightContent;
+}
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:kOrientationMode];
+    if (mode == 1) return UIInterfaceOrientationMaskPortrait;
+    if (mode == 2) return UIInterfaceOrientationMaskLandscape;
+    return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+- (void)applyOrientationLock {
+    if ([self respondsToSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)]) {
+        [self performSelector:@selector(setNeedsUpdateOfSupportedInterfaceOrientations)];
+    }
+    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:kOrientationMode];
+    if (HSOSAtLeast(16, 0)) {
+        UIWindowScene *scene = self.view.window.windowScene;
+        Class prefsClass = NSClassFromString(@"UIWindowSceneGeometryPreferencesIOS");
+        if (scene && prefsClass &&
+            [scene respondsToSelector:@selector(requestGeometryUpdateWithPreferences:errorHandler:)]) {
+            UIInterfaceOrientationMask mask = [self supportedInterfaceOrientations];
+            id prefs = [[prefsClass alloc] initWithInterfaceOrientations:mask];
+            void (*request)(id, SEL, id, id) =
+                (void (*)(id, SEL, id, id))(void *)objc_msgSend;
+            request(scene,
+                    @selector(requestGeometryUpdateWithPreferences:errorHandler:),
+                    prefs, nil);
+        }
+    }
+    if (mode == 1) [self showToast:NSLocalizedString(@"已锁定竖屏", nil)];
+    else if (mode == 2) [self showToast:NSLocalizedString(@"已锁定横屏", nil)];
+}
+
+#pragma mark Profiles storage
+
+- (NSString *)profilesDirectory {
+    return [DocumentsDirectory() stringByAppendingPathComponent:@"Profiles"];
+}
+- (NSString *)profilesFilePath {
+    return [[self profilesDirectory] stringByAppendingPathComponent:@"profiles.json"];
+}
+- (NSString *)profileDirectoryForID:(NSString *)pid {
+    return [[self profilesDirectory] stringByAppendingPathComponent:pid];
+}
+- (NSString *)wwwDirectoryForProfileID:(NSString *)pid {
+    return [[self profileDirectoryForID:pid] stringByAppendingPathComponent:@"www"];
+}
+- (NSDictionary *)profileWithID:(NSString *)pid {
+    for (NSDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:pid]) return p;
+    }
+    return nil;
+}
+- (NSDictionary *)currentProfile {
+    return [self profileWithID:self.currentProfileID] ?: self.profiles.firstObject;
+}
+- (BOOL)profileHasSite:(NSString *)pid {
+    NSString *index = [[self wwwDirectoryForProfileID:pid]
+        stringByAppendingPathComponent:@"index.html"];
+    return [NSFileManager.defaultManager fileExistsAtPath:index];
+}
+// Origin host: p-<first 8 hex of UUID>. Kept from v2 on purpose so an
+// overwrite upgrade preserves each profile's origin (and its localStorage).
+- (NSString *)hostForProfileID:(NSString *)profileID {
+    NSString *compact = [profileID stringByReplacingOccurrencesOfString:@"-"
+                                                             withString:@""];
+    NSString *shortID = [compact substringToIndex:MIN((NSUInteger)8, compact.length)];
+    return [NSString stringWithFormat:@"p-%@", shortID.lowercaseString];
+}
+- (BOOL)isValidProfileID:(NSString *)pid {
+    return pid.length == 36 &&
+           [[NSUUID alloc] initWithUUIDString:pid] != nil;
+}
+- (void)writeProfileMeta:(NSDictionary *)profile {
+    NSString *path = [[self profileDirectoryForID:profile[@"id"]]
+        stringByAppendingPathComponent:@"profile.json"];
+    NSMutableDictionary *meta = [NSMutableDictionary dictionary];
+    for (NSString *key in @[@"id", @"name", @"created", @"importedAt",
+                            @"siteTitle", @"fileCount", @"siteBytes"]) {
+        if (profile[key]) meta[key] = profile[key];
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:meta
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:nil];
+    [data writeToFile:path atomically:YES];
+}
+- (void)loadProfiles {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:[self profilesDirectory]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *data = [NSData dataWithContentsOfFile:[self profilesFilePath]];
+    NSError *jsonError = nil;
+    NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data
+                                                                options:0
+                                                                  error:&jsonError] : nil;
+    self.profiles = [NSMutableArray array];
+    if (data && (![root isKindOfClass:NSDictionary.class] || jsonError)) {
+        // Corrupt index: back it up, rebuild from profile directories below.
+        NSString *backup = [[self profilesDirectory] stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"profiles-corrupt-%ld.json",
+             (long)NSDate.date.timeIntervalSince1970]];
+        [fm copyItemAtPath:[self profilesFilePath] toPath:backup error:nil];
+        HSLog(NSLocalizedString(@"profiles.json 损坏，已备份到 %@，按目录重建索引", nil), backup.lastPathComponent);
+        root = nil;
+    }
+    NSArray *saved = [root isKindOfClass:NSDictionary.class] ? root[@"profiles"] : nil;
+    if ([saved isKindOfClass:NSArray.class]) {
+        for (NSDictionary *p in saved) {
+            if ([p isKindOfClass:NSDictionary.class] &&
+                [p[@"id"] isKindOfClass:NSString.class] &&
+                [self isValidProfileID:p[@"id"]]) {
+                [self.profiles addObject:[p mutableCopy]];
+            }
+        }
+    }
+    if (self.profiles.count == 0) {
+        // Rebuild index from on-disk profile directories (meta files).
+        NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:[self profilesDirectory]
+                                                            error:nil] ?: @[];
+        for (NSString *dir in dirs) {
+            if (![self isValidProfileID:dir]) continue;
+            NSString *metaPath = [[[self profilesDirectory]
+                stringByAppendingPathComponent:dir]
+                stringByAppendingPathComponent:@"profile.json"];
+            NSData *metaData = [NSData dataWithContentsOfFile:metaPath];
+            NSDictionary *meta = metaData
+                ? [NSJSONSerialization JSONObjectWithData:metaData options:0 error:nil] : nil;
+            NSMutableDictionary *p = [@{@"id": dir,
+                @"name": [meta[@"name"] isKindOfClass:NSString.class] ? meta[@"name"] : NSLocalizedString(@"配置", nil),
+                @"created": meta[@"created"] ?: @0} mutableCopy];
+            for (NSString *key in @[@"importedAt", @"siteTitle", @"fileCount", @"siteBytes"]) {
+                if (meta[key]) p[key] = meta[key];
+            }
+            [self.profiles addObject:p];
+        }
+    }
+    self.currentProfileID = [root isKindOfClass:NSDictionary.class] ? root[@"current"] : nil;
+    _v1SyncSignature = [root isKindOfClass:NSDictionary.class] ? root[@"v1Sync"] : nil;
+    if (self.profiles.count == 0) {
+        NSMutableDictionary *def = [self createProfileWithName:NSLocalizedString(@"默认", nil)];
+        self.currentProfileID = def[@"id"];
+    }
+    BOOL currentExists = NO;
+    for (NSDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:self.currentProfileID]) currentExists = YES;
+        [fm createDirectoryAtPath:[self wwwDirectoryForProfileID:p[@"id"]]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        [self writeProfileMeta:p];
+        // Clean orphan staging/old dirs from interrupted imports.
+        NSString *profileDir = [self profileDirectoryForID:p[@"id"]];
+        for (NSString *entry in [fm contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
+            if ([entry hasPrefix:@".staging-"] || [entry hasPrefix:@".www-old-"] ||
+                [entry hasPrefix:@".sync-tmp"]) {
+                [fm removeItemAtPath:[profileDir stringByAppendingPathComponent:entry]
+                               error:nil];
+            }
+        }
+    }
+    if (!currentExists) self.currentProfileID = self.profiles.firstObject[@"id"];
+    [self saveProfiles];
+    [self cleanupOrphanDataStores];
+}
+// Borrowed from WebSpace's container GC idea (MIT): reconcile persisted
+// data stores against live profiles, delete orphans. Best-effort, iOS 17+.
+- (void)cleanupOrphanDataStores {
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17) return;
+    if (![WKWebsiteDataStore respondsToSelector:
+            @selector(fetchAllDataStoreIdentifiersWithCompletionHandler:)]) return;
+    NSMutableSet<NSString *> *live = [NSMutableSet set];
+    for (NSDictionary *p in self.profiles) [live addObject:[p[@"id"] uppercaseString]];
+    [WKWebsiteDataStore fetchAllDataStoreIdentifiersWithCompletionHandler:
+        ^(NSArray<NSUUID *> *identifiers) {
+            for (NSUUID *uuid in identifiers) {
+                if (![live containsObject:uuid.UUIDString.uppercaseString]) {
+                    [WKWebsiteDataStore removeDataStoreForIdentifier:uuid
+                                                   completionHandler:^{}];
+                    HSLog(NSLocalizedString(@"清理孤儿网站数据存储 %@", nil), uuid.UUIDString);
+                }
+            }
+        }];
+}
+- (NSMutableDictionary *)createProfileWithName:(NSString *)name {
+    NSString *pid = NSUUID.UUID.UUIDString;
+    NSMutableDictionary *p = [@{@"id": pid,
+        @"name": name.length ? name : NSLocalizedString(@"配置", nil),
+        @"created": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
+    [self.profiles addObject:p];
+    [NSFileManager.defaultManager
+        createDirectoryAtPath:[self wwwDirectoryForProfileID:pid]
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    [self writeProfileMeta:p];
+    [self saveProfiles];
+    [self updateDockBadge];
+    return p;
+}
+- (void)saveProfiles {
+    if (!self.profiles) return;
+    NSMutableDictionary *root = [@{@"profiles": self.profiles,
+        @"current": self.currentProfileID ?: @""} mutableCopy];
+    if (_v1SyncSignature) root[@"v1Sync"] = _v1SyncSignature;
+    // interactionState is not JSON-safe; strip before serializing.
+    NSMutableArray *clean = [NSMutableArray array];
+    for (NSDictionary *p in self.profiles) {
+        NSMutableDictionary *c = [p mutableCopy];
+        [c removeObjectForKey:@"interactionState"];
+        [clean addObject:c];
+    }
+    root[@"profiles"] = clean;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:root
+                                                   options:NSJSONWritingPrettyPrinted
+                                                     error:nil];
+    [data writeToFile:[self profilesFilePath] atomically:YES];
+}
+- (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name {
+    if (name.length == 0) return;
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:profile[@"id"]]) {
+            p[@"name"] = name;
+            [self writeProfileMeta:p];
+        }
+    }
+    [self saveProfiles];
+    if ([profile[@"id"] isEqualToString:self.currentProfileID] && self.guideShowing) {
+        [self loadCurrentProfilePage];
+    }
+}
+- (void)deleteProfile:(NSDictionary *)profile {
+    NSString *pid = profile[@"id"];
+    if (self.profiles.count <= 1) {
+        [self showAlertWithTitle:NSLocalizedString(@"不能删除", nil) message:NSLocalizedString(@"至少保留一个配置。", nil)];
+        return;
+    }
+    BOOL wasCurrent = [pid isEqualToString:self.currentProfileID];
+    if (wasCurrent) {
+        // Switch away first so the live WebView never points at a deleted store.
+        for (NSDictionary *p in self.profiles) {
+            if (![p[@"id"] isEqualToString:pid]) {
+                [self switchToProfileID:p[@"id"]];
+                break;
+            }
+        }
+    }
+    NSMutableDictionary *toRemove = nil;
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:pid]) toRemove = p;
+    }
+    if (toRemove) [self.profiles removeObject:toRemove];
+    [NSFileManager.defaultManager
+        removeItemAtPath:[self profileDirectoryForID:pid] error:nil];
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
+        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:pid];
+        if (uuid && [WKWebsiteDataStore respondsToSelector:
+                        @selector(removeDataStoreForIdentifier:completionHandler:)]) {
+            // Clear-then-delete ordering per WebSpace container experience:
+            // remove(forIdentifier:) silently no-ops while a WebView holds
+            // the store, so we already switched away above.
+            [WKWebsiteDataStore removeDataStoreForIdentifier:uuid completionHandler:^{}];
+        }
+    }
+    [self saveProfiles];
+    [self updateDockBadge];
+    HSLog(NSLocalizedString(@"删除配置 %@", nil), pid);
+}
+- (NSDictionary *)directoryStatsForProfileID:(NSString *)pid {
+    long long count = 0;
+    unsigned long long bytes = 0;
+    HSDirectoryStats([self wwwDirectoryForProfileID:pid], &count, &bytes);
+    return @{@"count": @(count), @"bytes": @(bytes),
+             @"hasSite": @([self profileHasSite:pid])};
+}
+- (BOOL)profileHasBackup:(NSString *)pid {
+    NSString *backup = [[self profileDirectoryForID:pid]
+        stringByAppendingPathComponent:@"backup-www/index.html"];
+    NSString *backupIndex = [[self profileDirectoryForID:pid]
+        stringByAppendingPathComponent:@"backup-index.html"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    return [fm fileExistsAtPath:backup] || [fm fileExistsAtPath:backupIndex];
+}
+- (void)restoreBackupForProfile:(NSDictionary *)profile {
+    NSString *pid = profile[@"id"];
+    NSString *profileDir = [self profileDirectoryForID:pid];
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSString *backupWWW = [profileDir stringByAppendingPathComponent:@"backup-www"];
+    NSString *backupIndex = [profileDir stringByAppendingPathComponent:@"backup-index.html"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL ok = NO;
+    if ([fm fileExistsAtPath:[backupWWW stringByAppendingPathComponent:@"index.html"]]) {
+        // Swap www <-> backup-www so restore itself is reversible.
+        NSString *tmp = [profileDir stringByAppendingPathComponent:@".restore-tmp"];
+        [fm removeItemAtPath:tmp error:nil];
+        BOOL hadWWW = [fm fileExistsAtPath:www];
+        if (hadWWW) [fm moveItemAtPath:www toPath:tmp error:nil];
+        ok = [fm moveItemAtPath:backupWWW toPath:www error:nil];
+        if (ok && hadWWW) [fm moveItemAtPath:tmp toPath:backupWWW error:nil];
+        if (!ok && hadWWW) [fm moveItemAtPath:tmp toPath:www error:nil];
+    } else if ([fm fileExistsAtPath:backupIndex]) {
+        NSString *dest = [www stringByAppendingPathComponent:@"index.html"];
+        NSString *tmp = [profileDir stringByAppendingPathComponent:@".restore-index-tmp"];
+        [fm removeItemAtPath:tmp error:nil];
+        if ([fm fileExistsAtPath:dest]) [fm copyItemAtPath:dest toPath:tmp error:nil];
+        [fm removeItemAtPath:dest error:nil];
+        ok = [fm copyItemAtPath:backupIndex toPath:dest error:nil];
+        if (ok && [fm fileExistsAtPath:tmp]) {
+            [fm removeItemAtPath:backupIndex error:nil];
+            [fm moveItemAtPath:tmp toPath:backupIndex error:nil];
+        }
+    }
+    if (ok) {
+        for (NSMutableDictionary *p in self.profiles) {
+            if ([p[@"id"] isEqualToString:pid]) {
+                [p removeObjectForKey:@"interactionState"];
+                [p removeObjectForKey:@"lastURL"];
+            }
+        }
+        [self saveProfiles];
+        [self showToast:NSLocalizedString(@"已恢复上一版站点（再恢复一次可换回）", nil) success:YES];
+        if ([pid isEqualToString:self.currentProfileID]) [self loadCurrentProfilePage];
+    } else {
+        [self showAlertWithTitle:NSLocalizedString(@"恢复失败", nil) message:NSLocalizedString(@"没有找到可恢复的上一版站点。", nil)];
+    }
+}
+- (void)duplicateProfile:(NSDictionary *)profile completion:(void (^)(BOOL))completion {
+    NSString *srcWWW = [self wwwDirectoryForProfileID:profile[@"id"]];
+    NSString *name = [NSString stringWithFormat:NSLocalizedString(@"%@ 副本", nil), profile[@"name"] ?: NSLocalizedString(@"配置", nil)];
+    NSMutableDictionary *copy = [self createProfileWithName:name];
+    NSString *dstWWW = [self wwwDirectoryForProfileID:copy[@"id"]];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSError *error = nil;
+        [fm removeItemAtPath:dstWWW error:nil];
+        BOOL ok = [fm copyItemAtPath:srcWWW toPath:dstWWW error:&error];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (ok) {
+                copy[@"importedAt"] = @(NSDate.date.timeIntervalSince1970);
+                [self writeProfileMeta:copy];
+                [self saveProfiles];
+                [self showToast:[NSString stringWithFormat:
+                    NSLocalizedString(@"已复制为「%@」（站点文件已复制，登录数据不复制）", nil), name] success:YES];
+            } else {
+                [self deleteProfile:copy];
+                [self showAlertWithTitle:NSLocalizedString(@"复制失败", nil)
+                                 message:error.localizedDescription ?: NSLocalizedString(@"未知错误", nil)];
+            }
+            if (completion) completion(ok);
+        });
+    });
+}
+- (void)clearCacheForProfile:(NSDictionary *)profile allData:(BOOL)allData
+                  completion:(void (^)(void))completion {
+    NSString *pid = profile[@"id"];
+    WKWebsiteDataStore *store = nil;
+    if ([pid isEqualToString:self.currentProfileID] && self.webView) {
+        store = self.webView.configuration.websiteDataStore;
+    } else if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
+        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:pid];
+        if (uuid && [WKWebsiteDataStore respondsToSelector:@selector(dataStoreForIdentifier:)]) {
+            store = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+        }
+    }
+    if (!store) {
+        if (![pid isEqualToString:self.currentProfileID]) {
+            [self showToast:NSLocalizedString(@"此系统版本无法单独清非当前配置的数据，请切换到该配置再清", nil)];
+            if (completion) completion();
+            return;
+        }
+        store = WKWebsiteDataStore.defaultDataStore;
+    }
+    NSSet<NSString *> *types;
+    if (allData) {
+        types = WKWebsiteDataStore.allWebsiteDataTypes;
+    } else {
+        types = [NSSet setWithObjects:WKWebsiteDataTypeDiskCache,
+                 WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
+                 WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeServiceWorkerRegistrations, nil];
+    }
+    [store removeDataOfTypes:types modifiedSince:NSDate.distantPast completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showToast:allData ? NSLocalizedString(@"已清除该配置全部网站数据（登录状态已退出）", nil)
+                                    : NSLocalizedString(@"已清除该配置缓存（登录状态保留）", nil) success:YES];
+            if (allData && [pid isEqualToString:self.currentProfileID]) {
+                [self reloadCurrentPage];
+            }
+            if (completion) completion();
+        });
+    }];
+}
+
+#pragma mark v1 Documents compatibility
+
+// Files dropped into Documents/www or Documents/index.html (v1 habit) are
+// synced into the first profile when they change (kept from v2).
+- (BOOL)syncV1DocumentsIfNeeded {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = DocumentsDirectory();
+    NSString *docsWWW = [docs stringByAppendingPathComponent:@"www"];
+    NSString *docsIndex = [docs stringByAppendingPathComponent:@"index.html"];
+    NSString *signature = nil;
+    NSString *sourceDir = nil;
+    NSString *sourceIndex = nil;
+    if ([fm fileExistsAtPath:[docsWWW stringByAppendingPathComponent:@"index.html"]]) {
+        signature = [@"www:" stringByAppendingString:DirectorySignature(docsWWW) ?: @""];
+        sourceDir = docsWWW;
+    } else if ([fm fileExistsAtPath:docsIndex]) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:docsIndex error:nil];
+        signature = [NSString stringWithFormat:@"index:%llu-%.3f",
+                     [attrs[NSFileSize] unsignedLongLongValue],
+                     [attrs[NSFileModificationDate] timeIntervalSince1970]];
+        sourceIndex = docsIndex;
+    }
+    if (!signature || [signature isEqualToString:_v1SyncSignature]) return NO;
+    NSString *defaultID = self.profiles.firstObject[@"id"];
+    NSString *destWWW = [self wwwDirectoryForProfileID:defaultID];
+    NSError *error = nil;
+    if (sourceDir) {
+        NSString *tmp = [destWWW stringByAppendingString:@".sync-tmp"];
+        [fm removeItemAtPath:tmp error:nil];
+        if (![fm copyItemAtPath:sourceDir toPath:tmp error:&error]) return NO;
+        [fm removeItemAtPath:destWWW error:nil];
+        if (![fm moveItemAtPath:tmp toPath:destWWW error:&error]) return NO;
+    } else if (sourceIndex) {
+        [fm createDirectoryAtPath:destWWW withIntermediateDirectories:YES
+                       attributes:nil error:nil];
+        NSString *dest = [destWWW stringByAppendingPathComponent:@"index.html"];
+        [fm removeItemAtPath:dest error:nil];
+        if (![fm copyItemAtPath:sourceIndex toPath:dest error:&error]) return NO;
+    }
+    _v1SyncSignature = signature;
+    [self saveProfiles];
+    return [self.currentProfileID isEqualToString:defaultID];
+}
+
+#pragma mark Lifecycle
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    HSRegisterDefaults();
+    self.view.backgroundColor = HSBgBase();
+    HSApplyMaxContentSize(self.view);
+    _toastQueue = [NSMutableArray array];
+    _modalQueue = [NSMutableArray array];
+    _geoWaiters = [NSMutableArray array];
+    _downloads = [NSMutableDictionary dictionary];
+    _downloadDestinations = [NSMutableDictionary dictionary];
+    self.guideToken = [NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-"
+                                                                        withString:@""];
+    [self loadProfiles];
+    [self syncV1DocumentsIfNeeded];
+    [self installChrome];
+    [self installDock];
+    [self rebuildWebViewAndLoad];
+    [self applyDockSettings];
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(appDidBecomeActive)
+               name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(appWillResignActive)
+               name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(keyboardWillChangeFrame:)
+               name:UIKeyboardWillChangeFrameNotification object:nil];
+    [nc addObserver:self selector:@selector(keyboardWillHide:)
+               name:UIKeyboardWillHideNotification object:nil];
+    [nc addObserver:self selector:@selector(windowDidBecomeVisible:)
+               name:UIWindowDidBecomeVisibleNotification object:nil];
+    // Background audio session so web music keeps playing when locked.
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    [session setCategory:AVAudioSessionCategoryPlayback
+             withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+    UIApplication.sharedApplication.idleTimerDisabled =
+        [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwake];
+    HSLog(NSLocalizedString(@"v3 启动，配置 %lu 个，当前 %@", nil), (unsigned long)self.profiles.count,
+          self.currentProfile[@"name"]);
+}
+- (void)appWillResignActive {
+    [self saveInteractionState];
+    [_dockTimer invalidate];
+}
+- (void)appDidBecomeActive {
+    [self dockWakeBright];
+    if (self.importInProgress) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL v1Changed = [self syncV1DocumentsIfNeeded];
+        NSString *sig = DirectorySignature(
+            [self wwwDirectoryForProfileID:self.currentProfileID]);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (v1Changed) {
+                [self loadCurrentProfilePage];
+                [self showToast:NSLocalizedString(@"已同步「文件」App 里更新的站点", nil) success:YES];
+                _wwwSignature = sig;
+                return;
+            }
+            if (sig && _wwwSignature && ![sig isEqualToString:_wwwSignature] &&
+                [self.webView.URL.scheme isEqualToString:@"app"]) {
+                [self loadCurrentProfilePage];
+                [self showToast:NSLocalizedString(@"站点文件已在外部更新，已重新加载", nil) success:YES];
+            }
+            if (sig) _wwwSignature = sig;
+        });
+    });
+}
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    [NSURLCache.sharedURLCache removeAllCachedResponses];
+    HSLog(NSLocalizedString(@"内存警告：已清 URL 缓存", nil));
+}
+- (void)keyboardWillChangeFrame:(NSNotification *)note {
+    CGRect frame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect inView = [self.view convertRect:frame fromView:nil];
+    _keyboardHeight = MAX(0, self.view.bounds.size.height - inView.origin.y);
+    [self layoutDockAnimated:YES];
+    [self layoutToast];
+}
+- (void)keyboardWillHide:(NSNotification *)note {
+    _keyboardHeight = 0;
+    [self layoutDockAnimated:YES];
+    [self layoutToast];
+}
+- (void)windowDidBecomeVisible:(NSNotification *)note {
+    UIWindow *window = note.object;
+    if (window == self.view.window) return;
+    NSString *cls = NSStringFromClass(window.class);
+    if ([cls containsString:@"AVFullScreen"] || [cls containsString:@"Video"]) {
+        [self setVideoFullscreen:YES];
+    }
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutWebView];
+    [self layoutDockAnimated:NO];
+    [self layoutChrome];
+}
+- (void)layoutWebView {
+    if (!self.webView) return;
+    BOOL fullBleed = [NSUserDefaults.standardUserDefaults boolForKey:kFullBleed];
+    self.webView.frame = fullBleed ? self.view.bounds
+                                   : self.view.safeAreaLayoutGuide.layoutFrame;
+}
+
+#pragma mark WebView construction
+
+- (NSString *)injectedScript {
+    // Bridge polyfills + fullscreen/video/theme reporting + geolocation
+    // gating. Defensive: every block is try/caught so a hostile or odd
+    // page cannot break injection for the rest.
+    return @"(function(){"
+    "if(window.__shellInjected)return;window.__shellInjected=true;"
+    "function post(m){try{window.webkit.messageHandlers.shellBridge.postMessage(m);}catch(e){}}"
+    // viewport fallback
+    "try{if(!document.querySelector('meta[name=\"viewport\"]')){"
+    "var m=document.createElement('meta');m.name='viewport';"
+    "m.content='width=device-width, initial-scale=1, viewport-fit=cover';"
+    "(document.head||document.documentElement).appendChild(m);}}catch(e){}"
+    // safe-area CSS variables for pages that want them
+    "try{var st=document.createElement('style');st.textContent="
+    "':root{--shell-safe-top:env(safe-area-inset-top);--shell-safe-bottom:env(safe-area-inset-bottom);"
+    "--shell-safe-left:env(safe-area-inset-left);--shell-safe-right:env(safe-area-inset-right);}';"
+    "(document.head||document.documentElement).appendChild(st);}catch(e){}"
+    // navigator.share polyfill
+    "try{if(!navigator.share){navigator.share=function(d){d=d||{};"
+    "post({action:'share',title:d.title||document.title,text:d.text||'',"
+    "url:d.url||location.href});return Promise.resolve();};}}catch(e){}"
+    // clipboard polyfill (custom scheme may not be a secure context)
+    "try{if(!navigator.clipboard||!navigator.clipboard.writeText){"
+    "var clip={writeText:function(t){post({action:'clipboardWrite',text:String(t)});"
+    "return Promise.resolve();},"
+    "readText:function(){return new Promise(function(res,rej){"
+    "window.__shellClipResolve=res;window.__shellClipReject=rej;"
+    "post({action:'clipboardRead'});"
+    "setTimeout(function(){if(window.__shellClipReject){window.__shellClipReject("
+    "new Error('clipboard timeout'));window.__shellClipResolve=null;"
+    "window.__shellClipReject=null;}},15000);});}};"
+    "try{Object.defineProperty(navigator,'clipboard',{value:clip,configurable:true});}"
+    "catch(e){navigator.clipboard=clip;}}}catch(e){}"
+    // window.print bridge
+    "try{window.print=function(){post({action:'print'});};}catch(e){}"
+    // fullscreen + video state
+    "try{document.addEventListener('fullscreenchange',function(){"
+    "post({action:'fullscreen',on:!!document.fullscreenElement});},true);"
+    "document.addEventListener('webkitfullscreenchange',function(){"
+    "post({action:'fullscreen',on:!!document.webkitFullscreenElement});},true);"
+    "document.addEventListener('webkitbeginfullscreen',function(){"
+    "post({action:'fullscreen',on:true});},true);"
+    "document.addEventListener('webkitendfullscreen',function(){"
+    "post({action:'fullscreen',on:false});},true);"
+    "document.addEventListener('play',function(e){"
+    "if(e.target&&e.target.tagName==='VIDEO')post({action:'video',playing:true});},true);"
+    "document.addEventListener('pause',function(e){"
+    "if(e.target&&e.target.tagName==='VIDEO')post({action:'video',playing:false});},true);"
+    "}catch(e){}"
+    // theme-color / background reporting for status bar + shell backdrop
+    "function theme(){try{var meta=document.querySelector('meta[name=\"theme-color\"]');"
+    "var bg='';try{bg=getComputedStyle(document.body).backgroundColor;}catch(e){}"
+    "post({action:'theme',color:meta?meta.content:'',bg:bg,title:document.title});}catch(e){}}"
+    "try{if(document.readyState==='complete')theme();"
+    "else window.addEventListener('load',function(){theme();setTimeout(theme,800);});}catch(e){}"
+    // geolocation gating: ask native first (CLLocationManager), then call through
+    "try{if(navigator.geolocation&&navigator.geolocation.getCurrentPosition){"
+    "var origGet=navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);"
+    "var origWatch=navigator.geolocation.watchPosition.bind(navigator.geolocation);"
+    "window.__shellGeoPending=[];"
+    "function gate(cb){window.__shellGeoPending.push(cb);post({action:'geoRequest'});"
+    "setTimeout(function(){var i=window.__shellGeoPending.indexOf(cb);"
+    "if(i>=0){window.__shellGeoPending.splice(i,1);cb();}},12000);}"
+    "navigator.geolocation.getCurrentPosition=function(ok,err,opts){"
+    "gate(function(){origGet(ok,err,opts);});};"
+    "navigator.geolocation.watchPosition=function(ok,err,opts){"
+    "var id=0;gate(function(){id=origWatch(ok,err,opts);});return 0;};"
+    "}}catch(e){}"
+    // blob/data download links -> native save
+    "try{document.addEventListener('click',function(e){"
+    "var a=e.target&&e.target.closest?e.target.closest('a[download]'):null;"
+    "if(!a||!a.href)return;"
+    "if(a.href.indexOf('blob:')===0||a.href.indexOf('data:')===0){"
+    "e.preventDefault();"
+    "fetch(a.href).then(function(r){return r.blob();}).then(function(b){"
+    "if(b.size>50*1024*1024){post({action:'downloadTooBig'});return;}"
+    "var reader=new FileReader();"
+    "reader.onload=function(){var s=String(reader.result);"
+    "post({action:'downloadBlob',name:a.download||'download',"
+    "mime:b.type||'application/octet-stream',"
+    "data:s.substring(s.indexOf(',')+1)});};"
+    "reader.readAsDataURL(b);}).catch(function(){});"
+    "}},true);}catch(e){}"
+    // JS error reporting (throttled native-side)
+    "try{window.addEventListener('error',function(e){"
+    "post({action:'jsError',message:String(e.message||'').slice(0,300)});});}catch(e){}"
+    "})();";
+}
+- (void)rebuildWebViewAndLoad {
+    if (self.webView) {
+        [self saveInteractionState];
+        @try {
+            [self.webView removeObserver:self forKeyPath:@"estimatedProgress"];
+            [self.webView removeObserver:self forKeyPath:@"canGoBack"];
+            [self.webView removeObserver:self forKeyPath:@"canGoForward"];
+            [self.webView removeObserver:self forKeyPath:@"loading"];
+            [self.webView.scrollView removeObserver:self forKeyPath:@"contentOffset"];
+        } @catch (NSException *e) {}
+        [self.webView removeFromSuperview];
+        self.webView = nil;
+    }
+    self.schemeHandler = [[LocalSchemeHandler alloc] init];
+    self.schemeHandler.expectedHost = [self hostForProfileID:self.currentProfileID];
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    self.schemeHandler.spaFallback = [defaults boolForKey:kSPAFallback];
+    self.schemeHandler.crossOriginIsolation = [defaults boolForKey:kCrossOriginIsolation];
+
+    WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+    [config setURLSchemeHandler:self.schemeHandler forURLScheme:@"app"];
+    config.allowsInlineMediaPlayback = YES;
+    config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    if ([config respondsToSelector:@selector(setAllowsPictureInPictureMediaPlayback:)]) {
+        config.allowsPictureInPictureMediaPlayback = YES;
+    }
+    config.defaultWebpagePreferences.allowsContentJavaScript = YES;
+    if ([defaults boolForKey:kDesktopUA]) {
+        config.defaultWebpagePreferences.preferredContentMode =
+            WKContentModeDesktop;
+    }
+    config.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+    if ([config.preferences respondsToSelector:@selector(setElementFullscreenEnabled:)]) {
+        [config.preferences setValue:@YES forKey:@"elementFullscreenEnabled"];
+    }
+    config.dataDetectorTypes = WKDataDetectorTypeAll;
+    // Separate storage per profile. Warm the default store first: WebKit
+    // can crash on cold-start identifier stores (WebSpace container note).
+    (void)WKWebsiteDataStore.defaultDataStore;
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
+        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:self.currentProfileID];
+        if (uuid && [WKWebsiteDataStore respondsToSelector:@selector(dataStoreForIdentifier:)]) {
+            config.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+        }
+    }
+    WeakScriptHandler *guideProxy = [[WeakScriptHandler alloc] init];
+    guideProxy.target = self;
+    [config.userContentController addScriptMessageHandler:guideProxy name:@"shell"];
+    WeakScriptHandler *bridgeProxy = [[WeakScriptHandler alloc] init];
+    bridgeProxy.target = self;
+    [config.userContentController addScriptMessageHandler:bridgeProxy name:@"shellBridge"];
+    [config.userContentController addUserScript:[[WKUserScript alloc]
+        initWithSource:[self injectedScript]
+         injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+      forMainFrameOnly:NO]];
+
+    self.webView = [[WKWebView alloc] initWithFrame:self.view.bounds
+                                      configuration:config];
+    self.webView.navigationDelegate = self;
+    self.webView.UIDelegate = self;
+    // Dock owns edge gestures; WebView back/forward edge swipes would fight it.
+    self.webView.allowsBackForwardNavigationGestures = NO;
+    self.webView.backgroundColor = HSBgBase();
+    self.webView.scrollView.backgroundColor = HSBgBase();
+    self.webView.scrollView.contentInsetAdjustmentBehavior =
+        UIScrollViewContentInsetAdjustmentNever;
+    self.webView.scrollView.keyboardDismissMode =
+        UIScrollViewKeyboardDismissModeInteractive;
+    if (HSOSAtLeast(16, 0) &&
+        [self.webView respondsToSelector:@selector(setFindInteractionEnabled:)]) {
+        [self.webView setValue:@YES forKey:@"findInteractionEnabled"];
+    }
+    if ([defaults boolForKey:kDesktopUA]) {
+        self.webView.customUserAgent =
+            @"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+            @"(KHTML, like Gecko) Version/17.4 Safari/605.1.15";
+    }
+    CGFloat zoom = [defaults doubleForKey:kPageZoom];
+    if (zoom > 0) self.webView.pageZoom = zoom;
+    [self.view insertSubview:self.webView atIndex:0];
+    [self layoutWebView];
+    [self bringChromeToFront];
+
+    [self.webView addObserver:self forKeyPath:@"estimatedProgress"
+                      options:NSKeyValueObservingOptionNew context:nil];
+    [self.webView addObserver:self forKeyPath:@"canGoBack"
+                      options:NSKeyValueObservingOptionNew context:nil];
+    [self.webView addObserver:self forKeyPath:@"canGoForward"
+                      options:NSKeyValueObservingOptionNew context:nil];
+    [self.webView addObserver:self forKeyPath:@"loading"
+                      options:NSKeyValueObservingOptionNew context:nil];
+    [self.webView.scrollView addObserver:self forKeyPath:@"contentOffset"
+                                 options:NSKeyValueObservingOptionNew context:nil];
+    _observedScrollView = self.webView.scrollView;
+    // Tap on page collapses expanded dock (does not consume the touch).
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(webViewTapped:)];
+    tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
+    [self.webView addGestureRecognizer:tap];
+    // Optional two-finger wake.
+    UITapGestureRecognizer *twoFinger = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(twoFingerTapped:)];
+    twoFinger.numberOfTouchesRequired = 2;
+    twoFinger.cancelsTouchesInView = NO;
+    twoFinger.delegate = self;
+    twoFinger.enabled = [defaults boolForKey:kDockTwoFinger];
+    twoFinger.name = @"shell.twoFingerWake";
+    [self.view addGestureRecognizer:twoFinger];
+
+    [self loadCurrentProfilePage];
+    [self updateDockButtons];
+    [self updateDockBadge];
+}
+- (void)saveInteractionState {
+    if (!self.webView) return;
+    NSMutableDictionary *profile = nil;
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:self.currentProfileID]) profile = p;
+    }
+    if (!profile) return;
+    NSURL *url = self.webView.URL;
+    if (url && ([url.scheme isEqualToString:@"http"] ||
+                [url.scheme isEqualToString:@"https"] ||
+                ([url.scheme isEqualToString:@"app"] && !self.guideShowing))) {
+        profile[@"lastURL"] = url.absoluteString;
+        NSData *state = self.webView.interactionState;
+        if (state) profile[@"interactionState"] = state;
+    }
+    profile[@"lastUsed"] = @(NSDate.date.timeIntervalSince1970);
+    [self saveProfiles];
+}
+- (void)loadCurrentProfilePage {
+    NSString *www = [self wwwDirectoryForProfileID:self.currentProfileID];
+    BOOL hasSite = [self profileHasSite:self.currentProfileID];
+    self.guideShowing = !hasSite;
+    self.schemeHandler.rootDirectory = hasSite
+        ? www
+        : [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"www"];
+    self.schemeHandler.guideToken = hasSite ? nil : self.guideToken;
+    self.schemeHandler.guideProfileName = self.currentProfile[@"name"];
+    self.schemeHandler.expectedHost = [self hostForProfileID:self.currentProfileID];
+    _wwwSignature = DirectorySignature(www);
+    NSDictionary *profile = self.currentProfile;
+    NSData *state = profile[@"interactionState"];
+    if (hasSite && state && [state isKindOfClass:NSData.class]) {
+        self.webView.interactionState = state;
+        if (self.webView.URL) {
+            [self dockScheduleAfterLoad];
+            return;
+        }
+    }
+    NSString *lastURL = profile[@"lastURL"];
+    NSURL *restore = (hasSite && lastURL.length) ? [NSURL URLWithString:lastURL] : nil;
+    if (restore && ([restore.scheme isEqualToString:@"http"] ||
+                    [restore.scheme isEqualToString:@"https"] ||
+                    ([restore.scheme isEqualToString:@"app"] &&
+                     [restore.host isEqualToString:
+                         [self hostForProfileID:self.currentProfileID]]))) {
+        [self.webView loadRequest:[NSURLRequest requestWithURL:restore]];
+    } else {
+        NSString *urlString = [NSString stringWithFormat:@"app://%@/index.html",
+                               [self hostForProfileID:self.currentProfileID]];
+        [self.webView loadRequest:[NSURLRequest
+            requestWithURL:[NSURL URLWithString:urlString]
+               cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+           timeoutInterval:30]];
+    }
+    [self dockScheduleAfterLoad];
+}
+- (void)dockScheduleAfterLoad {
+    if (self.guideShowing) {
+        // Guide page: handle stays bright so new users see the entry.
+        [self setDockState:DockStateBright animated:YES];
+        [_dockTimer invalidate];
+    } else {
+        [self dockWakeBright];
+    }
+}
+- (void)switchToProfileID:(NSString *)profileID {
+    if (![self profileWithID:profileID]) return;
+    if ([profileID isEqualToString:self.currentProfileID]) {
+        [self loadCurrentProfilePage];
+        return;
+    }
+    [self saveInteractionState];
+    self.previousProfileID = self.currentProfileID;
+    self.currentProfileID = profileID;
+    [self saveProfiles];
+    [self rebuildWebViewAndLoad];
+    [self showToast:[NSString stringWithFormat:NSLocalizedString(@"已切换到「%@」· 单独存储", nil),
+                     self.currentProfile[@"name"]] success:YES];
+}
+- (void)reloadCurrentPage {
+    if (self.webView.URL) [self.webView reload];
+    else [self loadCurrentProfilePage];
+}
+- (void)goHome {
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:self.currentProfileID]) {
+            [p removeObjectForKey:@"interactionState"];
+            [p removeObjectForKey:@"lastURL"];
+        }
+    }
+    [self saveProfiles];
+    NSString *urlString = [NSString stringWithFormat:@"app://%@/index.html",
+                           [self hostForProfileID:self.currentProfileID]];
+    [self.webView loadRequest:[NSURLRequest
+        requestWithURL:[NSURL URLWithString:urlString]
+           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30]];
+}
+- (void)applyPageZoom:(CGFloat)zoom {
+    zoom = MAX(0.5, MIN(2.0, zoom));
+    [NSUserDefaults.standardUserDefaults setDouble:zoom forKey:kPageZoom];
+    self.webView.pageZoom = zoom;
+}
+
+#pragma mark Dock （星星坞）
+
+- (DockMode)dockMode {
+    return (DockMode)[NSUserDefaults.standardUserDefaults integerForKey:kDockMode];
+}
+- (CGFloat)dockHandleDiameter {
+    NSInteger size = [NSUserDefaults.standardUserDefaults integerForKey:kDockSize];
+    return size == 0 ? 40 : (size == 2 ? 56 : 48);
+}
+- (CGFloat)dockCapsuleWidth {
+    NSInteger size = [NSUserDefaults.standardUserDefaults integerForKey:kDockSize];
+    return size == 0 ? 54 : (size == 2 ? 68 : 60);
+}
+- (CGFloat)dockKeyHeight {
+    BOOL landscape = self.view.bounds.size.width > self.view.bounds.size.height;
+    if (landscape) return 48;
+    NSInteger size = [NSUserDefaults.standardUserDefaults integerForKey:kDockSize];
+    return size == 0 ? 48 : (size == 2 ? 56 : 52);
+}
+- (BOOL)dockOnLeft {
+    return [[NSUserDefaults.standardUserDefaults stringForKey:kDockSide]
+        isEqualToString:@"left"];
+}
+- (void)installDock {
+    // Edge wake zone (below handle, above webview).
+    self.dockEdge = [[DockEdgeView alloc] init];
+    self.dockEdge.delegate = self;
+    [self.view addSubview:self.dockEdge];
+    // Teach light (mint edge line for fully-hidden mode).
+    self.dockTeachLight = [[UIView alloc] init];
+    self.dockTeachLight.backgroundColor = HSMint();
+    self.dockTeachLight.layer.cornerRadius = 1.5;
+    self.dockTeachLight.alpha = 0;
+    self.dockTeachLight.userInteractionEnabled = NO;
+    [self.view addSubview:self.dockTeachLight];
+    // Expanded capsule.
+    self.dockCapsule = [[UIView alloc] init];
+    self.dockCapsule.backgroundColor = UIColor.clearColor;
+    self.dockCapsule.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.dockCapsule.layer.shadowOpacity = 0.45;
+    self.dockCapsule.layer.shadowRadius = 12;
+    self.dockCapsule.layer.shadowOffset = CGSizeMake(0, 4);
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    blur.tag = 100;
+    blur.layer.masksToBounds = YES;
+    blur.layer.borderWidth = 0.5;
+    blur.layer.borderColor = HSGlassBorder().CGColor;
+    blur.userInteractionEnabled = NO; // glass never intercepts key taps
+    UIView *tint = [[UIView alloc] init];
+    tint.backgroundColor = [HSBgBase() colorWithAlphaComponent:0.16];
+    tint.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                            UIViewAutoresizingFlexibleHeight;
+    [blur.contentView addSubview:tint];
+    [self.dockCapsule addSubview:blur];
+    NSArray<NSArray<NSString *> *> *keys = @[
+        @[@"chevron.left", NSLocalizedString(@"后退", nil)], @[@"chevron.right", NSLocalizedString(@"前进", nil)],
+        @[@"arrow.clockwise", NSLocalizedString(@"刷新", nil)], @[@"square.and.arrow.down", NSLocalizedString(@"导入", nil)],
+        @[@"square.on.square", NSLocalizedString(@"多开", nil)], @[@"gearshape.fill", NSLocalizedString(@"设置", nil)],
+    ];
+    NSMutableArray<DockButton *> *buttons = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)keys.count; i++) {
+        DockButton *b = [[DockButton alloc] init];
+        b.tag = i;
+        [b setSymbol:keys[i][0]];
+        b.label.text = keys[i][1];
+        b.accessibilityLabel = i == 4 ? NSLocalizedString(@"多开配置", nil) : keys[i][1];
+        [b addTarget:self action:@selector(dockButtonTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        if (i == 4 || i == 5) {
+            UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
+                initWithTarget:self action:@selector(dockButtonLongPressed:)];
+            lp.minimumPressDuration = 0.5;
+            lp.cancelsTouchesInView = NO; // never swallow the tap (v3.1)
+            [b addGestureRecognizer:lp];
+        }
+        [self.dockCapsule addSubview:b];
+        [buttons addObject:b];
+    }
+    self.dockButtons = buttons;
+    UIView *separator = [[UIView alloc] init];
+    separator.tag = 101;
+    separator.backgroundColor = HSHairline();
+    [self.dockCapsule addSubview:separator];
+    UITapGestureRecognizer *capsuleTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(capsuleBackgroundTapped:)];
+    // v3.1 root-cause fix: cancelsTouchesInView defaults to YES, which
+    // cancelled every DockButton touch on recognition, so
+    // TouchUpInside never fired and all six keys were dead. Turn it
+    // off, and (double insurance) shouldReceiveTouch excludes buttons.
+    capsuleTap.cancelsTouchesInView = NO;
+    capsuleTap.delegate = self;
+    [self.dockCapsule addGestureRecognizer:capsuleTap];
+    for (DockButton *b in buttons) [self.dockCapsule bringSubviewToFront:b];
+    self.dockCapsule.hidden = YES;
+    [self.view addSubview:self.dockCapsule];
+    // Collapsed handle.
+    self.dockHandle = [[DockHandleView alloc] init];
+    self.dockHandle.delegate = self;
+    [self.view addSubview:self.dockHandle];
+    self.dockState = DockStateBright;
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle == self.traitCollection.userInterfaceStyle) return;
+    // Semantic materials adapt automatically; re-tint icons/labels and
+    // CGColor rims (which do not auto-update) for the new appearance.
+    for (DockButton *b in self.dockButtons) {
+        b.label.textColor = HSTextPrimary();
+        if (b.symbolName) [b setSymbol:b.symbolName];
+        b.highlightView.layer.borderColor = HSGlassBorder().CGColor;
+    }
+    self.dockHandle.blurView.layer.borderColor = HSGlassBorder().CGColor;
+    UIView *blur = [self.dockCapsule viewWithTag:100];
+    blur.layer.borderColor = HSGlassBorder().CGColor;
+    self.view.backgroundColor = HSBgBase();
+    self.webView.backgroundColor = HSBgBase();
+    [self layoutDockAnimated:NO];
+}
+- (void)bringChromeToFront {
+    if (self.dockEdge) [self.view bringSubviewToFront:self.dockEdge];
+    if (self.dockTeachLight) [self.view bringSubviewToFront:self.dockTeachLight];
+    if (self.dockHandle) [self.view bringSubviewToFront:self.dockHandle];
+    if (self.dockCapsule) [self.view bringSubviewToFront:self.dockCapsule];
+    if (self.progressBar) [self.view bringSubviewToFront:self.progressBar];
+    if (self.domainPill) [self.view bringSubviewToFront:self.domainPill];
+    if (self.findBar) [self.view bringSubviewToFront:self.findBar];
+    if (self.errorCard) [self.view bringSubviewToFront:self.errorCard];
+    if (self.toastView) [self.view bringSubviewToFront:self.toastView];
+}
+- (CGRect)dockSafeRect {
+    CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
+    if (CGRectIsEmpty(safe)) safe = self.view.bounds;
+    return safe;
+}
+- (CGFloat)dockCenterY {
+    CGRect safe = [self dockSafeRect];
+    CGFloat ratio = [NSUserDefaults.standardUserDefaults doubleForKey:kDockYRatio];
+    ratio = MAX(0.0, MIN(1.0, ratio));
+    CGFloat y = safe.origin.y + ratio * safe.size.height;
+    CGFloat d = [self dockHandleDiameter];
+    y = MAX(safe.origin.y + d / 2 + 12, MIN(safe.origin.y + safe.size.height - d / 2 - 12, y));
+    if (_keyboardHeight > 0) {
+        CGFloat keyboardTop = self.view.bounds.size.height - _keyboardHeight;
+        y = MIN(y, keyboardTop - 12 - d / 2);
+        y = MAX(safe.origin.y + d / 2 + 12, y);
+    }
+    return y;
+}
+- (void)layoutDockAnimated:(BOOL)animated {
+    if (!self.dockHandle) return;
+    CGRect safe = [self dockSafeRect];
+    BOOL left = [self dockOnLeft];
+    CGFloat d = [self dockHandleDiameter];
+    CGFloat centerY = [self dockCenterY];
+    CGFloat idleOpacity = [NSUserDefaults.standardUserDefaults
+        doubleForKey:kDockIdleOpacity];
+    if (self.videoPlaying &&
+        self.view.bounds.size.width > self.view.bounds.size.height) {
+        idleOpacity = MIN(idleOpacity, 0.25);
+    }
+    // Handle frame per state.
+    CGFloat handleX;
+    CGFloat handleAlpha = 1;
+    switch (self.dockState) {
+        case DockStateExpanded:
+            handleX = left ? safe.origin.x + 10
+                           : safe.origin.x + safe.size.width - 10 - d;
+            handleAlpha = 0;
+            break;
+        case DockStateBright:
+            handleX = left ? safe.origin.x + 10
+                           : safe.origin.x + safe.size.width - 10 - d;
+            handleAlpha = 1;
+            break;
+        case DockStateFaded:
+            handleX = left ? safe.origin.x + 10 - 16
+                           : safe.origin.x + safe.size.width - 10 - d + 16;
+            handleAlpha = idleOpacity;
+            break;
+        case DockStateAllHidden:
+            handleX = left ? safe.origin.x + 10 - 20
+                           : safe.origin.x + safe.size.width - 10 - d + 20;
+            handleAlpha = 0;
+            break;
+    }
+    if (self.videoFullscreen) handleAlpha = 0;
+    CGRect handleFrame = CGRectMake(handleX, centerY - d / 2, d, d);
+    // Capsule frame.
+    CGFloat capsuleW = [self dockCapsuleWidth];
+    CGFloat keyH = [self dockKeyHeight];
+    CGFloat capsuleH = 6 * keyH + 9 + 16;
+    CGFloat capsuleX = left ? safe.origin.x + 10
+                            : safe.origin.x + safe.size.width - 10 - capsuleW;
+    CGFloat capsuleY = centerY - capsuleH / 2;
+    capsuleY = MAX(safe.origin.y + 12,
+                   MIN(safe.origin.y + safe.size.height - 12 - capsuleH, capsuleY));
+    if (_keyboardHeight > 0) {
+        CGFloat keyboardTop = self.view.bounds.size.height - _keyboardHeight;
+        capsuleY = MIN(capsuleY, keyboardTop - 12 - capsuleH);
+        capsuleY = MAX(safe.origin.y + 12, capsuleY);
+    }
+    CGRect capsuleFrame = CGRectMake(capsuleX, capsuleY, capsuleW, capsuleH);
+    // Edge zone: 16pt wide at the docked edge, handle Y ± 90, outside
+    // top safe area and bottom 34pt home-indicator zone.
+    CGFloat edgeX = left ? 0 : self.view.bounds.size.width - 16;
+    CGFloat edgeTop = MAX(safe.origin.y, centerY - 90);
+    CGFloat edgeBottom = MIN(self.view.bounds.size.height - 34, centerY + 90);
+    CGRect edgeFrame = CGRectMake(edgeX, edgeTop, 16, MAX(0, edgeBottom - edgeTop));
+    self.dockEdge.frame = edgeFrame;
+    self.dockEdge.onLeftSide = left;
+    self.dockEdge.tapWakeEnabled =
+        [NSUserDefaults.standardUserDefaults boolForKey:kDockEdgeTap];
+    self.dockEdge.active = !self.videoFullscreen &&
+        (self.dockState == DockStateFaded || self.dockState == DockStateAllHidden);
+    // Teach light frame.
+    CGFloat lightH = d * 2.4;
+    self.dockTeachLight.frame = CGRectMake(left ? 0 : self.view.bounds.size.width - 3,
+                                           centerY - lightH / 2, 3, lightH);
+    // Capsule internals.
+    UIVisualEffectView *blur = [self.dockCapsule viewWithTag:100];
+    blur.frame = CGRectMake(0, 0, capsuleW, capsuleH);
+    blur.layer.cornerRadius = capsuleW / 2;
+    UIView *separator = [self.dockCapsule viewWithTag:101];
+    CGFloat y = 8;
+    for (NSInteger i = 0; i < (NSInteger)self.dockButtons.count; i++) {
+        if (i == 3) {
+            separator.frame = CGRectMake(14, y + 4, capsuleW - 28, 1);
+            y += 9;
+        }
+        self.dockButtons[i].frame = CGRectMake(0, y, capsuleW, keyH);
+        y += keyH;
+    }
+    BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+    void (^apply)(void) = ^{
+        // Auto-hide only changes alpha/position; a visible handle or
+        // capsule must always stay tappable (v3.1). QA P2: conversely an
+        // invisible handle (expanded / all-hidden / video fullscreen,
+        // alpha 0) must never intercept web-page touches -- all-hidden
+        // wake-up is the edge zone's job (dockEdge), not the handle's.
+        BOOL handleInvisible = (self.dockState == DockStateExpanded) ||
+            (self.dockState == DockStateAllHidden) || self.videoFullscreen;
+        self.dockHandle.userInteractionEnabled = !handleInvisible;
+        self.dockCapsule.userInteractionEnabled = YES;
+        for (DockButton *b in self.dockButtons) b.userInteractionEnabled = YES;
+        if (!self.dockDragging) self.dockHandle.frame = handleFrame;
+        self.dockHandle.alpha = handleAlpha;
+        self.dockHandle.hidden = handleInvisible;
+        self.dockCapsule.frame = capsuleFrame;
+        self.dockCapsule.alpha = self.videoFullscreen ? 0 : 1;
+        self.dockCapsule.hidden = self.dockState != DockStateExpanded || self.videoFullscreen;
+    };
+    if (animated && !reduceMotion) {
+        [UIView animateWithDuration:0.32 delay:0
+             usingSpringWithDamping:0.82 initialSpringVelocity:0.6
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:apply completion:nil];
+    } else if (animated) {
+        [UIView animateWithDuration:0.15 animations:apply];
+    } else {
+        apply();
+    }
+}
+- (void)setDockState:(DockState)state animated:(BOOL)animated {
+    DockState old = self.dockState;
+    self.dockState = state;
+    if (state != DockStateAllHidden) self.dockTempHidden = NO;
+    [self layoutDockAnimated:animated];
+    if (state == DockStateExpanded && old != DockStateExpanded &&
+        !UIAccessibilityIsReduceMotionEnabled()) {
+        // Stagger keys in.
+        for (NSInteger i = 0; i < (NSInteger)self.dockButtons.count; i++) {
+            DockButton *b = self.dockButtons[i];
+            // v3.1: entrance is transform-only. Alpha must never hit 0
+            // (a key at alpha ~0 cannot be tapped during the stagger).
+            b.alpha = b.dimmed ? 0.45 : 1;
+            b.transform = CGAffineTransformMakeTranslation(0, 6);
+            [self.dockCapsule bringSubviewToFront:b];
+            [UIView animateWithDuration:0.22 delay:0.02 * i options:0 animations:^{
+                b.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }
+    }
+    [self scheduleDockTimer];
+}
+- (void)scheduleDockTimer {
+    [_dockTimer invalidate];
+    _dockTimer = nil;
+    if (self.videoFullscreen || self.presentedViewController) return;
+    DockMode mode = [self dockMode];
+    NSTimeInterval interval = 0;
+    void (^action)(void) = nil;
+    __weak typeof(self) weakSelf = self;
+    if (self.dockState == DockStateExpanded) {
+        if (mode == DockModeAlways) return;
+        interval = 4.0;
+        action = ^{ [weakSelf setDockState:DockStateBright animated:YES]; };
+    } else if (self.dockState == DockStateBright) {
+        if (self.guideShowing) return;
+        if (mode == DockModeAlways) return;
+        if (mode == DockModeHidden) {
+            interval = 2.5;
+            action = ^{ [weakSelf setDockState:DockStateAllHidden animated:YES]; };
+        } else {
+            BOOL landscapeVideo = self.videoPlaying &&
+                self.view.bounds.size.width > self.view.bounds.size.height;
+            interval = landscapeVideo ? 1.5 : 3.0;
+            action = ^{ [weakSelf setDockState:DockStateFaded animated:YES]; };
+        }
+    } else {
+        return;
+    }
+    _dockTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:NO
+        block:^(NSTimer *t) { if (action) action(); }];
+}
+- (void)dockWakeBright {
+    if (self.videoFullscreen) return;
+    if (self.dockState == DockStateExpanded) {
+        [self scheduleDockTimer];
+        return;
+    }
+    [self setDockState:DockStateBright animated:YES];
+}
+- (void)dockExpand {
+    [self hapticLight];
+    [self setDockState:DockStateExpanded animated:YES];
+    [self updateDockButtons];
+}
+- (void)dockCollapse {
+    [self setDockState:DockStateBright animated:YES];
+}
+- (void)hapticLight {
+    [[[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+}
+- (void)hapticSoft {
+    [[[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleSoft] impactOccurred];
+}
+- (void)updateDockButtons {
+    if (self.dockButtons.count < 6) return;
+    // Always enabled (v3.1): tapping with no history gives a toast +
+    // log line instead of a dead key. Dimmed is only the look.
+    self.dockButtons[0].enabled = YES;
+    self.dockButtons[1].enabled = YES;
+    self.dockButtons[0].dimmed = !self.webView.canGoBack;
+    self.dockButtons[1].dimmed = !self.webView.canGoForward;
+    BOOL loading = self.webView.isLoading;
+    [self.dockButtons[2] setSymbol:loading ? @"xmark" : @"arrow.clockwise"];
+    self.dockButtons[2].label.text = loading ? NSLocalizedString(@"停止", nil) : NSLocalizedString(@"刷新", nil);
+    self.dockButtons[2].accessibilityLabel = loading ? NSLocalizedString(@"停止加载", nil) : NSLocalizedString(@"刷新", nil);
+}
+- (void)updateDockBadge {
+    if (self.dockButtons.count >= 5) {
+        [self.dockButtons[4] setBadgeCount:(NSInteger)self.profiles.count];
+    }
+}
+- (void)applyDockSettings {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    self.dockHandle.longPressEnabled = [defaults boolForKey:kDockLongPress];
+    for (UIGestureRecognizer *g in self.view.gestureRecognizers) {
+        if ([g.name isEqualToString:@"shell.twoFingerWake"]) {
+            g.enabled = [defaults boolForKey:kDockTwoFinger];
+        }
+    }
+    [self setNeedsStatusBarAppearanceUpdate];
+    [self layoutWebView];
+    if ([self dockMode] == DockModeAlways &&
+        (self.dockState == DockStateFaded || self.dockState == DockStateAllHidden)) {
+        [self setDockState:DockStateBright animated:YES];
+    } else {
+        [self layoutDockAnimated:YES];
+        [self scheduleDockTimer];
+    }
+}
+- (void)markPendingTeachLight { _pendingTeachLight = YES; }
+- (void)applyDesktopUA {
+    [self rebuildWebViewAndLoad];
+    [self showToast:NSLocalizedString(@"已切换网页身份并重新加载", nil) success:YES];
+}
+- (void)applySchemeSettings {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    self.schemeHandler.spaFallback = [defaults boolForKey:kSPAFallback];
+    self.schemeHandler.crossOriginIsolation =
+        [defaults boolForKey:kCrossOriginIsolation];
+}
+- (void)resetPermissionMemory {
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:kPermissionMemory];
+    [self showToast:NSLocalizedString(@"网页权限记忆已重置，下次请求会重新询问", nil) success:YES];
+}
+- (void)flashTeachLight {
+    [self layoutDockAnimated:NO];
+    self.dockTeachLight.alpha = 0;
+    [UIView animateKeyframesWithDuration:1.2 delay:0 options:0 animations:^{
+        [UIView addKeyframeWithRelativeStartTime:0 relativeDuration:0.25 animations:^{
+            self.dockTeachLight.alpha = 1;
+        }];
+        [UIView addKeyframeWithRelativeStartTime:0.25 relativeDuration:0.25 animations:^{
+            self.dockTeachLight.alpha = 0.15;
+        }];
+        [UIView addKeyframeWithRelativeStartTime:0.5 relativeDuration:0.25 animations:^{
+            self.dockTeachLight.alpha = 1;
+        }];
+        [UIView addKeyframeWithRelativeStartTime:0.75 relativeDuration:0.25 animations:^{
+            self.dockTeachLight.alpha = 0;
+        }];
+    } completion:nil];
+}
+- (void)setVideoFullscreen:(BOOL)fullscreen {
+    if (_videoFullscreen == fullscreen) return;
+    _videoFullscreen = fullscreen;
+    [_dockTimer invalidate];
+    [self layoutDockAnimated:YES];
+    if (!fullscreen) {
+        // Restore bright for 3s after exiting fullscreen.
+        [self setDockState:DockStateBright animated:YES];
+    }
+}
+- (void)teachDockIfNeeded {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults boolForKey:kDockDidTeach]) return;
+    [defaults setBool:YES forKey:kDockDidTeach];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self dockExpand];
+        [self showToast:NSLocalizedString(@"点星星展开按键，静置会自动淡出贴边", nil) success:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (self.dockState == DockStateExpanded) [self dockCollapse];
+        });
+    });
+}
+
+#pragma mark Dock actions / gestures
+
+- (void)dockButtonTapped:(DockButton *)button {
+    if (self.dockLongPressSuppressTap) {
+        // QA P1: this TouchUpInside is the tail of a long-press that
+        // already ran its action; swallow it so only one action fires.
+        self.dockLongPressSuppressTap = NO;
+        HSLog(NSLocalizedString(@"星星坞按键长按已触发，吞掉随后的点按", nil));
+        return;
+    }
+    [self hapticSoft];
+    [self scheduleDockTimer]; // reset auto-collapse
+    NSArray<NSString *> *names = @[NSLocalizedString(@"后退", nil), NSLocalizedString(@"前进", nil), NSLocalizedString(@"刷新/停止", nil),
+                                   NSLocalizedString(@"导入", nil), NSLocalizedString(@"多开", nil), NSLocalizedString(@"设置", nil)];
+    HSLog(NSLocalizedString(@"星星坞按键：%@ (tag=%ld)", nil), names[MIN(button.tag, 5L)], (long)button.tag);
+    switch (button.tag) {
+        case 0:
+            if (self.webView.canGoBack) [self.webView goBack];
+            else [self showToast:NSLocalizedString(@"没有可后退的页面", nil)];
+            break;
+        case 1:
+            if (self.webView.canGoForward) [self.webView goForward];
+            else [self showToast:NSLocalizedString(@"没有可前进的页面", nil)];
+            break;
+        case 2:
+            if (self.webView.isLoading) {
+                [self.webView stopLoading];
+            } else {
+                if (!UIAccessibilityIsReduceMotionEnabled()) {
+                    [UIView animateWithDuration:0.9 animations:^{
+                        button.iconView.transform =
+                            CGAffineTransformMakeRotation(M_PI * 2 - 0.001);
+                    } completion:^(BOOL finished) {
+                        button.iconView.transform = CGAffineTransformIdentity;
+                    }];
+                }
+                [self reloadCurrentPage]; // reloads, or loads home if blank
+            }
+            break;
+        case 3:
+            [self dockCollapse];
+            [self presentImportSheet];
+            break;
+        case 4:
+            [self dockCollapse];
+            [self presentProfileManager];
+            break;
+        case 5:
+            [self dockCollapse];
+            [self presentSettings];
+            break;
+    }
+    [self updateDockButtons];
+}
+- (void)dockButtonLongPressed:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateEnded ||
+        gesture.state == UIGestureRecognizerStateCancelled ||
+        gesture.state == UIGestureRecognizerStateFailed) {
+        // QA P1: keep suppressing briefly after lift (TouchUpInside may
+        // arrive after the gesture ends), then auto-clear so a stale
+        // flag can never eat a later genuine tap.
+        NSInteger generation = self.dockLongPressGeneration;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (self.dockLongPressGeneration == generation)
+                self.dockLongPressSuppressTap = NO;
+        });
+        return;
+    }
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    self.dockLongPressSuppressTap = YES;
+    self.dockLongPressGeneration++;
+    HSLog(NSLocalizedString(@"星星坞按键长按 tag=%ld", nil), (long)gesture.view.tag);
+    DockButton *button = (DockButton *)gesture.view;
+    if (button.tag == 4) {
+        // Quick-switch to previous profile.
+        if (self.previousProfileID &&
+            [self profileWithID:self.previousProfileID]) {
+            [self dockCollapse];
+            [self switchToProfileID:self.previousProfileID];
+        } else {
+            [self showToast:NSLocalizedString(@"还没有上一个配置可切换", nil)];
+        }
+    } else if (button.tag == 5) {
+        [self dockCollapse];
+        [self presentTools];
+    }
+}
+- (void)capsuleBackgroundTapped:(UITapGestureRecognizer *)gesture {
+    CGPoint p = [gesture locationInView:self.dockCapsule];
+    for (DockButton *b in self.dockButtons) {
+        if (CGRectContainsPoint(b.frame, p)) return; // button handles it
+    }
+    HSLog(NSLocalizedString(@"星星坞：点胶囊背景，收起", nil));
+    [self dockCollapse];
+}
+// Double insurance with cancelsTouchesInView=NO: the capsule tap must
+// never even receive a touch that lands on a DockButton.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    if (gestureRecognizer.view == self.dockCapsule) {
+        UIView *hit = touch.view;
+        while (hit && hit != self.dockCapsule) {
+            if ([hit isKindOfClass:DockButton.class]) return NO;
+            hit = hit.superview;
+        }
+        CGPoint p = [touch locationInView:self.dockCapsule];
+        for (DockButton *b in self.dockButtons) {
+            if (CGRectContainsPoint(b.frame, p)) return NO;
+        }
+    }
+    return YES;
+}
+- (void)webViewTapped:(UITapGestureRecognizer *)gesture {
+    if (self.dockState == DockStateExpanded) [self dockCollapse];
+}
+- (void)twoFingerTapped:(UITapGestureRecognizer *)gesture {
+    if (self.presentedViewController || self.videoFullscreen) return;
+    if (self.dockState == DockStateExpanded) [self dockCollapse];
+    else [self dockExpand];
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
+    return YES;
+}
+// DockHandleDelegate
+- (void)dockHandleTapped {
+    HSLog(NSLocalizedString(@"星星坞把手点按 state=%ld", nil), (long)self.dockState);
+    // v3.1: faded handle expands on the FIRST tap (was wake-only,
+    // which read as "the handle does nothing").
+    if (self.dockState == DockStateFaded ||
+        self.dockState == DockStateBright ||
+        self.dockState == DockStateAllHidden) {
+        [self dockExpand];
+    } else if (self.dockState == DockStateExpanded) {
+        [self dockCollapse];
+    }
+}
+- (void)dockHandleLongPressed {
+    HSLog(NSLocalizedString(@"星星坞把手长按（1.2秒）隐藏", nil));
+    if (![NSUserDefaults.standardUserDefaults boolForKey:kDockLongPress]) return;
+    self.dockTempHidden = YES;
+    [self hapticLight];
+    [self setDockState:DockStateAllHidden animated:YES];
+    self.dockTempHidden = YES; // setDockState clears it; restore
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (![defaults boolForKey:kDockDidTeachHide]) {
+        [defaults setBool:YES forKey:kDockDidTeachHide];
+        [self showToast:NSLocalizedString(@"已隐藏，从停靠侧边缘向内滑唤出", nil) success:YES];
+    }
+}
+- (void)dockHandleDragBegan {
+    self.dockDragging = YES;
+    [_dockTimer invalidate];
+    [UIView animateWithDuration:0.15 animations:^{
+        self.dockHandle.transform = CGAffineTransformMakeScale(1.08, 1.08);
+        self.dockHandle.alpha = 1;
+        self.dockHandle.layer.shadowOpacity = 0.6;
+    }];
+}
+- (void)dockHandleDragMovedToPoint:(CGPoint)point {
+    CGFloat d = [self dockHandleDiameter];
+    self.dockHandle.frame = CGRectMake(point.x - d / 2, point.y - d / 2, d, d);
+}
+- (void)dockHandleDragEndedAtPoint:(CGPoint)point {
+    self.dockDragging = NO;
+    CGRect safe = [self dockSafeRect];
+    BOOL left = point.x < self.view.bounds.size.width / 2;
+    CGFloat ratio = (point.y - safe.origin.y) / MAX(1, safe.size.height);
+    ratio = MAX(0.0, MIN(1.0, ratio));
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:left ? @"left" : @"right" forKey:kDockSide];
+    [defaults setDouble:ratio forKey:kDockYRatio];
+    [self hapticLight];
+    [UIView animateWithDuration:0.38 delay:0
+         usingSpringWithDamping:0.78 initialSpringVelocity:0.4 options:0
+                     animations:^{
+        self.dockHandle.transform = CGAffineTransformIdentity;
+        self.dockHandle.layer.shadowOpacity = 0.45;
+    } completion:nil];
+    [self setDockState:DockStateBright animated:YES];
+}
+// DockEdgeDelegate
+- (void)dockEdgeTapped {
+    if (self.presentedViewController || self.videoFullscreen) return;
+    HSLog(NSLocalizedString(@"星星坞边缘点按 state=%ld", nil), (long)self.dockState);
+    if (self.dockState == DockStateAllHidden ||
+        self.dockState == DockStateFaded) [self dockExpand];
+}
+- (void)dockEdgeSwipedIn {
+    if (self.presentedViewController || self.videoFullscreen) return;
+    [self dockExpand];
+}
+
+#pragma mark Chrome (progress / toast / error / find / domain pill)
+
+- (void)installChrome {
+    self.progressBar = [[UIProgressView alloc]
+        initWithProgressViewStyle:UIProgressViewStyleBar];
+    self.progressBar.progressTintColor = HSCream();
+    self.progressBar.trackTintColor = UIColor.clearColor;
+    self.progressBar.alpha = 0;
+    [self.view addSubview:self.progressBar];
+    // Toast
+    self.toastView = [[UIView alloc] init];
+    HSInstallGlassBackground(self.toastView, 18,
+                             UIBlurEffectStyleSystemMaterial);
+    self.toastView.alpha = 0;
+    self.toastView.userInteractionEnabled = NO;
+    self.toastIcon = [[UIImageView alloc] init];
+    self.toastIcon.contentMode = UIViewContentModeCenter;
+    [self.toastView addSubview:self.toastIcon];
+    self.toastLabel = HSLabel(@"", 14, UIFontWeightMedium, HSTextPrimary());
+    self.toastLabel.textAlignment = NSTextAlignmentCenter;
+    [self.toastView addSubview:self.toastLabel];
+    [self.view addSubview:self.toastView];
+    // Domain pill (transient, external pages)
+    self.domainPill = HSLabel(@"", 12, UIFontWeightMedium, HSTextSecondary());
+    self.domainPill.textAlignment = NSTextAlignmentCenter;
+    self.domainPill.backgroundColor = [HSBgElevated() colorWithAlphaComponent:0.72];
+    self.domainPill.layer.cornerRadius = 12;
+    self.domainPill.layer.cornerCurve = kCACornerCurveContinuous;
+    self.domainPill.layer.borderWidth = 0.5;
+    self.domainPill.layer.borderColor = HSGlassBorder().CGColor;
+    self.domainPill.layer.masksToBounds = YES;
+    self.domainPill.alpha = 0;
+    [self.view addSubview:self.domainPill];
+    // Find bar
+    self.findBar = [[UIView alloc] init];
+    HSInstallGlassBackground(self.findBar, 24,
+                             UIBlurEffectStyleSystemMaterial);
+    self.findBar.hidden = YES;
+    self.findField = [[UITextField alloc] init];
+    self.findField.placeholder = NSLocalizedString(@"查找页内文字", nil);
+    self.findField.textColor = HSTextPrimary();
+    self.findField.tintColor = HSMint();
+    self.findField.returnKeyType = UIReturnKeySearch;
+    self.findField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.findField.font = [UIFont systemFontOfSize:15];
+    [self.findField addTarget:self action:@selector(findNext)
+             forControlEvents:UIControlEventEditingDidEndOnExit];
+    [self.findBar addSubview:self.findField];
+    NSArray<NSArray<NSString *> *> *findButtons = @[
+        @[@"chevron.up", @"findPrev"], @[@"chevron.down", @"findNext"],
+        @[@"xmark", @"hideFindBar"],
+    ];
+    for (NSInteger i = 0; i < (NSInteger)findButtons.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setImage:HSSymbol(findButtons[i][0], 16, HSTextPrimary())
+           forState:UIControlStateNormal];
+        b.tag = 200 + i;
+        [b addTarget:self action:NSSelectorFromString(findButtons[i][1])
+            forControlEvents:UIControlEventTouchUpInside];
+        [self.findBar addSubview:b];
+    }
+    [self.view addSubview:self.findBar];
+}
+- (void)layoutChrome {
+    CGRect safe = [self dockSafeRect];
+    self.progressBar.frame = CGRectMake(0, safe.origin.y,
+                                        self.view.bounds.size.width, 3);
+    [self layoutToast];
+    CGFloat pillW = MIN(self.view.bounds.size.width * 0.7, 320);
+    self.domainPill.frame = CGRectMake((self.view.bounds.size.width - pillW) / 2,
+                                       safe.origin.y + 10, pillW, 24);
+    CGFloat findW = MIN(self.view.bounds.size.width - 32, 520);
+    self.findBar.frame = CGRectMake((self.view.bounds.size.width - findW) / 2,
+                                    safe.origin.y + 10, findW, 48);
+    self.findField.frame = CGRectMake(14, 6, findW - 14 - 44 * 3, 36);
+    for (NSInteger i = 0; i < 3; i++) {
+        UIView *b = [self.findBar viewWithTag:200 + i];
+        b.frame = CGRectMake(findW - 44 * (3 - i), 2, 44, 44);
+    }
+    if (self.errorCard) {
+        CGFloat w = MIN(self.view.bounds.size.width - 48, 360);
+        CGSize fit = [self.errorCard sizeThatFits:CGSizeMake(w, CGFLOAT_MAX)];
+        self.errorCard.frame = CGRectMake((self.view.bounds.size.width - w) / 2,
+            (self.view.bounds.size.height - fit.height) / 2, w, fit.height);
+    }
+}
+- (void)layoutToast {
+    if (!self.toastView) return;
+    CGFloat maxW = self.view.bounds.size.width * 0.86;
+    CGSize textSize = [self.toastLabel sizeThatFits:CGSizeMake(maxW - 64, CGFLOAT_MAX)];
+    CGFloat w = MIN(maxW, textSize.width + 64);
+    CGFloat h = MAX(44, textSize.height + 24);
+    CGRect safe = [self dockSafeRect];
+    CGFloat bottom = safe.origin.y + safe.size.height - 24;
+    if (_keyboardHeight > 0) {
+        bottom = MIN(bottom, self.view.bounds.size.height - _keyboardHeight - 16);
+    }
+    self.toastView.frame = CGRectMake((self.view.bounds.size.width - w) / 2,
+                                      bottom - h, w, h);
+    self.toastIcon.frame = CGRectMake(12, (h - 20) / 2, 20, 20);
+    self.toastLabel.frame = CGRectMake(38, 6, w - 50, h - 12);
+}
+- (void)showToast:(NSString *)text { [self showToast:text success:NO]; }
+- (void)showToast:(NSString *)text success:(BOOL)success {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [_toastQueue addObject:@{@"text": text ?: @"", @"success": @(success)}];
+        if (!_toastShowing) [self showNextToast];
+    });
+}
+- (void)showNextToast {
+    if (_toastQueue.count == 0) { _toastShowing = NO; return; }
+    _toastShowing = YES;
+    NSDictionary *item = _toastQueue.firstObject;
+    [_toastQueue removeObjectAtIndex:0];
+    BOOL success = [item[@"success"] boolValue];
+    self.toastLabel.text = item[@"text"];
+    self.toastIcon.image = HSSymbol(success ? @"checkmark.circle.fill" : @"info.circle",
+                                    18, success ? HSMint() : HSCream());
+    [self layoutToast];
+    [self.view bringSubviewToFront:self.toastView];
+    UIAccessibilityPostNotification(UIAccessibilityAnnouncementNotification, item[@"text"]);
+    CGAffineTransform slide = UIAccessibilityIsReduceMotionEnabled()
+        ? CGAffineTransformIdentity : CGAffineTransformMakeTranslation(0, 12);
+    self.toastView.transform = slide;
+    [UIView animateWithDuration:0.25 animations:^{
+        self.toastView.alpha = 1;
+        self.toastView.transform = CGAffineTransformIdentity;
+    } completion:^(BOOL finished) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.4 animations:^{
+                self.toastView.alpha = 0;
+            } completion:^(BOOL done) {
+                [self showNextToast];
+            }];
+        });
+    }];
+}
+- (void)showDomainPill:(NSString *)text {
+    self.domainPill.text = text;
+    [self layoutChrome];
+    [self.view bringSubviewToFront:self.domainPill];
+    [UIView animateWithDuration:0.25 animations:^{ self.domainPill.alpha = 1; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [UIView animateWithDuration:0.4 animations:^{ self.domainPill.alpha = 0; }];
+    });
+}
+- (void)showErrorCardWithTitle:(NSString *)title message:(NSString *)message {
+    [self hideErrorCard];
+    UIView *card = [[UIView alloc] init];
+    HSInstallGlassBackground(card, 24, UIBlurEffectStyleSystemMaterial);
+    card.layer.borderWidth = 1;
+    card.layer.borderColor = [HSDanger() colorWithAlphaComponent:0.5].CGColor;
+    UILabel *titleLabel = HSLabel(title, 17, UIFontWeightSemibold, HSTextPrimary());
+    titleLabel.frame = CGRectMake(20, 18, 320, 24);
+    titleLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [card addSubview:titleLabel];
+    UILabel *msg = HSLabel(message, 14, UIFontWeightRegular, HSTextSecondary());
+    msg.frame = CGRectMake(20, 48, 320, 66);
+    msg.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [card addSubview:msg];
+    NSArray<NSArray<NSString *> *> *actions = @[
+        @[NSLocalizedString(@"重试", nil), @"errorRetry"], @[NSLocalizedString(@"回站点首页", nil), @"errorHome"], @[NSLocalizedString(@"关闭", nil), @"hideErrorCard"],
+    ];
+    for (NSInteger i = 0; i < (NSInteger)actions.count; i++) {
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        [b setTitle:actions[i][0] forState:UIControlStateNormal];
+        [b setTitleColor:i == 0 ? HSCreamInk() : HSTextPrimary()
+                forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+        b.backgroundColor = i == 0 ? HSCream() : HSCard();
+        b.layer.cornerRadius = 13;
+        b.frame = CGRectMake(20 + i * 108, 124, 100, 44);
+        b.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleLeftMargin;
+        [b addTarget:self action:NSSelectorFromString(actions[i][1])
+            forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:b];
+    }
+    card.frame = CGRectMake(0, 0, 360, 188);
+    self.errorCard = card;
+    [self.view addSubview:card];
+    [self layoutChrome];
+    [self bringChromeToFront];
+}
+- (void)hideErrorCard {
+    [self.errorCard removeFromSuperview];
+    self.errorCard = nil;
+}
+- (void)errorRetry {
+    [self hideErrorCard];
+    [self reloadCurrentPage];
+}
+- (void)errorHome {
+    [self hideErrorCard];
+    [self goHome];
+}
+- (void)showFindBar {
+    if (HSOSAtLeast(16, 0)) {
+        id interaction = [self.webView valueForKey:@"findInteraction"];
+        if (interaction) {
+            void (*present)(id, SEL, BOOL) = (void (*)(id, SEL, BOOL))(void *)objc_msgSend;
+            present(interaction,
+                    @selector(presentFindNavigatorShowingReplace:), NO);
+            return;
+        }
+    }
+    self.findBar.hidden = NO;
+    [self layoutChrome];
+    [self bringChromeToFront];
+    [self.findField becomeFirstResponder];
+}
+- (void)hideFindBar {
+    self.findBar.hidden = YES;
+    [self.findField resignFirstResponder];
+    [self.webView evaluateJavaScript:
+        @"window.getSelection&&window.getSelection().removeAllRanges();"
+                   completionHandler:nil];
+}
+- (void)findInPage:(BOOL)forward {
+    NSString *text = self.findField.text ?: @"";
+    if (text.length == 0) return;
+    NSString *escaped = [text stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+    NSString *js = [NSString stringWithFormat:
+        @"window.find('%@',false,%@,true,false,true,false)",
+        escaped, forward ? @"false" : @"true"];
+    [self.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+        if ([result isKindOfClass:NSNumber.class] && ![result boolValue]) {
+            [self showToast:NSLocalizedString(@"没找到", nil)];
+        }
+    }];
+}
+- (void)findNext { [self findInPage:YES]; }
+- (void)findPrev { [self findInPage:NO]; }
+
+#pragma mark Modal queue (JS dialogs never hang)
+
+- (UIViewController *)topmostViewController {
+    UIViewController *top = self;
+    while (top.presentedViewController) top = top.presentedViewController;
+    return top;
+}
+// Enqueue a presentation; the block receives a "done" callback it must
+// invoke when its UI is dismissed, so queued dialogs run one at a time
+// and every JS completion handler is eventually called.
+- (void)enqueueModal:(void (^)(void (^done)(void)))present {
+    [_modalQueue addObject:[present copy]];
+    [self pumpModalQueue];
+}
+- (void)pumpModalQueue {
+    if (_modalBusy || _modalQueue.count == 0) return;
+    UIViewController *top = [self topmostViewController];
+    if ([top isKindOfClass:UIAlertController.class] || top.isBeingPresented ||
+        top.isBeingDismissed) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [self pumpModalQueue]; });
+        return;
+    }
+    _modalBusy = YES;
+    void (^present)(void (^)(void)) = (void (^)(void (^)(void)))_modalQueue.firstObject;
+    [_modalQueue removeObjectAtIndex:0];
+    __weak typeof(self) weakSelf = self;
+    __block BOOL doneCalled = NO;
+    present(^{
+        if (doneCalled) return;
+        doneCalled = YES;
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        self2->_modalBusy = NO;
+        [self2 pumpModalQueue];
+    });
+}
+- (void)presentAlertQueued:(UIAlertController *)alert {
+    [self enqueueModal:^(void (^done)(void)) {
+        // Wrap existing actions so dismissal advances the queue.
+        for (UIAlertAction *action in alert.actions) {
+            (void)action;
+        }
+        UIViewController *top = [self topmostViewController];
+        [top presentViewController:alert animated:YES completion:nil];
+        // Poll for dismissal as a safety net.
+        __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
+            repeats:YES block:^(NSTimer *t) {
+                if (!alert.presentingViewController && !alert.isBeingPresented) {
+                    [t invalidate];
+                    done();
+                }
+            }];
+        (void)timer;
+    }];
+}
+- (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
+                                              style:UIAlertActionStyleDefault handler:nil]];
+    [self presentAlertQueued:alert];
+}
+
+#pragma mark KVO
+
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    if ([keyPath isEqualToString:@"estimatedProgress"]) {
+        double progress = self.webView.estimatedProgress;
+        self.progressBar.progress = (float)progress;
+        BOOL show = progress > 0.01 && progress < 0.999;
+        [UIView animateWithDuration:0.2 animations:^{
+            self.progressBar.alpha = show ? 1 : 0;
+        }];
+    } else if ([keyPath isEqualToString:@"canGoBack"] ||
+               [keyPath isEqualToString:@"canGoForward"] ||
+               [keyPath isEqualToString:@"loading"]) {
+        [self updateDockButtons];
+    } else if ([keyPath isEqualToString:@"contentOffset"]) {
+        // Scrolling fades the dock immediately (auto mode) / collapses it.
+        if (self.dockDragging || self.videoFullscreen) return;
+        DockMode mode = [self dockMode];
+        if (mode == DockModeAlways || self.guideShowing) return;
+        if (self.dockState == DockStateExpanded) {
+            [self dockCollapse];
+        } else if (self.dockState == DockStateBright) {
+            if (mode == DockModeHidden) {
+                [self setDockState:DockStateAllHidden animated:YES];
+            } else {
+                [self setDockState:DockStateFaded animated:YES];
+            }
+        }
+    }
+}
+
+#pragma mark Import engine （全解析）
+
+- (NSString *)extractSiteTitle:(NSString *)indexPath {
+    NSData *data = [NSData dataWithContentsOfFile:indexPath];
+    if (!data) return nil;
+    if (data.length > 256 * 1024) data = [data subdataWithRange:NSMakeRange(0, 256 * 1024)];
+    NSString *html = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!html) html = [[NSString alloc] initWithData:data
+                                           encoding:NSISOLatin1StringEncoding];
+    if (!html) return nil;
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"<title[^>]*>([^<]{1,120})</title>"
+                             options:NSRegularExpressionCaseInsensitive error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:html options:0
+                                               range:NSMakeRange(0, html.length)];
+    if (!m || m.numberOfRanges < 2) return nil;
+    NSString *title = [[html substringWithRange:[m rangeAtIndex:1]]
+        stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return title.length ? title : nil;
+}
+// Locate site root in staging. On multiple candidates, returns nil and
+// fills candidatesOut with relative entry paths for the user to pick.
+- (NSString *)locateSiteRootInStaging:(NSString *)staging
+                           candidates:(NSArray<NSString *> **)candidatesOut
+                                error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    // Backup package layout: profile.json + www/index.html
+    NSString *backupWWW = [staging stringByAppendingPathComponent:@"www"];
+    if ([fm fileExistsAtPath:[staging stringByAppendingPathComponent:@"profile.json"]] &&
+        [fm fileExistsAtPath:[backupWWW stringByAppendingPathComponent:@"index.html"]]) {
+        return backupWWW;
+    }
+    for (NSString *name in @[@"index.html", @"index.htm", @"Index.html", @"INDEX.HTML"]) {
+        NSString *p = [staging stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:p]) {
+            if (![name isEqualToString:@"index.html"]) {
+                [fm copyItemAtPath:p
+                            toPath:[staging stringByAppendingPathComponent:@"index.html"]
+                             error:nil];
+            }
+            return staging;
+        }
+    }
+    // Common entry names at root.
+    for (NSString *name in @[@"main.html", @"home.html", @"default.html", @"app.html"]) {
+        NSString *p = [staging stringByAppendingPathComponent:name];
+        if ([fm fileExistsAtPath:p]) {
+            [fm copyItemAtPath:p
+                        toPath:[staging stringByAppendingPathComponent:@"index.html"]
+                         error:nil];
+            return staging;
+        }
+    }
+    // Subfolders containing index.html (any depth up to 3, shallowest wins).
+    NSMutableArray<NSString *> *indexDirs = [NSMutableArray array];
+    NSMutableArray<NSString *> *htmlFiles = [NSMutableArray array];
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:staging];
+    NSString *rel;
+    while ((rel = [en nextObject])) {
+        if ([rel hasPrefix:@"__MACOSX"] || [rel containsString:@"/.git/"] ||
+            [rel hasPrefix:@".git/"]) {
+            continue;
+        }
+        NSString *ext = rel.pathExtension.lowercaseString;
+        if (![ext isEqualToString:@"html"] && ![ext isEqualToString:@"htm"]) continue;
+        [htmlFiles addObject:rel];
+        if ([rel.lastPathComponent.lowercaseString isEqualToString:@"index.html"] ||
+            [rel.lastPathComponent.lowercaseString isEqualToString:@"index.htm"]) {
+            [indexDirs addObject:rel.stringByDeletingLastPathComponent];
+        }
+    }
+    if (indexDirs.count > 0) {
+        // Shallowest directory depth.
+        NSInteger minDepth = NSIntegerMax;
+        for (NSString *dir in indexDirs) {
+            NSInteger depth = dir.length ? (NSInteger)[dir componentsSeparatedByString:@"/"].count : 0;
+            minDepth = MIN(minDepth, depth);
+        }
+        NSMutableArray<NSString *> *shallow = [NSMutableArray array];
+        for (NSString *dir in indexDirs) {
+            NSInteger depth = dir.length ? (NSInteger)[dir componentsSeparatedByString:@"/"].count : 0;
+            if (depth == minDepth && ![shallow containsObject:dir]) [shallow addObject:dir];
+        }
+        if (shallow.count == 1) {
+            NSString *root = shallow.firstObject.length
+                ? [staging stringByAppendingPathComponent:shallow.firstObject] : staging;
+            NSString *htm = [root stringByAppendingPathComponent:@"index.htm"];
+            NSString *html = [root stringByAppendingPathComponent:@"index.html"];
+            if (![fm fileExistsAtPath:html] && [fm fileExistsAtPath:htm]) {
+                [fm copyItemAtPath:htm toPath:html error:nil];
+            }
+            return root;
+        }
+        if (candidatesOut) {
+            NSMutableArray<NSString *> *cands = [NSMutableArray array];
+            for (NSString *dir in shallow) {
+                [cands addObject:[dir stringByAppendingPathComponent:@"index.html"]];
+            }
+            *candidatesOut = cands;
+        }
+        if (error) *error = ShellError(NSLocalizedString(@"包里有多个入口页，请选择一个作为站点入口。", nil));
+        return nil;
+    }
+    if (htmlFiles.count == 1) {
+        NSString *relPath = htmlFiles.firstObject;
+        NSString *dir = [staging stringByAppendingPathComponent:
+                         relPath.stringByDeletingLastPathComponent];
+        NSString *src = [staging stringByAppendingPathComponent:relPath];
+        NSString *dest = [dir stringByAppendingPathComponent:@"index.html"];
+        if (![src isEqualToString:dest]) {
+            [fm removeItemAtPath:dest error:nil];
+            [fm copyItemAtPath:src toPath:dest error:nil];
+        }
+        return dir;
+    }
+    if (htmlFiles.count > 1) {
+        if (candidatesOut) *candidatesOut = [htmlFiles copy];
+        if (error) *error = ShellError(NSLocalizedString(@"包里没有 index.html，且有多个 .html 文件，请选择入口页。", nil));
+        return nil;
+    }
+    if (error) *error = ShellError(
+        NSLocalizedString(@"包里没有找到 index.html（也没有任何 .html 文件），导入已取消，原内容未动。", nil));
+    return nil;
+}
+- (BOOL)copyDirectoryContents:(NSString *)src to:(NSString *)dst
+                          job:(ImportJob *)job
+                    totalFiles:(long long)totalFiles
+                    totalBytes:(unsigned long long)totalBytes
+                         done:(long long *)doneFiles
+                    doneBytes:(unsigned long long *)doneBytes
+                      skipped:(long long *)skipped
+                        error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:dst withIntermediateDirectories:YES
+                   attributes:nil error:nil];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:src error:error];
+    if (!entries) return NO;
+    for (NSString *entry in entries) {
+        if (job.cancelled) {
+            if (error) *error = ShellError(NSLocalizedString(@"已取消导入", nil));
+            return NO;
+        }
+        if ([entry isEqualToString:@"__MACOSX"] || [entry isEqualToString:@".DS_Store"] ||
+            [entry isEqualToString:@".git"]) {
+            if (skipped) (*skipped)++;
+            continue;
+        }
+        NSString *s = [src stringByAppendingPathComponent:entry];
+        NSString *d = [dst stringByAppendingPathComponent:entry];
+        // Skip symlinks that escape the source tree.
+        NSDictionary *linkAttrs = [fm attributesOfItemAtPath:s error:nil];
+        BOOL isDir = NO;
+        [fm fileExistsAtPath:s isDirectory:&isDir];
+        if ([linkAttrs[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+            NSString *resolved = [s stringByResolvingSymlinksInPath];
+            NSString *srcReal = [src stringByResolvingSymlinksInPath];
+            if (![resolved hasPrefix:srcReal]) {
+                if (skipped) (*skipped)++;
+                continue;
+            }
+        }
+        if (isDir) {
+            if (![self copyDirectoryContents:s to:d job:job totalFiles:totalFiles
+                                  totalBytes:totalBytes done:doneFiles
+                                   doneBytes:doneBytes skipped:skipped error:error]) {
+                return NO;
+            }
+        } else {
+            [fm removeItemAtPath:d error:nil];
+            if (![fm copyItemAtPath:s toPath:d error:error]) return NO;
+            if (doneFiles) (*doneFiles)++;
+            if (doneBytes) *doneBytes += [linkAttrs[NSFileSize] unsignedLongLongValue];
+            if (job.progress && totalFiles > 0) {
+                double fraction = totalBytes > 0
+                    ? (double)*doneBytes / (double)totalBytes
+                    : (double)*doneFiles / (double)totalFiles;
+                NSString *detail = [NSString stringWithFormat:
+                    NSLocalizedString(@"已复制 %lld / %lld 个文件 · %@\n%@", nil),
+                    *doneFiles, totalFiles, HSByteString(*doneBytes), entry];
+                void (^progress)(double, NSString *) = job.progress;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    progress(MIN(fraction, 1.0), detail);
+                });
+            }
+        }
+    }
+    return YES;
+}
+// Ask user to pick an entry candidate; blocks the import thread on a
+// semaphore while the alert is up. Returns chosen relative path or nil.
+- (NSString *)askEntryCandidate:(NSArray<NSString *> *)candidates
+                     presenter:(UIViewController *)presenter {
+    __block NSString *chosen = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"选择站点入口页", nil)
+                             message:NSLocalizedString(@"包里有多个候选入口，选一个作为 index.html", nil)
+                      preferredStyle:UIAlertControllerStyleActionSheet];
+        NSArray<NSString *> *shown = candidates.count > 20
+            ? [candidates subarrayWithRange:NSMakeRange(0, 20)] : candidates;
+        for (NSString *cand in shown) {
+            [alert addAction:[UIAlertAction actionWithTitle:cand
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:^(UIAlertAction *a) {
+                chosen = cand;
+                dispatch_semaphore_signal(sem);
+            }]];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消导入", nil)
+                                                  style:UIAlertActionStyleCancel
+                                                handler:^(UIAlertAction *a) {
+            dispatch_semaphore_signal(sem);
+        }]];
+        UIViewController *top = presenter ?: [self topmostViewController];
+        alert.popoverPresentationController.sourceView = top.view;
+        alert.popoverPresentationController.sourceRect =
+            CGRectMake(top.view.bounds.size.width / 2, top.view.bounds.size.height / 2, 1, 1);
+        [top presentViewController:alert animated:YES completion:nil];
+    });
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    return chosen;
+}
+// Core import. Runs on a background queue; progress/completion on main.
+// options: targetID (existing) or newProfileName; cleanAssets (single HTML);
+// sourceName for reporting.
+- (void)runImportWithSourceURL:(NSURL *)url
+                       options:(NSDictionary *)options
+                           job:(ImportJob *)job
+                     presenter:(UIViewController *)presenter
+                    completion:(void (^)(BOOL ok, NSDictionary *report,
+                                         NSError *error))completion {
+    if (self.importInProgress) {
+        completion(NO, nil, ShellError(NSLocalizedString(@"已有导入正在进行，请等它完成或取消。", nil)));
+        return;
+    }
+    self.importInProgress = YES;
+    _activeImportJob = job;
+    UIBackgroundTaskIdentifier bgTask = [UIApplication.sharedApplication
+        beginBackgroundTaskWithName:@"htmlshell.import" expirationHandler:^{
+            job.cancelled = YES;
+        }];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDate *started = NSDate.date;
+        BOOL scoped = url ? [url startAccessingSecurityScopedResource] : NO;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSError *error = nil;
+        BOOL ok = NO;
+        NSMutableDictionary *report = [NSMutableDictionary dictionary];
+
+        // Resolve target profile (create if requested).
+        __block NSString *profileID = options[@"targetID"];
+        __block NSString *profileName = nil;
+        __block BOOL createdNewProfile = NO;
+        if (!profileID || ![self profileWithID:profileID]) {
+            createdNewProfile = YES;
+            NSString *newName = options[@"newProfileName"];
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                NSMutableDictionary *p = [self createProfileWithName:
+                    newName.length ? newName : NSLocalizedString(@"新配置", nil)];
+                profileID = p[@"id"];
+                profileName = p[@"name"];
+            });
+        } else {
+            profileName = [self profileWithID:profileID][@"name"];
+        }
+        report[@"profileID"] = profileID ?: @"";
+        report[@"profileName"] = profileName ?: @"";
+        NSString *www = [self wwwDirectoryForProfileID:profileID];
+        NSString *profileDir = [self profileDirectoryForID:profileID];
+        NSString *staging = [profileDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".staging-%@",
+             [NSUUID.UUID.UUIDString substringToIndex:8]]];
+        BOOL isDir = NO;
+        BOOL exists = url && [fm fileExistsAtPath:url.path isDirectory:&isDir];
+        NSString *ext = url.pathExtension.lowercaseString;
+        NSData *inlineData = options[@"inlineData"]; // clipboard HTML
+        long long fileCount = 0;
+        unsigned long long totalBytes = 0;
+        long long skipped = 0;
+        NSString *entryRel = @"index.html";
+
+        if (inlineData) {
+            // Clipboard single-page import.
+            [fm createDirectoryAtPath:www withIntermediateDirectories:YES
+                           attributes:nil error:nil];
+            NSString *dest = [www stringByAppendingPathComponent:@"index.html"];
+            [self backupIndexForProfileDir:profileDir www:www];
+            if ([options[@"cleanAssets"] boolValue]) {
+                [self cleanWWW:www keepingIndex:NO];
+            }
+            ok = [inlineData writeToFile:dest atomically:YES];
+            if (!ok) error = ShellError(NSLocalizedString(@"写入剪贴板内容失败。", nil));
+            fileCount = 1;
+            totalBytes = inlineData.length;
+        } else if (!exists) {
+            error = ShellError(NSLocalizedString(@"选中的文件不存在或无法访问。", nil));
+        } else if (!isDir && ([ext isEqualToString:@"html"] ||
+                              [ext isEqualToString:@"htm"] ||
+                              [ext isEqualToString:@"xhtml"])) {
+            [fm createDirectoryAtPath:www withIntermediateDirectories:YES
+                           attributes:nil error:nil];
+            NSString *dest = [www stringByAppendingPathComponent:@"index.html"];
+            [self backupIndexForProfileDir:profileDir www:www];
+            if ([options[@"cleanAssets"] boolValue]) {
+                [self cleanWWW:www keepingIndex:NO];
+            }
+            NSString *tmp = [dest stringByAppendingString:@".tmp"];
+            [fm removeItemAtPath:tmp error:nil];
+            ok = [fm copyItemAtPath:url.path toPath:tmp error:&error];
+            if (ok) {
+                [fm removeItemAtPath:dest error:nil];
+                ok = [fm moveItemAtPath:tmp toPath:dest error:&error];
+            }
+            if (!ok && !error) error = ShellError(NSLocalizedString(@"导入单个 HTML 失败。", nil));
+            fileCount = 1;
+            NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
+            totalBytes = [attrs[NSFileSize] unsignedLongLongValue];
+        } else if (isDir || [ext isEqualToString:@"zip"] ||
+                   [ext isEqualToString:@"htmlshell"]) {
+            [fm removeItemAtPath:staging error:nil];
+            [fm createDirectoryAtPath:staging withIntermediateDirectories:YES
+                           attributes:nil error:nil];
+            if (isDir) {
+                long long totalFiles = 0;
+                unsigned long long srcBytes = 0;
+                HSDirectoryStats(url.path, &totalFiles, &srcBytes);
+                if (srcBytes > HSFreeDiskBytes() && HSFreeDiskBytes() > 0) {
+                    error = ShellError([NSString stringWithFormat:
+                        NSLocalizedString(@"文件夹大小 %@ 超过手机剩余空间 %@，已取消。", nil),
+                        HSByteString(srcBytes), HSByteString(HSFreeDiskBytes())]);
+                    ok = NO;
+                } else {
+                    long long doneFiles = 0;
+                    unsigned long long doneBytes = 0;
+                    ok = [self copyDirectoryContents:url.path to:staging job:job
+                                          totalFiles:totalFiles totalBytes:srcBytes
+                                                done:&doneFiles doneBytes:&doneBytes
+                                             skipped:&skipped error:&error];
+                    fileCount = doneFiles;
+                    totalBytes = doneBytes;
+                }
+            } else {
+                // Preflight: entries/size + free space.
+                char errBuf[1024] = {0};
+                int entries = 0;
+                uint64_t declared = 0;
+                int infoRc = hs_unzip_info(url.path.UTF8String, errBuf,
+                                           sizeof(errBuf), &entries, &declared);
+                if (infoRc != 0) {
+                    error = ShellError([NSString stringWithUTF8String:errBuf] ?:
+                                       NSLocalizedString(@"ZIP 读取失败。", nil));
+                    ok = NO;
+                } else if (declared > HSFreeDiskBytes() && HSFreeDiskBytes() > 0) {
+                    error = ShellError([NSString stringWithFormat:
+                        NSLocalizedString(@"ZIP 解压后约 %@，超过手机剩余空间 %@，已取消。", nil),
+                        HSByteString(declared), HSByteString(HSFreeDiskBytes())]);
+                    ok = NO;
+                } else {
+                    hs_unzip_result result;
+                    memset(&result, 0, sizeof(result));
+                    int rc = hs_unzip2(url.path.UTF8String, staging.UTF8String,
+                                       errBuf, sizeof(errBuf),
+                                       HSUnzipProgress, (__bridge void *)job,
+                                       &result);
+                    ok = (rc == 0);
+                    fileCount = result.extracted;
+                    skipped = result.skipped;
+                    totalBytes = result.totalBytes;
+                    if (!ok) {
+                        error = ShellError([NSString stringWithUTF8String:errBuf] ?:
+                                           NSLocalizedString(@"ZIP 解压失败。", nil));
+                    }
+                }
+            }
+            NSString *siteRoot = nil;
+            if (ok && !job.cancelled) {
+                NSArray<NSString *> *candidates = nil;
+                siteRoot = [self locateSiteRootInStaging:staging
+                                              candidates:&candidates
+                                                   error:&error];
+                if (!siteRoot && candidates.count > 0) {
+                    NSString *chosen = [self askEntryCandidate:candidates
+                                                     presenter:presenter];
+                    if (chosen) {
+                        NSString *chosenDir = [staging stringByAppendingPathComponent:
+                            chosen.stringByDeletingLastPathComponent];
+                        NSString *src = [staging stringByAppendingPathComponent:chosen];
+                        NSString *dest = [chosenDir
+                            stringByAppendingPathComponent:@"index.html"];
+                        if (![src isEqualToString:dest]) {
+                            [fm removeItemAtPath:dest error:nil];
+                            [fm copyItemAtPath:src toPath:dest error:nil];
+                        }
+                        siteRoot = chosenDir;
+                        entryRel = chosen;
+                        error = nil;
+                    } else {
+                        error = ShellError(NSLocalizedString(@"已取消导入", nil));
+                    }
+                }
+                ok = (siteRoot != nil);
+            }
+            if (ok && job.cancelled) {
+                ok = NO;
+                error = ShellError(NSLocalizedString(@"已取消导入", nil));
+            }
+            if (ok) {
+                // Atomic-ish swap with previous-version backup retained.
+                NSString *backupWWW = [profileDir
+                    stringByAppendingPathComponent:@"backup-www"];
+                NSString *oldWWW = [profileDir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@".www-old-%@",
+                     [NSUUID.UUID.UUIDString substringToIndex:8]]];
+                BOOL hadOld = [fm fileExistsAtPath:
+                    [www stringByAppendingPathComponent:@"index.html"]];
+                if ([fm fileExistsAtPath:www]) {
+                    [fm moveItemAtPath:www toPath:oldWWW error:nil];
+                }
+                NSError *moveError = nil;
+                ok = [fm moveItemAtPath:siteRoot toPath:www error:&moveError];
+                if (!ok) {
+                    if ([fm fileExistsAtPath:oldWWW]) {
+                        [fm moveItemAtPath:oldWWW toPath:www error:nil];
+                    }
+                    error = ShellError([NSString stringWithFormat:
+                        NSLocalizedString(@"替换站点目录失败：%@（原站点已恢复）", nil),
+                        moveError.localizedDescription ?: NSLocalizedString(@"未知错误", nil)]);
+                } else {
+                    if (hadOld && [fm fileExistsAtPath:oldWWW]) {
+                        [fm removeItemAtPath:backupWWW error:nil];
+                        [fm moveItemAtPath:oldWWW toPath:backupWWW error:nil];
+                        report[@"hasBackup"] = @YES;
+                    } else {
+                        [fm removeItemAtPath:oldWWW error:nil];
+                    }
+                    long long count = 0;
+                    unsigned long long bytes = 0;
+                    HSDirectoryStats(www, &count, &bytes);
+                    fileCount = count;
+                    totalBytes = bytes;
+                }
+            }
+            if (ok && createdNewProfile) {
+                // Adopt backup package's profile name when user left it blank.
+                NSString *metaPath = [staging
+                    stringByAppendingPathComponent:@"profile.json"];
+                NSData *metaData = [NSData dataWithContentsOfFile:metaPath];
+                NSDictionary *meta = metaData ? [NSJSONSerialization
+                    JSONObjectWithData:metaData options:0 error:nil] : nil;
+                NSString *backupName = meta[@"name"];
+                NSString *requested = options[@"newProfileName"];
+                if ([backupName isKindOfClass:NSString.class] &&
+                    backupName.length && requested.length == 0) {
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        [self renameProfile:[self profileWithID:profileID]
+                                     toName:backupName];
+                        profileName = backupName;
+                        report[@"profileName"] = backupName;
+                    });
+                }
+            }
+            [fm removeItemAtPath:staging error:nil];
+        } else {
+            error = ShellError([NSString stringWithFormat:
+                NSLocalizedString(@"不支持的文件类型（.%@）。请选择 .html、.zip 整站包、配置备份包，或整个文件夹。", nil),
+                ext.length ? ext : @"?"]);
+        }
+
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        report[@"fileCount"] = @(fileCount);
+        report[@"totalBytes"] = @(totalBytes);
+        report[@"skipped"] = @(skipped);
+        report[@"entry"] = entryRel;
+        report[@"duration"] = @(-started.timeIntervalSinceNow);
+        if (ok) {
+            NSString *title = [self extractSiteTitle:
+                [www stringByAppendingPathComponent:@"index.html"]];
+            if (title) report[@"siteTitle"] = title;
+            // Backup-package name adoption for brand-new profiles.
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                for (NSMutableDictionary *p in self.profiles) {
+                    if ([p[@"id"] isEqualToString:profileID]) {
+                        p[@"importedAt"] = @(NSDate.date.timeIntervalSince1970);
+                        p[@"fileCount"] = @(fileCount);
+                        p[@"siteBytes"] = @(totalBytes);
+                        if (title) p[@"siteTitle"] = title;
+                        [p removeObjectForKey:@"interactionState"];
+                        [p removeObjectForKey:@"lastURL"];
+                        [self writeProfileMeta:p];
+                    }
+                }
+                [self saveProfiles];
+            });
+        }
+        HSLog(NSLocalizedString(@"导入%@ 来源=%@ 目标=%@ 文件=%lld 大小=%@ 跳过=%lld %@", nil),
+              ok ? NSLocalizedString(@"成功", nil) : NSLocalizedString(@"失败", nil),
+              inlineData ? NSLocalizedString(@"粘贴/剪贴板HTML", nil) : (url.lastPathComponent ?: NSLocalizedString(@"(无)", nil)),
+              profileName, fileCount,
+              HSByteString(totalBytes), skipped,
+              ok ? @"" : (error.localizedDescription ?: @""));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok && createdNewProfile && profileID &&
+                ![self profileHasSite:profileID] && self.profiles.count > 1 &&
+                ![profileID isEqualToString:self.currentProfileID]) {
+                [self deleteProfile:[self profileWithID:profileID]];
+            }
+            self.importInProgress = NO;
+            _activeImportJob = nil;
+            if (bgTask != UIBackgroundTaskInvalid) {
+                [UIApplication.sharedApplication endBackgroundTask:bgTask];
+            }
+            if (ok) {
+                if ([profileID isEqualToString:self.currentProfileID]) {
+                    [self loadCurrentProfilePage];
+                }
+                [self teachDockIfNeeded];
+            }
+            if (completion) completion(ok, report, error);
+        });
+    });
+}
+- (void)backupIndexForProfileDir:(NSString *)profileDir www:(NSString *)www {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *index = [www stringByAppendingPathComponent:@"index.html"];
+    if (![fm fileExistsAtPath:index]) return;
+    NSString *backup = [profileDir stringByAppendingPathComponent:@"backup-index.html"];
+    [fm removeItemAtPath:backup error:nil];
+    [fm copyItemAtPath:index toPath:backup error:nil];
+}
+- (void)cleanWWW:(NSString *)www keepingIndex:(BOOL)keepIndex {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *entry in [fm contentsOfDirectoryAtPath:www error:nil] ?: @[]) {
+        if (keepIndex && [entry isEqualToString:@"index.html"]) continue;
+        [fm removeItemAtPath:[www stringByAppendingPathComponent:entry] error:nil];
+    }
+}
+// Download a URL to a temp file with progress, then hand to the engine.
+- (void)downloadAndImportURL:(NSURL *)remoteURL
+                     options:(NSDictionary *)options
+                         job:(ImportJob *)job
+                   presenter:(UIViewController *)presenter
+                  completion:(void (^)(BOOL, NSDictionary *, NSError *))completion {
+    NSURLSessionConfiguration *cfg =
+        [NSURLSessionConfiguration defaultSessionConfiguration];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDownloadTask *task = [session downloadTaskWithURL:remoteURL
+        completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+            if (error || !location) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, nil, ShellError([NSString stringWithFormat:
+                        NSLocalizedString(@"下载失败：%@", nil), error.localizedDescription ?: NSLocalizedString(@"未知错误", nil)]));
+                });
+                return;
+            }
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+            if (http && (http.statusCode < 200 || http.statusCode >= 300)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, nil, ShellError([NSString stringWithFormat:
+                        NSLocalizedString(@"下载失败：服务器返回 %ld", nil), (long)http.statusCode]));
+                });
+                return;
+            }
+            NSString *name = response.suggestedFilename;
+            if (!name.length) name = remoteURL.lastPathComponent;
+            if (!name.pathExtension.length) {
+                NSString *mime = response.MIMEType ?: @"";
+                if ([mime containsString:@"zip"]) name = [name stringByAppendingPathExtension:@"zip"];
+                else name = [name stringByAppendingPathExtension:@"html"];
+            }
+            NSString *tmp = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"shell-import-%@-%@",
+                     [NSUUID.UUID.UUIDString substringToIndex:8], name]];
+            [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+            NSError *moveError = nil;
+            if (![NSFileManager.defaultManager moveItemAtPath:location.path
+                                                      toPath:tmp error:&moveError]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, nil, ShellError(NSLocalizedString(@"保存下载文件失败。", nil)));
+                });
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf runImportWithSourceURL:[NSURL fileURLWithPath:tmp]
+                                         options:options job:job
+                                       presenter:presenter
+                                      completion:^(BOOL ok, NSDictionary *report,
+                                                   NSError *err) {
+                    [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+                    completion(ok, report, err);
+                }];
+            });
+        }];
+    job.downloadTask = task;
+    [task resume];
+    // Poll progress (downloadTask.progress KVO alternative).
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        while (task.state == NSURLSessionTaskStateRunning && !job.cancelled) {
+            if (job.progress) {
+                double fraction = task.progress.fractionCompleted;
+                NSString *detail = [NSString stringWithFormat:NSLocalizedString(@"正在下载… %@ / %@", nil),
+                    HSByteString((unsigned long long)task.countOfBytesReceived),
+                    task.countOfBytesExpectedToReceive > 0
+                        ? HSByteString((unsigned long long)
+                                       task.countOfBytesExpectedToReceive) : NSLocalizedString(@"未知大小", nil)];
+                void (^progress)(double, NSString *) = job.progress;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    progress(fraction * 0.5, detail);
+                });
+            }
+            [NSThread sleepForTimeInterval:0.25];
+        }
+        if (job.cancelled) [task cancel];
+    });
+}
+- (void)exportProfile:(NSDictionary *)profile
+    fromViewController:(UIViewController *)presenter {
+    NSString *pid = profile[@"id"];
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSString *name = profile[@"name"] ?: NSLocalizedString(@"配置", nil);
+    NSString *safeName = [[name componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"]]
+        componentsJoinedByString:@"-"];
+    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@.htmlshell", safeName]];
+    [self showToast:NSLocalizedString(@"正在打包配置备份…", nil)];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm removeItemAtPath:outPath error:nil];
+        hs_zip_writer *writer = hs_zip_create(outPath.UTF8String);
+        BOOL ok = writer != NULL;
+        if (ok) {
+            NSDictionary *meta = @{@"id": pid, @"name": name,
+                @"created": profile[@"created"] ?: @0,
+                @"importedAt": profile[@"importedAt"] ?: @0,
+                @"siteTitle": profile[@"siteTitle"] ?: @"",
+                @"exportedAt": @(NSDate.date.timeIntervalSince1970),
+                @"format": @"htmlshell-backup-v1"};
+            NSData *metaData = [NSJSONSerialization dataWithJSONObject:meta
+                                                               options:0 error:nil];
+            ok = hs_zip_add_data(writer, "profile.json",
+                                 metaData.bytes, metaData.length) == 0;
+            NSDirectoryEnumerator *en = [fm enumeratorAtPath:www];
+            NSString *rel;
+            while (ok && (rel = [en nextObject])) {
+                NSDictionary *attrs = en.fileAttributes;
+                if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
+                NSString *arc = [@"www/" stringByAppendingString:rel];
+                ok = hs_zip_add_file(writer, arc.UTF8String,
+                    [www stringByAppendingPathComponent:rel].UTF8String) == 0;
+            }
+            if (ok) ok = hs_zip_finish(writer) == 0;
+            else hs_zip_abort(writer);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) {
+                [self showAlertWithTitle:NSLocalizedString(@"导出失败", nil) message:NSLocalizedString(@"打包配置备份时出错。", nil)];
+                return;
+            }
+            UIActivityViewController *share = [[UIActivityViewController alloc]
+                initWithActivityItems:@[[NSURL fileURLWithPath:outPath]]
+                applicationActivities:nil];
+            share.popoverPresentationController.sourceView = presenter.view;
+            share.popoverPresentationController.sourceRect =
+                CGRectMake(presenter.view.bounds.size.width / 2,
+                           presenter.view.bounds.size.height / 2, 1, 1);
+            [presenter presentViewController:share animated:YES completion:nil];
+            [self showToast:NSLocalizedString(@"备份包已生成，可保存到「文件」或分享", nil) success:YES];
+        });
+    });
+}
+
+#pragma mark Navigation / UI delegate
+
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    NSURL *url = navigationAction.request.URL;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (navigationAction.shouldPerformDownload) {
+        decisionHandler(WKNavigationActionPolicyDownload);
+        return;
+    }
+    if ([scheme isEqualToString:@"http"] && ![defaults boolForKey:kAllowHTTP] &&
+        navigationAction.navigationType == WKNavigationTypeLinkActivated) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        [self showAlertWithTitle:NSLocalizedString(@"已拦截 http 链接", nil)
+                         message:NSLocalizedString(@"设置里关闭了「允许 http 网站」。如需打开，请先在设置中开启。", nil)];
+        return;
+    }
+    NSSet *webSchemes = [NSSet setWithObjects:@"app", @"http", @"https",
+                         @"about", @"data", @"blob", nil];
+    if (scheme.length > 0 && ![webSchemes containsObject:scheme]) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        // External app link: confirm with the full target shown.
+        NSString *target = url.absoluteString;
+        if (target.length > 160) target = [[target substringToIndex:160]
+            stringByAppendingString:@"…"];
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"打开外部 App？", nil)
+                             message:[NSString stringWithFormat:
+                                 NSLocalizedString(@"网页想打开：\n%@", nil), target]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                                  style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"打开", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            [UIApplication.sharedApplication openURL:url options:@{}
+                                   completionHandler:^(BOOL success) {
+                if (!success) {
+                    [self showToast:NSLocalizedString(@"没有能打开这个链接的 App", nil)];
+                }
+            }];
+        }]];
+        [self presentAlertQueued:alert];
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyAllow);
+}
+- (void)webView:(WKWebView *)webView
+    decidePolicyForNavigationResponse:(WKNavigationResponse *)navigationResponse
+                    decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)navigationResponse.response;
+    NSString *disposition = nil;
+    if ([http isKindOfClass:NSHTTPURLResponse.class]) {
+        disposition = http.allHeaderFields[@"Content-Disposition"] ?:
+                      http.allHeaderFields[@"content-disposition"];
+    }
+    BOOL attachment = disposition &&
+        [disposition.lowercaseString containsString:@"attachment"];
+    if (attachment || !navigationResponse.canShowMIMEType) {
+        decisionHandler(WKNavigationResponsePolicyDownload);
+        return;
+    }
+    decisionHandler(WKNavigationResponsePolicyAllow);
+}
+- (void)webView:(WKWebView *)webView
+    navigationAction:(WKNavigationAction *)navigationAction
+    didBecomeDownload:(WKDownload *)download {
+    download.delegate = self;
+    [self showToast:NSLocalizedString(@"开始下载…", nil)];
+}
+- (void)webView:(WKWebView *)webView
+    navigationResponse:(WKNavigationResponse *)navigationResponse
+    didBecomeDownload:(WKDownload *)download {
+    download.delegate = self;
+    [self showToast:NSLocalizedString(@"开始下载…", nil)];
+}
+- (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    [self hideErrorCard];
+    [self updateDockButtons];
+}
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    [self updateDockButtons];
+    self.progressBar.alpha = 0;
+    NSURL *url = webView.URL;
+    if (webView == self.webView && url.host.length &&
+        ([url.scheme isEqualToString:@"http"] || [url.scheme isEqualToString:@"https"])) {
+        [self showDomainPill:[NSString stringWithFormat:@"%@://%@",
+                              url.scheme, url.host]];
+    }
+    if (webView == self.webView) [self saveInteractionState];
+}
+- (void)handleNavigationError:(NSError *)error webView:(WKWebView *)webView {
+    if (error.code == NSURLErrorCancelled) return;
+    if ([error.domain isEqualToString:@"WebKitErrorDomain"] && error.code == 102) return;
+    HSLog(NSLocalizedString(@"导航失败 %ld %@", nil), (long)error.code, error.localizedDescription);
+    if (webView != self.webView) return;
+    NSString *message = error.localizedDescription ?: NSLocalizedString(@"未知错误", nil);
+    if (error.code == NSURLErrorNotConnectedToInternet) {
+        message = NSLocalizedString(@"没有网络连接。本地导入的站点不受影响，可回站点首页继续用。", nil);
+    } else if (error.code == NSURLErrorCannotFindHost ||
+               error.code == NSURLErrorDNSLookupFailed) {
+        message = NSLocalizedString(@"找不到这个网站（域名解析失败），请检查链接或网络。", nil);
+    } else if (error.code == NSURLErrorTimedOut) {
+        message = NSLocalizedString(@"连接超时，服务器可能太慢或不可达。", nil);
+    } else if (error.code == NSURLErrorSecureConnectionFailed ||
+               error.code == NSURLErrorServerCertificateUntrusted) {
+        message = NSLocalizedString(@"安全连接失败，网站证书可能有问题。", nil);
+    }
+    [self showErrorCardWithTitle:NSLocalizedString(@"页面加载失败", nil) message:message];
+}
+- (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    [self handleNavigationError:error webView:webView];
+}
+- (void)webView:(WKWebView *)webView
+    didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
+    [self handleNavigationError:error webView:webView];
+}
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    HSLog(NSLocalizedString(@"WebContent 进程终止，自动重载", nil));
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - _lastTerminateTime < 60) _contentTerminateCount++;
+    else _contentTerminateCount = 1;
+    _lastTerminateTime = now;
+    if (_contentTerminateCount >= 3) {
+        [self showErrorCardWithTitle:NSLocalizedString(@"页面反复崩溃", nil)
+                             message:NSLocalizedString(@"网页渲染进程连续终止。可能是页面太重或有缺陷，可重试、回站点首页，或在设置里清缓存后再试。", nil)];
+        _contentTerminateCount = 0;
+        return;
+    }
+    [self showToast:NSLocalizedString(@"页面进程已重启，正在恢复…", nil)];
+    [webView reload];
+}
+- (void)webView:(WKWebView *)webView
+    didReceiveAuthenticationChallenge:(NSURLAuthenticationChallenge *)challenge
+                    completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition,
+                                                NSURLCredential *))completionHandler {
+    NSString *method = challenge.protectionSpace.authenticationMethod;
+    if ([method isEqualToString:NSURLAuthenticationMethodServerTrust]) {
+        SecTrustRef trust = challenge.protectionSpace.serverTrust;
+        CFErrorRef trustError = NULL;
+        BOOL valid = trust && SecTrustEvaluateWithError(trust, &trustError);
+        if (trustError) CFRelease(trustError);
+        if (valid) {
+            completionHandler(NSURLSessionAuthChallengeUseCredential,
+                              [NSURLCredential credentialForTrust:trust]);
+            return;
+        }
+        // Invalid certificate: explicit user decision, never silent.
+        NSString *host = challenge.protectionSpace.host;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"证书不受信任", nil)
+                             message:[NSString stringWithFormat:
+                                 NSLocalizedString(@"%@ 的安全证书验证失败，可能被冒充或配置错误。仍要继续访问吗？", nil), host]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        __block BOOL answered = NO;
+        void (^answer)(BOOL) = ^(BOOL proceed) {
+            if (answered) return;
+            answered = YES;
+            if (proceed && trust) {
+                completionHandler(NSURLSessionAuthChallengeUseCredential,
+                                  [NSURLCredential credentialForTrust:trust]);
+            } else {
+                completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+            }
+        };
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消访问", nil)
+                                                  style:UIAlertActionStyleCancel
+                                                handler:^(UIAlertAction *a) { answer(NO); }]];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"仍要继续", nil)
+                                                  style:UIAlertActionStyleDestructive
+                                                handler:^(UIAlertAction *a) { answer(YES); }]];
+        [self presentAlertQueued:alert];
+        return;
+    }
+    if ([method isEqualToString:NSURLAuthenticationMethodHTTPBasic] ||
+        [method isEqualToString:NSURLAuthenticationMethodHTTPDigest] ||
+        [method isEqualToString:NSURLAuthenticationMethodNTLM]) {
+        if (challenge.previousFailureCount > 2) {
+            completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+            return;
+        }
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"需要登录", nil)
+                             message:challenge.protectionSpace.host
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = NSLocalizedString(@"用户名", nil);
+        }];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = NSLocalizedString(@"密码", nil);
+            tf.secureTextEntry = YES;
+        }];
+        __weak UIAlertController *weakAlert = alert;
+        __block BOOL answered = NO;
+        void (^answer)(NSURLCredential *) = ^(NSURLCredential *cred) {
+            if (answered) return;
+            answered = YES;
+            if (cred) completionHandler(NSURLSessionAuthChallengeUseCredential, cred);
+            else completionHandler(NSURLSessionAuthChallengeCancelAuthenticationChallenge, nil);
+        };
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                                  style:UIAlertActionStyleCancel
+                                                handler:^(UIAlertAction *a) { answer(nil); }]];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"登录", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            NSString *user = weakAlert.textFields[0].text ?: @"";
+            NSString *pass = weakAlert.textFields[1].text ?: @"";
+            answer([NSURLCredential credentialWithUser:user password:pass
+                                           persistence:NSURLCredentialPersistenceForSession]);
+        }]];
+        [self presentAlertQueued:alert];
+        return;
+    }
+    completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+}
+- (WKWebView *)webView:(WKWebView *)webView
+    createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
+               forNavigationAction:(WKNavigationAction *)navigationAction
+                    windowFeatures:(WKWindowFeatures *)windowFeatures {
+    // window.open / target=_blank: modal popup preserving opener.
+    PopupWebViewController *popup = [[PopupWebViewController alloc]
+        initWithConfiguration:configuration shell:self];
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:popup];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [[self topmostViewController] presentViewController:nav animated:YES completion:nil];
+    if (navigationAction.request.URL) {
+        [popup.webView loadRequest:navigationAction.request];
+    }
+    return popup.webView;
+}
+- (void)webViewDidClose:(WKWebView *)webView {
+    UIViewController *top = [self topmostViewController];
+    if ([top isKindOfClass:PopupWebViewController.class] ||
+        [top.navigationController.viewControllers.firstObject
+            isKindOfClass:PopupWebViewController.class]) {
+        [top dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+- (void)webView:(WKWebView *)webView
+    contextMenuConfigurationForElement:(WKContextMenuElementInfo *)elementInfo
+                    completionHandler:(void (^)(UIContextMenuConfiguration *))completionHandler {
+    NSURL *link = elementInfo.linkURL;
+    if (!link) { completionHandler(nil); return; }
+    UIContextMenuConfiguration *config = [UIContextMenuConfiguration
+        configurationWithIdentifier:nil previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+            NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"复制链接", nil)
+                image:HSSymbol(@"doc.on.doc", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *action) {
+                    UIPasteboard.generalPasteboard.URL = link;
+                    [self showToast:NSLocalizedString(@"链接已复制", nil) success:YES];
+                }]];
+            if ([link.scheme isEqualToString:@"http"] ||
+                [link.scheme isEqualToString:@"https"]) {
+                [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"在 Safari 打开", nil)
+                    image:HSSymbol(@"safari", 16, nil) identifier:nil
+                    handler:^(__kindof UIAction *action) {
+                        [UIApplication.sharedApplication openURL:link options:@{}
+                                               completionHandler:nil];
+                    }]];
+                [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"分享链接", nil)
+                    image:HSSymbol(@"square.and.arrow.up", 16, nil) identifier:nil
+                    handler:^(__kindof UIAction *action) {
+                        UIActivityViewController *share = [[UIActivityViewController alloc]
+                            initWithActivityItems:@[link] applicationActivities:nil];
+                        share.popoverPresentationController.sourceView = self.view;
+                        share.popoverPresentationController.sourceRect =
+                            CGRectMake(self.view.bounds.size.width / 2,
+                                       self.view.bounds.size.height / 2, 1, 1);
+                        [[self topmostViewController] presentViewController:share
+                                                                   animated:YES
+                                                                 completion:nil];
+                    }]];
+            }
+            return [UIMenu menuWithTitle:link.absoluteString children:actions];
+        }];
+    completionHandler(config);
+}
+
+#pragma mark JS dialogs (queued, site name in title, completion always called)
+
+- (NSString *)dialogTitleForFrame:(WKFrameInfo *)frame {
+    NSURL *url = frame.request.URL;
+    if ([url.scheme isEqualToString:@"app"]) {
+        return self.currentProfile[@"name"] ?: NSLocalizedString(@"HTML空壳", nil);
+    }
+    return url.host ?: NSLocalizedString(@"网页", nil);
+}
+- (void)webView:(WKWebView *)webView
+    runJavaScriptAlertPanelWithMessage:(NSString *)message
+                      initiatedByFrame:(WKFrameInfo *)frame
+                     completionHandler:(void (^)(void))completionHandler {
+    __block BOOL called = NO;
+    void (^finish)(void) = ^{ if (!called) { called = YES; completionHandler(); } };
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[self dialogTitleForFrame:frame]
+                         message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { finish(); }]];
+    [self enqueueModal:^(void (^done)(void)) {
+        UIViewController *top = [self topmostViewController];
+        if (!top.view.window) { finish(); done(); return; }
+        [top presentViewController:alert animated:YES completion:nil];
+        __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
+            repeats:YES block:^(NSTimer *t) {
+                if (!alert.presentingViewController && !alert.isBeingPresented) {
+                    [t invalidate];
+                    finish();
+                    done();
+                }
+            }];
+        (void)timer;
+    }];
+}
+- (void)webView:(WKWebView *)webView
+    runJavaScriptConfirmPanelWithMessage:(NSString *)message
+                        initiatedByFrame:(WKFrameInfo *)frame
+                       completionHandler:(void (^)(BOOL))completionHandler {
+    __block BOOL called = NO;
+    void (^finish)(BOOL) = ^(BOOL r) {
+        if (!called) { called = YES; completionHandler(r); }
+    };
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[self dialogTitleForFrame:frame]
+                         message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *a) { finish(NO); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"确定", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { finish(YES); }]];
+    [self enqueueModal:^(void (^done)(void)) {
+        UIViewController *top = [self topmostViewController];
+        if (!top.view.window) { finish(NO); done(); return; }
+        [top presentViewController:alert animated:YES completion:nil];
+        __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
+            repeats:YES block:^(NSTimer *t) {
+                if (!alert.presentingViewController && !alert.isBeingPresented) {
+                    [t invalidate];
+                    finish(NO);
+                    done();
+                }
+            }];
+        (void)timer;
+    }];
+}
+- (void)webView:(WKWebView *)webView
+    runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
+                              defaultText:(NSString *)defaultText
+                         initiatedByFrame:(WKFrameInfo *)frame
+                        completionHandler:(void (^)(NSString *))completionHandler {
+    __block BOOL called = NO;
+    void (^finish)(NSString *) = ^(NSString *r) {
+        if (!called) { called = YES; completionHandler(r); }
+    };
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[self dialogTitleForFrame:frame]
+                         message:prompt
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = defaultText;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *a) { finish(nil); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"确定", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        finish(weakAlert.textFields.firstObject.text);
+    }]];
+    [self enqueueModal:^(void (^done)(void)) {
+        UIViewController *top = [self topmostViewController];
+        if (!top.view.window) { finish(nil); done(); return; }
+        [top presentViewController:alert animated:YES completion:nil];
+        __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
+            repeats:YES block:^(NSTimer *t) {
+                if (!alert.presentingViewController && !alert.isBeingPresented) {
+                    [t invalidate];
+                    finish(nil);
+                    done();
+                }
+            }];
+        (void)timer;
+    }];
+}
+
+#pragma mark Permissions (media / motion / geolocation)
+
+- (NSNumber *)rememberedPermission:(NSString *)key {
+    NSDictionary *memory = [NSUserDefaults.standardUserDefaults
+        dictionaryForKey:kPermissionMemory];
+    return memory[key];
+}
+- (void)rememberPermission:(NSString *)key granted:(BOOL)granted {
+    NSMutableDictionary *memory = [[NSUserDefaults.standardUserDefaults
+        dictionaryForKey:kPermissionMemory] mutableCopy] ?: [NSMutableDictionary dictionary];
+    memory[key] = @(granted);
+    [NSUserDefaults.standardUserDefaults setObject:memory forKey:kPermissionMemory];
+}
+- (void)askPermissionWithTitle:(NSString *)title message:(NSString *)message
+                           key:(NSString *)key
+                    completion:(void (^)(BOOL granted))completion {
+    NSNumber *remembered = [self rememberedPermission:key];
+    if (remembered) { completion(remembered.boolValue); return; }
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __block BOOL answered = NO;
+    void (^answer)(BOOL) = ^(BOOL granted) {
+        if (answered) return;
+        answered = YES;
+        [self rememberPermission:key granted:granted];
+        completion(granted);
+    };
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"不允许", nil)
+                                              style:UIAlertActionStyleCancel
+                                            handler:^(UIAlertAction *a) { answer(NO); }]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"允许", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { answer(YES); }]];
+    [self enqueueModal:^(void (^done)(void)) {
+        UIViewController *top = [self topmostViewController];
+        if (!top.view.window) { answer(NO); done(); return; }
+        [top presentViewController:alert animated:YES completion:nil];
+        __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
+            repeats:YES block:^(NSTimer *t) {
+                if (!alert.presentingViewController && !alert.isBeingPresented) {
+                    [t invalidate];
+                    answer(NO);
+                    done();
+                }
+            }];
+        (void)timer;
+    }];
+}
+- (NSString *)originKey:(WKSecurityOrigin *)origin {
+    return [NSString stringWithFormat:@"%@://%@:%ld",
+            origin.protocol, origin.host, (long)origin.port];
+}
+- (void)webView:(WKWebView *)webView
+    requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
+                          initiatedByFrame:(WKFrameInfo *)frame
+                                      type:(WKMediaCaptureType)type
+                           decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
+    NSString *what = type == WKMediaCaptureTypeCamera ? NSLocalizedString(@"摄像头", nil)
+                   : type == WKMediaCaptureTypeMicrophone ? NSLocalizedString(@"麦克风", nil)
+                   : NSLocalizedString(@"摄像头和麦克风", nil);
+    NSString *key = [NSString stringWithFormat:@"media.%ld.%@",
+                     (long)type, [self originKey:origin]];
+    [self askPermissionWithTitle:[NSString stringWithFormat:NSLocalizedString(@"允许使用%@？", nil), what]
+                         message:[NSString stringWithFormat:
+                             NSLocalizedString(@"%@ 请求使用%@。选择会被记住，可在系统设置里改 App 权限。", nil),
+                             origin.host, what]
+                             key:key
+                      completion:^(BOOL granted) {
+        decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+    }];
+}
+- (void)webView:(WKWebView *)webView
+    requestDeviceOrientationAndMotionPermissionForOrigin:(WKSecurityOrigin *)origin
+                                        initiatedByFrame:(WKFrameInfo *)frame
+                                         decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
+    NSString *key = [NSString stringWithFormat:@"motion.%@", [self originKey:origin]];
+    [self askPermissionWithTitle:NSLocalizedString(@"允许使用动作传感器？", nil)
+                         message:[NSString stringWithFormat:
+                             NSLocalizedString(@"%@ 请求动作与方向传感器数据。", nil), origin.host]
+                             key:key
+                      completion:^(BOOL granted) {
+        decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+    }];
+}
+- (void)handleGeolocationRequest:(void (^)(WKPermissionDecision))decisionHandler {
+    if (!_locationManager) {
+        _locationManager = [[CLLocationManager alloc] init];
+        _locationManager.delegate = self;
+    }
+    CLAuthorizationStatus status = _locationManager.authorizationStatus;
+    if (status == kCLAuthorizationStatusAuthorizedWhenInUse ||
+        status == kCLAuthorizationStatusAuthorizedAlways) {
+        decisionHandler(WKPermissionDecisionGrant);
+        return;
+    }
+    if (status == kCLAuthorizationStatusDenied ||
+        status == kCLAuthorizationStatusRestricted) {
+        decisionHandler(WKPermissionDecisionDeny);
+        [self showToast:NSLocalizedString(@"定位已被系统拒绝，可在系统设置里为 HTML空壳 开启", nil)];
+        return;
+    }
+    // Not determined: ask the system, answer when it responds.
+    [_geoWaiters addObject:[^(BOOL granted) {
+        decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+    } copy]];
+    [_locationManager requestWhenInUseAuthorization];
+}
+- (void)webView:(WKWebView *)webView
+    requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
+                        initiatedByFrame:(WKFrameInfo *)frame
+                         decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
+    [self handleGeolocationRequest:decisionHandler];
+}
+// SPI variant used by older WebKit.
+- (void)_webView:(WKWebView *)webView
+    requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
+                        initiatedByFrame:(WKFrameInfo *)frame
+                         decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
+    [self handleGeolocationRequest:decisionHandler];
+}
+- (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
+    CLAuthorizationStatus status = manager.authorizationStatus;
+    if (status == kCLAuthorizationStatusNotDetermined) return;
+    BOOL granted = status == kCLAuthorizationStatusAuthorizedWhenInUse ||
+                   status == kCLAuthorizationStatusAuthorizedAlways;
+    NSArray *waiters = [_geoWaiters copy];
+    [_geoWaiters removeAllObjects];
+    for (void (^waiter)(BOOL) in waiters) waiter(granted);
+    // Resume gated JS geolocation calls.
+    [self.webView evaluateJavaScript:
+        @"(function(){var p=window.__shellGeoPending||[];"
+        "window.__shellGeoPending=[];p.forEach(function(cb){try{cb();}catch(e){}});})();"
+                   completionHandler:nil];
+}
+
+#pragma mark Downloads
+
+- (NSString *)downloadsDirectory {
+    NSString *dir = [DocumentsDirectory() stringByAppendingPathComponent:@"Downloads"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+}
+- (NSURL *)uniqueDownloadURLForFilename:(NSString *)filename {
+    NSString *safe = filename.length ? filename.lastPathComponent : @"download";
+    NSString *dir = [self downloadsDirectory];
+    NSString *path = [dir stringByAppendingPathComponent:safe];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:path]) return [NSURL fileURLWithPath:path];
+    NSString *base = safe.stringByDeletingPathExtension;
+    NSString *ext = safe.pathExtension;
+    for (NSInteger i = 1; i < 1000; i++) {
+        NSString *candidate = ext.length
+            ? [NSString stringWithFormat:@"%@-%ld.%@", base, (long)i, ext]
+            : [NSString stringWithFormat:@"%@-%ld", base, (long)i];
+        path = [dir stringByAppendingPathComponent:candidate];
+        if (![fm fileExistsAtPath:path]) return [NSURL fileURLWithPath:path];
+    }
+    return [NSURL fileURLWithPath:path];
+}
+- (void)download:(WKDownload *)download
+    decideDestinationUsingResponse:(NSURLResponse *)response
+                 suggestedFilename:(NSString *)suggestedFilename
+                 completionHandler:(void (^)(NSURL *))completionHandler {
+    NSURL *dest = [self uniqueDownloadURLForFilename:suggestedFilename];
+    NSString *key = [NSString stringWithFormat:@"%p", download];
+    _downloads[key] = download;
+    _downloadDestinations[key] = dest;
+    completionHandler(dest);
+}
+- (void)downloadDidFinish:(WKDownload *)download {
+    NSString *key = [NSString stringWithFormat:@"%p", download];
+    NSURL *dest = _downloadDestinations[key];
+    [_downloads removeObjectForKey:key];
+    [_downloadDestinations removeObjectForKey:key];
+    if (!dest) return;
+    [self showToast:[NSString stringWithFormat:NSLocalizedString(@"已下载 %@（在 Documents/Downloads）", nil),
+                     dest.lastPathComponent] success:YES];
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[dest] applicationActivities:nil];
+    share.popoverPresentationController.sourceView = self.view;
+    share.popoverPresentationController.sourceRect =
+        CGRectMake(self.view.bounds.size.width / 2,
+                   self.view.bounds.size.height / 2, 1, 1);
+    [[self topmostViewController] presentViewController:share animated:YES completion:nil];
+}
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error
+      resumeData:(NSData *)resumeData {
+    NSString *key = [NSString stringWithFormat:@"%p", download];
+    [_downloads removeObjectForKey:key];
+    [_downloadDestinations removeObjectForKey:key];
+    [self showAlertWithTitle:NSLocalizedString(@"下载失败", nil)
+                     message:error.localizedDescription ?: NSLocalizedString(@"未知错误", nil)];
+}
+- (void)saveDownloadedData:(NSData *)data filename:(NSString *)filename {
+    NSURL *dest = [self uniqueDownloadURLForFilename:filename];
+    if ([data writeToURL:dest atomically:YES]) {
+        [self showToast:[NSString stringWithFormat:NSLocalizedString(@"已保存 %@（%@）", nil),
+                         dest.lastPathComponent, HSByteString(data.length)] success:YES];
+        UIActivityViewController *share = [[UIActivityViewController alloc]
+            initWithActivityItems:@[dest] applicationActivities:nil];
+        share.popoverPresentationController.sourceView = self.view;
+        share.popoverPresentationController.sourceRect =
+            CGRectMake(self.view.bounds.size.width / 2,
+                       self.view.bounds.size.height / 2, 1, 1);
+        [[self topmostViewController] presentViewController:share
+                                                   animated:YES completion:nil];
+    } else {
+        [self showAlertWithTitle:NSLocalizedString(@"保存失败", nil) message:NSLocalizedString(@"写入下载文件失败。", nil)];
+    }
+}
+
+#pragma mark Share / print / PDF
+
+- (void)shareCurrentPageFrom:(UIViewController *)presenter {
+    NSURL *url = self.webView.URL;
+    NSMutableArray *items = [NSMutableArray array];
+    if (self.webView.title.length) [items addObject:self.webView.title];
+    if (url && ([url.scheme isEqualToString:@"http"] ||
+                [url.scheme isEqualToString:@"https"])) {
+        [items addObject:url];
+    } else {
+        NSString *www = [self wwwDirectoryForProfileID:self.currentProfileID];
+        NSString *index = [www stringByAppendingPathComponent:@"index.html"];
+        if ([NSFileManager.defaultManager fileExistsAtPath:index]) {
+            [items addObject:[NSURL fileURLWithPath:index]];
+        }
+    }
+    if (items.count == 0) {
+        [self showToast:NSLocalizedString(@"当前没有可分享的页面", nil)];
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:items applicationActivities:nil];
+    share.popoverPresentationController.sourceView = presenter.view;
+    share.popoverPresentationController.sourceRect =
+        CGRectMake(presenter.view.bounds.size.width / 2,
+                   presenter.view.bounds.size.height / 2, 1, 1);
+    [presenter presentViewController:share animated:YES completion:nil];
+}
+- (void)printCurrentPage {
+    UIPrintInteractionController *printer =
+        UIPrintInteractionController.sharedPrintController;
+    UIPrintInfo *info = [UIPrintInfo printInfo];
+    info.outputType = UIPrintInfoOutputGeneral;
+    info.jobName = self.webView.title.length ? self.webView.title : NSLocalizedString(@"HTML空壳", nil);
+    printer.printInfo = info;
+    printer.printFormatter = [self.webView viewPrintFormatter];
+    [printer presentAnimated:YES completionHandler:nil];
+}
+- (void)exportCurrentPagePDFFrom:(UIViewController *)presenter {
+    {
+        [self showToast:NSLocalizedString(@"正在生成 PDF…", nil)];
+        [self.webView createPDFWithConfiguration:nil
+                               completionHandler:^(NSData *data, NSError *error) {
+            if (!data) {
+                [self showAlertWithTitle:NSLocalizedString(@"PDF 生成失败", nil)
+                                 message:error.localizedDescription ?: NSLocalizedString(@"未知错误", nil)];
+                return;
+            }
+            NSString *name = self.webView.title.length ? self.webView.title : @"page";
+            name = [[name componentsSeparatedByCharactersInSet:
+                [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"]]
+                componentsJoinedByString:@"-"];
+            [self saveDownloadedData:data
+                            filename:[name stringByAppendingPathExtension:@"pdf"]];
+        }];
+    }
+}
+
+#pragma mark Script messages
+
+- (void)userContentController:(WKUserContentController *)ucc
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    NSDictionary *body = [message.body isKindOfClass:NSDictionary.class]
+        ? message.body : nil;
+    NSString *action = body[@"action"];
+    if (!action && [message.body isKindOfClass:NSString.class]) {
+        action = message.body; // legacy guide messages are rejected below (no token)
+    }
+    NSURL *frameURL = message.frameInfo.request.URL;
+    if ([message.name isEqualToString:@"shell"]) {
+        // Guide-page bridge: only the bundled guide (main frame, app scheme,
+        // current profile host, guide showing, correct token) may drive UI.
+        BOOL valid = self.guideShowing &&
+            message.frameInfo.isMainFrame &&
+            [frameURL.scheme isEqualToString:@"app"] &&
+            [frameURL.host.lowercaseString isEqualToString:
+                [self hostForProfileID:self.currentProfileID]] &&
+            [body[@"token"] isKindOfClass:NSString.class] &&
+            [body[@"token"] isEqualToString:self.guideToken];
+        if (!valid) {
+            HSLog(NSLocalizedString(@"拒绝脚本桥消息 action=%@ frame=%@", nil), action, frameURL.absoluteString);
+            return;
+        }
+        HSLog(NSLocalizedString(@"引导页按钮：%@", nil), action ?: NSLocalizedString(@"(空)", nil));
+        if ([action isEqualToString:@"import"] ||
+            [action isEqualToString:@"importFile"] ||
+            [action isEqualToString:@"importFolder"] ||
+            [action isEqualToString:@"importURL"] ||
+            [action isEqualToString:@"importPaste"] ||
+            [action isEqualToString:@"importClipboard"]) {
+            [self presentImportSheetWithInitialAction:action];
+        } else if ([action isEqualToString:@"profiles"]) {
+            [self presentProfileManager];
+        } else if ([action isEqualToString:@"settings"]) {
+            [self presentSettings];
+        }
+        return;
+    }
+    // shellBridge: page-facing polyfills. Main frame for sensitive ones.
+    BOOL mainFrame = message.frameInfo.isMainFrame;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if ([action isEqualToString:@"fullscreen"]) {
+        [self setVideoFullscreen:[body[@"on"] boolValue]];
+    } else if ([action isEqualToString:@"video"]) {
+        self.videoPlaying = [body[@"playing"] boolValue];
+        if (self.videoPlaying) {
+            [AVAudioSession.sharedInstance setActive:YES error:nil];
+        }
+        if (self.dockState == DockStateBright) [self scheduleDockTimer];
+    } else if ([action isEqualToString:@"theme"] && mainFrame) {
+        [self applyThemeColor:body[@"color"] background:body[@"bg"]];
+    } else if ([action isEqualToString:@"share"] && mainFrame) {
+        if (now - _lastShareTime < 1.0 || self.presentedViewController) return;
+        _lastShareTime = now;
+        NSMutableArray *items = [NSMutableArray array];
+        NSString *text = body[@"text"];
+        NSString *title = body[@"title"];
+        NSString *urlString = body[@"url"];
+        if (title.length) [items addObject:title];
+        if (text.length) [items addObject:text];
+        NSURL *shareURL = urlString.length ? [NSURL URLWithString:urlString] : nil;
+        if (shareURL && ([shareURL.scheme isEqualToString:@"http"] ||
+                         [shareURL.scheme isEqualToString:@"https"])) {
+            [items addObject:shareURL];
+        }
+        if (items.count == 0) return;
+        UIActivityViewController *share = [[UIActivityViewController alloc]
+            initWithActivityItems:items applicationActivities:nil];
+        share.popoverPresentationController.sourceView = self.view;
+        share.popoverPresentationController.sourceRect =
+            CGRectMake(self.view.bounds.size.width / 2,
+                       self.view.bounds.size.height / 2, 1, 1);
+        [[self topmostViewController] presentViewController:share
+                                                   animated:YES completion:nil];
+    } else if ([action isEqualToString:@"print"] && mainFrame) {
+        if (now - _lastPrintTime < 1.0) return;
+        _lastPrintTime = now;
+        [self printCurrentPage];
+    } else if ([action isEqualToString:@"clipboardWrite"] && mainFrame) {
+        NSString *text = body[@"text"];
+        if ([text isKindOfClass:NSString.class]) {
+            UIPasteboard.generalPasteboard.string = text;
+        }
+    } else if ([action isEqualToString:@"clipboardRead"] && mainFrame) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"允许读取剪贴板？", nil)
+                             message:[NSString stringWithFormat:
+                                 NSLocalizedString(@"%@ 想读取剪贴板内容。", nil), frameURL.host ?: NSLocalizedString(@"网页", nil)]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"不允许", nil)
+                                                  style:UIAlertActionStyleCancel
+                                                handler:^(UIAlertAction *a) {
+            [self.webView evaluateJavaScript:
+                @"if(window.__shellClipReject)window.__shellClipReject(new Error('denied'));"
+                "window.__shellClipResolve=null;window.__shellClipReject=null;"
+                           completionHandler:nil];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"允许", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            NSString *text = UIPasteboard.generalPasteboard.string ?: @"";
+            NSData *json = [NSJSONSerialization dataWithJSONObject:@[text]
+                                                           options:0 error:nil];
+            NSString *jsonString = [[NSString alloc] initWithData:json
+                                                         encoding:NSUTF8StringEncoding];
+            NSString *js = [NSString stringWithFormat:
+                @"if(window.__shellClipResolve)window.__shellClipResolve(%@[0]);"
+                "window.__shellClipResolve=null;window.__shellClipReject=null;",
+                jsonString ?: @"[\"\"]"];
+            [self.webView evaluateJavaScript:js completionHandler:nil];
+        }]];
+        [self presentAlertQueued:alert];
+    } else if ([action isEqualToString:@"geoRequest"] && mainFrame) {
+        [self handleGeolocationRequest:^(WKPermissionDecision decision) {
+            // JS gate resumes via locationManagerDidChangeAuthorization;
+            // if already authorized, resume immediately.
+            if (decision == WKPermissionDecisionGrant) {
+                [self.webView evaluateJavaScript:
+                    @"(function(){var p=window.__shellGeoPending||[];"
+                    "window.__shellGeoPending=[];"
+                    "p.forEach(function(cb){try{cb();}catch(e){}});})();"
+                               completionHandler:nil];
+            }
+        }];
+    } else if ([action isEqualToString:@"downloadBlob"] && mainFrame) {
+        NSString *base64 = body[@"data"];
+        NSString *name = body[@"name"];
+        if (![base64 isKindOfClass:NSString.class] || base64.length > 70 * 1024 * 1024) {
+            [self showToast:NSLocalizedString(@"下载文件太大，已取消", nil)];
+            return;
+        }
+        NSData *data = [[NSData alloc] initWithBase64EncodedString:base64 options:0];
+        if (data) [self saveDownloadedData:data filename:name ?: @"download"];
+    } else if ([action isEqualToString:@"downloadTooBig"]) {
+        [self showToast:NSLocalizedString(@"下载文件超过 50MB，暂不支持网页内保存", nil)];
+    } else if ([action isEqualToString:@"jsError"] && mainFrame) {
+        static NSTimeInterval lastLog = 0;
+        if (now - lastLog > 5) {
+            lastLog = now;
+            HSLog(NSLocalizedString(@"JS 错误 %@ %@", nil), frameURL.host ?: @"", body[@"message"] ?: @"");
+        }
+    }
+}
+- (void)applyThemeColor:(NSString *)color background:(NSString *)background {
+    UIColor *parsed = [self parseCSSColor:color] ?: [self parseCSSColor:background];
+    if (!parsed) return;
+    self.view.backgroundColor = parsed;
+    self.webView.backgroundColor = parsed;
+    self.webView.scrollView.backgroundColor = parsed;
+    CGFloat r, g, b, a;
+    if ([parsed getRed:&r green:&g blue:&b alpha:&a]) {
+        CGFloat luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        BOOL darkContent = luminance > 0.6;
+        if (darkContent != _statusBarDarkContent) {
+            _statusBarDarkContent = darkContent;
+            [self setNeedsStatusBarAppearanceUpdate];
+        }
+    }
+}
+- (UIColor *)parseCSSColor:(NSString *)css {
+    if (![css isKindOfClass:NSString.class] || css.length == 0) return nil;
+    NSString *s = [css stringByTrimmingCharactersInSet:
+                   NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+    if ([s hasPrefix:@"#"] && (s.length == 7 || s.length == 4)) {
+        if (s.length == 4) {
+            s = [NSString stringWithFormat:@"#%c%c%c%c%c%c",
+                 [s characterAtIndex:1], [s characterAtIndex:1],
+                 [s characterAtIndex:2], [s characterAtIndex:2],
+                 [s characterAtIndex:3], [s characterAtIndex:3]];
+        }
+        return HSColor([s substringFromIndex:1]);
+    }
+    if ([s hasPrefix:@"rgb"]) {
+        NSRegularExpression *re = [NSRegularExpression
+            regularExpressionWithPattern:@"([0-9.]+)" options:0 error:nil];
+        NSArray<NSTextCheckingResult *> *matches =
+            [re matchesInString:s options:0 range:NSMakeRange(0, s.length)];
+        if (matches.count >= 3) {
+            CGFloat r = [[s substringWithRange:matches[0].range] floatValue] / 255.0;
+            CGFloat g = [[s substringWithRange:matches[1].range] floatValue] / 255.0;
+            CGFloat b = [[s substringWithRange:matches[2].range] floatValue] / 255.0;
+            CGFloat a = 1;
+            if (matches.count >= 4) {
+                a = [[s substringWithRange:matches[3].range] floatValue];
+                if (a <= 0.05) return nil; // transparent
+            }
+            return [UIColor colorWithRed:r green:g blue:b alpha:1];
+        }
+    }
+    return nil;
+}
+
+#pragma mark Presentation
+
+- (void)presentSheet:(UIViewController *)vc {
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:vc];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    nav.navigationBar.prefersLargeTitles = NO;
+    UINavigationBarAppearance *appearance = [[UINavigationBarAppearance alloc] init];
+    [appearance configureWithDefaultBackground]; // system material glass
+    appearance.shadowColor = HSHairline();
+    appearance.titleTextAttributes = @{NSForegroundColorAttributeName: HSTextPrimary()};
+    appearance.largeTitleTextAttributes = @{NSForegroundColorAttributeName: HSTextPrimary()};
+    nav.navigationBar.standardAppearance = appearance;
+    nav.navigationBar.scrollEdgeAppearance = appearance;
+    nav.navigationBar.tintColor = HSAccentText();
+    {
+        UISheetPresentationController *sheet = nav.sheetPresentationController;
+        sheet.detents = @[UISheetPresentationControllerDetent.largeDetent];
+        sheet.prefersGrabberVisible = YES;
+        sheet.preferredCornerRadius = 28;
+    }
+    [[self topmostViewController] presentViewController:nav animated:YES completion:nil];
+    [_dockTimer invalidate];
+}
+- (void)presentProfileManager {
+    HSLog(NSLocalizedString(@"打开多开配置列表", nil));
+    ProfileListViewController *list = [[ProfileListViewController alloc] init];
+    list.shell = self;
+    [self presentSheet:list];
+}
+- (void)presentSettings {
+    HSLog(NSLocalizedString(@"打开设置", nil));
+    SettingsViewController *settings = [[SettingsViewController alloc] init];
+    settings.shell = self;
+    [self presentSheet:settings];
+}
+- (void)presentTools {
+    ToolsViewController *tools = [[ToolsViewController alloc] init];
+    tools.shell = self;
+    [self presentSheet:tools];
+}
+- (void)presentImportSheet {
+    [self presentImportSheetWithInitialAction:nil];
+}
+- (void)presentImportSheetWithInitialAction:(NSString *)action {
+    HSLog(NSLocalizedString(@"打开导入页 initialAction=%@", nil), action ?: NSLocalizedString(@"(无)", nil));
+    ImportViewController *importVC = [[ImportViewController alloc] init];
+    importVC.shell = self;
+    importVC.initialAction = action;
+    [self presentSheet:importVC];
+}
+- (void)presentImportSheetWithExternalURL:(NSURL *)url {
+    ImportViewController *importVC = [[ImportViewController alloc] init];
+    importVC.shell = self;
+    importVC.externalURL = url;
+    [self presentSheet:importVC];
+}
+- (void)sheetDidDismiss {
+    if (_pendingTeachLight) {
+        _pendingTeachLight = NO;
+        [self flashTeachLight];
+    }
+    [self dockWakeBright];
+}
+@end
+
+#pragma mark - Popup web view (window.open)
+
+@implementation PopupWebViewController
+- (instancetype)initWithConfiguration:(WKWebViewConfiguration *)configuration
+                                shell:(ShellViewController *)shell {
+    if ((self = [super init])) {
+        _shell = shell;
+        _webView = [[WKWebView alloc] initWithFrame:CGRectZero
+                                      configuration:configuration];
+        _webView.navigationDelegate = shell;
+        _webView.UIDelegate = shell;
+        _webView.allowsBackForwardNavigationGestures = YES;
+    }
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = HSBgBase();
+    self.title = NSLocalizedString(@"网页", nil);
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"关闭", nil) style:UIBarButtonItemStylePlain
+               target:self action:@selector(closeTapped)];
+    UIBarButtonItem *back = [[UIBarButtonItem alloc]
+        initWithImage:HSSymbol(@"chevron.left", 16, nil)
+                style:UIBarButtonItemStylePlain target:self action:@selector(backTapped)];
+    UIBarButtonItem *forward = [[UIBarButtonItem alloc]
+        initWithImage:HSSymbol(@"chevron.right", 16, nil)
+                style:UIBarButtonItemStylePlain target:self action:@selector(forwardTapped)];
+    UIBarButtonItem *reload = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                             target:self action:@selector(reloadTapped)];
+    UIBarButtonItem *share = [[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAction
+                             target:self action:@selector(shareTapped)];
+    self.navigationItem.rightBarButtonItems = @[share, reload, forward, back];
+    [self.view addSubview:self.webView];
+    [self.webView addObserver:self forKeyPath:@"title"
+                      options:NSKeyValueObservingOptionNew context:nil];
+    [self.webView addObserver:self forKeyPath:@"URL"
+                      options:NSKeyValueObservingOptionNew context:nil];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.webView.frame = self.view.safeAreaLayoutGuide.layoutFrame;
+}
+- (void)dealloc {
+    @try {
+        [self.webView removeObserver:self forKeyPath:@"title"];
+        [self.webView removeObserver:self forKeyPath:@"URL"];
+    } @catch (NSException *e) {}
+}
+- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
+                        change:(NSDictionary *)change context:(void *)context {
+    NSString *title = self.webView.title;
+    NSString *host = self.webView.URL.host;
+    self.title = title.length ? title : (host ?: NSLocalizedString(@"网页", nil));
+}
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:^{
+        [self.shell sheetDidDismiss];
+    }];
+}
+- (void)backTapped { [self.webView goBack]; }
+- (void)forwardTapped { [self.webView goForward]; }
+- (void)reloadTapped { [self.webView reload]; }
+- (void)shareTapped {
+    NSURL *url = self.webView.URL;
+    if (!url) return;
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[url] applicationActivities:nil];
+    share.popoverPresentationController.barButtonItem =
+        self.navigationItem.rightBarButtonItems.firstObject;
+    [self presentViewController:share animated:YES completion:nil];
+}
+@end
+
+#pragma mark - Shared sheet UI helpers
+
+static UIView *HSCardView(void) {
+    // Liquid Glass card: semantic material + highlight rim, installed
+    // as a non-interactive background below whatever content is added.
+    UIView *card = [[UIView alloc] init];
+    HSInstallGlassBackground(card, 22, UIBlurEffectStyleSystemMaterial);
+    return card;
+}
+static UIButton *HSPrimaryButton(NSString *title, NSString *symbol) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
+    cfg.title = title;
+    cfg.baseBackgroundColor = HSCream();
+    cfg.baseForegroundColor = HSCreamInk();
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    if (symbol) {
+        cfg.image = HSSymbol(symbol, 17, HSCreamInk());
+        cfg.imagePadding = 8;
+    }
+    b.configuration = cfg;
+    b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    return b;
+}
+static UIButton *HSGhostButton(NSString *title, NSString *symbol) {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    cfg.baseForegroundColor = HSTextPrimary();
+    cfg.background.backgroundColor = HSCard();
+    cfg.background.cornerRadius = 16;
+    cfg.background.strokeColor = HSGlassBorder();
+    cfg.background.strokeWidth = 0.5;
+    if (symbol) {
+        cfg.image = HSSymbol(symbol, 15, HSAccentText());
+        cfg.imagePadding = 7;
+    }
+    b.configuration = cfg;
+    b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    return b;
+}
+static UISegmentedControl *HSSegmented(NSArray<NSString *> *titles) {
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:titles];
+    seg.backgroundColor = HSCard();
+    seg.selectedSegmentTintColor = HSCream();
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: HSTextSecondary(),
+                                  NSFontAttributeName: [UIFont systemFontOfSize:14
+                                                                        weight:UIFontWeightMedium]}
+                       forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: HSCreamInk(),
+                                  NSFontAttributeName: [UIFont systemFontOfSize:14
+                                                                        weight:UIFontWeightSemibold]}
+                       forState:UIControlStateSelected];
+    return seg;
+}
+static UISwitch *HSSwitch(BOOL on) {
+    UISwitch *sw = [[UISwitch alloc] init];
+    sw.on = on;
+    sw.onTintColor = HSMintDeep();
+    return sw;
+}
+// Labeled row: title left, control right. Height 52.
+static UIView *HSRow(NSString *title, NSString *subtitle, UIView *control) {
+    UIView *row = [[UIView alloc] init];
+    UILabel *label = HSLabel(title, 15, UIFontWeightMedium, HSTextPrimary());
+    label.frame = CGRectMake(16, subtitle ? 8 : 15, 220, 22);
+    label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [row addSubview:label];
+    if (subtitle) {
+        UILabel *sub = HSLabel(subtitle, 12, UIFontWeightRegular, HSTextTertiary());
+        sub.frame = CGRectMake(16, 30, 260, 16);
+        sub.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [row addSubview:sub];
+    }
+    if (control) {
+        CGSize size = control.bounds.size;
+        if (CGSizeEqualToSize(size, CGSizeZero)) {
+            size = [control sizeThatFits:CGSizeMake(200, 44)];
+        }
+        control.frame = CGRectMake(0, (52 - size.height) / 2, size.width, size.height);
+        control.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [row addSubview:control];
+        row.tag = 777;
+    }
+    return row;
+}
+static void HSLayoutRowControl(UIView *row, CGFloat width) {
+    for (UIView *sub in row.subviews) {
+        if ([sub isKindOfClass:UILabel.class]) continue;
+        CGRect f = sub.frame;
+        f.origin.x = width - f.size.width - 16;
+        sub.frame = f;
+    }
+    for (UIView *sub in row.subviews) {
+        if ([sub isKindOfClass:UILabel.class]) {
+            CGRect f = sub.frame;
+            f.size.width = width - 32 - 120;
+            sub.frame = f;
+        }
+    }
+}
+static UILabel *HSSectionTitle(NSString *title) {
+    UILabel *l = HSLabel(title, 13, UIFontWeightSemibold, HSTextTertiary());
+    return l;
+}
+
+#pragma mark - Profile list
+
+@interface ProfileCell : UITableViewCell
+@property (nonatomic, strong) UIView *card;
+@property (nonatomic, strong) UIView *avatar;
+@property (nonatomic, strong) UILabel *avatarLabel;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *detailLabel;
+@property (nonatomic, strong) UILabel *currentPill;
+@property (nonatomic, strong) UIImageView *chevron;
+@end
+@implementation ProfileCell
+- (instancetype)initWithStyle:(UITableViewCellStyle)style
+              reuseIdentifier:(NSString *)reuseIdentifier {
+    if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
+        self.backgroundColor = UIColor.clearColor;
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+        _card = [[UIView alloc] init];
+        HSInstallGlassBackground(_card, 20, UIBlurEffectStyleSystemThinMaterial);
+        [self.contentView addSubview:_card];
+        _avatar = [[UIView alloc] init];
+        _avatar.layer.cornerRadius = 12;
+        [_card addSubview:_avatar];
+        _avatarLabel = HSLabel(@"", 18, UIFontWeightBold, UIColor.whiteColor);
+        _avatarLabel.textAlignment = NSTextAlignmentCenter;
+        [_avatar addSubview:_avatarLabel];
+        _nameLabel = HSLabel(@"", 17, UIFontWeightSemibold, HSTextPrimary());
+        _nameLabel.numberOfLines = 1;
+        [_card addSubview:_nameLabel];
+        _detailLabel = HSLabel(@"", 13, UIFontWeightRegular, HSTextSecondary());
+        _detailLabel.numberOfLines = 1;
+        [_card addSubview:_detailLabel];
+        _currentPill = HSLabel(NSLocalizedString(@"当前", nil), 12, UIFontWeightSemibold, HSMint());
+        _currentPill.textAlignment = NSTextAlignmentCenter;
+        _currentPill.layer.cornerRadius = 11;
+        _currentPill.layer.borderWidth = 1;
+        _currentPill.layer.borderColor = HSMint().CGColor;
+        _currentPill.layer.masksToBounds = YES;
+        [_card addSubview:_currentPill];
+        _chevron = [[UIImageView alloc] initWithImage:
+            HSSymbol(@"chevron.right", 14, HSTextTertiary())];
+        _chevron.contentMode = UIViewContentModeCenter;
+        [_card addSubview:_chevron];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.contentView.bounds.size.width;
+    CGFloat cardW = MIN(w - 40, 560);
+    CGFloat x = (w - cardW) / 2;
+    self.card.frame = CGRectMake(x, 5, cardW, 72);
+    self.avatar.frame = CGRectMake(14, 14, 44, 44);
+    self.avatarLabel.frame = self.avatar.bounds;
+    CGFloat textX = 70;
+    CGFloat textW = cardW - textX - 76;
+    self.nameLabel.frame = CGRectMake(textX, 14, textW, 22);
+    self.detailLabel.frame = CGRectMake(textX, 40, textW, 18);
+    self.currentPill.frame = CGRectMake(cardW - 62, 25, 48, 22);
+    self.chevron.frame = CGRectMake(cardW - 36, 22, 24, 28);
+}
+@end
+
+@interface ProfileListViewController () <
+    UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate>
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *stats;
+@property (nonatomic, copy) NSString *searchText;
+@end
+@implementation ProfileListViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = HSBgBase();
+    HSApplyMaxContentSize(self.view);
+    self.title = NSLocalizedString(@"多开配置", nil);
+    self.navigationController.navigationBar.prefersLargeTitles = YES;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"关闭", nil) style:UIBarButtonItemStylePlain
+               target:self action:@selector(closeTapped)];
+    UIButton *plus = [UIButton buttonWithType:UIButtonTypeSystem];
+    [plus setImage:HSSymbol(@"plus", 16, HSCream()) forState:UIControlStateNormal];
+    plus.backgroundColor = HSCard();
+    plus.layer.cornerRadius = 18;
+    plus.frame = CGRectMake(0, 0, 36, 36);
+    [plus addTarget:self action:@selector(addTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithCustomView:plus];
+    UILabel *subtitle = HSLabel(NSLocalizedString(@"点选切换 · 每个配置单独存储，互不影响", nil),
+                                13, UIFontWeightRegular, HSTextTertiary());
+    subtitle.tag = 501;
+    subtitle.frame = CGRectMake(20, 4, self.view.bounds.size.width - 40, 20);
+    subtitle.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.view addSubview:subtitle];
+    CGFloat top = 32;
+    if (self.shell.profiles.count > 8) {
+        UISearchBar *search = [[UISearchBar alloc] init];
+        search.tag = 502;
+        search.placeholder = NSLocalizedString(@"搜索配置", nil);
+        search.delegate = self;
+        search.searchBarStyle = UISearchBarStyleMinimal;
+        search.tintColor = HSMint();
+        search.frame = CGRectMake(12, top, self.view.bounds.size.width - 24, 44);
+        search.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [self.view addSubview:search];
+        top += 48;
+    }
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero
+                                                  style:UITableViewStylePlain];
+    self.tableView.backgroundColor = UIColor.clearColor;
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.rowHeight = 82;
+    self.tableView.frame = CGRectMake(0, top, self.view.bounds.size.width,
+                                      self.view.bounds.size.height - top - 40);
+    self.tableView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                      UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.tableView];
+    UILabel *footer = HSLabel(
+        NSLocalizedString(@"iOS 17+ 每配置独立网站数据存储；更低版本按独立 origin 隔离。", nil),
+        11, UIFontWeightRegular, HSTextTertiary());
+    footer.tag = 503;
+    footer.textAlignment = NSTextAlignmentCenter;
+    footer.frame = CGRectMake(20, self.view.bounds.size.height - 36,
+                              self.view.bounds.size.width - 40, 28);
+    footer.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                              UIViewAutoresizingFlexibleTopMargin;
+    [self.view addSubview:footer];
+    self.stats = [NSMutableDictionary dictionary];
+    [self refreshStats];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    // Keep content within safe area under the nav bar.
+    CGFloat top = self.view.safeAreaInsets.top + 6;
+    UIView *subtitle = [self.view viewWithTag:501];
+    subtitle.frame = CGRectMake(20, top, self.view.bounds.size.width - 40, 20);
+    top += 26;
+    UIView *search = [self.view viewWithTag:502];
+    if (search) {
+        search.frame = CGRectMake(12, top, self.view.bounds.size.width - 24, 44);
+        top += 48;
+    }
+    self.tableView.frame = CGRectMake(0, top, self.view.bounds.size.width,
+        self.view.bounds.size.height - top - 40);
+    UIView *footer = [self.view viewWithTag:503];
+    footer.frame = CGRectMake(20, self.view.bounds.size.height -
+        self.view.safeAreaInsets.bottom - 32,
+        self.view.bounds.size.width - 40, 28);
+}
+- (void)refreshStats {
+    NSArray *profiles = [self.shell.profiles copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSMutableDictionary *stats = [NSMutableDictionary dictionary];
+        for (NSDictionary *p in profiles) {
+            stats[p[@"id"]] = [self.shell directoryStatsForProfileID:p[@"id"]];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.stats = stats;
+            [self.tableView reloadData];
+        });
+    });
+}
+- (NSArray<NSDictionary *> *)visibleProfiles {
+    if (self.searchText.length == 0) return self.shell.profiles;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSDictionary *p in self.shell.profiles) {
+        if ([p[@"name"] localizedCaseInsensitiveContainsString:self.searchText] ||
+            [p[@"siteTitle"] localizedCaseInsensitiveContainsString:self.searchText]) {
+            [out addObject:p];
+        }
+    }
+    return out;
+}
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
+    self.searchText = searchText;
+    [self.tableView reloadData];
+}
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:^{
+        [self.shell sheetDidDismiss];
+    }];
+}
+- (void)addTapped {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"新建配置", nil)
+                         message:NSLocalizedString(@"每个配置单独存储：独立目录、独立 localStorage/cookie/缓存。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    NSString *suggested = [NSString stringWithFormat:NSLocalizedString(@"配置%lu", nil),
+                           (unsigned long)self.shell.profiles.count + 1];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = suggested;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"创建并切换", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        NSString *name = [weakAlert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        NSMutableDictionary *p = [self.shell createProfileWithName:
+                                  name.length ? name : suggested];
+        [self dismissViewControllerAnimated:YES completion:^{
+            [self.shell switchToProfileID:p[@"id"]];
+            [self.shell sheetDidDismiss];
+        }];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (NSInteger)tableView:(UITableView *)tableView
+    numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[self visibleProfiles].count;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    static NSString *reuse = @"profile";
+    ProfileCell *cell = [tableView dequeueReusableCellWithIdentifier:reuse];
+    if (!cell) {
+        cell = [[ProfileCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                  reuseIdentifier:reuse];
+    }
+    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    BOOL isCurrent = [p[@"id"] isEqualToString:self.shell.currentProfileID];
+    static NSArray<UIColor *> *palette;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        palette = @[HSColor(@"F5C95C"), HSColor(@"70CDB0"), HSColor(@"FFB7D5"),
+                    HSColor(@"A0D8FF"), HSColor(@"FFCDA5"), HSColor(@"8CE0C4")];
+    });
+    NSInteger index = (NSInteger)[self.shell.profiles indexOfObject:(NSMutableDictionary *)p];
+    cell.avatar.backgroundColor = palette[index % (NSInteger)palette.count];
+    NSString *name = p[@"name"] ?: NSLocalizedString(@"配置", nil);
+    cell.avatarLabel.text = name.length ? [name substringToIndex:1] : NSLocalizedString(@"配", nil);
+    cell.avatarLabel.textColor = HSCreamInk();
+    cell.nameLabel.text = name;
+    NSDictionary *stats = self.stats[p[@"id"]];
+    BOOL hasSite = stats ? [stats[@"hasSite"] boolValue]
+                         : [self.shell profileHasSite:p[@"id"]];
+    if (hasSite) {
+        NSMutableString *detail = [NSMutableString string];
+        if ([p[@"siteTitle"] length]) [detail appendFormat:@"%@ · ", p[@"siteTitle"]];
+        else [detail appendString:NSLocalizedString(@"已导入站点 · ", nil)];
+        if (stats) {
+            [detail appendFormat:NSLocalizedString(@"%@ · %lld 个文件", nil),
+             HSByteString([stats[@"bytes"] unsignedLongLongValue]),
+             [stats[@"count"] longLongValue]];
+        }
+        NSTimeInterval importedAt = [p[@"importedAt"] doubleValue];
+        if (importedAt > 0) {
+            [detail appendFormat:NSLocalizedString(@" · %@导入", nil), HSRelativeTime(importedAt)];
+        }
+        cell.detailLabel.text = detail;
+    } else {
+        cell.detailLabel.text = NSLocalizedString(@"空配置 · 切换后点导入", nil);
+    }
+    cell.currentPill.hidden = !isCurrent;
+    cell.chevron.hidden = isCurrent;
+    cell.card.layer.borderColor = isCurrent ? HSMint().CGColor : HSHairline().CGColor;
+    cell.card.layer.borderWidth = isCurrent ? 1.5 : 1;
+    cell.card.backgroundColor = isCurrent ? HSCardStrong() : HSCard();
+    cell.accessibilityLabel = [NSString stringWithFormat:@"%@%@，%@",
+        name, isCurrent ? NSLocalizedString(@"，当前配置", nil) : @"", cell.detailLabel.text];
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    [self dismissViewControllerAnimated:YES completion:^{
+        [self.shell switchToProfileID:p[@"id"]];
+        [self.shell sheetDidDismiss];
+    }];
+}
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    UIContextualAction *rename = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleNormal title:NSLocalizedString(@"重命名", nil)
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completion)(BOOL)) {
+            [self renameProfile:p];
+            completion(YES);
+        }];
+    rename.backgroundColor = HSMintDeep();
+    NSMutableArray *actions = [NSMutableArray arrayWithObject:rename];
+    if (self.shell.profiles.count > 1) {
+        UIContextualAction *del = [UIContextualAction
+            contextualActionWithStyle:UIContextualActionStyleDestructive title:NSLocalizedString(@"删除", nil)
+            handler:^(UIContextualAction *action, UIView *sourceView,
+                      void (^completion)(BOOL)) {
+                [self confirmDeleteProfile:p];
+                completion(YES);
+            }];
+        del.backgroundColor = HSDanger();
+        [actions addObject:del];
+    }
+    return [UISwipeActionsConfiguration configurationWithActions:actions];
+}
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                                        point:(CGPoint)point {
+    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil
+        previewProvider:nil
+        actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+            NSMutableArray<UIMenuElement *> *actions = [NSMutableArray array];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"重命名", nil)
+                image:HSSymbol(@"pencil", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) { [self renameProfile:p]; }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"复制配置", nil)
+                image:HSSymbol(@"doc.on.doc", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell duplicateProfile:p completion:^(BOOL ok) {
+                        [self refreshStats];
+                        [self.tableView reloadData];
+                    }];
+                }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"导出备份包", nil)
+                image:HSSymbol(@"square.and.arrow.up", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell exportProfile:p fromViewController:self];
+                }]];
+            if ([self.shell profileHasBackup:p[@"id"]]) {
+                [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"恢复上一版站点", nil)
+                    image:HSSymbol(@"arrow.uturn.backward", 16, nil) identifier:nil
+                    handler:^(__kindof UIAction *a) {
+                        [self.shell restoreBackupForProfile:p];
+                        [self refreshStats];
+                    }]];
+            }
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"清缓存（保留登录）", nil)
+                image:HSSymbol(@"trash", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell clearCacheForProfile:p allData:NO completion:nil];
+                }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"清全部网站数据", nil)
+                image:HSSymbol(@"exclamationmark.triangle", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self confirmClearAllData:p];
+                }]];
+            if (self.shell.profiles.count > 1) {
+                UIAction *del = [UIAction actionWithTitle:NSLocalizedString(@"删除配置", nil)
+                    image:HSSymbol(@"trash.fill", 16, nil) identifier:nil
+                    handler:^(__kindof UIAction *a) { [self confirmDeleteProfile:p]; }];
+                del.attributes = UIMenuElementAttributesDestructive;
+                [actions addObject:del];
+            }
+            return [UIMenu menuWithTitle:p[@"name"] children:actions];
+        }];
+}
+- (void)renameProfile:(NSDictionary *)profile {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:NSLocalizedString(@"重命名配置", nil)
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = profile[@"name"];
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"保存", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        NSString *name = [weakAlert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (name.length == 0) return;
+        [self.shell renameProfile:profile toName:name];
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)confirmDeleteProfile:(NSDictionary *)profile {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:NSLocalizedString(@"删除「%@」？", nil), profile[@"name"]]
+                         message:NSLocalizedString(@"该配置的站点文件和单独存储（localStorage/cookie/缓存）都会被清掉，无法恢复。建议先导出备份包。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"导出备份", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        [self.shell exportProfile:profile fromViewController:self];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"删除", nil)
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
+        [self.shell deleteProfile:profile];
+        [self refreshStats];
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)confirmClearAllData:(NSDictionary *)profile {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"清除「%@」全部网站数据？", nil), profile[@"name"]]
+                         message:NSLocalizedString(@"localStorage、cookie、缓存、IndexedDB 都会清掉，登录状态会退出。站点文件保留。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"清除", nil)
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
+        [self.shell clearCacheForProfile:profile allData:YES completion:nil];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+@end
+
+#pragma mark - Import sheet
+
+@interface ImportViewController () <UIDocumentPickerDelegate>
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIView *optionsView;
+@property (nonatomic, strong) UIView *progressView;
+@property (nonatomic, strong) UIView *resultView;
+@property (nonatomic, strong) UILabel *targetLabel;
+@property (nonatomic, strong) UISegmentedControl *targetModeSeg; // 0 current 1 new
+@property (nonatomic, strong) UITextField *nameFieldForNew;
+@property (nonatomic, strong) UISwitch *cleanAssetsSwitch;
+@property (nonatomic, strong) UIProgressView *importProgress;
+@property (nonatomic, strong) UILabel *progressTitle;
+@property (nonatomic, strong) UILabel *progressDetail;
+@property (nonatomic, strong) UILabel *resultLabel;
+@property (nonatomic, strong) ImportJob *job;
+@property (nonatomic, copy) NSString *pendingKind; // file/folder/url/clipboard/external
+@property (nonatomic, strong) NSURL *pendingURL;
+@end
+@implementation ImportViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = HSBgElevated();
+    HSApplyMaxContentSize(self.view);
+    self.title = self.externalURL ? NSLocalizedString(@"确认导入", nil) : NSLocalizedString(@"导入到当前配置", nil);
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"关闭", nil) style:UIBarButtonItemStylePlain
+               target:self action:@selector(closeTapped)];
+    self.scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                       UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.scrollView];
+    [self buildOptionsView];
+    [self buildProgressView];
+    [self buildResultView];
+    [self showState:self.optionsView];
+    if (self.externalURL) {
+        [self updateTargetLabel];
+    } else if (self.initialAction) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if ([self.initialAction isEqualToString:@"importFolder"]) {
+                [self optionTappedKind:@"folder"];
+            } else if ([self.initialAction isEqualToString:@"importURL"]) {
+                [self optionTappedKind:@"url"];
+            } else if ([self.initialAction isEqualToString:@"importClipboard"]) {
+                [self optionTappedKind:@"clipboard"];
+            } else if ([self.initialAction isEqualToString:@"importPaste"]) {
+                [self optionTappedKind:@"paste"];
+            } else if ([self.initialAction isEqualToString:@"importFile"]) {
+                [self optionTappedKind:@"file"];
+            }
+        });
+    }
+}
+- (CGFloat)contentWidth {
+    return MIN(self.view.bounds.size.width - 40, 560);
+}
+- (CGFloat)contentX {
+    return (self.view.bounds.size.width - [self contentWidth]) / 2;
+}
+- (void)buildOptionsView {
+    self.optionsView = [[UIView alloc] init];
+    CGFloat w = [self contentWidth];
+    CGFloat y = 16;
+    // Target profile pill (must be prominent).
+    UIView *targetCard = HSCardView();
+    targetCard.frame = CGRectMake(0, y, w, 96);
+    UILabel *targetTitle = HSLabel(NSLocalizedString(@"导入目标", nil), 13, UIFontWeightSemibold, HSTextTertiary());
+    targetTitle.frame = CGRectMake(16, 12, w - 32, 18);
+    [targetCard addSubview:targetTitle];
+    self.targetLabel = HSLabel(@"", 16, UIFontWeightSemibold, HSMint());
+    self.targetLabel.frame = CGRectMake(16, 32, w - 32, 22);
+    [targetCard addSubview:self.targetLabel];
+    self.targetModeSeg = HSSegmented(@[NSLocalizedString(@"覆盖当前配置", nil), NSLocalizedString(@"新建配置导入", nil)]);
+    self.targetModeSeg.frame = CGRectMake(16, 58, w - 32, 32);
+    self.targetModeSeg.selectedSegmentIndex = 0;
+    [self.targetModeSeg addTarget:self action:@selector(targetModeChanged)
+                 forControlEvents:UIControlEventValueChanged];
+    [targetCard addSubview:self.targetModeSeg];
+    [self.optionsView addSubview:targetCard];
+    y += 96 + 12;
+    self.nameFieldForNew = [[UITextField alloc] init];
+    self.nameFieldForNew.placeholder = NSLocalizedString(@"新配置名称（留空自动命名）", nil);
+    self.nameFieldForNew.textColor = HSTextPrimary();
+    self.nameFieldForNew.tintColor = HSMint();
+    self.nameFieldForNew.backgroundColor = HSCard();
+    self.nameFieldForNew.layer.cornerRadius = 13;
+    self.nameFieldForNew.layer.borderWidth = 1;
+    self.nameFieldForNew.layer.borderColor = HSHairline().CGColor;
+    self.nameFieldForNew.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 1)];
+    self.nameFieldForNew.leftViewMode = UITextFieldViewModeAlways;
+    self.nameFieldForNew.frame = CGRectMake(0, y, w, 46);
+    self.nameFieldForNew.hidden = YES;
+    [self.optionsView addSubview:self.nameFieldForNew];
+    y += 0; // height added when shown via relayout
+    if (self.externalURL) {
+        UIView *fileCard = HSCardView();
+        fileCard.frame = CGRectMake(0, y + 12, w, 76);
+        UILabel *fileName = HSLabel(self.externalURL.lastPathComponent,
+                                    16, UIFontWeightSemibold, HSTextPrimary());
+        fileName.frame = CGRectMake(16, 12, w - 32, 22);
+        [fileCard addSubview:fileName];
+        NSDictionary *attrs = [NSFileManager.defaultManager
+            attributesOfItemAtPath:self.externalURL.path error:nil];
+        UILabel *fileDetail = HSLabel([NSString stringWithFormat:
+            NSLocalizedString(@"%@ · 导入会整包替换目标配置的站点（保留上一版可恢复）", nil),
+            HSByteString([attrs[NSFileSize] unsignedLongLongValue])],
+            13, UIFontWeightRegular, HSTextSecondary());
+        fileDetail.frame = CGRectMake(16, 38, w - 32, 32);
+        [fileCard addSubview:fileDetail];
+        [self.optionsView addSubview:fileCard];
+        y += 12 + 76 + 16;
+        UIButton *confirm = HSPrimaryButton(NSLocalizedString(@"确认导入", nil), @"square.and.arrow.down");
+        confirm.frame = CGRectMake(0, y, w, 54);
+        [confirm addTarget:self action:@selector(confirmExternalTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+        [self.optionsView addSubview:confirm];
+        y += 54 + 16;
+    } else {
+        NSArray<NSArray<NSString *> *> *options = @[
+            @[@"archivebox", NSLocalizedString(@"ZIP 整站包（推荐）", nil),
+              NSLocalizedString(@"原生解压全部文件，自动定位 index.html", nil), @"file"],
+            @[@"folder", NSLocalizedString(@"整个文件夹", nil), NSLocalizedString(@"只能选文件夹（文件在此不可选），整包复制", nil), @"folder"],
+            @[@"doc", NSLocalizedString(@"单个 HTML", nil), NSLocalizedString(@"替换当前配置入口页，其他资源保留", nil), @"single"],
+            @[@"link", NSLocalizedString(@"从链接导入", nil), NSLocalizedString(@"粘贴 .zip / .html 的下载链接", nil), @"url"],
+            @[@"doc.on.clipboard", NSLocalizedString(@"从剪贴板导入", nil),
+              NSLocalizedString(@"剪贴板里的链接或 HTML 代码", nil), @"clipboard"],
+            @[@"text.badge.plus", NSLocalizedString(@"粘贴 HTML 代码", nil),
+              NSLocalizedString(@"把代码粘进来，存为当前配置 index.html 并打开", nil), @"paste"],
+            @[@"shippingbox", NSLocalizedString(@"导入配置备份包", nil),
+              NSLocalizedString(@"之前导出的 .htmlshell 备份（新建配置）", nil), @"backup"],
+        ];
+        NSArray<UIColor *> *iconColors = @[HSCream(), HSMint(), HSColor(@"A0D8FF"),
+                                           HSColor(@"FFB7D5"), HSColor(@"FFCDA5"),
+                                           HSColor(@"C3B2FF"), HSMintDeep()];
+        for (NSInteger i = 0; i < (NSInteger)options.count; i++) {
+            UIButton *card = [UIButton buttonWithType:UIButtonTypeSystem];
+            card.frame = CGRectMake(0, y, w, 76);
+            HSInstallGlassBackground(card, 20,
+                                     UIBlurEffectStyleSystemThinMaterial);
+            card.tag = i;
+            UIView *iconBox = [[UIView alloc] initWithFrame:CGRectMake(14, 14, 48, 48)];
+            iconBox.backgroundColor = [iconColors[i] colorWithAlphaComponent:0.16];
+            iconBox.layer.cornerRadius = 13;
+            iconBox.userInteractionEnabled = NO;
+            UIImageView *icon = [[UIImageView alloc] initWithImage:
+                HSSymbol(options[i][0], 22, iconColors[i])];
+            icon.frame = iconBox.bounds;
+            icon.contentMode = UIViewContentModeCenter;
+            [iconBox addSubview:icon];
+            [card addSubview:iconBox];
+            UILabel *title = HSLabel(options[i][1], 17, UIFontWeightSemibold,
+                                     HSTextPrimary());
+            title.frame = CGRectMake(76, 16, w - 92, 22);
+            title.userInteractionEnabled = NO;
+            [card addSubview:title];
+            UILabel *sub = HSLabel(options[i][2], 13, UIFontWeightRegular,
+                                   HSTextSecondary());
+            sub.frame = CGRectMake(76, 42, w - 92, 18);
+            sub.userInteractionEnabled = NO;
+            [card addSubview:sub];
+            [card addTarget:self action:@selector(optionCardTapped:)
+                forControlEvents:UIControlEventTouchUpInside];
+            [self.optionsView addSubview:card];
+            y += 76 + 12;
+        }
+        // Single-file clean-assets toggle.
+        UIView *cleanRow = HSRow(NSLocalizedString(@"单文件导入时清理旧资源", nil),
+                                 NSLocalizedString(@"开：只留新入口页；关：保留原 css/js/图片", nil),
+                                 (self.cleanAssetsSwitch = HSSwitch(NO)));
+        cleanRow.frame = CGRectMake(0, y, w, 52);
+        HSLayoutRowControl(cleanRow, w);
+        [self.optionsView addSubview:cleanRow];
+        y += 52 + 8;
+    }
+    UILabel *footnote = HSLabel(
+        NSLocalizedString(@"ZIP/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 分享 .html/.zip 进来（会先确认）。", nil),
+        12, UIFontWeightRegular, HSTextTertiary());
+    footnote.frame = CGRectMake(0, y, w, 54);
+    [self.optionsView addSubview:footnote];
+    y += 54 + 24;
+    self.optionsView.frame = CGRectMake([self contentX], 0, w, y);
+    [self.scrollView addSubview:self.optionsView];
+    [self updateTargetLabel];
+}
+- (void)buildProgressView {
+    self.progressView = [[UIView alloc] init];
+    CGFloat w = [self contentWidth];
+    UIImageView *star = [[UIImageView alloc] initWithImage:HSStarImage()];
+    star.frame = CGRectMake((w - 64) / 2, 40, 64, 64);
+    star.contentMode = UIViewContentModeScaleAspectFit;
+    [self.progressView addSubview:star];
+    self.progressTitle = HSLabel(NSLocalizedString(@"正在导入…", nil), 18, UIFontWeightSemibold, HSTextPrimary());
+    self.progressTitle.textAlignment = NSTextAlignmentCenter;
+    self.progressTitle.frame = CGRectMake(0, 118, w, 24);
+    [self.progressView addSubview:self.progressTitle];
+    self.importProgress = [[UIProgressView alloc]
+        initWithProgressViewStyle:UIProgressViewStyleBar];
+    self.importProgress.progressTintColor = HSCream();
+    self.importProgress.trackTintColor = HSCardStrong();
+    self.importProgress.frame = CGRectMake(0, 158, w, 6);
+    self.importProgress.layer.cornerRadius = 3;
+    self.importProgress.clipsToBounds = YES;
+    [self.progressView addSubview:self.importProgress];
+    self.progressDetail = HSLabel(@"", 13, UIFontWeightRegular, HSTextSecondary());
+    self.progressDetail.textAlignment = NSTextAlignmentCenter;
+    self.progressDetail.frame = CGRectMake(0, 176, w, 44);
+    [self.progressView addSubview:self.progressDetail];
+    UIButton *cancel = HSGhostButton(NSLocalizedString(@"取消导入", nil), @"xmark");
+    cancel.frame = CGRectMake((w - 160) / 2, 236, 160, 48);
+    [cancel addTarget:self action:@selector(cancelImportTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.progressView addSubview:cancel];
+    self.progressView.frame = CGRectMake([self contentX], 0, w, 320);
+    self.progressView.hidden = YES;
+    [self.scrollView addSubview:self.progressView];
+}
+- (void)buildResultView {
+    self.resultView = [[UIView alloc] init];
+    CGFloat w = [self contentWidth];
+    self.resultLabel = HSLabel(@"", 15, UIFontWeightRegular, HSTextPrimary());
+    self.resultLabel.frame = CGRectMake(0, 24, w, 160);
+    [self.resultView addSubview:self.resultLabel];
+    UIButton *open = HSPrimaryButton(NSLocalizedString(@"打开站点", nil), @"arrow.up.forward.app");
+    open.tag = 300;
+    open.frame = CGRectMake(0, 196, w, 54);
+    [open addTarget:self action:@selector(openSiteTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.resultView addSubview:open];
+    UIButton *done = HSGhostButton(NSLocalizedString(@"完成", nil), nil);
+    done.frame = CGRectMake(0, 262, w, 50);
+    [done addTarget:self action:@selector(closeTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.resultView addSubview:done];
+    self.resultView.frame = CGRectMake([self contentX], 0, w, 340);
+    self.resultView.hidden = YES;
+    [self.scrollView addSubview:self.resultView];
+}
+- (void)showState:(UIView *)state {
+    self.optionsView.hidden = state != self.optionsView;
+    self.progressView.hidden = state != self.progressView;
+    self.resultView.hidden = state != self.resultView;
+    self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width,
+                                             state.frame.size.height + 24);
+    self.navigationItem.leftBarButtonItem.enabled = state != self.progressView;
+    {
+        self.modalInPresentation = state == self.progressView;
+        self.navigationController.modalInPresentation = state == self.progressView;
+    }
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.scrollView.frame = self.view.bounds;
+    CGFloat x = [self contentX];
+    for (UIView *v in @[self.optionsView, self.progressView, self.resultView]) {
+        CGRect f = v.frame;
+        f.origin.x = x;
+        v.frame = f;
+    }
+}
+- (void)updateTargetLabel {
+    NSDictionary *current = self.shell.currentProfile;
+    BOOL hasSite = [self.shell profileHasSite:current[@"id"]];
+    self.targetLabel.text = [NSString stringWithFormat:NSLocalizedString(@"目标：%@ · 单独存储%@", nil),
+        current[@"name"], hasSite ? NSLocalizedString(@"（已有站点，覆盖会保留上一版）", nil) : NSLocalizedString(@"（空配置）", nil)];
+}
+- (void)targetModeChanged {
+    BOOL newProfile = self.targetModeSeg.selectedSegmentIndex == 1;
+    self.nameFieldForNew.hidden = !newProfile;
+    // Shift content below the name field.
+    CGFloat shift = newProfile ? 58 : 0;
+    for (UIView *sub in self.optionsView.subviews) {
+        if (sub == self.nameFieldForNew) continue;
+        if (sub.frame.origin.y >= 120) {
+            CGRect f = sub.frame;
+            // Base positions were laid out without the field; recompute by
+            // tagging original Y on first use.
+            NSNumber *baseY = objc_getAssociatedObject(sub, "baseY");
+            if (!baseY) {
+                baseY = @(f.origin.y);
+                objc_setAssociatedObject(sub, "baseY", baseY,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            f.origin.y = baseY.doubleValue + shift;
+            sub.frame = f;
+        }
+    }
+    CGRect f = self.optionsView.frame;
+    f.size.height += newProfile ? 58 : -58;
+    self.optionsView.frame = f;
+    self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width,
+                                             f.size.height + 24);
+    if (newProfile) [self.nameFieldForNew becomeFirstResponder];
+}
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:^{
+        [self.shell sheetDidDismiss];
+    }];
+}
+- (void)optionCardTapped:(UIButton *)sender {
+    NSArray<NSString *> *kinds = @[@"file", @"folder", @"single",
+                                   @"url", @"clipboard", @"paste", @"backup"];
+    [self optionTappedKind:kinds[sender.tag]];
+}
+- (NSDictionary *)importOptions {
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    if (self.targetModeSeg.selectedSegmentIndex == 1 ||
+        [self.pendingKind isEqualToString:@"backup"]) {
+        NSString *name = [self.nameFieldForNew.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        options[@"newProfileName"] = name.length ? name : @"";
+    } else {
+        options[@"targetID"] = self.shell.currentProfileID;
+    }
+    options[@"cleanAssets"] = @(self.cleanAssetsSwitch.on);
+    return options;
+}
+- (void)confirmOverwriteIfNeeded:(void (^)(void))proceed {
+    if (self.targetModeSeg.selectedSegmentIndex == 1 ||
+        [self.pendingKind isEqualToString:@"backup"]) {
+        proceed();
+        return;
+    }
+    NSDictionary *current = self.shell.currentProfile;
+    if (![self.shell profileHasSite:current[@"id"]]) {
+        proceed();
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"覆盖「%@」的站点？", nil), current[@"name"]]
+                         message:NSLocalizedString(@"新站点会整包替换当前站点。上一版会保留，可在配置列表长按恢复。也可以改选「新建配置导入」。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"新建配置导入", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        self.targetModeSeg.selectedSegmentIndex = 1;
+        [self targetModeChanged];
+        proceed();
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"覆盖导入", nil)
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) { proceed(); }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)optionTappedKind:(NSString *)kind {
+    self.pendingKind = kind;
+    HSLog(NSLocalizedString(@"导入入口点按 kind=%@", nil), kind);
+    if ([kind isEqualToString:@"paste"]) {
+        [self pasteHTMLImport];
+        return;
+    }
+    if ([kind isEqualToString:@"url"]) {
+        [self promptURLImport];
+        return;
+    }
+    if ([kind isEqualToString:@"clipboard"]) {
+        [self clipboardImport];
+        return;
+    }
+    [self confirmOverwriteIfNeeded:^{
+        [self presentPickerForKind:kind];
+    }];
+}
+- (void)presentPickerForKind:(NSString *)kind {
+    // v3.1 root-cause fix: file entries use UTTypeData (public.data),
+    // the common ancestor of html/zip/backup AND of the dynamic UTIs
+    // third-party file providers (WeChat/QQ/cloud drives) stamp on
+    // .html files. The old narrow list (@[UTTypeHTML] etc.) greyed
+    // those files out because the picker filters by provider UTI,
+    // not by extension. Wrong picks are rejected by extension in
+    // documentPicker:didPickDocumentsAtURLs: with a clear alert.
+    // asCopy:YES matches "import = copy into sandbox" semantics.
+    // Folder entry stays UTTypeFolder + asCopy:NO (in-place, scoped).
+    BOOL isFolder = [kind isEqualToString:@"folder"];
+    NSArray<UTType *> *types = isFolder ? @[UTTypeFolder] : @[UTTypeData];
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:types asCopy:!isFolder];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    HSLog(NSLocalizedString(@"打开文件选择器 kind=%@ types=%@ asCopy=%@", nil),
+          kind, isFolder ? @"public.folder" : @"public.data",
+          isFolder ? @"NO" : @"YES");
+    [self presentViewController:picker animated:YES completion:nil];
+}
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (!url) {
+        HSLog(NSLocalizedString(@"文件选择器：未选中文件", nil));
+        return;
+    }
+    NSString *ext = url.pathExtension.lowercaseString;
+    HSLog(NSLocalizedString(@"文件选择器选中 kind=%@ 文件=%@ 扩展名=.%@", nil),
+          self.pendingKind ?: @"file", url.lastPathComponent, ext);
+    if ([self.pendingKind isEqualToString:@"folder"]) {
+        [self startImportWithURL:url];
+        return;
+    }
+    // Extension gate (picker is intentionally permissive).
+    NSSet<NSString *> *htmlExts = [NSSet setWithArray:@[@"html", @"htm", @"xhtml"]];
+    NSSet<NSString *> *packExts = [NSSet setWithArray:@[@"zip", @"htmlshell"]];
+    BOOL ok = NO;
+    NSString *want = nil;
+    if ([self.pendingKind isEqualToString:@"single"]) {
+        ok = [htmlExts containsObject:ext];
+        want = NSLocalizedString(@".html / .htm / .xhtml 单个文件", nil);
+    } else if ([self.pendingKind isEqualToString:@"backup"]) {
+        ok = [packExts containsObject:ext];
+        want = NSLocalizedString(@".htmlshell 配置备份包（或 .zip）", nil);
+    } else {
+        ok = [htmlExts containsObject:ext] || [packExts containsObject:ext];
+        want = NSLocalizedString(@".html / .htm / .xhtml 文件，或 .zip 整站包 / .htmlshell 备份包", nil);
+    }
+    if (!ok) {
+        HSLog(NSLocalizedString(@"导入选错类型：.%@，已弹窗说明，原站点未动", nil), ext.length ? ext : NSLocalizedString(@"(无扩展名)", nil));
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"这个文件不能导入", nil)
+                             message:[NSString stringWithFormat:
+                NSLocalizedString(@"你选的是「%@」%@，这里需要 %@。\n\n如果你的页面是 .html，请确认文件名以 .html 结尾再选；整站请先打成 .zip。原站点没有被改动。", nil),
+                url.lastPathComponent,
+                ext.length ? [NSString stringWithFormat:@"（.%@）", ext] : @"",
+                want]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"知道了", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"重新选择", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            [self presentPickerForKind:self.pendingKind ?: @"file"];
+        }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    [self startImportWithURL:url];
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    HSLog(NSLocalizedString(@"文件选择器：用户取消 kind=%@", nil), self.pendingKind ?: @"file");
+}
+// Paste-HTML fallback import: no file picker involved at all.
+- (void)pasteHTMLImport {
+    HSLog(NSLocalizedString(@"打开粘贴 HTML 代码导入", nil));
+    PasteImportViewController *paste = [[PasteImportViewController alloc] init];
+    __weak typeof(self) weakSelf = self;
+    paste.onImport = ^(NSString *html) {
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        HSLog(NSLocalizedString(@"粘贴 HTML 导入：%lu 字符，存为目标配置 index.html", nil),
+              (unsigned long)html.length);
+        [self2 confirmOverwriteIfNeeded:^{
+            [self2 startInlineImport:[html dataUsingEncoding:NSUTF8StringEncoding]];
+        }];
+    };
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:paste];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)confirmExternalTapped {
+    self.pendingKind = @"external";
+    [self startImportWithURL:self.externalURL];
+}
+- (void)promptURLImport {
+    NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
+    BOOL clipIsURL = [clip hasPrefix:@"http://"] || [clip hasPrefix:@"https://"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"从链接导入", nil)
+                         message:NSLocalizedString(@"粘贴 .zip 整站包或 .html 文件的下载链接", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"https://example.com/site.zip";
+        tf.keyboardType = UIKeyboardTypeURL;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        if (clipIsURL) tf.text = clip;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"下载并导入", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        NSString *text = [weakAlert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSURL *url = [NSURL URLWithString:text];
+        if (!url || (![url.scheme isEqualToString:@"http"] &&
+                     ![url.scheme isEqualToString:@"https"])) {
+            [self showResultError:NSLocalizedString(@"链接无效，请粘贴 http/https 开头的 .zip 或 .html 链接。", nil)];
+            return;
+        }
+        [self confirmOverwriteIfNeeded:^{
+            [self startDownloadImport:url];
+        }];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)clipboardImport {
+    NSString *clip = UIPasteboard.generalPasteboard.string;
+    HSLog(NSLocalizedString(@"剪贴板导入：%lu 字符", nil), (unsigned long)clip.length);
+    if (!clip.length) {
+        [self showResultError:NSLocalizedString(@"剪贴板是空的。先复制一个 .zip/.html 链接，或一段 HTML 代码，再回来导入。", nil)];
+        return;
+    }
+    NSString *trimmed = [clip stringByTrimmingCharactersInSet:
+                         NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([trimmed hasPrefix:@"http://"] || [trimmed hasPrefix:@"https://"]) {
+        NSURL *url = [NSURL URLWithString:trimmed];
+        if (url) {
+            [self confirmOverwriteIfNeeded:^{
+                [self startDownloadImport:url];
+            }];
+            return;
+        }
+    }
+    NSString *lower = trimmed.lowercaseString;
+    BOOL looksHTML = [lower containsString:@"<html"] || [lower containsString:@"<!doctype"] ||
+                     [lower containsString:@"<div"] || [lower containsString:@"<body"] ||
+                     [lower containsString:@"<head"];
+    if (!looksHTML) {
+        [self showResultError:NSLocalizedString(@"剪贴板里既不是链接，也不像 HTML 代码。请复制 .zip/.html 链接或完整的 HTML 代码再试。", nil)];
+        return;
+    }
+    [self confirmOverwriteIfNeeded:^{
+        [self startInlineImport:[trimmed dataUsingEncoding:NSUTF8StringEncoding]];
+    }];
+}
+- (ImportJob *)makeJob {
+    ImportJob *job = [[ImportJob alloc] init];
+    __weak typeof(self) weakSelf = self;
+    job.progress = ^(double fraction, NSString *detail) {
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        self2.importProgress.progress = (float)fraction;
+        self2.progressDetail.text = detail;
+    };
+    self.job = job;
+    return job;
+}
+- (void)beginProgressWithTitle:(NSString *)title {
+    self.progressTitle.text = title;
+    self.importProgress.progress = 0;
+    self.progressDetail.text = NSLocalizedString(@"准备中…", nil);
+    [self showState:self.progressView];
+}
+- (void)startImportWithURL:(NSURL *)url {
+    HSLog(NSLocalizedString(@"开始导入文件 %@", nil), url.lastPathComponent ?: NSLocalizedString(@"(无)", nil));
+    [self beginProgressWithTitle:NSLocalizedString(@"正在导入…", nil)];
+    ImportJob *job = [self makeJob];
+    [self.shell runImportWithSourceURL:url options:[self importOptions]
+                                   job:job presenter:self
+                            completion:^(BOOL ok, NSDictionary *report, NSError *error) {
+        [self finishImportOk:ok report:report error:error];
+    }];
+}
+- (void)startDownloadImport:(NSURL *)url {
+    HSLog(NSLocalizedString(@"开始链接导入 %@", nil), url.absoluteString ?: NSLocalizedString(@"(无)", nil));
+    [self beginProgressWithTitle:NSLocalizedString(@"正在下载并导入…", nil)];
+    ImportJob *job = [self makeJob];
+    [self.shell downloadAndImportURL:url options:[self importOptions]
+                                 job:job presenter:self
+                          completion:^(BOOL ok, NSDictionary *report, NSError *error) {
+        [self finishImportOk:ok report:report error:error];
+    }];
+}
+- (void)startInlineImport:(NSData *)data {
+    [self beginProgressWithTitle:NSLocalizedString(@"正在导入…", nil)];
+    ImportJob *job = [self makeJob];
+    NSMutableDictionary *options = [[self importOptions] mutableCopy];
+    options[@"inlineData"] = data;
+    [self.shell runImportWithSourceURL:nil options:options
+                                   job:job presenter:self
+                            completion:^(BOOL ok, NSDictionary *report, NSError *error) {
+        [self finishImportOk:ok report:report error:error];
+    }];
+}
+- (void)cancelImportTapped {
+    HSLog(NSLocalizedString(@"用户取消导入", nil));
+    self.job.cancelled = YES;
+    [self.job.downloadTask cancel];
+    self.progressDetail.text = NSLocalizedString(@"正在取消…", nil);
+}
+- (void)finishImportOk:(BOOL)ok report:(NSDictionary *)report error:(NSError *)error {
+    HSLog(NSLocalizedString(@"导入结果 ok=%@ %@", nil), ok ? @"YES" : @"NO",
+          ok ? (report[@"profileName"] ?: @"")
+             : (error.localizedDescription ?: NSLocalizedString(@"未知错误", nil)));
+    if (ok) {
+        NSMutableString *text = [NSMutableString stringWithFormat:
+            NSLocalizedString(@"已导入到「%@」\n", nil), report[@"profileName"] ?: @""];
+        if ([report[@"siteTitle"] length]) {
+            [text appendFormat:NSLocalizedString(@"站点：%@\n", nil), report[@"siteTitle"]];
+        }
+        [text appendFormat:NSLocalizedString(@"文件 %lld 个 · %@ · 入口 %@\n", nil),
+         [report[@"fileCount"] longLongValue],
+         HSByteString([report[@"totalBytes"] unsignedLongLongValue]),
+         report[@"entry"] ?: @"index.html"];
+        if ([report[@"skipped"] longLongValue] > 0) {
+            [text appendFormat:NSLocalizedString(@"跳过 %lld 个条目（符号链接/系统元数据等）\n", nil),
+             [report[@"skipped"] longLongValue]];
+        }
+        if ([report[@"hasBackup"] boolValue]) {
+            [text appendString:NSLocalizedString(@"上一版已保留，可在配置列表长按恢复。\n", nil)];
+        }
+        [text appendFormat:NSLocalizedString(@"用时 %.1f 秒", nil), [report[@"duration"] doubleValue]];
+        self.resultLabel.text = text;
+        self.resultLabel.textColor = HSTextPrimary();
+        [self.resultView viewWithTag:300].hidden = NO;
+        self.pendingURL = nil;
+        // Remember target for 打开站点.
+        objc_setAssociatedObject(self, "importedProfileID", report[@"profileID"],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [self showState:self.resultView];
+        [self.shell showToast:[NSString stringWithFormat:NSLocalizedString(@"已导入「%@」· %lld 个文件", nil),
+                               report[@"profileName"], [report[@"fileCount"] longLongValue]]
+                      success:YES];
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"导入成功", nil)
+                             message:text
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"打开站点", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) {
+            [self openSiteTapped];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"留在导入页", nil)
+                                                  style:UIAlertActionStyleCancel
+                                                handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    } else {
+        NSString *message = error.localizedDescription ?: NSLocalizedString(@"导入失败，原站点未动。", nil);
+        [self showResultError:message];
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"导入失败", nil)
+                             message:[NSString stringWithFormat:
+                                 NSLocalizedString(@"%@\n\n原站点没有被改动。可到 设置 → 操作日志 查看记录。", nil),
+                                 message]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"知道了", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+}
+- (void)showResultError:(NSString *)message {
+    self.resultLabel.text = [NSString stringWithFormat:NSLocalizedString(@"导入失败\n\n%@\n\n原站点没有被改动。", nil),
+                             message];
+    self.resultLabel.textColor = HSDanger();
+    [self.resultView viewWithTag:300].hidden = YES;
+    [self showState:self.resultView];
+}
+- (void)openSiteTapped {
+    NSString *pid = objc_getAssociatedObject(self, "importedProfileID");
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (pid && ![pid isEqualToString:self.shell.currentProfileID]) {
+            [self.shell switchToProfileID:pid];
+        } else {
+            [self.shell reloadCurrentPage];
+        }
+        [self.shell sheetDidDismiss];
+    }];
+}
+@end
+
+#pragma mark - Settings
+
+@interface SettingsViewController ()
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) UIView *previewFrame;
+@property (nonatomic, strong) UIView *previewHandle;
+@property (nonatomic, strong) UIView *previewCapsule;
+@property (nonatomic, strong) UILabel *modeCaption;
+@property (nonatomic, strong) UILabel *opacityValue;
+@property (nonatomic, strong) UILabel *positionLabel;
+@property (nonatomic, strong) UILabel *zoomValue;
+@property (nonatomic, strong) UILabel *storageLabel;
+@property (nonatomic, assign) BOOL previewExpanded;
+@end
+@implementation SettingsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = HSBgBase();
+    HSApplyMaxContentSize(self.view);
+    self.title = NSLocalizedString(@"设置", nil);
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"关闭", nil) style:UIBarButtonItemStylePlain
+               target:self action:@selector(closeTapped)];
+    self.scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    self.scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                       UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:self.scrollView];
+    [self buildContent];
+}
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:^{
+        [self.shell sheetDidDismiss];
+    }];
+}
+- (CGFloat)contentWidth { return MIN(self.view.bounds.size.width - 40, 560); }
+- (void)buildContent {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    CGFloat w = [self contentWidth];
+    CGFloat x = (self.view.bounds.size.width - w) / 2;
+    UIView *content = [[UIView alloc] initWithFrame:CGRectMake(x, 0, w, 10)];
+    [self.scrollView addSubview:content];
+    CGFloat y = 16;
+
+    // --- 按键显隐 (core group, with live preview) ---
+    UILabel *title1 = HSSectionTitle(NSLocalizedString(@"按键显隐", nil));
+    title1.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:title1];
+    y += 24;
+    UIView *card1 = HSCardView();
+    [content addSubview:card1];
+    CGFloat cy = 14;
+    // Preview: mini web frame with real handle/capsule replica.
+    self.previewFrame = [[UIView alloc] initWithFrame:CGRectMake(14, cy, w - 28, 120)];
+    HSInstallGlassBackground(self.previewFrame, 18,
+                             UIBlurEffectStyleSystemThinMaterial);
+    self.previewFrame.layer.cornerRadius = 14;
+    self.previewFrame.layer.borderWidth = 1;
+    self.previewFrame.layer.borderColor = HSHairline().CGColor;
+    self.previewFrame.clipsToBounds = YES;
+    for (NSInteger i = 0; i < 4; i++) {
+        UIView *line = [[UIView alloc] initWithFrame:
+            CGRectMake(16, 18 + i * 24, (w - 28) * (0.72 - i * 0.1), 8)];
+        line.backgroundColor = [HSTextSecondary() colorWithAlphaComponent:0.20];
+        line.layer.cornerRadius = 4;
+        [self.previewFrame addSubview:line];
+    }
+    UILabel *previewHint = HSLabel(NSLocalizedString(@"预览 · 点星星试展开", nil), 11,
+                                   UIFontWeightRegular, HSTextTertiary());
+    previewHint.frame = CGRectMake(16, 96, 160, 16);
+    [self.previewFrame addSubview:previewHint];
+    self.previewCapsule = [[UIView alloc] init];
+    HSInstallGlassBackground(self.previewCapsule, 22,
+                             UIBlurEffectStyleSystemMaterial);
+    self.previewCapsule.layer.borderWidth = 0.5;
+    self.previewCapsule.layer.borderColor =
+        HSGlassBorder().CGColor;
+    NSArray<NSString *> *previewIcons = @[@"chevron.left", @"chevron.right",
+        @"arrow.clockwise", @"square.and.arrow.down", @"square.on.square",
+        @"gearshape.fill"];
+    for (NSInteger i = 0; i < 6; i++) {
+        UIImageView *icon = [[UIImageView alloc] initWithImage:
+            HSSymbol(previewIcons[i], 13, HSTextPrimary())];
+        icon.tag = 400 + i;
+        icon.contentMode = UIViewContentModeCenter;
+        [self.previewCapsule addSubview:icon];
+    }
+    self.previewCapsule.hidden = YES;
+    [self.previewFrame addSubview:self.previewCapsule];
+    self.previewHandle = [[UIView alloc] init];
+    HSInstallGlassBackground(self.previewHandle, 22,
+                             UIBlurEffectStyleSystemMaterial);
+    self.previewHandle.layer.borderWidth = 0.5;
+    self.previewHandle.layer.borderColor =
+        HSGlassBorder().CGColor;
+    UIImageView *star = [[UIImageView alloc] initWithImage:HSStarImage()];
+    star.contentMode = UIViewContentModeScaleAspectFit;
+    star.tag = 399;
+    [self.previewHandle addSubview:star];
+    [self.previewFrame addSubview:self.previewHandle];
+    UITapGestureRecognizer *previewTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(previewTapped)];
+    previewTap.cancelsTouchesInView = NO;
+    [self.previewFrame addGestureRecognizer:previewTap];
+    [card1 addSubview:self.previewFrame];
+    cy += 120 + 16;
+    // Mode segmented + caption
+    UISegmentedControl *modeSeg = HSSegmented(@[NSLocalizedString(@"常显", nil), NSLocalizedString(@"自动隐藏", nil), NSLocalizedString(@"完全隐藏", nil)]);
+    modeSeg.frame = CGRectMake(14, cy, w - 28, 40);
+    modeSeg.selectedSegmentIndex = [defaults integerForKey:kDockMode];
+    [modeSeg addTarget:self action:@selector(modeChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [card1 addSubview:modeSeg];
+    cy += 40 + 8;
+    self.modeCaption = HSLabel(@"", 13, UIFontWeightRegular, HSTextSecondary());
+    self.modeCaption.frame = CGRectMake(16, cy, w - 32, 18);
+    [card1 addSubview:self.modeCaption];
+    cy += 18 + 14;
+    // Size segmented
+    UIView *sizeRow = HSRow(NSLocalizedString(@"按键大小", nil), nil, nil);
+    sizeRow.frame = CGRectMake(0, cy, w, 52);
+    UISegmentedControl *sizeSeg = HSSegmented(@[NSLocalizedString(@"小", nil), NSLocalizedString(@"中", nil), NSLocalizedString(@"大", nil)]);
+    sizeSeg.frame = CGRectMake(w - 16 - 168, 6, 168, 40);
+    sizeSeg.selectedSegmentIndex = [defaults integerForKey:kDockSize];
+    [sizeSeg addTarget:self action:@selector(sizeChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [sizeRow addSubview:sizeSeg];
+    [card1 addSubview:sizeRow];
+    cy += 52;
+    // Idle opacity slider
+    UIView *opacityRow = [[UIView alloc] initWithFrame:CGRectMake(0, cy, w, 52)];
+    UILabel *opacityLabel = HSLabel(NSLocalizedString(@"淡出透明度", nil), 15, UIFontWeightMedium, HSTextPrimary());
+    opacityLabel.frame = CGRectMake(16, 15, 100, 22);
+    [opacityRow addSubview:opacityLabel];
+    UISlider *opacitySlider = [[UISlider alloc] init];
+    opacitySlider.minimumValue = 0.20;
+    opacitySlider.maximumValue = 0.80;
+    opacitySlider.value = [defaults doubleForKey:kDockIdleOpacity];
+    opacitySlider.minimumTrackTintColor = HSMintDeep();
+    opacitySlider.frame = CGRectMake(120, 11, w - 120 - 70, 30);
+    [opacitySlider addTarget:self action:@selector(opacityChanged:)
+            forControlEvents:UIControlEventValueChanged];
+    [opacityRow addSubview:opacitySlider];
+    self.opacityValue = HSLabel(@"", 14, UIFontWeightMedium, HSTextSecondary());
+    self.opacityValue.textAlignment = NSTextAlignmentRight;
+    self.opacityValue.frame = CGRectMake(w - 64, 15, 48, 22);
+    [opacityRow addSubview:self.opacityValue];
+    [card1 addSubview:opacityRow];
+    cy += 52;
+    // Dock position + reset
+    UIView *posRow = [[UIView alloc] initWithFrame:CGRectMake(0, cy, w, 52)];
+    UILabel *posTitle = HSLabel(NSLocalizedString(@"停靠位置", nil), 15, UIFontWeightMedium, HSTextPrimary());
+    posTitle.frame = CGRectMake(16, 8, 100, 22);
+    [posRow addSubview:posTitle];
+    self.positionLabel = HSLabel(@"", 13, UIFontWeightRegular, HSTextSecondary());
+    self.positionLabel.frame = CGRectMake(16, 30, 180, 18);
+    [posRow addSubview:self.positionLabel];
+    UIButton *reset = HSGhostButton(NSLocalizedString(@"重置位置", nil), nil);
+    reset.frame = CGRectMake(w - 16 - 104, 8, 104, 38);
+    [reset addTarget:self action:@selector(resetPositionTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [posRow addSubview:reset];
+    [card1 addSubview:posRow];
+    cy += 52 + 10;
+    card1.frame = CGRectMake(0, y, w, cy);
+    y += cy + 22;
+
+    // --- 显示 ---
+    UILabel *title2 = HSSectionTitle(NSLocalizedString(@"显示", nil));
+    title2.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:title2];
+    y += 24;
+    UIView *card2 = HSCardView();
+    [content addSubview:card2];
+    cy = 6;
+    struct { NSString *title; NSString *sub; NSString *key; SEL action; } switches2[] = {
+        {NSLocalizedString(@"状态栏显示", nil), NSLocalizedString(@"时间、电量与灵动岛区域", nil), kStatusBarVisible,
+         @selector(statusBarChanged:)},
+        {NSLocalizedString(@"网页全屏铺满", nil), NSLocalizedString(@"关：网页避开灵动岛与底部；开：铺满整屏", nil), kFullBleed,
+         @selector(fullBleedChanged:)},
+        {NSLocalizedString(@"桌面版网站（桌面 UA）", nil), NSLocalizedString(@"以桌面 Safari 身份打开网页", nil), kDesktopUA,
+         @selector(desktopUAChanged:)},
+        {NSLocalizedString(@"保持亮屏", nil), NSLocalizedString(@"看视频/演示时不自动锁屏", nil), kKeepAwake,
+         @selector(keepAwakeChanged:)},
+        {NSLocalizedString(@"允许 http 网站", nil), NSLocalizedString(@"关：拦截 http 外链（本地站点不受影响）", nil), kAllowHTTP,
+         @selector(allowHTTPChanged:)},
+        {NSLocalizedString(@"单页应用路由回退", nil), NSLocalizedString(@"无扩展名路径找不到时回 index.html", nil), kSPAFallback,
+         @selector(spaChanged:)},
+        {NSLocalizedString(@"跨源隔离（WASM 线程）", nil), NSLocalizedString(@"下发 COOP/COEP 头，可能影响外链资源", nil), kCrossOriginIsolation,
+         @selector(coiChanged:)},
+    };
+    for (NSInteger i = 0; i < 7; i++) {
+        UISwitch *sw = HSSwitch([defaults boolForKey:switches2[i].key]);
+        [sw addTarget:self action:switches2[i].action
+            forControlEvents:UIControlEventValueChanged];
+        UIView *row = HSRow(switches2[i].title, switches2[i].sub, sw);
+        row.frame = CGRectMake(0, cy, w, 52);
+        HSLayoutRowControl(row, w);
+        [card2 addSubview:row];
+        cy += 52;
+    }
+    // Orientation lock segmented
+    UIView *orientRow = HSRow(NSLocalizedString(@"屏幕方向", nil), nil, nil);
+    orientRow.frame = CGRectMake(0, cy, w, 52);
+    UISegmentedControl *orientSeg = HSSegmented(@[NSLocalizedString(@"自由", nil), NSLocalizedString(@"锁竖屏", nil), NSLocalizedString(@"锁横屏", nil)]);
+    orientSeg.frame = CGRectMake(w - 16 - 196, 6, 196, 40);
+    orientSeg.selectedSegmentIndex = [defaults integerForKey:kOrientationMode];
+    [orientSeg addTarget:self action:@selector(orientationChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [orientRow addSubview:orientSeg];
+    [card2 addSubview:orientRow];
+    cy += 52;
+    // Page zoom slider
+    UIView *zoomRow = [[UIView alloc] initWithFrame:CGRectMake(0, cy, w, 52)];
+    UILabel *zoomLabel = HSLabel(NSLocalizedString(@"网页缩放", nil), 15, UIFontWeightMedium, HSTextPrimary());
+    zoomLabel.frame = CGRectMake(16, 15, 100, 22);
+    [zoomRow addSubview:zoomLabel];
+    UISlider *zoomSlider = [[UISlider alloc] init];
+    zoomSlider.minimumValue = 0.8;
+    zoomSlider.maximumValue = 1.3;
+    zoomSlider.value = [defaults doubleForKey:kPageZoom];
+    zoomSlider.minimumTrackTintColor = HSMintDeep();
+    zoomSlider.frame = CGRectMake(120, 11, w - 120 - 70, 30);
+    [zoomSlider addTarget:self action:@selector(zoomChanged:)
+         forControlEvents:UIControlEventValueChanged];
+    [zoomRow addSubview:zoomSlider];
+    self.zoomValue = HSLabel(@"", 14, UIFontWeightMedium, HSTextSecondary());
+    self.zoomValue.textAlignment = NSTextAlignmentRight;
+    self.zoomValue.frame = CGRectMake(w - 64, 15, 48, 22);
+    [zoomRow addSubview:self.zoomValue];
+    [card2 addSubview:zoomRow];
+    cy += 52 + 8;
+    card2.frame = CGRectMake(0, y, w, cy);
+    y += cy + 22;
+
+    // --- 手势 ---
+    UILabel *title3 = HSSectionTitle(NSLocalizedString(@"手势", nil));
+    title3.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:title3];
+    y += 24;
+    UIView *card3 = HSCardView();
+    [content addSubview:card3];
+    cy = 6;
+    struct { NSString *title; NSString *sub; NSString *key; } switches3[] = {
+        {NSLocalizedString(@"边缘轻点唤出", nil), NSLocalizedString(@"淡出/全隐时轻点停靠侧边缘", nil), kDockEdgeTap},
+        {NSLocalizedString(@"双指轻点唤出", nil), NSLocalizedString(@"双指轻点任意处展开按键", nil), kDockTwoFinger},
+        {NSLocalizedString(@"长按把手隐藏", nil), NSLocalizedString(@"长按星星 1.2 秒临时隐藏，边缘滑入唤回", nil), kDockLongPress},
+    };
+    for (NSInteger i = 0; i < 3; i++) {
+        UISwitch *sw = HSSwitch([defaults boolForKey:switches3[i].key]);
+        sw.tag = i;
+        [sw addTarget:self action:@selector(gestureSwitchChanged:)
+            forControlEvents:UIControlEventValueChanged];
+        UIView *row = HSRow(switches3[i].title, switches3[i].sub, sw);
+        row.frame = CGRectMake(0, cy, w, 52);
+        HSLayoutRowControl(row, w);
+        [card3 addSubview:row];
+        cy += 52;
+    }
+    UIButton *permReset = HSGhostButton(NSLocalizedString(@"重置网页权限记忆", nil), @"lock.open");
+    permReset.frame = CGRectMake(14, cy + 6, w - 28, 46);
+    [permReset addTarget:self action:@selector(permissionResetTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [card3 addSubview:permReset];
+    cy += 6 + 46 + 12;
+    card3.frame = CGRectMake(0, y, w, cy);
+    y += cy + 22;
+
+    // --- 存储（当前配置） ---
+    UILabel *title4 = HSSectionTitle(NSLocalizedString(@"存储 · 当前配置", nil));
+    title4.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:title4];
+    y += 24;
+    UIView *card4 = HSCardView();
+    [content addSubview:card4];
+    cy = 12;
+    self.storageLabel = HSLabel(NSLocalizedString(@"正在统计…", nil), 14, UIFontWeightRegular, HSTextSecondary());
+    self.storageLabel.frame = CGRectMake(16, cy, w - 32, 40);
+    [card4 addSubview:self.storageLabel];
+    cy += 48;
+    NSArray<NSArray<NSString *> *> *storageButtons = @[
+        @[NSLocalizedString(@"清缓存（保留登录）", nil), @"clearCacheTapped"],
+        @[NSLocalizedString(@"清全部网站数据", nil), @"clearAllTapped"],
+        @[NSLocalizedString(@"导出配置备份包", nil), @"exportTapped"],
+        @[NSLocalizedString(@"恢复上一版站点", nil), @"restoreTapped"],
+    ];
+    for (NSInteger i = 0; i < (NSInteger)storageButtons.count; i++) {
+        UIButton *b = HSGhostButton(storageButtons[i][0], nil);
+        b.frame = CGRectMake(14, cy, w - 28, 46);
+        [b addTarget:self action:NSSelectorFromString(storageButtons[i][1])
+            forControlEvents:UIControlEventTouchUpInside];
+        [card4 addSubview:b];
+        cy += 46 + 10;
+    }
+    cy += 2;
+    card4.frame = CGRectMake(0, y, w, cy);
+    y += cy + 22;
+
+    // --- 操作日志 (v3.1 self-check) ---
+    UILabel *titleLog = HSSectionTitle(NSLocalizedString(@"自检 · 操作日志", nil));
+    titleLog.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:titleLog];
+    y += 24;
+    UIView *cardLog = HSCardView();
+    [content addSubview:cardLog];
+    UILabel *logHint = HSLabel(
+        NSLocalizedString(@"记录最近操作：点了哪个按键、选择器选中/取消、导入成功或失败原因。出问题时打开这里截图，或一键复制发回来定位。", nil),
+        13, UIFontWeightRegular, HSTextSecondary());
+    logHint.frame = CGRectMake(16, 12, w - 32, 40);
+    [cardLog addSubview:logHint];
+    UIButton *logButton = HSPrimaryButton(NSLocalizedString(@"查看操作日志", nil), @"doc.text.magnifyingglass");
+    logButton.frame = CGRectMake(14, 58, w - 28, 50);
+    [logButton addTarget:self action:@selector(operationLogTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [cardLog addSubview:logButton];
+    cardLog.frame = CGRectMake(0, y, w, 58 + 50 + 14);
+    y += 58 + 50 + 14 + 22;
+
+    // --- 关于 ---
+    UILabel *title5 = HSSectionTitle(NSLocalizedString(@"关于", nil));
+    title5.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:title5];
+    y += 24;
+    UIView *card5 = HSCardView();
+    [content addSubview:card5];
+    NSString *version = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    UILabel *about = HSLabel([NSString stringWithFormat:
+        NSLocalizedString(@"HTML空壳 %@ · 当前配置「%@」\n空壳不预打包，导入即全解析；多开配置单独存储。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app", nil),
+        version, self.shell.currentProfile[@"name"]],
+        13, UIFontWeightRegular, HSTextSecondary());
+    CGSize aboutSize = [about sizeThatFits:CGSizeMake(w - 32, CGFLOAT_MAX)];
+    about.frame = CGRectMake(16, 14, w - 32, aboutSize.height);
+    [card5 addSubview:about];
+    cy = 14 + aboutSize.height + 14;
+    UIButton *diag = HSGhostButton(NSLocalizedString(@"导出诊断日志", nil), @"doc.text");
+    diag.frame = CGRectMake(14, cy, w - 28, 46);
+    [diag addTarget:self action:@selector(diagnosticsTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [card5 addSubview:diag];
+    cy += 46 + 14;
+    card5.frame = CGRectMake(0, y, w, cy);
+    y += cy + 32;
+
+    content.frame = CGRectMake(x, 0, w, y);
+    self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, y);
+    [self refreshPreview];
+    [self refreshStorageLabel];
+}
+- (void)refreshPreview {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSInteger mode = [defaults integerForKey:kDockMode];
+    self.modeCaption.text = mode == 0 ? NSLocalizedString(@"按键一直显示，不自动隐藏", nil)
+                          : mode == 1 ? NSLocalizedString(@"静置后淡出贴边，轻点边缘唤出", nil)
+                                      : NSLocalizedString(@"按键完全隐藏，从停靠侧边缘向内滑唤出", nil);
+    self.opacityValue.text = [NSString stringWithFormat:@"%ld%%",
+        (long)lround([defaults doubleForKey:kDockIdleOpacity] * 100)];
+    self.zoomValue.text = [NSString stringWithFormat:@"%ld%%",
+        (long)lround([defaults doubleForKey:kPageZoom] * 100)];
+    BOOL left = [[defaults stringForKey:kDockSide] isEqualToString:@"left"];
+    self.positionLabel.text = [NSString stringWithFormat:NSLocalizedString(@"%@ · %ld%% 高度", nil),
+        left ? NSLocalizedString(@"左侧", nil) : NSLocalizedString(@"右侧", nil),
+        (long)lround([defaults doubleForKey:kDockYRatio] * 100)];
+    // Preview geometry.
+    NSInteger size = [defaults integerForKey:kDockSize];
+    CGFloat d = size == 0 ? 34 : (size == 2 ? 46 : 40);
+    CGFloat frameW = self.previewFrame.bounds.size.width;
+    CGFloat frameH = self.previewFrame.bounds.size.height;
+    CGFloat ratio = [defaults doubleForKey:kDockYRatio];
+    CGFloat centerY = MAX(d / 2 + 6, MIN(frameH - d / 2 - 6, ratio * frameH));
+    CGFloat handleX = left ? 8 : frameW - 8 - d;
+    self.previewHandle.frame = CGRectMake(handleX, centerY - d / 2, d, d);
+    self.previewHandle.layer.cornerRadius = d / 2;
+    UIImageView *star = [self.previewHandle viewWithTag:399];
+    CGFloat starSize = d * 0.62;
+    star.frame = CGRectMake((d - starSize) / 2, (d - starSize) / 2, starSize, starSize);
+    self.previewHandle.alpha = self.previewExpanded ? 0
+        : (mode == 2 ? 0.18 : (mode == 1 ? [defaults doubleForKey:kDockIdleOpacity] : 1));
+    self.previewHandle.hidden = self.previewExpanded;
+    CGFloat capsuleW = size == 0 ? 38 : (size == 2 ? 48 : 43);
+    CGFloat capsuleH = 108;
+    CGFloat capsuleX = left ? 8 : frameW - 8 - capsuleW;
+    CGFloat capsuleY = MAX(6, MIN(frameH - 6 - capsuleH, centerY - capsuleH / 2));
+    self.previewCapsule.frame = CGRectMake(capsuleX, capsuleY, capsuleW, capsuleH);
+    self.previewCapsule.layer.cornerRadius = capsuleW / 2;
+    self.previewCapsule.hidden = !self.previewExpanded;
+    for (NSInteger i = 0; i < 6; i++) {
+        UIView *icon = [self.previewCapsule viewWithTag:400 + i];
+        icon.frame = CGRectMake(0, 4 + i * 17, capsuleW, 16);
+    }
+}
+- (void)previewTapped {
+    self.previewExpanded = !self.previewExpanded;
+    [UIView animateWithDuration:0.25 animations:^{ [self refreshPreview]; }];
+}
+- (void)refreshStorageLabel {
+    NSDictionary *current = self.shell.currentProfile;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSDictionary *stats = [self.shell directoryStatsForProfileID:current[@"id"]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.storageLabel.text = [NSString stringWithFormat:
+                NSLocalizedString(@"「%@」站点文件 %@ · %lld 个文件\n手机剩余空间 %@", nil),
+                current[@"name"],
+                HSByteString([stats[@"bytes"] unsignedLongLongValue]),
+                [stats[@"count"] longLongValue],
+                HSByteString(HSFreeDiskBytes())];
+        });
+    });
+}
+- (void)modeChanged:(UISegmentedControl *)seg {
+    [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex
+                                             forKey:kDockMode];
+    [self.shell applyDockSettings];
+    [self refreshPreview];
+    if (seg.selectedSegmentIndex == DockModeHidden) {
+        // Teach: flash edge light when settings closes.
+        [self.shell markPendingTeachLight];
+        [self.shell showToast:NSLocalizedString(@"完全隐藏：关闭设置后看边缘薄荷光线，从该侧向内滑唤出", nil)];
+    }
+}
+- (void)sizeChanged:(UISegmentedControl *)seg {
+    [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex
+                                             forKey:kDockSize];
+    [self.shell applyDockSettings];
+    [self refreshPreview];
+}
+- (void)opacityChanged:(UISlider *)slider {
+    [NSUserDefaults.standardUserDefaults setDouble:slider.value
+                                            forKey:kDockIdleOpacity];
+    [self.shell applyDockSettings];
+    [self refreshPreview];
+}
+- (void)resetPositionTapped {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    [defaults setObject:@"right" forKey:kDockSide];
+    [defaults setDouble:0.72 forKey:kDockYRatio];
+    [self.shell applyDockSettings];
+    [self refreshPreview];
+    [self.shell showToast:NSLocalizedString(@"按键位置已重置到右侧 72% 高度", nil) success:YES];
+}
+- (void)statusBarChanged:(UISwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kStatusBarVisible];
+    [self.shell setNeedsStatusBarAppearanceUpdate];
+}
+- (void)fullBleedChanged:(UISwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kFullBleed];
+    [self.shell applyDockSettings];
+}
+- (void)desktopUAChanged:(UISwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kDesktopUA];
+    [self.shell applyDesktopUA];
+}
+- (void)keepAwakeChanged:(UISwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kKeepAwake];
+    UIApplication.sharedApplication.idleTimerDisabled = sw.on;
+}
+- (void)allowHTTPChanged:(UISwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kAllowHTTP];
+}
+- (void)spaChanged:(UISwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kSPAFallback];
+    [self.shell applySchemeSettings];
+    [self.shell showToast:NSLocalizedString(@"路由回退设置已生效", nil) success:YES];
+}
+- (void)coiChanged:(UISwitch *)sw {
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kCrossOriginIsolation];
+    [self.shell applySchemeSettings];
+    [self.shell showToast:NSLocalizedString(@"跨源隔离设置已生效，刷新页面后应用", nil) success:YES];
+}
+- (void)orientationChanged:(UISegmentedControl *)seg {
+    [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex
+                                             forKey:kOrientationMode];
+    [self.shell applyOrientationLock];
+}
+- (void)zoomChanged:(UISlider *)slider {
+    [self.shell applyPageZoom:slider.value];
+    [self refreshPreview];
+}
+- (void)gestureSwitchChanged:(UISwitch *)sw {
+    NSArray<NSString *> *keys = @[kDockEdgeTap, kDockTwoFinger, kDockLongPress];
+    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:keys[sw.tag]];
+    [self.shell applyDockSettings];
+}
+- (void)permissionResetTapped { [self.shell resetPermissionMemory]; }
+- (void)clearCacheTapped {
+    [self.shell clearCacheForProfile:self.shell.currentProfile allData:NO
+                          completion:nil];
+}
+- (void)clearAllTapped {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"清除全部网站数据？", nil)
+                         message:NSLocalizedString(@"当前配置的 localStorage、cookie、缓存都会清掉，登录状态会退出。站点文件保留。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"清除", nil)
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *a) {
+        [self.shell clearCacheForProfile:self.shell.currentProfile allData:YES
+                              completion:nil];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)exportTapped {
+    [self.shell exportProfile:self.shell.currentProfile fromViewController:self];
+}
+- (void)restoreTapped {
+    if (![self.shell profileHasBackup:self.shell.currentProfileID]) {
+        [self.shell showToast:NSLocalizedString(@"还没有上一版可恢复（覆盖导入后会自动保留）", nil)];
+        return;
+    }
+    [self.shell restoreBackupForProfile:self.shell.currentProfile];
+    [self refreshStorageLabel];
+}
+- (void)operationLogTapped {
+    HSLog(NSLocalizedString(@"打开操作日志页", nil));
+    LogViewController *log = [[LogViewController alloc] init];
+    [self.navigationController pushViewController:log animated:YES];
+}
+- (void)diagnosticsTapped {
+    NSString *path = [DocumentsDirectory()
+        stringByAppendingPathComponent:@"HTMLShell-diagnostics.log"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+        [NSLocalizedString(@"(暂无日志)\n", nil) writeToFile:path atomically:YES
+                           encoding:NSUTF8StringEncoding error:nil];
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[[NSURL fileURLWithPath:path]]
+        applicationActivities:nil];
+    share.popoverPresentationController.sourceView = self.view;
+    share.popoverPresentationController.sourceRect =
+        CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
+    [self presentViewController:share animated:YES completion:nil];
+}
+@end
+
+#pragma mark - Operation log / paste import (v3.1)
+
+@implementation LogViewController {
+    UITextView *_textView;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = HSBgBase();
+    self.title = NSLocalizedString(@"操作日志", nil);
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"一键复制", nil) style:UIBarButtonItemStyleDone
+               target:self action:@selector(copyTapped)];
+    UIView *logGlass = [[UIView alloc] initWithFrame:self.view.bounds];
+    logGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                UIViewAutoresizingFlexibleHeight;
+    logGlass.userInteractionEnabled = NO;
+    HSInstallGlassBackground(logGlass, 0, UIBlurEffectStyleSystemMaterial);
+    [self.view addSubview:logGlass];
+    _textView = [[UITextView alloc] initWithFrame:self.view.bounds];
+    _textView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+    _textView.editable = NO;
+    _textView.backgroundColor = UIColor.clearColor;
+    _textView.textColor = HSTextPrimary();
+    _textView.font = [UIFont monospacedSystemFontOfSize:12
+                                                weight:UIFontWeightRegular];
+    _textView.textContainerInset = UIEdgeInsetsMake(16, 14, 32, 14);
+    [self.view addSubview:_textView];
+    [self refresh];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refresh];
+}
+- (void)refresh {
+    NSString *version = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    _textView.text = [NSString stringWithFormat:
+        NSLocalizedString(@"HTML空壳 %@ 操作日志（最近在最下面）\n%@", nil),
+        version ?: @"?", HSRecentLogText()];
+    [_textView scrollRangeToVisible:NSMakeRange(_textView.text.length, 0)];
+}
+- (void)copyTapped {
+    UIPasteboard.generalPasteboard.string = _textView.text ?: @"";
+    HSLog(NSLocalizedString(@"操作日志已一键复制", nil));
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"已复制", nil)
+                         message:NSLocalizedString(@"操作日志已复制到剪贴板，可直接粘贴发送。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+@end
+
+@implementation PasteImportViewController {
+    UITextView *_textView;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = HSBgElevated();
+    self.title = NSLocalizedString(@"粘贴 HTML 代码", nil);
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"取消", nil) style:UIBarButtonItemStylePlain
+               target:self action:@selector(cancelTapped)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"存为 index.html 并打开", nil) style:UIBarButtonItemStyleDone
+               target:self action:@selector(importTapped)];
+    UILabel *hint = HSLabel(
+        NSLocalizedString(@"把完整 HTML 代码粘贴到下面，导入后存为目标配置的 index.html 并立即加载。这是不用文件选择器的兜底入口。", nil),
+        13, UIFontWeightRegular, HSTextSecondary());
+    hint.frame = CGRectMake(20, 16, self.view.bounds.size.width - 40, 40);
+    hint.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.view addSubview:hint];
+    _textView = [[UITextView alloc] initWithFrame:
+        CGRectMake(16, 64, self.view.bounds.size.width - 32,
+                   self.view.bounds.size.height - 96)];
+    _textView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+    _textView.backgroundColor = HSCard();
+    _textView.textColor = HSTextPrimary();
+    _textView.tintColor = HSMint();
+    _textView.layer.cornerCurve = kCACornerCurveContinuous;
+    _textView.font = [UIFont monospacedSystemFontOfSize:13
+                                                weight:UIFontWeightRegular];
+    _textView.layer.cornerRadius = 14;
+    _textView.layer.borderWidth = 1;
+    _textView.layer.borderColor = HSGlassBorder().CGColor;
+    _textView.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    _textView.autocorrectionType = UITextAutocorrectionTypeNo;
+    NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
+    NSString *lower = clip.lowercaseString;
+    if ([lower containsString:@"<html"] || [lower containsString:@"<!doctype"] ||
+        [lower containsString:@"<body"] || [lower containsString:@"<div"]) {
+        _textView.text = clip;
+    }
+    [self.view addSubview:_textView];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!_textView.text.length) [_textView becomeFirstResponder];
+}
+- (void)cancelTapped {
+    HSLog(NSLocalizedString(@"粘贴 HTML 导入：用户取消", nil));
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)importTapped {
+    NSString *html = [_textView.text
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!html.length) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"还没有代码", nil)
+                             message:NSLocalizedString(@"先把 HTML 代码粘贴进来，再点导入。", nil)
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    void (^onImport)(NSString *) = self.onImport;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (onImport) onImport(html);
+    }];
+}
+@end
+
+#pragma mark - Tools
+
+@implementation ToolsViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = HSBgBase();
+    HSApplyMaxContentSize(self.view);
+    self.title = NSLocalizedString(@"工具", nil);
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:NSLocalizedString(@"关闭", nil) style:UIBarButtonItemStylePlain
+               target:self action:@selector(closeTapped)];
+    UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                              UIViewAutoresizingFlexibleHeight;
+    [self.view addSubview:scroll];
+    CGFloat w = MIN(self.view.bounds.size.width - 40, 560);
+    CGFloat x = (self.view.bounds.size.width - w) / 2;
+    CGFloat y = 16;
+    NSURL *url = self.shell.webView.URL;
+    UILabel *info = HSLabel([NSString stringWithFormat:@"%@\n%@",
+        self.shell.webView.title.length ? self.shell.webView.title : NSLocalizedString(@"（无标题）", nil),
+        url.absoluteString ?: @""],
+        13, UIFontWeightRegular, HSTextSecondary());
+    info.frame = CGRectMake(x + 4, y, w - 8, 44);
+    [scroll addSubview:info];
+    y += 52;
+    NSArray<NSArray<NSString *> *> *tools = @[
+        @[@"house", NSLocalizedString(@"回站点首页", nil), @"homeTapped"],
+        @[@"magnifyingglass", NSLocalizedString(@"查找页内文字", nil), @"findTapped"],
+        @[@"square.and.arrow.up", NSLocalizedString(@"分享当前页", nil), @"shareTapped"],
+        @[@"doc.richtext", NSLocalizedString(@"导出为 PDF", nil), @"pdfTapped"],
+        @[@"printer", NSLocalizedString(@"打印", nil), @"printTapped"],
+        @[@"doc.on.doc", NSLocalizedString(@"复制当前链接", nil), @"copyLinkTapped"],
+        @[@"safari", NSLocalizedString(@"在 Safari 打开", nil), @"safariTapped"],
+        @[@"plus.magnifyingglass", NSLocalizedString(@"放大网页", nil), @"zoomInTapped"],
+        @[@"minus.magnifyingglass", NSLocalizedString(@"缩小网页", nil), @"zoomOutTapped"],
+        @[@"arrow.counterclockwise", NSLocalizedString(@"缩放复位 100%", nil), @"zoomResetTapped"],
+        @[@"square.and.arrow.down", NSLocalizedString(@"导入站点", nil), @"importTapped"],
+        @[@"square.on.square", NSLocalizedString(@"多开配置", nil), @"profilesTapped"],
+        @[@"gearshape.fill", NSLocalizedString(@"设置", nil), @"settingsTapped"],
+    ];
+    for (NSArray<NSString *> *tool in tools) {
+        UIButton *b = HSGhostButton(tool[1], tool[0]);
+        b.frame = CGRectMake(x, y, w, 52);
+        b.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+        UIButtonConfiguration *cfg = b.configuration;
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(0, 18, 0, 18);
+        b.configuration = cfg;
+        [b addTarget:self action:NSSelectorFromString(tool[2])
+            forControlEvents:UIControlEventTouchUpInside];
+        [scroll addSubview:b];
+        y += 52 + 10;
+    }
+    scroll.contentSize = CGSizeMake(self.view.bounds.size.width, y + 24);
+}
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:^{
+        [self.shell sheetDidDismiss];
+    }];
+}
+- (void)dismissThen:(void (^)(void))action {
+    [self dismissViewControllerAnimated:YES completion:^{
+        action();
+        [self.shell sheetDidDismiss];
+    }];
+}
+- (void)homeTapped { [self dismissThen:^{ [self.shell goHome]; }]; }
+- (void)findTapped { [self dismissThen:^{ [self.shell showFindBar]; }]; }
+- (void)shareTapped { [self.shell shareCurrentPageFrom:self]; }
+- (void)pdfTapped { [self dismissThen:^{ [self.shell exportCurrentPagePDFFrom:self.shell]; }]; }
+- (void)printTapped { [self dismissThen:^{ [self.shell printCurrentPage]; }]; }
+- (void)copyLinkTapped {
+    NSURL *url = self.shell.webView.URL;
+    if (url) {
+        UIPasteboard.generalPasteboard.URL = url;
+        [self.shell showToast:NSLocalizedString(@"链接已复制", nil) success:YES];
+    }
+    [self closeTapped];
+}
+- (void)safariTapped {
+    NSURL *url = self.shell.webView.URL;
+    if (url && ([url.scheme isEqualToString:@"http"] ||
+                [url.scheme isEqualToString:@"https"])) {
+        [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
+    } else {
+        [self.shell showToast:NSLocalizedString(@"本地站点没有可在 Safari 打开的链接", nil)];
+    }
+    [self closeTapped];
+}
+- (void)zoomInTapped {
+    CGFloat zoom = [NSUserDefaults.standardUserDefaults doubleForKey:kPageZoom];
+    [self.shell applyPageZoom:zoom + 0.1];
+    [self.shell showToast:[NSString stringWithFormat:NSLocalizedString(@"缩放 %ld%%", nil),
+        (long)lround([NSUserDefaults.standardUserDefaults doubleForKey:kPageZoom] * 100)]];
+}
+- (void)zoomOutTapped {
+    CGFloat zoom = [NSUserDefaults.standardUserDefaults doubleForKey:kPageZoom];
+    [self.shell applyPageZoom:zoom - 0.1];
+    [self.shell showToast:[NSString stringWithFormat:NSLocalizedString(@"缩放 %ld%%", nil),
+        (long)lround([NSUserDefaults.standardUserDefaults doubleForKey:kPageZoom] * 100)]];
+}
+- (void)zoomResetTapped {
+    [self.shell applyPageZoom:1.0];
+    [self.shell showToast:NSLocalizedString(@"缩放已复位 100%", nil) success:YES];
+}
+- (void)importTapped { [self dismissThen:^{ [self.shell presentImportSheet]; }]; }
+- (void)profilesTapped { [self dismissThen:^{ [self.shell presentProfileManager]; }]; }
+- (void)settingsTapped { [self dismissThen:^{ [self.shell presentSettings]; }]; }
+@end
+
+#pragma mark - App delegate
+
+@interface AppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@property (nonatomic, strong) ShellViewController *rootViewController;
+@end
+@implementation AppDelegate
+- (BOOL)application:(UIApplication *)application
+    didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    self.rootViewController = [[ShellViewController alloc] init];
+    self.window.rootViewController = self.rootViewController;
+    [self.window makeKeyAndVisible];
+    NSURL *url = launchOptions[UIApplicationLaunchOptionsURLKey];
+    if (url && url.isFileURL) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.rootViewController presentImportSheetWithExternalURL:url];
+        });
+    }
+    return YES;
+}
+- (BOOL)application:(UIApplication *)app
+            openURL:(NSURL *)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    if (url.isFileURL) {
+        // Never silently overwrite: always confirm target first.
+        [self.rootViewController presentImportSheetWithExternalURL:url];
+        return YES;
+    }
+    return NO;
+}
+- (UIInterfaceOrientationMask)application:(UIApplication *)application
+    supportedInterfaceOrientationsForWindow:(UIWindow *)window {
+    NSInteger mode = [NSUserDefaults.standardUserDefaults integerForKey:kOrientationMode];
+    if (mode == 1) return UIInterfaceOrientationMaskPortrait;
+    if (mode == 2) return UIInterfaceOrientationMaskLandscape;
+    return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+@end
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class));
+    }
+}

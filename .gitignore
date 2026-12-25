@@ -1,0 +1,38 @@
+# Signing material — never commit
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.cer
+*.key
+*.pem
+*.keystore
+signing/
+certs/
+
+# Build outputs / binaries (attach to Releases instead)
+*.ipa
+*.apk
+*.app/
+Payload/
+out/
+build/
+*.o
+*.dylib
+
+# SDKs (obtain separately, see ios/README.md and android/README.md)
+*.sdk/
+sdks/
+theos/
+local.properties
+
+# Tooling / OS / editor
+__pycache__/
+*.pyc
+.venv/
+.gradle/
+.DS_Store
+*.swp
+.idea/
+.vscode/
+*.iml

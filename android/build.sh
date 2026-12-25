@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# HTMLShell Android — command-line build without Android Studio / Gradle.
+# Requirements: JDK 17 and Android SDK with platform android-34 +
+# build-tools 34.0.0. Point ANDROID_HOME at the SDK (or ANDROID_SDK_ROOT).
+#
+#   export ANDROID_HOME=$HOME/Android/Sdk
+#   ./build.sh            # -> build/HTMLShell-android-1.0-debug.apk
+#
+# The APK is signed with a locally generated DEBUG key (build/debug.keystore)
+# so it can be installed directly for testing. It is NOT a release signature.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+if [ -z "$SDK" ]; then echo "Set ANDROID_HOME to your Android SDK path."; exit 1; fi
+BT="$SDK/build-tools/34.0.0"
+PLATFORM="$SDK/platforms/android-34/android.jar"
+for tool in "$BT/aapt2" "$BT/d8" "$BT/zipalign" "$BT/apksigner" "$PLATFORM"; do
+  [ -e "$tool" ] || { echo "Missing: $tool (install via sdkmanager \"platforms;android-34\" \"build-tools;34.0.0\")"; exit 1; }
+done
+command -v javac >/dev/null || { echo "javac not found — install JDK 17."; exit 1; }
+
+OUT=build
+rm -rf "$OUT/gen" "$OUT/classes" "$OUT/compiled_res.zip"
+mkdir -p "$OUT/gen" "$OUT/classes"
+
+echo "== aapt2 compile/link resources =="
+"$BT/aapt2" compile --dir app/src/main/res -o "$OUT/compiled_res.zip"
+"$BT/aapt2" link -o "$OUT/unsigned.apk" \
+  -I "$PLATFORM" \
+  --manifest app/src/main/AndroidManifest.xml \
+  --java "$OUT/gen" \
+  --min-sdk-version 28 --target-sdk-version 34 \
+  --version-code 1 --version-name 1.0 \
+  "$OUT/compiled_res.zip"
+
+echo "== javac =="
+find app/src/main/java "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
+javac --release 8 -encoding UTF-8 -cp "$PLATFORM" \
+  -d "$OUT/classes" @"$OUT/sources.txt"
+
+echo "== d8 =="
+"$BT/d8" --release --min-api 28 --lib "$PLATFORM" \
+  --output "$OUT" $(find "$OUT/classes" -name '*.class')
+
+echo "== package =="
+cp "$OUT/unsigned.apk" "$OUT/packaged.apk"
+(cd "$OUT" && zip -q packaged.apk classes.dex)
+"$BT/zipalign" -f 4 "$OUT/packaged.apk" "$OUT/aligned.apk"
+
+echo "== sign (debug key) =="
+if [ ! -f "$OUT/debug.keystore" ]; then
+  keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android \
+    -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+    -validity 10000 -dname "CN=Android Debug,O=HTMLShell,C=US" >/dev/null 2>&1
+fi
+"$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
+  --key-pass pass:android --ks-key-alias androiddebugkey \
+  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$OUT/HTMLShell-android-1.0-debug.apk" "$OUT/aligned.apk"
+
+echo "Done: $OUT/HTMLShell-android-1.0-debug.apk"

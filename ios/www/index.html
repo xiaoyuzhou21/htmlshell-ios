@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title data-i18n="appName">HTML空壳</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { min-height:100%; }
+  body {
+    font-family:-apple-system,"PingFang SC","Helvetica Neue",sans-serif;
+    background:radial-gradient(120% 90% at 50% 0%, #1c2447 0%, #0b0d14 62%);
+    color:#f2ead2; min-height:100dvh;
+    display:flex; align-items:flex-start; justify-content:center;
+    padding:48px 20px 40px;
+  }
+  .wrap { width:min(400px,100%); display:flex; flex-direction:column; align-items:center; }
+  .star { width:96px; height:96px; filter:drop-shadow(0 6px 18px rgba(245,201,92,.45));
+          animation:floaty 3.2s ease-in-out infinite alternate; }
+  @keyframes floaty { from { transform:translateY(-4px);} to { transform:translateY(4px);} }
+  @media (prefers-reduced-motion: reduce) { .star { animation:none; } }
+  h1 { font-size:30px; font-weight:700; line-height:36px; margin-top:18px; letter-spacing:.04em; }
+  .sub { color:#b9c0d8; font-size:15px; line-height:21px; text-align:center; margin-top:8px; }
+  .pill {
+    margin-top:16px; height:30px; padding:0 14px; border-radius:15px; cursor:pointer;
+    background:rgba(140,224,196,.08); border:1px solid rgba(140,224,196,.55);
+    color:#c9f2e2; font-size:13px; display:flex; align-items:center; gap:7px;
+  }
+  .pill:active { background:rgba(140,224,196,.18); }
+  .pill svg { width:15px; height:15px; }
+  .big {
+    margin-top:24px; width:100%; height:58px; border:0; cursor:pointer;
+    background:linear-gradient(180deg,#ffe9b0,#f5c95c); color:#4a3503;
+    font-size:18px; font-weight:700; border-radius:18px;
+    box-shadow:0 10px 28px rgba(245,201,92,.35);
+    display:flex; align-items:center; justify-content:center; gap:8px;
+  }
+  .big:active { transform:scale(.985); }
+  .big svg { width:20px; height:20px; }
+  .row { display:flex; gap:12px; width:100%; margin-top:12px; }
+  .ghost {
+    flex:1; height:52px; cursor:pointer; background:rgba(255,255,255,.055);
+    color:#f2ead2; border:1px solid rgba(255,255,255,.12);
+    font-size:15px; font-weight:600; border-radius:15px;
+    display:flex; align-items:center; justify-content:center; gap:7px;
+  }
+  .ghost:active { background:rgba(255,255,255,.09); }
+  .ghost svg { width:17px; height:17px; }
+  .card {
+    width:100%; margin-top:14px; background:rgba(255,255,255,.055);
+    border:1px solid rgba(255,255,255,.12); border-radius:20px; padding:18px;
+  }
+  .cards { width:100%; margin-top:8px; }
+  .card h2 { font-size:15px; color:#ffe9b0; margin-bottom:8px; }
+  .card li { font-size:13px; line-height:19px; color:#cfd6ea; margin-left:18px; }
+  .card b { color:#f2ead2; }
+  .hint { margin-top:18px; font-size:12px; line-height:17px; color:rgba(185,192,216,.55);
+          text-align:center; }
+  /* Liquid Glass (web side): translucent material, backdrop blur +
+     saturation, bright rim. Falls back to translucent fill where
+     backdrop-filter is unsupported. */
+  .pill,.ghost,.card {
+    background:rgba(255,255,255,.10);
+    -webkit-backdrop-filter:blur(18px) saturate(160%);
+    backdrop-filter:blur(18px) saturate(160%);
+    border:1px solid rgba(255,255,255,.28);
+    box-shadow:inset 0 1px 0 rgba(255,255,255,.35), 0 8px 24px rgba(0,0,0,.18);
+  }
+  .big { box-shadow:inset 0 1px 0 rgba(255,255,255,.65), 0 10px 28px rgba(245,201,92,.35); }
+  @media (prefers-color-scheme: light) {
+    body { background:radial-gradient(120% 90% at 50% 0%, #dfe8ff 0%, #eef1f8 62%);
+           color:#1b1e2b; }
+    .sub { color:#454c63; }
+    .pill { color:#0b5c46; border-color:rgba(11,122,92,.45); }
+    .ghost { color:#1b1e2b; background:rgba(255,255,255,.45);
+             border-color:rgba(255,255,255,.75); }
+    .card { background:rgba(255,255,255,.45); border-color:rgba(255,255,255,.75); }
+    .card h2 { color:#8a5e00; }
+    .card li { color:#333a52; }
+    .card b { color:#1b1e2b; }
+    .hint { color:rgba(69,76,99,.65); }
+  }
+  @media (orientation:landscape) and (max-height:600px) {
+    body { align-items:center; padding:20px; }
+    .wrap { width:min(760px,100%); flex-direction:row; align-items:center; gap:36px; }
+    .left { flex:0 0 38%; display:flex; flex-direction:column; align-items:center; }
+    .right { flex:1; min-width:0; }
+    .big { margin-top:0; }
+    .cards { display:none; }
+    .hint { display:none; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="left">
+    <!-- Origami star + mint scarf, drawn as SVG (no emoji). -->
+    <svg class="star" viewBox="0 0 100 100" aria-hidden="true">
+      <polygon points="50,4 61,37 96,37 68,58 79,92 50,71 21,92 32,58 4,37 39,37"
+               fill="#ffe9b0" stroke="#f5c95c" stroke-width="2" stroke-linejoin="round"/>
+      <g stroke="#f0c66e" stroke-width="1.4" opacity=".8">
+        <line x1="50" y1="52" x2="39" y2="37"/><line x1="50" y1="52" x2="61" y2="37"/>
+        <line x1="50" y1="52" x2="68" y2="58"/><line x1="50" y1="52" x2="50" y2="71"/>
+        <line x1="50" y1="52" x2="32" y2="58"/>
+      </g>
+      <circle cx="42" cy="48" r="2.6" fill="#7a5a1a"/>
+      <circle cx="58" cy="48" r="2.6" fill="#7a5a1a"/>
+      <path d="M43 56 Q50 61 57 56" fill="none" stroke="#7a5a1a" stroke-width="2.2"
+            stroke-linecap="round"/>
+      <rect x="33" y="64" width="34" height="8" rx="4" fill="#8ce0c4"/>
+      <polygon points="58,70 70,70 74,88 62,89" fill="#70cdb0"/>
+    </svg>
+    <h1 data-i18n="appName">HTML空壳</h1>
+    <p class="sub" data-i18n-html="sub">空壳默认是空的，不用预先打包。<br>导入你的 HTML，立即全解析加载。</p>
+    <button class="pill" onclick="shell('profiles')" aria-label="当前配置，点按打开配置列表" data-i18n-aria="pillAria">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#8ce0c4" stroke-width="2">
+        <rect x="8" y="8" width="12" height="12" rx="2.5"/>
+        <path d="M16 8V6a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 6v7.5A2.5 2.5 0 0 0 6 16h2"/>
+      </svg>
+      <span><span data-i18n="currentPrefix">当前配置：</span>{{PROFILE_NAME}}<span data-i18n="storageSuffix"> · 单独存储</span></span>
+    </button>
+  </div>
+  <div class="right">
+    <button class="big" onclick="shell('importFile')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#4a3503" stroke-width="2.2"
+           stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 3v11"/><path d="M7 10l5 5 5-5"/>
+        <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/>
+      </svg>
+      <span data-i18n="importBig">导入 HTML / ZIP</span>
+    </button>
+    <div class="row">
+      <button class="ghost" onclick="shell('importFolder')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#8ce0c4" stroke-width="2"
+             stroke-linejoin="round">
+          <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+        </svg>
+        <span data-i18n="importFolder">导入文件夹</span>
+      </button>
+      <button class="ghost" onclick="shell('profiles')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="#ffe9b0" stroke-width="2">
+          <rect x="8" y="8" width="12" height="12" rx="2.5"/>
+          <path d="M16 8V6a2.5 2.5 0 0 0-2.5-2.5H6A2.5 2.5 0 0 0 3.5 6v7.5A2.5 2.5 0 0 0 6 16h2"/>
+        </svg>
+        <span data-i18n="profiles">多开配置</span>
+      </button>
+    </div>
+    <div class="row">
+      <button class="ghost" onclick="shell('importURL')" data-i18n="importURL">从链接导入</button>
+      <button class="ghost" onclick="shell('importClipboard')" data-i18n="importClipboard">从剪贴板导入</button>
+    </div>
+    <div class="row">
+      <button class="ghost" onclick="shell('importPaste')" data-i18n="importPaste">粘贴 HTML 代码导入（兜底）</button>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <h2 data-i18n="card1Title">全解析导入</h2>
+        <ul>
+          <li data-i18n-html="card1Li1"><b>ZIP 整站包</b>：原生解压全部文件，自动定位 index.html，相对路径、fetch、视频拖动都可用。</li>
+          <li data-i18n-html="card1Li2"><b>整个文件夹</b>：整包复制进来，同样自动定位入口。</li>
+          <li data-i18n-html="card1Li3"><b>单个 HTML / 链接 / 剪贴板</b>：不用电脑也能换站点；导入前会确认覆盖，并保留上一版可恢复。</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2 data-i18n="card2Title">多开 · 单独存储</h2>
+        <ul>
+          <li data-i18n-html="card2Li1">每个配置<b>单独存储</b>：独立目录、独立 localStorage / cookie / 缓存，互不串数据。</li>
+          <li data-i18n-html="card2Li2">点侧边<b>星星把手</b>展开后退 / 前进 / 刷新 / 导入 / 多开 / 设置；静置会自动淡出贴边，轻点边缘唤出。</li>
+          <li data-i18n-html="card2Li3">也能从其他 App 分享 .html/.zip 进来，或在「文件」App 把站点拖进 Documents。</li>
+        </ul>
+      </div>
+    </div>
+    <p class="hint" data-i18n="hint">按键太挡？在星星坞的「设置」里可调大小、透明度、停靠位置与显隐模式。</p>
+  </div>
+</div>
+<script>
+var SHELL_TOKEN="{{SHELL_TOKEN}}";
+var SHELL_LANG="{{SHELL_LANG}}";
+  // Bilingual guide page (zh-Hans / English). Native injects the bundle's
+  // preferred localization as SHELL_LANG; outside the app (placeholder
+  // unreplaced) fall back to navigator.language. Chinese -> Chinese,
+  // everything else -> English, matching the native side.
+  var STRINGS = {
+    zh: {
+      appName: 'HTML空壳',
+      sub: '空壳默认是空的，不用预先打包。<br>导入你的 HTML，立即全解析加载。',
+      pillAria: '当前配置，点按打开配置列表',
+      currentPrefix: '当前配置：',
+      storageSuffix: ' · 单独存储',
+      importBig: '导入 HTML / ZIP',
+      importFolder: '导入文件夹',
+      profiles: '多开配置',
+      importURL: '从链接导入',
+      importClipboard: '从剪贴板导入',
+      importPaste: '粘贴 HTML 代码导入（兜底）',
+      card1Title: '全解析导入',
+      card1Li1: '<b>ZIP 整站包</b>：原生解压全部文件，自动定位 index.html，相对路径、fetch、视频拖动都可用。',
+      card1Li2: '<b>整个文件夹</b>：整包复制进来，同样自动定位入口。',
+      card1Li3: '<b>单个 HTML / 链接 / 剪贴板</b>：不用电脑也能换站点；导入前会确认覆盖，并保留上一版可恢复。',
+      card2Title: '多开 · 单独存储',
+      card2Li1: '每个配置<b>单独存储</b>：独立目录、独立 localStorage / cookie / 缓存，互不串数据。',
+      card2Li2: '点侧边<b>星星把手</b>展开后退 / 前进 / 刷新 / 导入 / 多开 / 设置；静置会自动淡出贴边，轻点边缘唤出。',
+      card2Li3: '也能从其他 App 分享 .html/.zip 进来，或在「文件」App 把站点拖进 Documents。',
+      hint: '按键太挡？在星星坞的「设置」里可调大小、透明度、停靠位置与显隐模式。',
+      alertOutside: '请在 HTML空壳 App 内点导入'
+    },
+    en: {
+      appName: 'HTML Shell',
+      sub: 'The shell starts empty — nothing to pre-pack.<br>Import your HTML and it loads fully parsed, right away.',
+      pillAria: 'Current profile. Tap to open the profiles list',
+      currentPrefix: 'Current profile: ',
+      storageSuffix: ' · separate storage',
+      importBig: 'Import HTML / ZIP',
+      importFolder: 'Import Folder',
+      profiles: 'Profiles',
+      importURL: 'Import from Link',
+      importClipboard: 'Import from Clipboard',
+      importPaste: 'Paste HTML Code (Fallback)',
+      card1Title: 'Full-Parse Import',
+      card1Li1: '<b>ZIP site package</b>: everything is unzipped natively and index.html is found automatically; relative paths, fetch and video seeking all work.',
+      card1Li2: '<b>Whole folder</b>: copied in as a whole, entry page found the same way.',
+      card1Li3: '<b>Single HTML / link / clipboard</b>: swap sites without a computer; overwrites ask first and keep the previous version for restore.',
+      card2Title: 'Profiles · Separate Storage',
+      card2Li1: 'Each profile has <b>separate storage</b>: its own folder, localStorage, cookies and cache — no data leaks between profiles.',
+      card2Li2: 'Tap the <b>star handle</b> at the edge to expand Back / Forward / Reload / Import / Profiles / Settings; it fades to the edge when idle — tap the edge to wake it.',
+      card2Li3: 'You can also share .html/.zip in from other apps, or drop a site into Documents in the Files app.',
+      hint: 'Keys in the way? Adjust size, opacity, dock position and visibility mode in Star Dock Settings.',
+      alertOutside: 'Please tap Import inside the HTML Shell app'
+    }
+  };
+  var lang = (SHELL_LANG && SHELL_LANG.indexOf('{{') !== 0)
+    ? SHELL_LANG : (navigator.language || 'en');
+  var T = /^zh/i.test(lang) ? STRINGS.zh : STRINGS.en;
+  document.documentElement.lang = (T === STRINGS.zh) ? 'zh-CN' : 'en';
+  document.title = T.appName;
+  function applyI18n() {
+    var nodes = document.querySelectorAll('[data-i18n]');
+    for (var i = 0; i < nodes.length; i++)
+      if (T[nodes[i].getAttribute('data-i18n')])
+        nodes[i].textContent = T[nodes[i].getAttribute('data-i18n')];
+    nodes = document.querySelectorAll('[data-i18n-html]');
+    for (var i = 0; i < nodes.length; i++)
+      if (T[nodes[i].getAttribute('data-i18n-html')])
+        nodes[i].innerHTML = T[nodes[i].getAttribute('data-i18n-html')];
+    nodes = document.querySelectorAll('[data-i18n-aria]');
+    for (var i = 0; i < nodes.length; i++)
+      if (T[nodes[i].getAttribute('data-i18n-aria')])
+        nodes[i].setAttribute('aria-label', T[nodes[i].getAttribute('data-i18n-aria')]);
+  }
+  applyI18n();
+  function shell(action) {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.shell) {
+      window.webkit.messageHandlers.shell.postMessage({action: action, token: SHELL_TOKEN});
+    } else {
+      alert(T.alertOutside);
+    }
+  }
+</script>
+</body>
+</html>

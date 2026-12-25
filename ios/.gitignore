@@ -1,0 +1,36 @@
+# Signing material — never commit
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+*.cer
+*.key
+*.pem
+signing/
+certs/
+
+# Build outputs / binaries
+*.ipa
+*.app/
+Payload/
+out/
+build/
+*.o
+*.dylib
+HTMLShell
+
+# SDKs (obtain separately, see README)
+*.sdk/
+sdks/
+theos/
+
+# Python / tooling
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/
