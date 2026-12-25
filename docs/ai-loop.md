@@ -122,10 +122,35 @@ https 且以 `.html/.htm/.zip/.stardock` 结尾，参数限长，落地页防 XS
   未声明内容默认拒绝敏感权限。权限确认不是完整沙箱，边界见
   仓库根 `SECURITY.md`。
 
+## 补齐的回路环节
+
+- **截图推断** `stardock-cli screenshot <截图.png>`：本地像素统计
+  推断尺寸/方向/主色板/themeColor 候选/明暗与安全区贴边风险
+  （JPEG 仅尺寸），不上传、不内置模型。
+- **不兼容 API 专项** `stardock-cli compat-api <路径>`（也并入
+  `check`）：WebUSB/蓝牙/File System Access/SharedArrayBuffer/
+  裸 import/Node 内置/JSX 等在容器不存在或行为不同的 API，
+  每条给替代方案；error 级不清零不打包。
+- **GitHub/Vite/React 导入** `stardock-cli import <github URL|目录>
+  [--build]`：识别 Vite/CRA/Next/静态站；有 dist 直接打包并把
+  绝对路径改相对；未构建拒绝并给构建指引（绝不塞未打包源码）；
+  `--build` 执行仓库 npm 脚本，只对可信仓库。GitHub 只走
+  codeload 官方归档。
+- **Fork/Remix 来源链** `stardock-cli fork <父包> <工作目录>` 解包
+  并记录 `.stardock-fork.json`，之后 `pack` 自动把
+  `parentSha256/forkedFrom*` 写进 provenance；`lineage` 查看。
+  加密包不可 Fork。
+- **反馈包回传 AI** `stardock-cli feedback <路径> --log 日志
+  --screenshot 截图 --note 现象`：检查报告+不兼容 API+日志+
+  截图（含推断）+`PROMPT-FOR-AI.md` 打成 zip，发回 AI 整份修复。
+- **一条龙** `stardock-cli loop <路径> [--preview]`：
+  check→pack→share 链接，error 停在 check 并给修复清单。
+
 ## 现状与路线
 
 已落地：三条生成入口、CLI 全套（infer/manifest/check/pack/preview/
-share/qr）+ 自测、MCP server 雏形、电脑版 DevPush 扫码/热同步、
+share/qr/screenshot/compat-api/import/fork/lineage/feedback/loop）
++ 自测、MCP server（13 工具）、电脑版 DevPush 扫码/热同步、
 分享落地页。未做（按价值排序）：
 
 1. 电脑版内嵌「检查报告」面板与一键修复提示（复用 CLI 规则）；

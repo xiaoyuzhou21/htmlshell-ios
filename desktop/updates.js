@@ -36,9 +36,10 @@ function compareVersions(a, b) {
 }
 /* 从 Release JSON 提取电脑版版本：优先桌面资产名 StarDock-X.Y.Z-...，无桌面资产返回 null */
 function desktopVersionFromRelease(release) {
-  const assets = (release && release.assets) || [];
+  const assets = release && Array.isArray(release.assets)
+    ? release.assets : [];
   for (const a of assets) {
-    const m = String(a.name || '').match(/^StarDock-(\d+\.\d+\.\d+)-.*\.(dmg|exe)$/i);
+    const m = String((a && a.name) || '').match(/^StarDock-(\d+\.\d+\.\d+)-.*\.(dmg|exe)$/i);
     if (m) return m[1];
   }
   return null;
@@ -49,7 +50,8 @@ function evaluateUpdate(currentVersion, release) {
     current: currentVersion,
     latest: latest,
     tag: (release && release.tag_name) || '',
-    url: (release && release.html_url) || LINKS.releases,
+    url: (release && typeof release.html_url === 'string'
+      && release.html_url) || LINKS.releases,
     hasUpdate: !!latest && compareVersions(latest, currentVersion) > 0
   };
 }
@@ -72,36 +74,56 @@ function evaluateManifest(currentVersion, manifest) {
     hasUpdate: !!latest && compareVersions(latest, currentVersion) > 0
   };
 }
-function fetchJson(url, timeoutMs, redirectsLeft) {
+function fetchJson(url, timeoutMs, redirectsLeft, getImpl) {
   return new Promise((resolve, reject) => {
-    const req = https.get(url, {
+    let settled = false;
+    const done = (fn, v) => { if (!settled) { settled = true; clearTimeout(deadline); fn(v); } };
+    // 绝对截止：慢滴漏数据也不能无限拖（socket timeout 只管空闲）。
+    const deadline = setTimeout(() => {
+      try { req.destroy(new Error('timeout')); } catch (e) {}
+      done(reject, new Error('timeout'));
+    }, timeoutMs || 6000);
+    if (deadline.unref) deadline.unref();
+    const get = getImpl || https.get;
+    const req = get(url, {
       headers: { 'User-Agent': 'StarDock-Desktop', Accept: 'application/json' },
       timeout: timeoutMs || 6000
     }, (res) => {
+      res.on('error', (e) => done(reject, e));
+      res.on('aborted', () => done(reject, new Error('aborted')));
       if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location) {
         res.resume();
-        if ((redirectsLeft == null ? 3 : redirectsLeft) <= 0) return reject(new Error('too many redirects'));
+        if ((redirectsLeft == null ? 3 : redirectsLeft) <= 0) return done(reject, new Error('too many redirects'));
         let next;
-        try { next = new URL(res.headers.location, url); } catch (e) { return reject(e); }
-        if (next.protocol !== 'https:') return reject(new Error('redirect to non-https'));
-        return resolve(fetchJson(next.href, timeoutMs, (redirectsLeft == null ? 3 : redirectsLeft) - 1));
+        try { next = new URL(res.headers.location, url); } catch (e) { return done(reject, e); }
+        if (next.protocol !== 'https:') return done(reject, new Error('redirect to non-https'));
+        return done(resolve, fetchJson(next.href, timeoutMs, (redirectsLeft == null ? 3 : redirectsLeft) - 1, getImpl));
       }
       let body = '';
       res.on('data', (c) => { body += c; if (body.length > 1048576) req.destroy(new Error('response too large')); });
       res.on('end', () => {
-        if (res.statusCode !== 200) return reject(new Error('HTTP ' + res.statusCode + ' from ' + new URL(url).host));
-        try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
+        if (res.statusCode !== 200) return done(reject, new Error('HTTP ' + res.statusCode + ' from ' + new URL(url).host));
+        try { done(resolve, JSON.parse(body)); } catch (e) { done(reject, e); }
       });
     });
     req.on('timeout', () => req.destroy(new Error('timeout')));
-    req.on('error', reject);
+    req.on('error', (e) => done(reject, e));
   });
+}
+/* 兼容旧测试/调用面：只问 GitHub API 最新 Release。 */
+function fetchLatestRelease(timeoutMs, getImpl) {
+  return fetchJson(UPDATE_SOURCES[0].url, timeoutMs, 3,
+    getImpl ? (url, opts, cb) => getImpl(opts, cb) : null);
 }
 /* 依次尝试兜底链：拿到可用桌面版本号即返回；某源可达但无桌面版本信息
  * （如纯移动端 Release 无桌面资产）则继续问下一源，全都问不到时回退到
  * 该可达结果（latest=null、不误报）；全部不可达/不可用才抛错。
  * opts.fetchJson / opts.timeoutMs 仅供测试注入。 */
 async function checkForUpdateOnce(currentVersion, opts) {
+  if (typeof opts === 'function') {
+    // 旧调用面：注入的 fetch 直接返回 Release JSON，只问一次。
+    return evaluateUpdate(currentVersion, await opts());
+  }
   const fetch = (opts && opts.fetchJson) || ((url) => fetchJson(url, opts && opts.timeoutMs));
   const errors = [];
   let reachableFallback = null;
@@ -136,5 +158,6 @@ module.exports = {
   parseVersion, compareVersions,
   desktopVersionFromRelease, evaluateUpdate,
   desktopVersionFromManifest, evaluateManifest,
-  checkForUpdate
+  checkForUpdate,
+  _internals: { fetchJson, fetchLatestRelease }
 };

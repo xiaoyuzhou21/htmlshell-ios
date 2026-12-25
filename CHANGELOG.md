@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.16.0 — AI 闭环补齐与快照回滚 (iOS 3.16.0 + Android 1.14.0 + 桌面 1.8.0)
+
+- AI 创作闭环补齐：截图推断（主色/themeColor/方向）、不兼容 API 专项检测（并入 check 门禁）、GitHub/Vite/React 导入（dist 打包/绝对路径改相对/未构建拒绝）、Fork/Remix 来源链（provenance forkedFrom*）、日志+截图 feedback 反馈包回传 AI、loop 一条龙；MCP 扩至 13 工具并修复 stdout 协议污染
+- 版本快照/回滚/数据导出三端齐：Android 与 iOS 新增多版本快照（保留 5、回滚交换语义、回滚可再回滚）与站点 ZIP 导出，Web 存储（localStorage/IndexedDB）无可移植格式，包内如实标注 storageExported=false
+- LAN 附近批准原生 UI 接线：Android/iOS 房主弹窗批准/批准并信任/拒绝，允许开关与信任设备持久化（默认关防骚扰）
+- 修复：iOS HSLAN 脱敏污染行致编译失败、Compat lab MED-01 编解码降级门禁、Android LAN 向量测试、crypto 交叉验证编译清单、iOS 本地化缺键与蓝牙用途说明
+- 兼容集 97 项、API v2 细粒度权限、LAN 社交化、旗舰+联邦目录随本版一并发布（此前主干已落地）
+- 现行 PolyForm Noncommercial 不变；未验证：真机快照回滚/LAN 批准弹窗手感、桌面 DMG/EXE 模拟器外实测待回传
+
 ## v3.15.0 — 分享零门槛 (iOS 3.15.0 + Android 1.13.0 + 桌面 1.7.0)
 
 - 分享零门槛：分享链接「立即玩（免安装）」浏览器内下载解包沙箱运行（镜像优先、加密包引导装 App、联机件单人试玩标注、用时显示），装了星坞深链导入保存进度；PWA `?id=/?url=` 打开即玩，60 秒标准实测见 docs/share-card.md

@@ -216,6 +216,7 @@ def run_android():
             [javac, "-encoding", "UTF-8", "-d", td,
              str(base / "PackageCrypto.java"),
              str(base / "PackageManifest.java"),
+             str(base / "PermissionCore.java"),
              str(base / "UpdateCheck.java"),
              str(base / "LanProtocol.java"),
              str(ROOT / "android/tests/CryptoVectorsTest.java")],

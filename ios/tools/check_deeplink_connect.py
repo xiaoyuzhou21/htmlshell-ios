@@ -28,8 +28,8 @@ lan = (ROOT / 'HSLAN.m').read_text(encoding='utf-8')
 build = (ROOT / 'build.sh').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.15.0'
-      and info['CFBundleVersion'] == '3150', 'version 3.15.0 (3150)')
+check(info['CFBundleShortVersionString'] == '3.16.0'
+      and info['CFBundleVersion'] == '3160', 'version 3.16.0 (3160)')
 
 url_types = info.get('CFBundleURLTypes', [])
 schemes = [s for t in url_types for s in t.get('CFBundleURLSchemes', [])]

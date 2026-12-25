@@ -44,6 +44,13 @@ server 雏形：支持 MCP 的桌面 AI 客户端（编程助手等）把它作�
 | `stardock_pack` | 检查门禁后打包 `.stardock`（含 provenance） | — | `path`、`out`、`source`（默认 `ai-skill`）、`force` |
 | `stardock_share_link` | 分享落地页链接/深链 | ✅ | `path` 或 `name`/`author`/`desc`、`url`、`id` |
 | `stardock_preview` | 一次性扫码预览深链 + 终端二维码文本 | — | `path`、`confirmLanExposure`（必填）、`ttlSeconds` |
+| `stardock_screenshot_infer` | 截图推断主色/themeColor/方向 | ✅ | `path` |
+| `stardock_compat_api` | 不兼容 API 专项检测 | ✅ | `path` |
+| `stardock_import` | 本地 Vite/React/静态目录导入打包（不联网、不跑仓库脚本） | — | `path`、`out` |
+| `stardock_fork` | Fork 父包并记录来源链 | — | `path`、`workdir` |
+| `stardock_lineage` | 查看 provenance 来源链 | ✅ | `path` |
+| `stardock_feedback` | 日志+截图+报告反馈包 zip | — | `path`、`logs`、`screenshots`、`note` |
+| `stardock_loop` | check→pack→share 一条龙 | — | `path`、`out`、`url`、`forkOf` |
 
 推荐 AI 工作流（已写入 `initialize` 的 `instructions`）：生成代码 →
 `stardock_check` 修复全部 error → `stardock_pack` → `stardock_preview`

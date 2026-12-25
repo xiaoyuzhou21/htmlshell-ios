@@ -138,6 +138,11 @@ my-app.stardock (ZIP)
 | `sharedAt` | 字符串 | 最近一次分享时间，ISO 8601 带时区 |
 | `packageSha256` | 字符串 | 内容哈希，64 位小写十六进制，算法见下 |
 | `parentSha256` | 字符串 | 派生/上一版包的 `packageSha256`，可选，用于版本谱系 |
+| `forkedFromName` | 字符串 ≤60 | Fork/Remix 原作名称（`stardock-cli fork` 自动记录） |
+| `forkedFromAuthor` | 字符串 ≤60 | Fork/Remix 原作者显示名 |
+| `forkedFromSha256` | 字符串 | 原作 `packageSha256`，64 位小写十六进制 |
+| `forkedFromAt` | 字符串 | Fork 时间，ISO 8601 带时区 |
+| `forkNote` | 字符串 ≤200 | 二创说明（改了什么） |
 | `distributionId` | 字符串 | 加密分发指纹，32 位小写十六进制，每份分发包唯一，由 `--encrypt` 生成，与 `encryption.watermark.distributionId` 必须一致 |
 
 `source` 枚举：`app`（星坞 App 内打包/分享导出，也可写更具体的

@@ -311,6 +311,9 @@ async function main() {
             },
           };
         }
+        if (name === './stardock-api.js') {
+          return require('../stardock-api.js');
+        }
         throw new Error('unexpected require ' + name);
       },
     };

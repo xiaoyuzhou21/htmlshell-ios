@@ -300,13 +300,17 @@ def main():
             print(f"  ❌(可选) {r['id']} {r['name']}：{r['detail']}")
 
     # 门禁：核心失败或可选以抛错形态失败 = 不通过。核心降级（⚠️）
-    # 在现代 Chromium 上同样视为回归（如安全上下文/根托管坏了）。
-    if core_fail or core_warn or opt_fail:
-        print("❌ 兼容门禁未过：核心项必须全 ✅，可选项失败只能是 ⚠️ 降级形态。",
-              file=sys.stderr)
+    # 在现代 Chromium 上同样视为回归（如安全上下文/根托管坏了），
+    # 唯一登记例外 MED-01：开源 Chromium 无 H.264 专有编解码，
+    # WebM 可播即降级通过（正式版三端均支持 H.264，见 compat-testset）。
+    allowed_warn = {"MED-01"}
+    bad_warn = [r for r in core_warn if r["id"] not in allowed_warn]
+    if core_fail or bad_warn or opt_fail:
+        print("❌ 兼容门禁未过：核心项必须全 ✅（登记例外 MED-01 编解码降级），"
+              "可选项失败只能是 ⚠️ 降级形态。", file=sys.stderr)
         return 1
     if not args.json:
-        print("✅ 兼容门禁通过：核心全 ✅，可选无 ❌。")
+        print("✅ 兼容门禁通过：核心全 ✅（MED-01 编解码降级除外），可选无 ❌。")
     return 0
 
 

@@ -2644,8 +2644,7 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
         stringByAppendingPathComponent:@"www"];
     if (![fm fileExistsAtPath:snapWWW]) return NO;
     if (![self createSnapshotForProfile:profile
-                                   label:NSLocalizedString(
-                                       @"回滚前自动快照", nil)])
+                                   label:NSLocalizedString(@"回滚前自动快照", nil)])
         return NO;
     NSString *www = [self wwwDirectoryForProfileID:pid];
     NSString *profileDir = [self profileDirectoryForID:pid];
@@ -2679,9 +2678,7 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
         alertControllerWithTitle:[NSString stringWithFormat:
             NSLocalizedString(@"版本快照 · %@", nil),
             profile[@"name"] ?: @""]
-        message:NSLocalizedString(
-            @"站点文件快照（最多 5 个）；登录数据/localStorage 不在快照内。点快照回滚，回滚前自动存当前版。",
-            nil)
+        message:NSLocalizedString(@"站点文件快照（最多 5 个）；登录数据/localStorage 不在快照内。点快照回滚，回滚前自动存当前版。", nil)
         preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     [sheet addAction:[UIAlertAction
@@ -8470,8 +8467,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 [(NSArray *)allowlistValue
                     componentsJoinedByString:@"、"]]];
         } else if ([permissions containsObject:@"network"]) {
-            [lines addObject:NSLocalizedString(
-                @"联网范围：可连接任意服务器（未声明域名白名单）。", nil)];
+            [lines addObject:NSLocalizedString(@"联网范围：可连接任意服务器（未声明域名白名单）。", nil)];
         }
         NSDictionary *reasons =
             [manifest[@"permissionReasons"]
