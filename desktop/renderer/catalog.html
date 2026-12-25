@@ -4,102 +4,313 @@
 <title>星坞精选</title>
 <style>
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:linear-gradient(160deg,#0b1e3a,#123a5e 55%,#0d2b45);color:#fff;min-height:100vh;padding:20px 16px 40px}
-h1{font-size:28px;margin:6px 0 4px}.sub{opacity:.75;font-size:13px;margin-bottom:16px}
-.bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
-input[type=search]{flex:1;min-width:160px;padding:12px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.14);color:#fff;font-size:15px;outline:none;backdrop-filter:blur(14px)}
+h1{font-size:28px;margin:6px 0 4px}.sub{opacity:.78;font-size:13px;margin-bottom:14px;line-height:1.6}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
+input[type=search],input[type=url]{flex:1;min-width:160px;padding:12px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.14);color:#fff;font-size:15px;outline:none;backdrop-filter:blur(14px)}
 input::placeholder{color:rgba(255,255,255,.6)}
 .chip{padding:10px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.12);color:#fff;font-size:14px;cursor:pointer;backdrop-filter:blur(14px)}
 .chip.on{background:#ffe9a8;color:#5b4300;border-color:#ffe9a8;font-weight:700}
+.sources{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;font-size:12.5px}
+.src{display:inline-flex;gap:7px;align-items:center;padding:7px 12px;border-radius:999px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.3)}
+.src button{background:none;border:0;color:#ffb3b3;cursor:pointer;font-size:12.5px;padding:0}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
 .card{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.32);border-radius:24px;padding:18px;backdrop-filter:blur(18px) saturate(1.6);box-shadow:0 12px 32px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.45)}
+.card.flag{border-color:rgba(255,233,168,.7)}
+.card.revoked{opacity:.62}
 .card h2{font-size:19px;margin:10px 0 4px}.meta{font-size:12px;opacity:.75}.desc{font-size:14px;line-height:1.55;opacity:.92;min-height:44px}
 .icon{width:56px;height:56px;border-radius:16px;background:rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-size:26px;overflow:hidden}
 .icon img{width:100%;height:100%;object-fit:cover}
 .tags{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.tag{font-size:11px;padding:4px 9px;border-radius:999px;background:rgba(160,255,220,.2);border:1px solid rgba(160,255,220,.45)}
 .tag.lan{background:rgba(255,233,168,.25);border-color:rgba(255,233,168,.6)}
+.tag.gold{background:rgba(255,233,168,.3);border-color:#ffe9a8;color:#ffe9a8;font-weight:700}
+.tag.warn{background:rgba(255,179,179,.2);border-color:rgba(255,179,179,.65);color:#ffd7d7}
 .btn{width:100%;padding:13px;border:0;border-radius:16px;background:#ffe9a8;color:#5b4300;font-size:15px;font-weight:700;cursor:pointer}
 .btn:disabled{opacity:.55}.btn.ghost{background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.4);margin-top:8px}
 .state{text-align:center;padding:48px 16px;opacity:.85;line-height:1.7}
-dialog{border:1px solid rgba(255,255,255,.4);border-radius:24px;background:#14365a;color:#fff;max-width:min(92vw,480px);padding:22px}
+dialog{border:1px solid rgba(255,255,255,.4);border-radius:24px;background:#14365a;color:#fff;max-width:min(92vw,500px);width:92vw;padding:22px;max-height:88vh;overflow:auto}
 dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
 .hash{word-break:break-all;font-size:11px;opacity:.65}
+.note{font-size:13px;line-height:1.65;opacity:.9}
 </style></head><body>
-<h1 id="t">⭐ 星坞精选</h1><div class="sub" id="sub">官方精选内容包 · 一键导入 · 镜像优先</div>
+<h1 id="t">⭐ 星坞精选</h1><div class="sub" id="sub">官方精选内容包 · 一键导入 · 联邦目录可订阅第三方源</div>
 <div class="bar"><input type="search" id="q" placeholder="搜索名称 / 作者 / 简介">
-<button class="chip on" data-f="all">全部</button><button class="chip" data-f="lan">联机</button>
-<button class="chip" data-f="solo">单机</button><button class="chip" id="refresh">↻ 刷新</button></div>
+<button class="chip on" data-f="all">全部</button><button class="chip" data-f="flagship">🏆 旗舰</button>
+<button class="chip" data-f="lan">联机</button><button class="chip" data-f="solo">单机</button>
+<button class="chip" id="subscribeBtn">🌐 订阅源</button><button class="chip" id="refresh">↻ 刷新</button></div>
+<div class="sources" id="sources"></div>
 <div id="list" class="grid"></div><div id="state" class="state">正在加载精选目录…</div>
 <dialog id="dlg"></dialog>
 <script>
+'use strict';
+/* 星坞联邦目录：官方精选为默认源，任何人可托管精选源供用户订阅；
+   官方只做审核推荐与安全标记（marks.json 四级标记）。订阅列表只存本机。 */
 const MIRROR='https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json';
 const RAW='https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json';
-const OFFICIAL_CATALOG='https://github.com/xiaoyuzhou21/stardock-games';const OFFICIAL_SRC='https://github.com/xiaoyuzhou21/htmlshell-ios';
+const MARKS_MIRROR='https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/marks.json';
+const MARKS_RAW='https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/marks.json';
+const OFFICIAL_CATALOG='https://github.com/xiaoyuzhou21/stardock-games';
 const EN=(navigator.language||'').toLowerCase().startsWith('en');
-if(EN){document.getElementById('t').textContent='⭐ StarDock Picks';document.getElementById('sub').textContent='Official picks · one-tap import · mirror first';document.getElementById('q').placeholder='Search name / author';}
-let apps=[],filter='all';
-const installed=JSON.parse(localStorage.getItem('sd-installed')||'{}');
+if(EN){document.getElementById('t').textContent='⭐ StarDock Picks';
+ document.getElementById('sub').textContent='Official picks · one-tap import · federated sources welcome';
+ document.getElementById('q').placeholder='Search name / author';}
 const $=id=>document.getElementById(id);
-function mirrorURL(u){return u.replace('https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');}
+const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const CATNAME={party:'多人派对',tool:'高频工具',native:'原生能力展示'};
+const SENSITIVE=['network','camera','microphone','location'];
+let apps=[],filter='all',marks={reviewed:[],revoked:[]};
+const installed=JSON.parse(localStorage.getItem('sd-installed')||'{}');
+const installedSrc=JSON.parse(localStorage.getItem('sd-installed-src')||'{}');
+let subs=JSON.parse(localStorage.getItem('sd-sources')||'[]'); // [{url,name,publisher,publicKey,addedAt}]
+function saveSubs(){localStorage.setItem('sd-sources',JSON.stringify(subs));}
+function mirrorURL(u){return String(u).replace('https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');}
 async function fetchJSON(url){const r=await fetch(url,{cache:'no-store'});if(!r.ok)throw new Error(r.status);return r.json();}
-async function load(){
- $('state').style.display='block';$('state').textContent=EN?'Loading…':'正在加载精选目录…';
+function canonical(o){
+ if(o===null||typeof o!=='object')return JSON.stringify(o);
+ if(Array.isArray(o))return '['+o.map(canonical).join(',')+']';
+ return '{'+Object.keys(o).sort().map(k=>JSON.stringify(k)+':'+canonical(o[k])).join(',')+'}';
+}
+/* 目录签名：Ed25519，公钥 SPKI base64。返回 verified|invalid|unsupported|none */
+async function verifySignature(catalog){
+ const s=catalog&&catalog.signature;
+ if(!s||s.alg!=='Ed25519'||!s.publicKey||!s.value)return 'none';
+ if(!crypto.subtle||!crypto.subtle.importKey)return 'unsupported';
+ try{
+  const spki=Uint8Array.from(atob(s.publicKey),c=>c.charCodeAt(0));
+  const key=await crypto.subtle.importKey('spki',spki,{name:'Ed25519'},false,['verify']);
+  const {signature,...rest}=catalog;
+  const ok=await crypto.subtle.verify({name:'Ed25519'},key,
+    Uint8Array.from(atob(s.value),c=>c.charCodeAt(0)),
+    new TextEncoder().encode(canonical(rest)));
+  return ok?'verified':'invalid';
+ }catch(e){return 'unsupported';}
+}
+function markFor(sourceURL,appId){
+ const rev=(marks.revoked||[]).find(m=>m.sourceURL===sourceURL||(appId&&m.appId===appId));
+ if(rev)return{level:'revoked',item:rev};
+ const revd=(marks.reviewed||[]).find(m=>m.sourceURL===sourceURL);
+ if(revd)return{level:'reviewed',item:revd};
+ return null;
+}
+function normalize(catalog,sourceURL,isOfficial,sigStatus,pinnedKey){
+ const out=[];
+ const keyChanged=!!(pinnedKey&&catalog.signature&&catalog.signature.publicKey&&catalog.signature.publicKey!==pinnedKey);
+ for(const a of (catalog.apps||[])){
+  if(!a||!a.id||!a.name)continue;
+  const httpsOk=String(a.downloadURL||'').startsWith('https://');
+  out.push(Object.assign({},a,{
+   _sourceURL:sourceURL,_sourceName:catalog.name||sourceURL,
+   _publisher:(catalog.publisher&&catalog.publisher.name)||'',
+   _official:isOfficial,_sig:sigStatus,_keyChanged:keyChanged,
+   _httpsOk:httpsOk,_mark:markFor(sourceURL,a.id),
+  }));
+ }
+ return out;
+}
+async function loadOfficial(){
  let data=null,src='';
  for(const [u,n] of [[MIRROR,'镜像'],[RAW,'源站']]){try{data=await fetchJSON(u);src=n;break;}catch(e){}}
- if(data){localStorage.setItem('sd-catalog-cache',JSON.stringify(data));}
+ if(data)localStorage.setItem('sd-catalog-cache',JSON.stringify(data));
  else{try{data=JSON.parse(localStorage.getItem('sd-catalog-cache'));src='离线缓存';}catch(e){}}
- if(!data||!Array.isArray(data.apps)){$('state').innerHTML=(EN?'Failed to load. ':'加载失败，网络恢复后重试。')+'<br><button class="chip" onclick="load()">重试</button>';return;}
- apps=data.apps;const official=data.official===true&&data.source===OFFICIAL_CATALOG;if(!official){$('sub').textContent=EN?'⚠ Non-official catalog source — verify before importing':'⚠ 非官方精选目录 — 导入前请核对来源';}if(official)$('sub').textContent=(EN?'Official picks · one-tap import · ':'官方精选内容包 · 一键导入 · ')+src+' · '+apps.length+(EN?' picks':' 个');
+ if(!data||!Array.isArray(data.apps))return{apps:[],label:'官方精选加载失败'};
+ const official=data.official===true&&data.source===OFFICIAL_CATALOG;
+ const sig=await verifySignature(data);
+ return{apps:normalize(data,RAW,official,sig,null),
+        label:(official?'🏅 官方精选':'⚠ 非官方精选目录')+' · '+src+' · '+data.apps.length+' 个'};
+}
+async function loadMarks(){
+ for(const u of [MARKS_MIRROR,MARKS_RAW]){
+  try{const m=await fetchJSON(u);
+   if(m&&Array.isArray(m.reviewed)&&Array.isArray(m.revoked)){
+    marks=m;localStorage.setItem('sd-marks-cache',JSON.stringify(m));return;}
+  }catch(e){}
+ }
+ try{marks=JSON.parse(localStorage.getItem('sd-marks-cache'))||marks;}catch(e){}
+}
+async function loadSub(sub){
+ try{
+  const data=await fetchJSON(sub.url);
+  if(!data||!Array.isArray(data.apps))throw new Error('shape');
+  localStorage.setItem('sd-source-cache:'+sub.url,JSON.stringify(data));
+  const sig=await verifySignature(data);
+  return{apps:normalize(data,sub.url,false,sig,sub.publicKey),ok:true,sig};
+ }catch(e){
+  try{const data=JSON.parse(localStorage.getItem('sd-source-cache:'+sub.url));
+   if(data)return{apps:normalize(data,sub.url,false,'none',sub.publicKey),ok:false,cached:true};
+  }catch(e2){}
+  return{apps:[],ok:false};
+ }
+}
+async function load(){
+ $('state').style.display='block';$('state').textContent=EN?'Loading…':'正在加载精选目录…';
+ await loadMarks();
+ const official=await loadOfficial();
+ apps=official.apps;
+ const srcRows=[{label:official.label}];
+ for(const sub of subs){
+  const r=await loadSub(sub);
+  apps=apps.concat(r.apps);
+  const mark=markFor(sub.url,null);
+  srcRows.push({sub,label:(mark&&mark.level==='revoked'?'⚠️ ':'')+esc(sub.name||sub.url)
+   +' · '+r.apps.length+' 个'+(r.ok?'':r.cached?' · 离线缓存':' · 加载失败')
+   +(r.sig==='verified'?' · 🔒 身份已验证':r.sig==='invalid'?' · ⚠️ 签名无效':'')
+   +(mark&&mark.level==='reviewed'?' · ✅ 官方审核推荐':'')});
+ }
+ // 同名不同包检测：同 id 不同 sha256
+ const byId={};
+ for(const a of apps){(byId[a.id]=byId[a.id]||[]).push(a);}
+ for(const id in byId){
+  const shas=new Set(byId[id].map(a=>a.sha256||''));
+  if(byId[id].length>1&&shas.size>1)byId[id].forEach(a=>a._dupConflict=true);
+ }
+ $('sub').textContent=(EN?'Official picks + subscribed sources · ':'官方精选 + 已订阅源 · ')
+  +apps.length+(EN?' picks · subscriptions stay on this device':' 个 · 订阅列表只存本机');
+ $('sources').innerHTML=srcRows.map((r,i)=>'<span class="src">'+r.label
+  +(r.sub?' <button data-unsub="'+esc(r.sub.url)+'">退订</button>':'')+'</span>').join('');
+ document.querySelectorAll('[data-unsub]').forEach(b=>b.onclick=()=>{
+  subs=subs.filter(s=>s.url!==b.dataset.unsub);saveSubs();load();});
  render();
 }
-function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
-function newer(a,b){const pa=String(a).split('.').map(Number),pb=String(b).split('.').map(Number);for(let i=0;i<3;i++){if((pa[i]||0)>(pb[i]||0))return true;if((pa[i]||0)<(pb[i]||0))return false;}return false;}
+function newer(a,b){const pa=String(a).split('.').map(Number),pb=String(b).split('.').map(Number);
+ for(let i=0;i<3;i++){if((pa[i]||0)>(pb[i]||0))return true;if((pa[i]||0)<(pb[i]||0))return false;}return false;}
+function badges(a){
+ const t=[];
+ if(a._official&&a.flagship)t.push('<span class="tag gold">🏆 旗舰 #'+a.flagship.rank+' · '+(CATNAME[a.flagship.category]||'')+'</span>');
+ else if(!a._official&&a.flagship)t.push('<span class="tag">⭐ 源内推荐</span>');
+ if(a._official)t.push('<span class="tag gold">🏅 官方精选</span>');
+ else{
+  t.push('<span class="tag">'+esc(a._sourceName)+'</span>');
+  if(a._mark&&a._mark.level==='reviewed')t.push('<span class="tag">✅ 官方审核推荐</span>');
+  if(a._sig==='verified'&&!a._keyChanged)t.push('<span class="tag">🔒 身份已验证</span>');
+  if(a._sig==='invalid')t.push('<span class="tag warn">⚠️ 签名无效</span>');
+  if(a._keyChanged)t.push('<span class="tag warn">⚠️ 托管者公钥已变更</span>');
+  if(!a._mark)t.push('<span class="tag">未审核</span>');
+ }
+ if(a._mark&&a._mark.level==='revoked')t.push('<span class="tag warn">⚠️ 已知风险 / 已撤销</span>');
+ if(a._dupConflict)t.push('<span class="tag warn">⚠️ 同名不同包</span>');
+ if(!a._httpsOk)t.push('<span class="tag warn">⚠️ 下载链接非 HTTPS</span>');
+ if(!a._official&&!/^[0-9a-f]{64}$/.test(a.sha256||''))t.push('<span class="tag warn">⚠️ 缺 sha256 不可导入</span>');
+ return t.join('');
+}
 function render(){
  const q=$('q').value.trim().toLowerCase();
  const rows=apps.filter(a=>{
-   if(filter==='lan'&&!(a.lan&&a.lan.supported))return false;
-   if(filter==='solo'&&a.lan&&a.lan.supported)return false;
-   return !q||(a.name+' '+a.author+' '+a.description).toLowerCase().includes(q);
+  if(filter==='flagship'&&!a.flagship)return false;
+  if(filter==='lan'&&!(a.lan&&a.lan.supported))return false;
+  if(filter==='solo'&&a.lan&&a.lan.supported)return false;
+  return !q||(a.name+' '+a.author+' '+a.description+' '+a._sourceName).toLowerCase().includes(q);
+ }).sort((x,y)=>{
+  const fx=x._official&&x.flagship?x.flagship.rank:99,fy=y._official&&y.flagship?y.flagship.rank:99;
+  return fx-fy;
  });
  $('state').style.display=rows.length?'none':'block';
  if(!rows.length)$('state').textContent=EN?'No matches':'没有匹配的精选内容';
- $('list').innerHTML=rows.map((a,i)=>{
+ $('list').innerHTML=rows.map(a=>{
   const inst=installed[a.id],upd=inst&&newer(a.version,inst);
-  return `<article class="card"><div class="icon">${a.icon?`<img src="${esc(mirrorURL(a.icon))}" onerror="this.parentNode.textContent='⭐'">`:'⭐'}</div>
+  const revoked=a._mark&&a._mark.level==='revoked';
+  return `<article class="card${a._official&&a.flagship?' flag':''}${revoked?' revoked':''}">
+  <div class="icon">${a.icon&&String(a.icon).startsWith('https://')?`<img src="${esc(mirrorURL(a.icon))}" onerror="this.parentNode.textContent='⭐'">`:'⭐'}</div>
   <h2>${esc(a.name)}</h2><div class="meta">${esc(a.author)} · v${esc(a.version)} · ${Math.round((a.size||0)/1024)} KB</div>
   <p class="desc">${esc(a.description)}</p>
-  <div class="tags">${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':'<span class="tag">单机</span>'}
-  ${(a.permissions||[]).map(p=>`<span class="tag">权限 ${esc(p)}</span>`).join('')}
+  <div class="tags">${badges(a)}${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':'<span class="tag">单机</span>'}
+  ${(a.permissions||[]).map(p=>`<span class="tag${SENSITIVE.includes(p)?' warn':''}">权限 ${esc(p)}</span>`).join('')}
   ${inst?`<span class="tag">${upd?'有更新 v'+esc(a.version):'已导入 v'+esc(inst)}</span>`:''}</div>
-  <button class="btn" onclick="detail(${apps.indexOf(a)})">${upd?'更新导入':inst?'重新导入':'一键导入'}</button>
+  <button class="btn" onclick="detail(${apps.indexOf(a)})">${revoked?'查看风险说明':upd?'更新导入':inst?'重新导入':'一键导入'}</button>
   <button class="btn ghost" onclick="sharePick(${apps.indexOf(a)},this)">${EN?'Copy share link':'复制分享链接'}</button></article>`;
  }).join('');
 }
 function detail(i){
  const a=apps[i],d=$('dlg');
- d.innerHTML=`<h2>${esc(a.name)}</h2><p class="meta">${esc(a.author)} · v${esc(a.version)}</p><p>${esc(a.description)}</p>
- <div class="tags">${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':''}${(a.permissions||[]).map(p=>`<span class="tag">权限 ${esc(p)}</span>`).join('')}</div>
- <p class="hash">SHA256 ${esc(a.sha256||'')}</p>
- <button class="btn" id="go">确认导入</button><button class="btn ghost" onclick="document.getElementById('dlg').close()">取消</button>`;
+ const revoked=a._mark&&a._mark.level==='revoked';
+ const blocked=!a._httpsOk||(!a._official&&!/^[0-9a-f]{64}$/.test(a.sha256||''))||a._sig==='invalid';
+ d.innerHTML=`<h2>${esc(a.name)}</h2><p class="meta">${esc(a.author)} · v${esc(a.version)} · 来源：${esc(a._sourceName)}${a._publisher?'（'+esc(a._publisher)+'）':''}</p>
+ <p>${esc(a.description)}</p>
+ <div class="tags">${badges(a)}${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':''}${(a.permissions||[]).map(p=>`<span class="tag${SENSITIVE.includes(p)?' warn':''}">权限 ${esc(p)}</span>`).join('')}</div>
+ ${revoked?`<p class="note">⚠️ 官方标记为已知风险 / 已撤销：${esc(a._mark.item.reason||'')}${a._mark.item.evidenceURL?' <a href="'+esc(a._mark.item.evidenceURL)+'" style="color:#9df0d2">证据</a>':''}。已导入的建议移除。</p>`:''}
+ ${a._dupConflict?'<p class="note">⚠️ 同名不同包：多个源有相同 id 但内容哈希不同，导入前请确认来源，星坞不会静默覆盖。</p>':''}
+ ${a._keyChanged?'<p class="note">⚠️ 该源签名公钥与你首次订阅时钉扎的不一致，可能换了托管者或目录被篡改。确认无误再导入。</p>':''}
+ ${!a._official&&!a._mark?'<p class="note">该源未通过官方审核（未审核不等于危险）；权限与行为请自行判断，敏感权限已标红。</p>':''}
+ ${a._mark&&a._mark.level==='reviewed'?'<p class="note">✅ 官方审核推荐（'+esc(a._mark.item.date||'')+'）：经官方核查，审核推荐不等于保证安全。</p>':''}
+ <p class="hash">SHA256 ${esc(a.sha256||'（缺失）')}</p>
+ <button class="btn" id="go" ${revoked||blocked?'disabled':''}>${revoked?'已撤销，不可导入':blocked?'不可导入（见上方标记）':a._keyChanged?'我确认公钥变更，仍要导入':'确认导入'}</button>
+ 
+ <button class="btn ghost" onclick="document.getElementById('dlg').close()">取消</button>`;
+ 
  d.showModal();
+ if(revoked||blocked)return;
  $('go').onclick=async()=>{
   const b=$('go');b.disabled=true;b.textContent='下载校验中…';
   try{
    let buf=null,used='';
-   for(const u of [mirrorURL(a.downloadURL),a.downloadURL]){
-     try{const r=await fetch(u);if(!r.ok)continue;buf=await r.arrayBuffer();used=u;break;}catch(e){}
+   const urls=a._official?[mirrorURL(a.downloadURL),a.downloadURL]:[a.downloadURL];
+   for(const u of urls){
+    try{const r=await fetch(u);if(!r.ok)continue;buf=await r.arrayBuffer();used=u;break;}catch(e){}
    }
    if(!buf)throw new Error('download');
+   if(a.size&&buf.byteLength!==a.size)throw new Error('size');
    if(a.sha256&&crypto.subtle){
-     const h=await crypto.subtle.digest('SHA-256',buf);
-     const hex=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('');
-     if(hex!==a.sha256.toLowerCase())throw new Error('hash');
+    const h=await crypto.subtle.digest('SHA-256',buf);
+    const hex=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('');
+    if(hex!==a.sha256.toLowerCase())throw new Error('hash');
    }
    installed[a.id]=a.version;localStorage.setItem('sd-installed',JSON.stringify(installed));
+   installedSrc[a.id]={version:a.version,sourceURL:a._sourceURL,sha256:a.sha256||''};
+   localStorage.setItem('sd-installed-src',JSON.stringify(installedSrc));
    const link='stardock://import?url='+encodeURIComponent(used)+'&name='+encodeURIComponent(a.name);
    if(window.parent!==window)window.parent.postMessage({type:'stardock-catalog-import',url:used,name:a.name,sha256:a.sha256},'*');
    else location.href=link;
    b.textContent='已交给星坞确认导入';setTimeout(()=>{d.close();render();},900);
-  }catch(e){b.disabled=false;b.textContent=e.message==='hash'?'校验失败，点重试':'下载失败，点重试';}
+  }catch(e){b.disabled=false;
+   b.textContent=e.message==='hash'?'哈希校验失败，已拒绝导入':e.message==='size'?'大小校验失败，已拒绝导入':'下载失败，点重试';}
+ };
+}
+function subscribeDialog(){
+ const d=$('dlg');
+ d.innerHTML=`<h2>🌐 订阅精选源</h2>
+ <p class="note">任何人都能托管精选源：粘贴对方的 catalog.json 地址（须 https://），先预览源名、托管者、件数与权限面，确认后才订阅。订阅列表只存本机，可随时退订；退订不删除已导入内容。</p>
+ <input type="url" id="srcUrl" placeholder="https://example.com/catalog.json" style="width:100%">
+ <div id="srcPreview" class="note" style="margin:12px 0"></div>
+ <button class="btn" id="srcCheck">预览这个源</button>
+ <button class="btn ghost" id="srcAdd" disabled>确认订阅</button>
+ <button class="btn ghost" onclick="document.getElementById('dlg').close()">取消</button>`;
+ d.showModal();
+ let pending=null;
+ $('srcCheck').onclick=async()=>{
+  const url=$('srcUrl').value.trim(),pv=$('srcPreview');
+  $('srcAdd').disabled=true;pending=null;
+  if(!url.startsWith('https://')){pv.textContent='⚠️ 源地址必须以 https:// 开头';return;}
+  if(subs.some(s=>s.url===url)){pv.textContent='已订阅过这个源';return;}
+  pv.textContent='正在拉取目录…';
+  try{
+   const data=await fetchJSON(url);
+   if(!data||!Array.isArray(data.apps))throw new Error('shape');
+   const sig=await verifySignature(data);
+   const permCount={};
+   data.apps.forEach(a=>(a.permissions||[]).forEach(p=>permCount[p]=(permCount[p]||0)+1));
+   const sens=SENSITIVE.filter(p=>permCount[p]).map(p=>p+'×'+permCount[p]).join('、');
+   const mark=markFor(url,null);
+   const impersonating=data.official===true;
+   pv.innerHTML='<b>'+esc(data.name||url)+'</b><br>托管者：'+esc((data.publisher&&data.publisher.name)||'未声明')
+    +' · '+data.apps.length+' 件<br>权限面：'+esc(Object.entries(permCount).map(([p,n])=>p+'×'+n).join('、')||'无')
+    +(sens?'<br>⚠️ 敏感权限：'+esc(sens):'')
+    +'<br>'+(mark&&mark.level==='reviewed'?'✅ 官方审核推荐（'+esc(mark.item.date||'')+'）'
+      :mark&&mark.level==='revoked'?'⚠️ 已知风险 / 已撤销：'+esc(mark.item.reason||'')
+      :'未审核（不等于危险）')
+    +'<br>'+(sig==='verified'?'🔒 目录签名有效，订阅时将钉扎托管者公钥'
+      :sig==='invalid'?'⚠️ 目录签名无效，不能订阅'
+      :sig==='unsupported'?'目录带签名但本设备不支持验签'
+      :'目录未签名（无法确认托管者身份）')
+    +(impersonating?'<br>⚠️ 该源自称官方，但不是官方仓库，将按非官方源处理':'');
+   if(sig!=='invalid'&&!(mark&&mark.level==='revoked')){
+    pending={url,name:data.name||url,publisher:(data.publisher&&data.publisher.name)||'',
+             publicKey:(data.signature&&data.signature.publicKey)||null,
+             addedAt:new Date().toISOString()};
+    $('srcAdd').disabled=false;
+   }
+  }catch(e){pv.textContent='拉取失败：请确认 URL 是可公开访问的 catalog.json（HTTPS + 允许跨域读取）';}
+ };
+ $('srcAdd').onclick=()=>{
+  if(!pending)return;
+  subs.push(pending);saveSubs();d.close();load();
  };
 }
 function sharePick(i,btn){
@@ -109,6 +320,9 @@ function sharePick(i,btn){
  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(url).then(done).catch(()=>prompt(EN?'Copy this link':'复制这个链接',url));
  else prompt(EN?'Copy this link':'复制这个链接',url);
 }
-document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');filter=b.dataset.f;render();});
-$('q').oninput=render;$('refresh').onclick=load;load();
-</script><footer style="text-align:center;opacity:.55;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: github.com/xiaoyuzhou21/htmlshell-ios · 精选目录与加密密钥只走官方渠道</footer></body></html>
+document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{
+ document.querySelectorAll('[data-f]').forEach(x=>x.classList.remove('on'));
+ b.classList.add('on');filter=b.dataset.f;render();});
+$('q').oninput=render;$('refresh').onclick=load;$('subscribeBtn').onclick=subscribeDialog;
+load();
+</script><footer style="text-align:center;opacity:.55;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: github.com/xiaoyuzhou21/htmlshell-ios · 官方只做审核推荐与安全标记</footer></body></html>
