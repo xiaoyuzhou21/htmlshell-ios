@@ -271,7 +271,10 @@
     <string name="pkg_author">作者 %1$s</string>
     <string name="pkg_permissions_title">申请的权限</string>
     <string name="pkg_permissions_none">未声明任何权限 — 全部默认拒绝</string>
-    <string name="pkg_permissions_note">未声明的权限将被默认拒绝。</string>
+    <string name="pkg_permissions_note">未声明的权限将被默认拒绝。权限确认不是完整沙箱：声明的网络/存储等能力仍可被页面使用，确认不保证内容安全，只导入可信来源。</string>
+    <string name="undeclared_import_title">导入未声明权限的内容？</string>
+    <string name="undeclared_import_body">此内容未按 .stardock 包声明权限（无 manifest，或未走包权限确认）。\n默认限制：可访问网络，并使用本配置隔离的本地存储（localStorage/cookie 等）；局域网联机、相机、麦克风、定位、剪贴板、下载、通知默认拒绝。\n这不是完整沙箱：网页代码仍可联网请求、保存数据、消耗资源并展示任意界面，权限确认不保证内容安全。只导入可信来源；需要敏感能力的内容应打包为 .stardock 并声明权限，导入时再逐项确认。</string>
+    <string name="undeclared_import_action">仍要导入</string>
     <string name="pkg_unknown_permission">%1$s（未知权限，不会授予）</string>
     <string name="pkg_lan_badge">联机</string>
     <string name="pkg_lan_supported">支持局域网联机</string>
@@ -284,7 +287,7 @@
     <string name="pkg_format_unsupported">这个包的 formatVersion 不受支持，请更新星坞后再试。</string>
     <string name="pkg_entry_missing">包声明的入口文件不存在，无法导入。</string>
     <string name="pkg_not_archive">这个文件不是有效的 ZIP / .stardock 包。</string>
-    <string name="pkg_perm_denied">此应用包未声明「%1$s」权限，已拒绝。</string>
+    <string name="pkg_perm_denied">未声明「%1$s」权限，已拒绝。需要此能力请用声明了该权限的 .stardock 包导入。</string>
     <string name="pkg_perm_network">网络访问</string>
     <string name="pkg_perm_lan">局域网联机</string>
     <string name="pkg_perm_storage">本地存储</string>
@@ -413,7 +416,7 @@
     <string name="devpush_confirm_size">大小：%1$s · %2$s</string>
     <string name="devpush_confirm_permissions">声明权限：%1$s</string>
     <string name="devpush_confirm_no_permissions">声明权限：无</string>
-    <string name="devpush_confirm_unknown_permissions">声明权限：未提供清单（普通 ZIP 兼容导入）</string>
+    <string name="devpush_confirm_unknown_permissions">未声明权限（无 manifest）：默认只允许网络与本配置隔离的本地存储，局域网联机/相机/麦克风/定位/剪贴板/下载/通知默认拒绝；这不是完整沙箱，页面仍可联网与存数据。</string>
     <string name="devpush_confirm_warning">确认后才开始接收文件；同名项目将覆盖更新，保留该项目的数据。局域网明文传输（试验性），请确认来源可信。</string>
     <string name="devpush_remember_autosync">允许这台电脑自动同步此项目（热同步不再确认）</string>
     <string name="devpush_accept_open">接收并打开</string>

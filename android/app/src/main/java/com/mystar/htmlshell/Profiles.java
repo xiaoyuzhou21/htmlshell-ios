@@ -51,9 +51,12 @@ public class Profiles {
         public String entry;  // entry html path relative to www/, null => empty
         public long updatedAt;
         /** .stardock package manifest when the imported site came
-         *  from a package (1.6); null for plain HTML/ZIP imports,
-         *  which keep the legacy unrestricted behaviour. Stored as
-         *  normalized manifest JSON in profiles.json ("package"). */
+         *  from a package (1.6); the synthetic undeclared-defaults
+         *  record for plain HTML/ZIP/paste/share imports (network+
+         *  storage only, sensitive permissions denied). Null only
+         *  for legacy profiles, which pkgAllows also treats as
+         *  undeclared defaults. Stored as normalized manifest JSON
+         *  in profiles.json ("package"). */
         public PackageManifest pkg;
 
         public Profile(String id, String name, String entry, long updatedAt) {
@@ -345,12 +348,14 @@ public class Profiles {
                                     ? o.optString("entry", null) : null,
                             o.optLong("updatedAt", 0));
                     // A broken stored manifest must not lose the
-                    // profile: fall back to a plain (unrestricted)
-                    // profile rather than dropping the entry.
+                    // profile: fall back to undeclared defaults
+                    // (pkg == null is gated the same way) rather
+                    // than dropping the entry or granting more.
                     if (o.has("package") && !o.isNull("package")) {
                         try {
-                            profile.pkg = PackageManifest.parse(
-                                    o.optString("package", ""));
+                            profile.pkg = PackageManifest
+                                    .parseStored(
+                                            o.optString("package", ""));
                         } catch (Exception ignored) {
                             profile.pkg = null;
                         }

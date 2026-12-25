@@ -560,7 +560,6 @@
 "星坞包权限拦截：%@ 未声明" = "StarDock package permission blocked: %@ not declared";
 "星坞包：%@%@\n" = "StarDock package: %@%@\n";
 "未命名星坞包" = "Unnamed StarDock package";
-"未声明的权限默认拒绝。导入会整包替换目标配置的站点（保留上一版可恢复）。" = "Undeclared permissions are denied by default. Importing replaces the target profile site as a whole (previous version kept for restore).";
 "本地存储" = "Local storage";
 "权限未声明" = "Permission not declared";
 "版本 %@" = "Version %@";
@@ -569,7 +568,6 @@
 "粘贴 .zip 整站包、.stardock 星坞包或 .html 文件的下载链接" = "Paste a download link to a .zip site pack, .stardock package or .html file";
 "网络" = "Network";
 "联机" = "LAN";
-"该包未声明%@权限，已拦截" = "This package did not declare the %@ permission; blocked";
 "这个 .stardock 包的 manifest.json 不是有效的 JSON，已取消导入，原内容未动。" = "This .stardock package's manifest.json is not valid JSON. Import cancelled, existing content untouched.";
 "这个 .stardock 包的 manifest.json 太大，已取消导入，原内容未动。" = "This .stardock package's manifest.json is too large. Import cancelled, existing content untouched.";
 "这个 .stardock 包的 manifest.json 缺少 formatVersion，已取消导入，原内容未动。" = "This .stardock package's manifest.json has no formatVersion. Import cancelled, existing content untouched.";
@@ -706,7 +704,6 @@
 "本机地址已复制" = "Address Copied";
 "本机地址未知" = "address unknown";
 "本机：%@\n手动地址（电脑搜不到时填这个）：%@" = "This device: %@\nManual address (enter this on the computer if it cannot find the phone): %@";
-"来源：%@\n下载后校验并导入，导入前会再显示包权限确认。链接一次性、10 分钟过期。\n⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 使用。" = "Source: %@\nThe file is verified and imported after download; package permissions are shown again before import. The link is one-time and expires in 10 minutes.\n⚠️ Experimental: plaintext transfer on the LAN. Do not use on public Wi-Fi.";
 "来源：%@（%@）" = "Source: %@ (%@)";
 "正在下载扫码导入文件…" = "Downloading the QR import file…";
 "正在接收「%@」… %ld%%" = "Receiving \"%@\"… %ld%%";
@@ -843,3 +840,10 @@
 "等这次导入完成后再点主屏幕图标打开配置，以免切换打断导入。" = "Wait for this import to finish, then tap the Home Screen icon again, so switching profiles does not interrupt the import.";
 "目标：新建配置（不覆盖当前配置）" = "Target: new profile (current profile untouched)";
 "从微信导入：微信里点开文件 → 右上角 … → 用其他应用打开 → 选星坞。分享/打开方式进来的文件默认新建配置导入，不会覆盖当前配置（也可在上方改选覆盖）。文件名丢了扩展名也没关系，星坞会按内容识别 HTML / ZIP / 星坞包。" = "Importing from WeChat: open the file in WeChat → … at the top right → Open in Other App → choose StarDock. Files shared or opened into StarDock default to a new profile and never overwrite the current one (you can switch to overwrite above). Lost file extensions are fine — StarDock recognizes HTML / ZIP / StarDock packages by their contents.";
+"导入未声明权限的内容？" = "Import content without declared permissions?";
+"此内容未按 .stardock 包声明权限（无 manifest，或未走包权限确认）。\n默认限制：可访问网络，并使用本配置隔离的本地存储（localStorage/cookie 等）；局域网联机、相机、麦克风、定位、剪贴板、下载、通知默认拒绝。\n这不是完整沙箱：网页代码仍可联网请求、保存数据、消耗资源并展示任意界面，权限确认不保证内容安全。只导入可信来源；需要敏感能力的内容应打包为 .stardock 并声明权限，导入时再逐项确认。" = "This content does not declare permissions as a .stardock package (no manifest, or package permission confirmation was not used).\nDefault limits: it may access the network and use this profile's isolated local storage (localStorage/cookies, etc.); LAN multiplayer, camera, microphone, location, clipboard, downloads and notifications are denied by default.\nThis is not a complete sandbox: web code can still make network requests, store data, consume resources and show any interface, and permission confirmation does not guarantee safety. Only import trusted sources; content that needs sensitive capabilities should be packaged as .stardock with declared permissions, confirmed item by item on import.";
+"仍要导入" = "Import anyway";
+"未声明%@权限，已拦截。需要此能力请用声明了该权限的 .stardock 包导入" = "The %@ permission was not declared; blocked. Import a .stardock package that declares it if this capability is needed";
+"未声明的权限默认拒绝。权限确认不是完整沙箱：声明的网络/存储等能力仍可被页面使用，确认不保证内容安全，只导入可信来源。导入会整包替换目标配置的站点（保留上一版可恢复）。" = "Undeclared permissions are denied by default. Permission confirmation is not a complete sandbox: declared capabilities such as network/storage remain usable by the page, and confirming does not guarantee safety. Only import trusted sources. Importing replaces the target profile site as a whole (previous version kept for restore).";
+"未声明权限（无 manifest）：默认只允许网络与本配置隔离的本地存储，局域网联机/相机/麦克风/定位/剪贴板/下载/通知默认拒绝；这不是完整沙箱，页面仍可联网与存数据。" = "No declared permissions (no manifest): by default only network and this profile's isolated local storage are allowed; LAN/camera/microphone/location/clipboard/downloads/notifications are denied. This is not a complete sandbox — the page can still use the network and store data.";
+"来源：%@\n下载后校验并导入，导入前会再显示权限确认（包声明或未声明默认限制）。链接一次性、10 分钟过期。\n⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 使用。" = "Source: %@\nIt will be verified and imported after download; permission confirmation (declared package permissions or undeclared defaults) is shown before import. The link is one-time and expires in 10 minutes.\n⚠️ Experimental: plaintext LAN transfer; do not use on public Wi-Fi.";

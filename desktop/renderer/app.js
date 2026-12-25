@@ -663,7 +663,7 @@
       pane.domReady = true;
       hidePaneError(pane);
       injectSafeVars(pane);
-      pushLanToWebview(wv);
+      pushLanToWebview(wv, pane.profileId);
       updateToolbar();
     });
     wv.addEventListener('did-navigate', updateToolbar);
@@ -671,16 +671,16 @@
     wv.addEventListener('ipc-message', async (e) => {
       if (e.channel === 'stardock-lan-send') {
         const { data, to } = e.args[0] || {};
-        try { await api.invoke('lan:send', { data, to: to || null }); }
+        try { await api.invoke('lan:send', { data, to: to || null, profileId: pane.profileId }); }
         catch (err) { sendLanDetail(wv, { kind: 'error', reason: String(err.message || err) }); }
       } else if (e.channel === 'stardock-lan-ready') {
-        pushLanToWebview(wv);
+        pushLanToWebview(wv, pane.profileId);
       } else if (e.channel === 'stardock-capability') {
         const req = e.args[0] || {};
         let ok = false;
         try {
           const r = await api.invoke('capability:action',
-            { action: req.action, key: pane.capKey, payload: req.payload || {} });
+            { action: req.action, key: pane.capKey, profileId: pane.profileId, payload: req.payload || {} });
           ok = !!(r && r.ok);
           if (ok && req.action === 'share') toast(state.lang === 'en' ? 'Share text copied' : '分享文案已复制到剪贴板');
         } catch (err) { ok = false; }
@@ -691,13 +691,22 @@
   function sendLanDetail(wv, detail) {
     try { wv.send('stardock-lan', detail); } catch (e) {}
   }
-  function pushLanToWebview(wv) {
+  /* LAN 消息/状态只推给声明 lan 的配置：未声明内容默认拒绝，
+   * 不能靠宿主广播白嫖联机数据（发送侧主进程再闸一次）。 */
+  function profileAllowsLan(profileId) {
+    const p = profileById(profileId);
+    return !!(p && Array.isArray(p.permissions) && p.permissions.includes('lan'));
+  }
+  function pushLanToWebview(wv, profileId) {
+    if (!profileAllowsLan(profileId)) return;
     sendLanDetail(wv, { kind: 'state', state: state.lan.state });
     sendLanDetail(wv, { kind: 'peers', peers: state.lan.peers });
   }
   function broadcastLanDetail(detail) {
     for (const rec of state.running.values()) {
-      rec.panes.forEach((pane) => sendLanDetail(pane.webview, detail));
+      rec.panes.forEach((pane) => {
+        if (profileAllowsLan(pane.profileId)) sendLanDetail(pane.webview, detail);
+      });
     }
   }
 
@@ -844,6 +853,7 @@
         const created = await api.invoke('profiles:import-code', {
           name: $('paste-name').value.trim(), code: $('paste-code').value
         });
+        if (!created) return; // 未声明权限确认取消：保留粘贴内容
         closeModal('paste-modal');
         $('paste-code').value = ''; $('paste-name').value = '';
         await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);

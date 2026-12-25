@@ -3760,7 +3760,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void importTree(final Uri treeUri) {
-        runImport("folder", () -> {
+        // Folder import does not run package permission
+        // confirmation (a root manifest.json inside a folder is
+        // NOT honoured as a declaration here), so it imports
+        // under undeclared defaults after this confirmation.
+        showUndeclaredConfirm(() -> runImport("folder", () -> {
             File tmp = new File(getCacheDir(),
                     "folder-import-" + System.currentTimeMillis());
             //noinspection ResultOfMethodCallIgnored
@@ -3776,7 +3780,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             } finally {
                 Profiles.deleteRecursive(tmp);
             }
-        });
+        }), null);
     }
 
     private void copyDocumentTree(Uri treeUri, String parentDocId,
@@ -3885,7 +3889,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             importFromUrl(probe.split("\\s+")[0]);
         } else if (probe.contains("<")) {
             final String html = text;
-            runImport("clipboard", () -> newImporter().importPaste(html));
+            showUndeclaredConfirm(() -> runImport("clipboard",
+                    () -> newImporter().importPaste(html)), null);
         } else {
             Toast.makeText(this, R.string.clipboard_empty,
                     Toast.LENGTH_SHORT).show();
@@ -3919,7 +3924,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         Toast.makeText(this, R.string.empty_paste, Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    runImport("paste", () -> newImporter().importPaste(html));
+                    showUndeclaredConfirm(() -> runImport("paste",
+                            () -> newImporter().importPaste(html)),
+                            null);
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
@@ -3943,8 +3950,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /**
      * URL import (1.6): download to a temp file first so a ZIP /
      * .stardock can be peeked for manifest.json and confirmed by
-     * the user before anything is imported. Plain HTML downloads
-     * take the same staged path and import as before.
+     * the user before anything is imported. Plain HTML/ZIP
+     * downloads take the same staged path and get the
+     * undeclared-permission confirmation.
      */
     private void importFromUrl(final String url) {
         beginStagedImport("url " + url, () -> {
@@ -4081,7 +4089,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * Stage-then-confirm import for archives (1.6): fetch the file
      * to cache, peek for a root manifest.json, and only import
      * after the user confirms the package dialog. A plain ZIP (no
-     * manifest) imports exactly as before; a .stardock without a
+     * manifest) and bare HTML get the undeclared-permission
+     * confirmation instead (default limits, not a complete
+     * sandbox); a .stardock without a
      * manifest, an invalid manifest, or a minAppVersion newer than
      * this app is refused and the staged file deleted. Rejecting
      * the dialog likewise deletes the staged file and imports
@@ -4134,6 +4144,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     }
                 }
                 if (!ready.archive) {
+                    // Bare HTML: no manifest, no declared
+                    // permissions — undeclared confirmation first.
                     runOnUiThread(() -> {
                         dialog.dismiss();
                         if (destroyed) {
@@ -4142,12 +4154,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             rollbackImportTarget();
                             return;
                         }
-                        executeImport(source, () -> {
-                            try (InputStream in = new FileInputStream(
-                                    ready.file)) {
-                                return newImporter().importHtml(in);
-                            }
-                        }, ready.file);
+                        showUndeclaredConfirm(() ->
+                                executeImport(source, () -> {
+                                    try (InputStream in =
+                                            new FileInputStream(
+                                                    ready.file)) {
+                                        return newImporter()
+                                                .importHtml(in);
+                                    }
+                                }, ready.file),
+                            () -> {
+                                importing = false;
+                                deleteStaged(ready);
+                                rollbackImportTarget();
+                                log("undeclared html import rejected");
+                            });
                     });
                     return;
                 }
@@ -4175,10 +4196,24 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
-                        executeImport(source, () -> newImporter()
-                                .importZipFile(ready.file,
-                                        importProgress(), null),
-                                ready.file);
+                        // Plain ZIP without manifest: undeclared
+                        // confirmation, default-deny sensitive
+                        // permissions — not a silent bypass of the
+                        // .stardock permission dialog.
+                        showUndeclaredConfirm(() ->
+                                executeImport(source,
+                                        () -> newImporter()
+                                                .importZipFile(
+                                                        ready.file,
+                                                        importProgress(),
+                                                        null),
+                                        ready.file),
+                            () -> {
+                                importing = false;
+                                deleteStaged(ready);
+                                rollbackImportTarget();
+                                log("undeclared zip import rejected");
+                            });
                         return;
                     }
                     if (peek.manifest.requiresNewerApp(
@@ -5075,8 +5110,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /**
      * Run an import task with progress; importing must already be
      * true. tempToDelete (staged archive) is removed afterwards.
-     * On success the profile records the package manifest (null
-     * for plain imports, clearing any previous package) and the
+     * On success the profile records the package manifest (the
+     * undeclared-defaults record for plain imports, clearing any
+     * previous package identity) and the
      * storage gate is re-applied before the site loads.
      */
     private void executeImport(final String source,
@@ -5113,7 +5149,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     }
                     profileIconCache.remove(target.id);
                     target.entry = r.entry;
-                    target.pkg = r.manifest;
+                    // Plain import: record undeclared defaults
+                    // instead of null-as-unrestricted.
+                    target.pkg = r.manifest != null ? r.manifest
+                            : PackageManifest.undeclaredDefaults();
                     if (r.manifest != null && target.name == null) {
                         target.name = Profiles.normalizeName(
                                 r.manifest.name);
@@ -5628,9 +5667,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         getString(R.string.incoming_text_html_prompt,
                                 displayName(current)),
                         getString(R.string.incoming_shared_html_name),
-                        () -> runImport("share-text",
-                                () -> newImporter()
-                                        .importPaste(text)));
+                        () -> showUndeclaredConfirm(
+                                () -> runImport("share-text",
+                                        () -> newImporter()
+                                                .importPaste(text)),
+                                // Roll back the just-created
+                                // import target on rejection.
+                                this::rollbackImportTarget));
                 break;
             }
             default:
@@ -5934,7 +5977,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             for (Profiles.Profile p : items) {
                 boolean isCurrent = p.id != null && p.id.equals(current.id);
                 String subtitle;
-                if (p.pkg != null) {
+                if (p.pkg != null && !p.pkg.undeclared
+                        && p.pkg.name != null) {
                     // Package profile: name/version + entry.
                     StringBuilder sb = new StringBuilder(p.pkg.name);
                     if (p.pkg.version != null) {
@@ -8549,12 +8593,51 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /**
      * Default-deny gate: a profile imported from a .stardock package
-     * may only use declared permissions. Plain HTML/ZIP profiles
-     * (pkg == null) keep the legacy unrestricted behaviour.
+     * may only use declared permissions. Plain HTML/ZIP/paste/share
+     * profiles carry the synthetic undeclared-defaults record
+     * (network+storage only); legacy profiles with pkg == null are
+     * gated by the same defaults — no manifest never means more
+     * permission than declaring.
      */
     private boolean pkgAllows(String perm) {
-        return current == null || current.pkg == null
-                || current.pkg.hasPermission(perm);
+        if (current == null) {
+            return PackageManifest.undeclaredAllows(perm);
+        }
+        if (current.pkg == null) {
+            return PackageManifest.undeclaredAllows(perm);
+        }
+        return current.pkg.hasPermission(perm);
+    }
+
+    /**
+     * Undeclared-permission confirmation for plain ZIP / bare HTML /
+     * paste / share / folder imports: states the default limits and
+     * that this is not a complete sandbox; nothing imports until
+     * the user confirms. onCancel must clean up staged files and
+     * roll back any import target, exactly like a rejected package.
+     */
+    private void showUndeclaredConfirm(final Runnable onConfirm,
+                                       final Runnable onCancel) {
+        final boolean[] decided = {false};
+        Runnable reject = () -> {
+            if (decided[0]) return;
+            decided[0] = true;
+            if (onCancel != null) onCancel.run();
+        };
+        AlertDialog dialog = builder()
+                .setTitle(R.string.undeclared_import_title)
+                .setMessage(R.string.undeclared_import_body)
+                .setPositiveButton(R.string.undeclared_import_action,
+                        (d, i) -> {
+                            if (decided[0]) return;
+                            decided[0] = true;
+                            onConfirm.run();
+                        })
+                .setNegativeButton(R.string.cancel,
+                        (d, i) -> reject.run())
+                .setOnCancelListener(d -> reject.run())
+                .create();
+        if (!showDialogSafely(dialog)) reject.run();
     }
 
     /** Localized permission name for dialogs and denial toasts. */
@@ -10157,9 +10240,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             final Importer.Result r = result;
             runOnUiAndWait(() -> {
                 target.entry = r.entry;
-                // Actual landed manifest (null clears any stale
-                // package identity from a previous import).
-                target.pkg = r.manifest;
+                // Actual landed manifest; a plain push records
+                // undeclared defaults (clears any stale package
+                // identity/permissions from a previous import).
+                target.pkg = r.manifest != null ? r.manifest
+                        : PackageManifest.undeclaredDefaults();
                 profileIconCache.remove(target.id);
                 target.updatedAt = System.currentTimeMillis();
                 if (target.name == null && header.name != null) {
@@ -10398,16 +10483,29 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     // importScannedPackage clears it when done;
                     // rejecting/cancelling below clears it too.
                     // Permissions were not known before the download:
-                    // if the package declares any, confirm again
-                    // with the list before importing.
-                    if (shownManifest != null
-                            && !shownManifest.permissions.isEmpty()) {
+                    // confirm again before importing — declared list
+                    // for a package, undeclared defaults for plain
+                    // content (never a silent import either way).
+                    if (shownManifest == null) {
+                        showUndeclaredConfirm(
+                                () -> importScannedPackage(pkg, header),
+                                () -> {
+                                    importing = false;
+                                    //noinspection ResultOfMethodCallIgnored
+                                    pkg.delete();
+                                });
+                    } else {
                         AlertDialog confirm = builder()
                                 .setTitle(R.string.devpush_scan_title)
                                 .setMessage(getString(
                                         R.string.devpush_scan_permissions_body,
-                                        name, joinStrings(
-                                                shownManifest.permissions)))
+                                        name, shownManifest
+                                                .permissions.isEmpty()
+                                                ? getString(R.string
+                                                        .pkg_permissions_none)
+                                                : joinStrings(
+                                                        shownManifest
+                                                                .permissions)))
                                 .setPositiveButton(
                                         R.string.devpush_accept_open,
                                         (d, i) -> importScannedPackage(
@@ -10431,8 +10529,6 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             //noinspection ResultOfMethodCallIgnored
                             pkg.delete();
                         }
-                    } else {
-                        importScannedPackage(pkg, header);
                     }
                 });
             } catch (final Throwable e) {

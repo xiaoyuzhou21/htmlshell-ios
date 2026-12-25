@@ -244,6 +244,46 @@ public class PackageManifestTest {
                 && !PackageManifest.isArchiveFileName("a.html"),
                 "archive names");
 
+        // Undeclared defaults (plain ZIP/HTML/paste/share): only
+        // network+storage baseline, sensitive permissions denied —
+        // no manifest never grants more than declaring.
+        check(PackageManifest.undeclaredAllows("network")
+                && PackageManifest.undeclaredAllows("storage"),
+                "undeclared baseline network+storage");
+        for (String perm : new String[]{"lan", "camera",
+                "microphone", "location", "clipboard", "downloads",
+                "notifications", "bogus", null}) {
+            check(!PackageManifest.undeclaredAllows(perm),
+                    "undeclared denies " + perm);
+        }
+        PackageManifest plain = PackageManifest.undeclaredDefaults();
+        check(plain.undeclared && plain.name == null,
+                "undeclared record marked, nameless");
+        check(plain.hasPermission("network")
+                && plain.hasPermission("storage")
+                && !plain.hasPermission("lan") && !plain.isLan(),
+                "undeclared record permissions");
+        PackageManifest plainRound =
+                PackageManifest.parseStored(plain.toJson());
+        check(plainRound.undeclared
+                && plainRound.hasPermission("network")
+                && !plainRound.hasPermission("camera"),
+                "undeclared record round-trips via parseStored");
+        // A real package manifest may not claim undeclared, and a
+        // tampered stored record cannot widen the baseline.
+        check(parseError("{\"formatVersion\":1,"
+                + "\"undeclared\":true,"
+                + "\"permissions\":[\"camera\"]}") != null,
+                "package manifest claiming undeclared refused");
+        PackageManifest tampered = PackageManifest.parseStored(
+                "{\"formatVersion\":1,\"undeclared\":true,"
+                + "\"permissions\":[\"camera\",\"lan\"],"
+                + "\"lan\":{\"supported\":true}}");
+        check(!tampered.hasPermission("camera")
+                && !tampered.hasPermission("lan")
+                && tampered.hasPermission("network"),
+                "tampered undeclared record clamped to baseline");
+
         System.out.println("PackageManifestTest: " + passed
                 + " checks passed");
     }

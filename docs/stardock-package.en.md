@@ -9,8 +9,12 @@ root plus a static HTML site. StarDock shows the icon, name, version
 and permission list before import; import proceeds only on confirm.
 
 It is essentially the same as bare HTML — the same static site, plus
-manifest metadata. Bare HTML and plain ZIPs still import and run
-without restriction; `.stardock` adds icon, name, version, permission
+manifest metadata. Bare HTML and plain ZIPs still import and run,
+but as **undeclared-permission content**: an undeclared-permission
+confirmation is shown before import, and at runtime only the
+`network` + `storage` baseline is allowed while sensitive
+permissions are denied by default (see "Permission model" below).
+`.stardock` adds icon, name, version, permission
 confirmation, LAN marking and the `provenance` traceability below,
 so in-app sharing packages as `.stardock` by default and the AI
 Skills deliver `.stardock` by default. Listing in the future
@@ -52,6 +56,41 @@ my-app.stardock (ZIP)
 Permissions enum: `network`, `lan`, `storage`, `camera`,
 `microphone`, `location`, `clipboard`, `downloads`, `notifications`.
 **Undeclared permissions are denied at runtime** with a notice.
+
+### Permission model (declared vs undeclared defaults)
+
+The same model applies on iOS / Android / desktop:
+
+| Permission | Declared in `.stardock` | Not declared in `.stardock` | Undeclared content (plain ZIP/bare HTML/folder/paste/share) |
+|---|---|---|---|
+| `network` | allowed | denied | **allowed (baseline, disclosed on confirm)** |
+| `storage` | allowed | denied* | **allowed (baseline, profile-isolated)** |
+| `lan` | allowed | denied | denied |
+| `camera` | allowed† | denied | denied |
+| `microphone` | allowed† | denied | denied |
+| `location` | allowed† | denied | denied |
+| `clipboard` (bridge) | allowed | denied | denied |
+| `downloads` | allowed | denied | denied |
+| `notifications` | desktop allowed; no native capability on mobile | denied | denied |
+
+Undeclared content requires explicit user confirmation before
+import (stating that nothing is declared, the default limits, and
+the limits below); it is never imported silently, and having no
+manifest never grants more than declaring. Legacy profiles
+imported before this model are gated by the same defaults.
+Content that needs sensitive capabilities should be packaged as
+`.stardock` with declared permissions, confirmed item by item.
+
+**Permission confirmation is not a complete sandbox**: the
+`network`/`storage` baseline can still make network requests,
+store data, consume resources and render arbitrary UI; declared
+permissions are capabilities, not intentions. Enforcement follows
+each platform's web-engine surface (*`storage` denial cannot fully
+disable web storage on iOS/desktop; †still subject to system
+permission and user consent; `network` denial covers navigation,
+plus subresources on Android/desktop and WebSocket on desktop
+only). See "Permission model and its limits" in the repository
+root `SECURITY.md`.
 
 ## provenance (optional, recommended)
 
@@ -151,9 +190,12 @@ agreed to; sharers should know `sharedBy` travels with the package.
 - Higher `formatVersion` than supported: refuse, prompt to upgrade.
 - Missing `name`, invalid JSON, missing entry: refuse with reason.
 - Unknown fields are ignored (forward compatible).
-- **Plain ZIPs without a manifest import as before**, no prompt;
-  bare HTML likewise — `.stardock` is the default delivery and
-  curated-listing format, not a restriction on HTML.
+- **Plain ZIPs / bare HTML / folders / paste / share without a
+  manifest** show the undeclared-permission confirmation (default
+  limits above) and import only after the user confirms, running
+  with the `network` + `storage` baseline only. `.stardock` is the
+  default delivery and curated-listing format, and the only way to
+  declare sensitive permissions.
 - Missing `provenance` shows "origin unknown" and imports normally;
   hash mismatch warns prominently with cancel as default; malformed
   provenance fields are ignored, not fatal.
@@ -162,7 +204,12 @@ agreed to; sharers should know `sharedBy` travels with the package.
 
 Path traversal (`../`, absolute paths, symlinks) is rejected; host
 ZIP size/count limits apply; the permission confirmation cannot be
-bypassed; packages run in an isolated profile with separate storage.
+bypassed — repacking as a plain ZIP/bare HTML does not help, since
+sensitive permissions are denied by default exactly as when
+undeclared, after an undeclared-permission confirmation; packages
+run in an isolated profile with separate storage. Permission
+confirmation is not a complete sandbox (see above and
+`SECURITY.md`).
 The provenance hash prevents undetected tampering, not impersonation;
 unverified author names are always shown as self-claimed, with no
 "trusted origin" badge.

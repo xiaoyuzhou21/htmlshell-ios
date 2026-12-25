@@ -40,6 +40,13 @@ import java.util.Set;
  * names grant nothing and are kept in {@link #unknownPermissions} so
  * the import dialog can show them instead of silently dropping them.
  *
+ * Content WITHOUT a manifest (plain ZIP / bare HTML / paste / share)
+ * is not unrestricted either: it gets {@link #UNDECLARED_DEFAULTS}
+ * (network + storage baseline only; lan/camera/microphone/location/
+ * clipboard/downloads/notifications denied, same as undeclared in a
+ * package) after an explicit import confirmation. This is not a
+ * complete sandbox — network/storage remain usable by page code.
+ *
  * Pure Java on purpose (own tiny JSON reader, no org.json / Android
  * types) so the desktop-JVM tests can pin parsing and validation;
  * MainActivity/Importer do the file IO and dialogs.
@@ -66,6 +73,34 @@ final class PackageManifest {
             PERM_DOWNLOADS, PERM_NOTIFICATIONS,
     };
 
+    /** Baseline for content with no manifest declaration (three
+     *  platforms agree): network + profile-isolated storage only.
+     *  Every sensitive permission is denied by default, exactly as
+     *  when a .stardock package does not declare it — having no
+     *  manifest never grants more than declaring. */
+    static final String[] UNDECLARED_DEFAULTS = {
+            PERM_NETWORK, PERM_STORAGE,
+    };
+
+    static boolean undeclaredAllows(String perm) {
+        if (perm == null) return false;
+        for (String p : UNDECLARED_DEFAULTS) {
+            if (p.equals(perm)) return true;
+        }
+        return false;
+    }
+
+    /** Synthetic manifest recorded for plain (undeclared) imports,
+     *  so the profile carries its effective permission set instead
+     *  of null-as-unrestricted. {@link #undeclared} distinguishes it
+     *  from a real package declaration in UI and storage. */
+    static PackageManifest undeclaredDefaults() {
+        PackageManifest m = new PackageManifest();
+        m.undeclared = true;
+        for (String p : UNDECLARED_DEFAULTS) m.permissions.add(p);
+        return m;
+    }
+
     /** Parse failure codes, mapped to strings by MainActivity. */
     static final String ERR_INVALID = "PKG_MANIFEST_INVALID";
     static final String ERR_FORMAT = "PKG_FORMAT_UNSUPPORTED";
@@ -77,6 +112,11 @@ final class PackageManifest {
     static final int MAX_UNKNOWN_PERMISSION_CHARS = 48;
 
     int formatVersion = SUPPORTED_FORMAT_VERSION;
+    /** True for the synthetic undeclared-defaults record (plain
+     *  ZIP/HTML/paste/share); never set by a real manifest.json —
+     *  parse() only honours it in stored profiles.json records
+     *  written by {@link #toJson()} for such imports. */
+    boolean undeclared;
     String name;
     String version;
     String author;
@@ -179,6 +219,17 @@ final class PackageManifest {
      * message; never returns a half-valid manifest.
      */
     static PackageManifest parse(String json) {
+        return parse(json, false);
+    }
+
+    /** Stored profiles.json record: additionally accepts the
+     *  synthetic undeclared-defaults record. A real package
+     *  manifest claiming "undeclared" is refused by parse(). */
+    static PackageManifest parseStored(String json) {
+        return parse(json, true);
+    }
+
+    private static PackageManifest parse(String json, boolean stored) {
         Object root;
         try {
             root = new JsonReader(json).readValue();
@@ -213,9 +264,15 @@ final class PackageManifest {
             throw new IllegalArgumentException(ERR_INVALID);
         }
 
+        m.undeclared = Boolean.TRUE.equals(map.get("undeclared"));
+        if (m.undeclared && !stored) {
+            // Only our own stored record may claim undeclared; a
+            // package manifest must declare properly or be refused.
+            throw new IllegalArgumentException(ERR_INVALID);
+        }
         m.pkgId = cleanText(map.get("id"), 128);
         m.name = cleanText(map.get("name"), 80);
-        if (m.name == null) {
+        if (m.name == null && !m.undeclared) {
             throw new IllegalArgumentException(ERR_INVALID);
         }
         m.version = cleanText(map.get("version"), 40);
@@ -262,6 +319,14 @@ final class PackageManifest {
             }
         }
 
+        if (m.undeclared) {
+            // Invariant: an undeclared record can never carry more
+            // than the baseline, whatever the stored JSON says.
+            m.permissions.clear();
+            for (String p : UNDECLARED_DEFAULTS) m.permissions.add(p);
+            m.unknownPermissions.clear();
+            m.unknownPermissionsOverflow = 0;
+        }
         Object lan = map.get("lan");
         if (lan instanceof java.util.Map) {
             @SuppressWarnings("unchecked")
@@ -273,6 +338,11 @@ final class PackageManifest {
                     lanMap.get("required"));
             m.lanProtocol = cleanText(lanMap.get("protocol"), 80);
             if (m.lanRequired) m.lanSupported = true;
+        }
+        if (m.undeclared) {
+            m.lanSupported = false;
+            m.lanRequired = false;
+            m.lanProtocol = null;
         }
         Object encryption = map.get("encryption");
         if (encryption != null) {
@@ -525,6 +595,7 @@ final class PackageManifest {
         StringBuilder sb = new StringBuilder();
         sb.append('{');
         sb.append("\"formatVersion\":").append(formatVersion);
+        if (undeclared) sb.append(",\"undeclared\":true");
         appendField(sb, "id", pkgId);
         appendField(sb, "name", name);
         appendField(sb, "version", version);

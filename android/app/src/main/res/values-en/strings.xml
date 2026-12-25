@@ -271,7 +271,10 @@
     <string name="pkg_author">by %1$s</string>
     <string name="pkg_permissions_title">Requested permissions</string>
     <string name="pkg_permissions_none">No permissions declared — everything is denied by default</string>
-    <string name="pkg_permissions_note">Undeclared permissions are denied by default.</string>
+    <string name="pkg_permissions_note">Undeclared permissions are denied by default. Permission confirmation is not a complete sandbox: declared capabilities such as network/storage remain usable by the page, and confirming does not guarantee the content is safe. Only import trusted sources.</string>
+    <string name="undeclared_import_title">Import content without declared permissions?</string>
+    <string name="undeclared_import_body">This content does not declare permissions as a .stardock package (no manifest, or package permission confirmation was not used).\nDefault limits: it may access the network and use this profile\'s isolated local storage (localStorage/cookies, etc.); LAN multiplayer, camera, microphone, location, clipboard, downloads and notifications are denied by default.\nThis is not a complete sandbox: web code can still make network requests, store data, consume resources and show any interface, and permission confirmation does not guarantee safety. Only import trusted sources; content that needs sensitive capabilities should be packaged as .stardock with declared permissions, confirmed item by item on import.</string>
+    <string name="undeclared_import_action">Import anyway</string>
     <string name="pkg_unknown_permission">%1$s (unknown permission, will not be granted)</string>
     <string name="pkg_lan_badge">LAN</string>
     <string name="pkg_lan_supported">Supports LAN multiplayer</string>
@@ -284,7 +287,7 @@
     <string name="pkg_format_unsupported">This package uses an unsupported formatVersion. Please update StarDock and try again.</string>
     <string name="pkg_entry_missing">The entry file declared by this package is missing; it cannot be imported.</string>
     <string name="pkg_not_archive">This file is not a valid ZIP / .stardock package.</string>
-    <string name="pkg_perm_denied">This package did not declare the “%1$s” permission; denied.</string>
+    <string name="pkg_perm_denied">The “%1$s” permission was not declared; denied. Import a .stardock package that declares it if this capability is needed.</string>
     <string name="pkg_perm_network">Network access</string>
     <string name="pkg_perm_lan">LAN multiplayer</string>
     <string name="pkg_perm_storage">Local storage</string>
@@ -413,7 +416,7 @@
     <string name="devpush_confirm_size">Size: %1$s · %2$s</string>
     <string name="devpush_confirm_permissions">Declared permissions: %1$s</string>
     <string name="devpush_confirm_no_permissions">Declared permissions: none</string>
-    <string name="devpush_confirm_unknown_permissions">Declared permissions: no manifest (plain ZIP import)</string>
+    <string name="devpush_confirm_unknown_permissions">No declared permissions (no manifest): by default only network and this profile\'s isolated local storage are allowed; LAN/camera/microphone/location/clipboard/downloads/notifications are denied. This is not a complete sandbox — the page can still use the network and store data.</string>
     <string name="devpush_confirm_warning">The file is only received after you confirm. The same project is overwritten in place, keeping its data. Plaintext LAN transfer (experimental) — make sure the source is trusted.</string>
     <string name="devpush_remember_autosync">Allow this computer to auto-sync this project (no prompt on hot-sync)</string>
     <string name="devpush_accept_open">Receive &amp; open</string>

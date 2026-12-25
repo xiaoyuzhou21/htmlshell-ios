@@ -2529,8 +2529,10 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)presentDevPush; // v3.7 DevPush receiver panel
 // stardock://import?url=<http://LAN-IP:port/d/token> (QR channel)
 - (void)handleDevPushImportURL:(NSURL *)url;
-// v3.7 .stardock package permissions: undeclared = denied.
-// Non-package profiles always pass. check* also tells the user.
+// .stardock package permissions: undeclared = denied. Plain
+// (non-package) profiles get only the undeclared defaults
+// (network+storage); sensitive permissions are denied the same
+// way. check* also tells the user.
 - (BOOL)packageAllowsPermission:(NSString *)permission;
 - (BOOL)checkPackagePermission:(NSString *)permission;
 - (BOOL)checkPackagePermissionWithAlert:(NSString *)permission;
@@ -2891,12 +2893,32 @@ static NSComparisonResult HSCompareVersions(NSString *a, NSString *b) {
 // (in-package relative path), entry (default index.html), permissions
 // (subset of the enum below; undeclared = denied at runtime), lan
 // {supported, required, protocol}, minAppVersion, themeColor.
-// A plain ZIP/folder without such a manifest imports exactly as
-// before (no confirmation dialog); in particular a PWA manifest.json
-// (no formatVersion) is NOT treated as a package manifest.
+// A plain ZIP/folder/HTML without such a manifest is undeclared
+// content: import requires the undeclared-permission confirmation
+// and runs with HSUndeclaredDefaultPermissions only (network +
+// storage; sensitive permissions denied, same as undeclared in a
+// package). In particular a PWA manifest.json (no formatVersion)
+// is NOT treated as a package manifest. Permission confirmation
+// is not a complete sandbox (see SECURITY.md).
 static NSArray<NSString *> *HSPackagePermissionNames(void) {
     return @[@"network", @"lan", @"storage", @"camera", @"microphone",
              @"location", @"clipboard", @"downloads", @"notifications"];
+}
+// Baseline for content with no manifest declaration (three
+// platforms agree): network + profile-isolated storage only.
+// lan/camera/microphone/location/clipboard/downloads/notifications
+// are denied by default, exactly as when a .stardock package does
+// not declare them — no manifest never grants more than declaring.
+static NSArray<NSString *> *HSUndeclaredDefaultPermissions(void) {
+    return @[@"network", @"storage"];
+}
+// Effective permission set for a profile: the stored declared set
+// when present, otherwise (legacy/plain) the undeclared defaults.
+static NSArray<NSString *> *HSProfileEffectivePermissions(
+        NSDictionary *profile) {
+    id declared = profile[@"pkgPermissions"];
+    if ([declared isKindOfClass:NSArray.class]) return declared;
+    return HSUndeclaredDefaultPermissions();
 }
 static NSString *HSPackagePermissionDisplayName(NSString *permission) {
     if ([permission isEqualToString:@"network"])
@@ -3181,6 +3203,8 @@ static NSMutableDictionary *HSSanitizedProfile(NSDictionary *raw,
         }
         p[@"pkgPermissions"] = permissions;
     }
+    if (HSBoolValue(raw[@"pkgUndeclared"], NO))
+        p[@"pkgUndeclared"] = @YES;
     if ([raw[@"pkgLan"] isKindOfClass:NSDictionary.class]) {
         NSDictionary *lan = raw[@"pkgLan"];
         p[@"pkgLan"] = @{
@@ -3458,7 +3482,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                             @"siteTitle", @"fileCount", @"siteBytes",
                             @"pkgFormatVersion", @"pkgName", @"pkgVersion", @"pkgAuthor",
                             @"pkgDescription", @"pkgEntry",
-                            @"pkgPermissions", @"pkgLan",
+                            @"pkgPermissions", @"pkgUndeclared", @"pkgLan",
                             @"pkgMinAppVersion", @"pkgThemeColor",
                             @"pkgIconPath", @"devProjectId",
                             @"devProjectName", @"devSender"]) {
@@ -3894,7 +3918,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     if (HSProfileIsPackage(profile)) {
         for (NSString *key in @[@"pkgFormatVersion", @"pkgName",
                  @"pkgVersion", @"pkgAuthor", @"pkgDescription",
-                 @"pkgEntry", @"pkgPermissions", @"pkgLan",
+                 @"pkgEntry", @"pkgPermissions", @"pkgUndeclared", @"pkgLan",
                  @"pkgMinAppVersion", @"pkgThemeColor", @"pkgIconPath"]) {
             if (profile[key]) pkgSnapshot[key] = profile[key];
         }
@@ -7855,6 +7879,54 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 }
 static UIButton *HSPrimaryButton(NSString *title, NSString *symbol);
 static UIButton *HSGhostButton(NSString *title, NSString *symbol);
+// Undeclared-permission confirmation for plain ZIP / bare HTML /
+// folder / paste / share imports: states the default limits and
+// that this is not a complete sandbox; nothing is swapped in
+// until the user confirms. Blocks the import thread on a
+// semaphore like askEntryCandidate; cannot-present = cancel.
+- (BOOL)askUndeclaredImportConfirmation:(UIViewController *)presenter {
+    __block BOOL confirmed = NO;
+    __block UIAlertController *shownAlert = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:
+                NSLocalizedString(@"导入未声明权限的内容？", nil)
+                             message:NSLocalizedString(@"此内容未按 .stardock 包声明权限（无 manifest，或未走包权限确认）。\n默认限制：可访问网络，并使用本配置隔离的本地存储（localStorage/cookie 等）；局域网联机、相机、麦克风、定位、剪贴板、下载、通知默认拒绝。\n这不是完整沙箱：网页代码仍可联网请求、保存数据、消耗资源并展示任意界面，权限确认不保证内容安全。只导入可信来源；需要敏感能力的内容应打包为 .stardock 并声明权限，导入时再逐项确认。", nil)
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"取消", nil)
+                      style:UIAlertActionStyleCancel
+                    handler:^(UIAlertAction *a) {
+                        dispatch_semaphore_signal(sem);
+                    }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"仍要导入", nil)
+                      style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+                        confirmed = YES;
+                        dispatch_semaphore_signal(sem);
+                    }]];
+        UIViewController *top = presenter ?: [self topmostViewController];
+        if (!top.view.window ||
+            UIApplication.sharedApplication.applicationState !=
+                UIApplicationStateActive) {
+            dispatch_semaphore_signal(sem); // cannot present: cancel
+            return;
+        }
+        shownAlert = alert;
+        [top presentViewController:alert animated:YES completion:nil];
+    });
+    long wait = dispatch_semaphore_wait(
+        sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)));
+    if (wait != 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [shownAlert dismissViewControllerAnimated:YES completion:nil];
+        });
+        return NO;
+    }
+    return confirmed;
+}
 // .stardock import confirmation (v3.7): icon, name, version, author,
 // declared permissions and the LAN badge, before anything is swapped
 // in. Blocks the import thread on a semaphore like askEntryCandidate;
@@ -7922,7 +7994,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         } else {
             [lines addObject:NSLocalizedString(@"来源：未知（旧包，无溯源信息）", nil)];
         }
-        [lines addObject:NSLocalizedString(@"未声明的权限默认拒绝。导入会整包替换目标配置的站点（保留上一版可恢复）。", nil)];
+        [lines addObject:NSLocalizedString(@"未声明的权限默认拒绝。权限确认不是完整沙箱：声明的网络/存储等能力仍可被页面使用，确认不保证内容安全，只导入可信来源。导入会整包替换目标配置的站点（保留上一版可恢复）。", nil)];
 
         UIViewController *dialog = [[UIViewController alloc] init];
         dialog.modalPresentationStyle = UIModalPresentationOverFullScreen;
@@ -8252,6 +8324,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         NSString *entryRel = @"index.html";
         NSDictionary *pkgManifest = nil; // v3.7 .stardock manifest
         NSString *pkgIconFileName = nil; // copied next to the profile
+        // DevPush already confirmed with the user (or token-authorized
+        // auto-sync); every other plain import confirms here.
+        BOOL undeclaredConfirmed =
+            HSBoolValue(options[@"undeclaredConfirmed"], NO);
 
         if (inlineData) {
             // Clipboard single-page import. Stage first, commit
@@ -8259,6 +8335,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             // failed write.
             if (inlineData.length > 128 * 1024 * 1024) {
                 error = ShellError(NSLocalizedString(@"粘贴的代码太大了（上限 128MB）。", nil));
+            } else if (!undeclaredConfirmed &&
+                       ![self askUndeclaredImportConfirmation:presenter]) {
+                error = ShellError(NSLocalizedString(@"已取消导入", nil));
             } else {
                 NSString *stageDir = [profileDir stringByAppendingPathComponent:
                     [NSString stringWithFormat:@".staging-%@",
@@ -8287,6 +8366,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             totalBytes = [attrs[NSFileSize] unsignedLongLongValue];
             if (totalBytes > 2ULL * 1024 * 1024 * 1024) {
                 error = ShellError(NSLocalizedString(@"这个 HTML 文件太大了（上限 2GB）。", nil));
+            } else if (!undeclaredConfirmed &&
+                       ![self askUndeclaredImportConfirmation:presenter]) {
+                error = ShellError(NSLocalizedString(@"已取消导入", nil));
             } else {
                 NSString *stageDir = [profileDir stringByAppendingPathComponent:
                     [NSString stringWithFormat:@".staging-%@",
@@ -8373,11 +8455,13 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     }
                 }
             }
-            // v3.7: a root manifest.json with formatVersion=1 makes
-            // this a .stardock package (any archive extension, folder
-            // included): confirm with the user before swapping, and
-            // clean staging on refusal. No manifest -> plain import,
-            // no dialog (existing ZIP behaviour unchanged).
+            // A root manifest.json with formatVersion=1 makes this
+            // a .stardock package (any archive extension, folder
+            // included): confirm declared permissions before
+            // swapping, clean staging on refusal. No manifest ->
+            // undeclared confirmation (default limits, not a
+            // complete sandbox); plain ZIP/folder is not a silent
+            // bypass of the package permission dialog.
             if (ok && !job.cancelled) {
                 NSError *pkgError = nil;
                 pkgManifest = HSPackageManifestAtStaging(
@@ -8412,6 +8496,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         error = ShellError(
                             NSLocalizedString(@"已取消导入", nil));
                     }
+                } else if (!undeclaredConfirmed &&
+                           ![self askUndeclaredImportConfirmation:presenter]) {
+                    ok = NO;
+                    error = ShellError(
+                        NSLocalizedString(@"已取消导入", nil));
                 }
             }
             NSString *siteRoot = nil;
@@ -8643,6 +8732,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                             p[@"pkgEntry"] = pkgManifest[@"entry"] ?: @"index.html";
                             p[@"pkgPermissions"] =
                                 pkgManifest[@"permissions"] ?: @[];
+                            [p removeObjectForKey:@"pkgUndeclared"];
                             p[@"pkgLan"] = pkgManifest[@"lan"] ?: @{};
                             p[@"pkgMinAppVersion"] =
                                 pkgManifest[@"minAppVersion"] ?: @"";
@@ -8654,14 +8744,19 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                                 [p removeObjectForKey:@"pkgIconPath"];
                         } else if (inlineData || url) {
                             // A plain (non-package) import replaces any
-                            // previous package identity/permissions.
+                            // previous package identity, and records
+                            // the undeclared defaults as its effective
+                            // permission set (not unrestricted).
                             for (NSString *key in @[@"pkgFormatVersion",
                                      @"pkgName", @"pkgVersion", @"pkgAuthor",
                                      @"pkgDescription", @"pkgEntry",
-                                     @"pkgPermissions", @"pkgLan",
+                                     @"pkgLan",
                                      @"pkgMinAppVersion", @"pkgThemeColor",
                                      @"pkgIconPath"])
                                 [p removeObjectForKey:key];
+                            p[@"pkgPermissions"] =
+                                HSUndeclaredDefaultPermissions();
+                            p[@"pkgUndeclared"] = @YES;
                         }
                         [p removeObjectForKey:@"interactionState"];
                         [p removeObjectForKey:@"lastURL"];
@@ -10359,6 +10454,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         if (version.length)
             [lines addObject:[NSString stringWithFormat:
                 NSLocalizedString(@"版本 %@", nil), version]];
+    } else {
+        [lines addObject:NSLocalizedString(@"未声明权限（无 manifest）：默认只允许网络与本配置隔离的本地存储，局域网联机/相机/麦克风/定位/剪贴板/下载/通知默认拒绝；这不是完整沙箱，页面仍可联网与存数据。", nil)];
     }
     if ([self profileForDevProjectId:HSStringValue(header[@"projectId"], 128)]) {
         [lines addObject:NSLocalizedString(@"这是已导入项目的更新：覆盖站点文件，配置与网页数据保留。", nil)];
@@ -10440,6 +10537,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         @([header[@"manifest"] isKindOfClass:NSDictionary.class] &&
           declared != nil);
     if (declared) options[@"declaredPermissions"] = declared;
+    // The push confirmation above already disclosed declared or
+    // undeclared-default permissions (token auto-sync was
+    // authorized the same way); do not prompt a second time.
+    // A package asking beyond its declaration still gets the
+    // full package confirmation in the import engine.
+    options[@"undeclaredConfirmed"] = @YES;
     BOOL hot = HSBoolValue(header[@"hot"], NO);
     BOOL autoSync = HSBoolValue(header[@"autoSync"], NO);
     NSString *currentBefore = self.currentProfileID;
@@ -10544,7 +10647,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:NSLocalizedString(@"扫码导入", nil)
                              message:[NSString stringWithFormat:
-                NSLocalizedString(@"来源：%@\n下载后校验并导入，导入前会再显示包权限确认。链接一次性、10 分钟过期。\n⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 使用。", nil),
+                NSLocalizedString(@"来源：%@\n下载后校验并导入，导入前会再显示权限确认（包声明或未声明默认限制）。链接一次性、10 分钟过期。\n⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 使用。", nil),
                 source]
                       preferredStyle:UIAlertControllerStyleAlert];
         [alert addAction:[UIAlertAction
@@ -10754,18 +10857,17 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 #pragma mark .stardock package permissions (v3.7)
 
-// Undeclared permission = denied, but only for package profiles:
-// plain HTML/ZIP imports keep the pre-v3.7 behaviour untouched.
+// Undeclared permission = denied for every profile: packages use
+// their declared set; plain HTML/ZIP/paste/share (and legacy
+// profiles with no stored set) get only network+storage defaults,
+// so having no manifest never grants more than declaring.
 - (BOOL)packageAllowsPermission:(NSString *)permission {
-    NSDictionary *profile = self.currentProfile;
-    if (!HSProfileIsPackage(profile)) return YES;
-    id declared = profile[@"pkgPermissions"];
-    return [declared isKindOfClass:NSArray.class] &&
-           [declared containsObject:permission];
+    return [HSProfileEffectivePermissions(self.currentProfile)
+        containsObject:permission];
 }
 - (NSString *)packagePermissionDeniedText:(NSString *)permission {
     return [NSString stringWithFormat:
-        NSLocalizedString(@"该包未声明%@权限，已拦截", nil),
+        NSLocalizedString(@"未声明%@权限，已拦截。需要此能力请用声明了该权限的 .stardock 包导入", nil),
         HSPackagePermissionDisplayName(permission)];
 }
 - (BOOL)checkPackagePermission:(NSString *)permission {
@@ -10813,13 +10915,21 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 - (void)pushLANStateToPage {
+    // LAN data only reaches pages whose profile declared lan;
+    // undeclared content cannot receive room traffic by default.
+    if (![self packageAllowsPermission:@"lan"]) return;
     [self pushLANJSON:HSLANManager.sharedManager.stateDictionary
            toFunction:@"_setState"];
 }
 - (void)pushLANMessageToPage:(NSDictionary *)detail {
+    if (![self packageAllowsPermission:@"lan"]) return;
     [self pushLANJSON:detail toFunction:@"_recv"];
 }
 - (void)pushLANEventToPage:(NSDictionary *)event {
+    // Error events still surface (e.g. send denied); room events
+    // (peer joined/sync) require the lan declaration.
+    if (![self packageAllowsPermission:@"lan"] &&
+        ![event[@"kind"] isEqualToString:@"error"]) return;
     [self pushLANJSON:event toFunction:@"_event"];
 }
 - (void)updateLANPill {

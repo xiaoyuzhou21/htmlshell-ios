@@ -1,0 +1,110 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+// PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
+'use strict';
+/* permissions-test.js — 未声明权限默认模型（桌面，与移动端统一）：
+ * 普通 ZIP/裸 HTML/粘贴无 manifest 时只有 network+storage 基线，
+ * 敏感能力默认拒绝；旧配置（无 permissions 字段）同样收紧；
+ * Electron session 权限名映射；sanitizeProfiles 权限集净化；
+ * main.js 导入确认/运行时闸门静态接线检查。 */
+const fs = require('fs');
+const path = require('path');
+const guards = require('../guards.js');
+
+let passed = 0, failed = 0;
+function ok(cond, name) {
+  if (cond) { passed++; } else { failed++; console.error('FAIL:', name); }
+}
+
+const SENSITIVE = ['lan', 'camera', 'microphone', 'location',
+  'clipboard', 'downloads', 'notifications'];
+
+/* ---- 默认集 ---- */
+ok(JSON.stringify(guards.UNDECLARED_DEFAULT_PERMISSIONS) ===
+  JSON.stringify(['network', 'storage']), 'undeclared defaults = network+storage');
+ok(JSON.stringify(guards.SENSITIVE_PERMISSIONS.slice().sort()) ===
+  JSON.stringify(SENSITIVE.slice().sort()), 'sensitive set = the other seven');
+
+/* ---- effectivePermissions / profileAllowsPermission ---- */
+for (const legacy of [null, undefined, {}, { permissions: null },
+    { undeclared: true, permissions: ['network', 'storage'] }]) {
+  ok(guards.profileAllowsPermission(legacy, 'network'), 'legacy/default network allowed');
+  ok(guards.profileAllowsPermission(legacy, 'storage'), 'legacy/default storage allowed');
+  for (const perm of SENSITIVE) {
+    ok(!guards.profileAllowsPermission(legacy, perm),
+      'legacy/default denies ' + perm);
+  }
+}
+const declared = { permissions: ['lan', 'clipboard'], undeclared: false };
+ok(guards.profileAllowsPermission(declared, 'lan'), 'declared lan allowed');
+ok(guards.profileAllowsPermission(declared, 'clipboard'), 'declared clipboard allowed');
+ok(!guards.profileAllowsPermission(declared, 'network'),
+  'declared set without network denies network (no baseline bonus)');
+ok(!guards.profileAllowsPermission(declared, 'camera'), 'undeclared-in-package camera denied');
+ok(!guards.profileAllowsPermission({ permissions: [] }, 'network'),
+  'empty declared set denies everything');
+ok(!guards.profileAllowsPermission(declared, 'bogus'), 'unknown permission denied');
+
+/* ---- Electron 权限名映射 ---- */
+const plain = { undeclared: true, permissions: ['network', 'storage'] };
+ok(!guards.electronPermissionAllowed(plain, 'media', { mediaTypes: ['video'] }),
+  'plain camera denied');
+ok(!guards.electronPermissionAllowed(plain, 'media', { mediaTypes: ['audio'] }),
+  'plain microphone denied');
+ok(!guards.electronPermissionAllowed(plain, 'geolocation'), 'plain geolocation denied');
+ok(!guards.electronPermissionAllowed(plain, 'notifications'), 'plain notifications denied');
+ok(!guards.electronPermissionAllowed(plain, 'clipboard-read'), 'plain clipboard-read denied');
+ok(!guards.electronPermissionAllowed(plain, 'clipboard-sanitized-write'),
+  'plain clipboard-write denied');
+ok(!guards.electronPermissionAllowed(plain, 'display-capture'),
+  'unmapped sensitive permission denied by default');
+ok(guards.electronPermissionAllowed(plain, 'fullscreen'), 'fullscreen baseline allowed');
+const full = { permissions: guards.KNOWN_PERMISSIONS.slice() };
+ok(guards.electronPermissionAllowed(full, 'media', { mediaTypes: ['video', 'audio'] }),
+  'declared camera+mic allowed');
+ok(!guards.electronPermissionAllowed(
+  { permissions: ['camera'] }, 'media', { mediaTypes: ['video', 'audio'] }),
+  'camera-only declaration denies camera+mic request');
+ok(guards.electronPermissionAllowed(full, 'clipboard-read'),
+  'declared clipboard-read allowed');
+
+/* ---- sanitizeProfiles 权限集净化 ---- */
+const clean = guards.sanitizeProfiles([
+  { id: 'a1', name: 'plain', entry: 'index.html', source: 'zip' },
+  { id: 'b2', name: 'pkg', entry: 'index.html', source: 'zip',
+    permissions: ['lan', 'bogus', 'lan', 42], undeclared: false },
+  { id: 'c3', name: 'undeclared', entry: 'index.html', source: 'html',
+    permissions: ['network', 'storage'], undeclared: true },
+]);
+ok(clean.profiles.length === 3, 'sanitize keeps all three profiles');
+ok(clean.profiles[0].permissions === null && clean.profiles[0].undeclared === true,
+  'legacy profile sanitizes to undeclared defaults');
+ok(JSON.stringify(clean.profiles[1].permissions) === JSON.stringify(['lan']),
+  'declared set filtered to known permissions');
+ok(clean.profiles[1].undeclared === false, 'declared profile not marked undeclared');
+ok(clean.profiles[2].undeclared === true, 'undeclared flag preserved');
+
+/* ---- main.js / renderer 接线（静态） ---- */
+const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+const renderer = fs.readFileSync(
+  path.join(__dirname, '..', 'renderer', 'app.js'), 'utf8');
+for (const [needle, name] of [
+  ['confirmUndeclaredImport', 'undeclared import confirmation exists'],
+  ['这不是完整沙箱', 'confirmation states not a complete sandbox'],
+  ['setPermissionRequestHandler', 'session permission request gate installed'],
+  ['setPermissionCheckHandler', 'session permission check gate installed'],
+  ["'will-download'", 'download gate installed'],
+  ['onBeforeRequest', 'network gate installed'],
+  ['UNDECLARED_DEFAULT_PERMISSIONS.slice()', 'default set persisted on import'],
+  ["profileAllowsPermission(findProfile(profileId), 'lan')", 'LAN send gated'],
+  ["findProfile(a.profileId), 'clipboard'", 'share-to-clipboard gated'],
+]) {
+  ok(main.includes(needle), 'main.js: ' + name);
+}
+ok(!main.includes('无 manifest 的普通\n * ZIP/文件夹返回 null 照常导入'),
+  'main.js: stale no-confirmation comment removed');
+ok(renderer.includes('profileAllowsLan'), 'renderer: LAN broadcast gated by profile');
+ok(renderer.includes('profileId: pane.profileId'),
+  'renderer: profileId forwarded for LAN/capability gates');
+
+console.log('permissions-test: ' + passed + ' passed, ' + failed + ' failed');
+process.exit(failed ? 1 : 0);

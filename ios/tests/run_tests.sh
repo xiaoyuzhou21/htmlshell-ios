@@ -71,4 +71,5 @@ python3 tools/check_devpush.py
 python3 tools/check_crash_audit.py
 python3 tools/check_skill_center.py
 python3 tests/test_import_defaults.py
+python3 tests/test_permissions.py
 echo "ALL TESTS OK"

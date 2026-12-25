@@ -45,6 +45,13 @@ function sanitizeProfiles(raw) {
       name: (typeof p.name === 'string' && p.name.trim() ? p.name.trim() : '新配置').slice(0, 80),
       entry,
       source: PROFILE_SOURCES.has(p.source) ? p.source : 'html',
+      // 权限集：.stardock 声明的原样保留（只留已知枚举）；无此字段的
+      // 旧配置/未声明内容按未声明默认集处理（见 profileAllowsPermission），
+      // 绝不因缺字段而获得更高权限。
+      permissions: Array.isArray(p.permissions)
+        ? KNOWN_PERMISSIONS.filter((perm) => p.permissions.includes(perm))
+        : null,
+      undeclared: p.undeclared === true || !Array.isArray(p.permissions),
       // 官方精选加密包导入标记（密钥指纹只用于本机密钥库索引，非密钥本身）
       encrypted: p.encrypted === true,
       keyId: typeof p.keyId === 'string' && /^[0-9a-f]{16,32}$/.test(p.keyId) ? p.keyId : null,
@@ -318,7 +325,8 @@ function statRegularFile(file, maxBytes, label) {
 /* ---------------- .stardock manifest 校验（docs/stardock-package.md） ----------------
  * 口径对齐移动端：根 manifest.json 存在即按包处理——formatVersion 严格整数 1、
  * name 必填字符串、permissions 须为数组、未知权限标注不静默丢弃、entry 穿越
- * 整包拒绝；无 manifest 的普通 ZIP/文件夹照常导入（peek 返回 null，不弹确认）。
+ * 整包拒绝；无 manifest 的普通 ZIP/文件夹 peek 返回 null，由 main.js
+ * 弹未声明权限确认（默认集 network+storage，敏感能力默认拒绝）。
  * 权限确认弹窗在 main.js，导入落盘时 buildSiteIn 复验实际落盘的 manifest，
  * 并与用户确认过的那份比对（防确认期间文件被替换）；落盘有 manifest 而
  * confirmed 为 null/undefined（peek 时无 manifest、落盘前被换包，或根本
@@ -336,6 +344,52 @@ const PERMISSION_LABELS = {
 };
 const MAX_UNKNOWN_PERMISSIONS = 32;
 const MAX_UNKNOWN_PERMISSION_CHARS = 48;
+
+/* 未声明权限（普通 ZIP/裸 HTML/粘贴/分享，无 manifest）的默认集，
+ * 三端统一：只保留网页基线 network + storage（配置隔离的本地存储），
+ * 敏感能力 lan/camera/microphone/location/clipboard/downloads/
+ * notifications 一律默认拒绝，与 .stardock 未声明一致——无 manifest
+ * 绝不比声明了权限的包权限更高。注意这不是完整沙箱：network/storage
+ * 本身仍可联网请求、存数据，导入确认须如实告知（见 SECURITY.md）。 */
+const UNDECLARED_DEFAULT_PERMISSIONS = ['network', 'storage'];
+const SENSITIVE_PERMISSIONS = KNOWN_PERMISSIONS.filter(
+  (p) => !UNDECLARED_DEFAULT_PERMISSIONS.includes(p));
+
+/** 配置的有效权限集：已存声明集优先；缺失（旧配置/未声明）用默认集。 */
+function effectivePermissions(profile) {
+  if (profile && Array.isArray(profile.permissions)) {
+    return KNOWN_PERMISSIONS.filter((p) => profile.permissions.includes(p));
+  }
+  return UNDECLARED_DEFAULT_PERMISSIONS.slice();
+}
+function profileAllowsPermission(profile, perm) {
+  return effectivePermissions(profile).includes(perm);
+}
+/**
+ * Electron session 权限名 -> 是否放行（纯逻辑，可单测）。
+ * media 按 details.mediaTypes 拆 camera/microphone；未映射的敏感类
+ * （display-capture/midi/idle-detection 等）默认拒绝；fullscreen/
+ * pointerLock 属页面交互基线放行。clipboard 两向都归 clipboard 声明。
+ */
+function electronPermissionAllowed(profile, permission, details) {
+  const allows = (perm) => profileAllowsPermission(profile, perm);
+  switch (permission) {
+    case 'media': {
+      const types = details && Array.isArray(details.mediaTypes)
+        ? details.mediaTypes : [];
+      if (!types.length) return allows('camera') && allows('microphone');
+      return types.every((t) => t === 'video' ? allows('camera')
+        : t === 'audio' ? allows('microphone') : false);
+    }
+    case 'geolocation': return allows('location');
+    case 'notifications': return allows('notifications');
+    case 'clipboard-read':
+    case 'clipboard-sanitized-write': return allows('clipboard');
+    case 'fullscreen':
+    case 'pointerLock': return true;
+    default: return false;
+  }
+}
 
 /** 清洗展示文本：去控制符/双向覆盖符防确认弹窗伪装，截断不切代理对。 */
 function cleanManifestText(value, maxChars) {
@@ -1031,6 +1085,9 @@ module.exports = {
   IMPORT_LIMITS, PROFILE_ID_RE,
   MAX_PROFILES_BYTES, MAX_SETTINGS_BYTES, MAX_MANIFEST_BYTES,
   KNOWN_PERMISSIONS, PERMISSION_LABELS, SUPPORTED_FORMAT_VERSION,
+  UNDECLARED_DEFAULT_PERMISSIONS, SENSITIVE_PERMISSIONS,
+  effectivePermissions, profileAllowsPermission,
+  electronPermissionAllowed,
   sanitizeProfiles, sanitizeSettings,
   writeJsonAtomic, readJsonWithBak, preserveCorruptFile, readFileCapped,
   parsePackageManifest, peekStardockManifest, peekFolderManifest,

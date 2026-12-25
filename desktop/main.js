@@ -21,7 +21,34 @@ function ensureSiteProtocol(partition) {
   if (!partition || sdockSessions.has(partition)) return;
   sdockSessions.add(partition);
   try {
-    session.fromPartition(partition).protocol.handle('sdock', async (request) => {
+    const ses = session.fromPartition(partition);
+    /* 运行时权限闸门（每配置独立 partition）：按配置有效权限集放行，
+     * 未声明内容只有 network+storage 基线，敏感能力默认拒绝；
+     * 旧配置无权限字段同样按未声明默认集（guards.effectivePermissions）。
+     * 闸门每次请求现读配置，更新站点换权限集后立即生效。 */
+    const profileOfPartition = () =>
+      findProfile(partition.replace(/^persist:stardock-/, ''));
+    ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
+      callback(guards.electronPermissionAllowed(
+        profileOfPartition(), permission, details));
+    });
+    ses.setPermissionCheckHandler((_wc, permission, _origin, details) =>
+      guards.electronPermissionAllowed(
+        profileOfPartition(), permission, details));
+    ses.on('will-download', (event) => {
+      if (!guards.profileAllowsPermission(profileOfPartition(), 'downloads')) {
+        event.preventDefault();
+      }
+    });
+    // network 未声明（含声明集不含 network 的包）：拦截该配置会话的
+    // 全部 http/https/ws 请求（含子资源/fetch，比移动端导航级更严）。
+    ses.webRequest.onBeforeRequest(
+      { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
+      (_details, callback) => {
+        callback({ cancel: !guards.profileAllowsPermission(
+          profileOfPartition(), 'network') });
+      });
+    ses.protocol.handle('sdock', async (request) => {
       try {
         const u = new URL(request.url);
         const id = decodeURIComponent(u.hostname.replace(/^p-/, ''));
@@ -238,6 +265,8 @@ function publicProfile(p) {
   return {
     id: p.id, name: p.name, entry: p.entry, source: p.source,
     encrypted: p.encrypted === true, keyId: p.keyId || null,
+    permissions: guards.effectivePermissions(p),
+    undeclared: p.undeclared === true || !Array.isArray(p.permissions),
     createdAt: p.createdAt, updatedAt: p.updatedAt,
     partition: 'persist:stardock-' + p.id,
     entryUrl: 'sdock://p-' + p.id + '/' + p.entry.split('/').map(encodeURIComponent).join('/')
@@ -274,7 +303,13 @@ function createProfile(name, source) {
   const profile = {
     id, name: String(name || shared.t('zh', 'newProfileName')).slice(0, 80),
     entry, source: source.kind, createdAt: now, updatedAt: now,
-    encrypted: !!enc, keyId: enc ? cryptoPkg.vaultIdOf(enc) : null
+    encrypted: !!enc, keyId: enc ? cryptoPkg.vaultIdOf(enc) : null,
+    // 权限集落盘：包=声明集；未声明内容=默认集并标记 undeclared，
+    // 运行时闸门据此拒绝敏感能力（无 manifest 不获得更高权限）。
+    permissions: source.confirmedManifest
+      ? source.confirmedManifest.permissions.slice()
+      : guards.UNDECLARED_DEFAULT_PERMISSIONS.slice(),
+    undeclared: !source.confirmedManifest
   };
   profiles.unshift(profile);
   try {
@@ -292,15 +327,39 @@ function guessNameFromPath(p) {
   return path.basename(p).replace(/\.(html?|zip|stardock)$/i, '') || shared.t('zh', 'newProfileName');
 }
 
+/* 未声明权限确认（普通 ZIP/裸 HTML/文件夹/粘贴/分享/深链，三端统一文案）：
+ * 无 manifest 即无权限声明，导入前必须明示默认限制并经用户确认，
+ * 不静默导入；默认焦点落在「取消」。返回 true=确认导入。 */
+const UNDECLARED_IMPORT_DETAIL =
+  '此内容未按 .stardock 包声明权限（无 manifest，或未走包权限确认）。\n' +
+  '默认限制：可访问网络，并使用本配置隔离的本地存储（localStorage/cookie 等）；' +
+  '局域网联机、相机、麦克风、定位、剪贴板、下载、通知默认拒绝。\n' +
+  '这不是完整沙箱：网页代码仍可联网请求、保存数据、消耗资源并展示任意界面，' +
+  '权限确认不保证内容安全。只导入可信来源；需要敏感能力的内容应打包为 ' +
+  '.stardock 并声明权限，导入时再逐项确认。';
+async function confirmUndeclaredImport(label) {
+  const r = await showConfirm({
+    type: 'warning',
+    buttons: ['仍要导入', '取消'],
+    defaultId: 1,
+    cancelId: 1,
+    message: '导入未声明权限的内容？',
+    detail: (label ? String(label) + '\n\n' : '') + UNDECLARED_IMPORT_DETAIL
+  });
+  return r.response === 0;
+}
+
 /* .stardock 包导入门控：根 manifest.json 存在即校验（ZIP 用
  * guards.peekStardockManifest、文件夹用 guards.peekFolderManifest，非法
  * 直接抛错拒绝）并弹权限确认，用户确认后才导入；无 manifest 的普通
- * ZIP/文件夹返回 null 照常导入。返回确认过的 manifest / null（已确认
- * 无 manifest，落盘时若冒出 manifest guards 会拒绝并要求重新确认）；
+ * ZIP/文件夹弹未声明权限确认。返回确认过的 manifest / null（已确认
+ * 未声明，落盘时若冒出 manifest guards 会拒绝并要求重新确认）；
  * 用户取消返回 undefined。peeked 传入时以其为准（null=已窥视无 manifest）。 */
 async function confirmPackageImport(filePath, peeked) {
   const manifest = peeked !== undefined ? peeked : guards.peekStardockManifest(filePath);
-  if (!manifest) return null;
+  if (!manifest) {
+    return (await confirmUndeclaredImport(filePath)) ? null : undefined;
+  }
   const lines = [];
   if (manifest.version) lines.push('版本：' + manifest.version);
   if (manifest.author) lines.push('作者：' + manifest.author);
@@ -339,7 +398,7 @@ async function confirmPackageImport(filePath, peeked) {
     const info = /\.(zip|stardock)$/i.test(filePath) ? inspectImportProvenance(filePath) : null;
     if (info && info.provenance) lines.push(provenance.formatProvenanceDetail(info));
   } catch (e) {}
-  lines.push('未声明的权限默认拒绝。确认导入此应用包？');
+  lines.push('未声明的权限默认拒绝。权限确认不是完整沙箱：声明的网络/存储等能力仍可被页面使用，确认不保证内容安全，只导入可信来源。确认导入此应用包？');
   const hasPerms = manifest.permissions.length > 0 || manifest.unknownPermissions.length > 0;
   const r = await showConfirm({
     type: 'question',
@@ -812,6 +871,8 @@ const handlers = {
         createProfile(manifest ? manifest.name : guessNameFromPath(p),
           { kind, path: p, confirmedManifest: manifest, decryptionKey }));
     }
+    // 裸 HTML 无 manifest：未声明权限确认后才导入
+    if (!(await confirmUndeclaredImport(p))) return null;
     return createProfile(guessNameFromPath(p), { kind, path: p });
   },
   'profiles:import-path': async (arg) => {
@@ -841,12 +902,20 @@ const handlers = {
         createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
           { kind: 'zip', path: filePath, confirmedManifest: manifest, decryptionKey }));
     }
-    if (/\.html?$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'html', path: filePath });
+    if (/\.html?$/i.test(filePath)) {
+      if (!(await confirmUndeclaredImport(filePath))) return null;
+      return createProfile(guessNameFromPath(filePath), { kind: 'html', path: filePath });
+    }
     throw new Error('只支持 HTML / ZIP / .stardock 文件或文件夹');
   },
-  'profiles:import-code': (arg) => {
+  'profiles:import-code': async (arg) => {
     const { name, code } = asObj(arg);
     if (typeof code !== 'string' || !code.trim()) throw new Error('代码为空');
+    // 粘贴/剪贴板/深链 HTML 同样未声明权限：确认后才导入
+    if (!(await confirmUndeclaredImport(
+      name ? '粘贴内容「' + String(name).slice(0, 80) + '」' : '粘贴的 HTML 代码'))) {
+      return null;
+    }
     return createProfile(name || shared.t('zh', 'newProfileName'), { kind: 'code', code });
   },
   'profiles:update-site': async (id) => {
@@ -859,11 +928,14 @@ const handlers = {
     if (res.canceled || !res.filePaths.length) return null;
     const p = res.filePaths[0];
     const kind = /\.(zip|stardock)$/i.test(p) ? 'zip' : 'html';
-    // .stardock 包更新同样先校验 manifest+权限确认，取消不动旧站
+    // .stardock 包更新同样先校验 manifest+权限确认；普通 ZIP/裸 HTML
+    // 更新弹未声明权限确认。取消不动旧站、旧权限集。
     let confirmedManifest = null;
     if (kind === 'zip') {
       confirmedManifest = await confirmPackageImport(p);
       if (confirmedManifest === undefined) return null;
+    } else if (!(await confirmUndeclaredImport(p))) {
+      return null;
     }
     // 加密包更新同样先取得授权密钥，用户取消不动旧站
     const gotKey = await obtainDecryptionKey(confirmedManifest, p);
@@ -879,6 +951,10 @@ const handlers = {
       profile.source = kind;
       profile.encrypted = !!(confirmedManifest && confirmedManifest.encryption);
       profile.keyId = profile.encrypted ? cryptoPkg.vaultIdOf(confirmedManifest.encryption) : null;
+      profile.permissions = confirmedManifest
+        ? confirmedManifest.permissions.slice()
+        : guards.UNDECLARED_DEFAULT_PERMISSIONS.slice();
+      profile.undeclared = !confirmedManifest;
       profile.updatedAt = Date.now();
       if (gotKey && !gotKey.fromStore) rememberDecryptionKey(gotKey.key, confirmedManifest);
       try { saveProfiles(); } catch (e) {
@@ -1002,7 +1078,12 @@ const handlers = {
     return lanSnapshot();
   },
   'lan:send': (arg) => {
-    const { data, to } = asObj(arg);
+    const { data, to, profileId } = asObj(arg);
+    // 页面发 LAN 须该配置声明 lan；未声明内容默认拒绝（宿主 UI 建房/
+    // 加入是用户操作，不受此限，但页面收发消息受限）。
+    if (!guards.profileAllowsPermission(findProfile(profileId), 'lan')) {
+      throw new Error('未声明局域网联机权限，已拒绝发送');
+    }
     const inst = ensureLan();
     if (!inst) return false;
     if (typeof inst.send === 'function') return inst.send(data, to || undefined);
@@ -1190,6 +1271,10 @@ handlers['capability:action'] = (arg) => {
     return { ok: true };
   }
   if (a.action === 'share') {
+    // 桌面 share 降级为写剪贴板，归 clipboard 权限：未声明默认拒绝，
+    // 与移动端剪贴板桥一致（移动端走系统分享面板，不写剪贴板）。
+    if (!guards.profileAllowsPermission(
+      findProfile(a.profileId), 'clipboard')) return { ok: false };
     const parts = [payload.title, payload.text, payload.url]
       .map((v) => String(v || '').trim()).filter(Boolean);
     if (!parts.length) return { ok: false };
@@ -1280,9 +1365,9 @@ async function confirmImportPath(filePath) {
   if (!filePath || !fs.existsSync(filePath)) return;
   try {
     // 应用包（根 manifest.json）以权限确认弹窗为确认，不再叠加通用确认；
-    // manifest 非法在此直接报错拒绝。普通文件/文件夹走通用确认，之后
-    // import-path 会再窥视一次——通用确认期间被换成带 manifest 的包/
-    // 文件夹时，仍会补弹权限确认，落盘复验兜底拒绝未确认的 manifest。
+    // manifest 非法在此直接报错拒绝。普通文件/文件夹由 import-path 弹
+    // 未声明权限确认（其内再窥视一次，确认期间被换成带 manifest 的包/
+    // 文件夹时仍会补弹权限确认，落盘复验兜底拒绝未确认的 manifest）。
     const st = fs.statSync(filePath);
     if (st.isDirectory()) {
       const peeked = guards.peekFolderManifest(filePath);
@@ -1307,8 +1392,6 @@ async function confirmImportPath(filePath) {
         return;
       }
     }
-    const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'], defaultId: 0, cancelId: 1, message: '导入到星坞？', detail: String(filePath) });
-    if (r.response !== 0) return;
     const prof = await handlers['profiles:import-path'](filePath);
     if (prof) sendToRenderer('quick-imported', prof);
   } catch (e) { dialog.showErrorBox('导入失败', String(e.message || e)); }
@@ -1351,11 +1434,9 @@ async function handleDeepLink(raw) {
     }
     const text = u.searchParams.get('text') || u.searchParams.get('html');
     if (u.hostname === 'import' && text) {
-      const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'], defaultId: 0, cancelId: 1, message: '导入深链中的 HTML？' });
-      if (r.response === 0) {
-        const prof = handlers['profiles:import-code']({ name: u.searchParams.get('name') || '快捷导入', code: text });
-        sendToRenderer('quick-imported', prof);
-      }
+      // import-code 内弹未声明权限确认，不静默导入
+      const prof = await handlers['profiles:import-code']({ name: u.searchParams.get('name') || '快捷导入', code: text });
+      if (prof) sendToRenderer('quick-imported', prof);
       return;
     }
     if (u.hostname === 'join') {
@@ -1449,11 +1530,9 @@ if (!gotLock) {
           const t = clipboard.readText().trim();
           if (!t) return;
           if (fs.existsSync(t)) return confirmImportPath(t);
-          const r = await showConfirm({ type: 'question', buttons: ['导入剪贴板 HTML', '取消'], defaultId: 0, cancelId: 1, message: '导入剪贴板内容？' });
-          if (r.response === 0) {
-            const prof = handlers['profiles:import-code']({ name: '剪贴板导入', code: t });
-            sendToRenderer('quick-imported', prof);
-          }
+          // import-code 内弹未声明权限确认
+          const prof = await handlers['profiles:import-code']({ name: '剪贴板导入', code: t });
+          if (prof) sendToRenderer('quick-imported', prof);
         } catch (e) {
           logCrash('globalShortcut', e);
           dialog.showErrorBox('导入失败', String(e.message || e));
