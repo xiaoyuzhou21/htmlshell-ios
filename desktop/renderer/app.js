@@ -116,6 +116,9 @@
     actions.push('<button class="btn btn-glass btn-sm" data-act="rename">' + t('rename') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="update">' + t('updateSite') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="folder">' + t('openFolder') + '</button>');
+    actions.push('<button class="btn btn-glass btn-sm" data-act="snapshot">' + t('snapshot') + '</button>');
+    actions.push('<button class="btn btn-glass btn-sm" data-act="rollback">' + t('rollback') + '</button>');
+    actions.push('<button class="btn btn-glass btn-sm" data-act="export">' + t('exportProfile') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="clear">' + t('clearData') + '</button>');
     actions.push('<button class="btn btn-danger btn-sm" data-act="delete">' + t('delete') + '</button>');
     return '<article class="profile-card glass-soft' + (p.id === state.activeId ? ' active' : '') + '" data-id="' + p.id + '"' +
@@ -318,6 +321,23 @@
         state.suspended.delete(id);
         await api.invoke('profiles:delete', id);
         await refreshProfiles();
+      } else if (act === 'snapshot') {
+        await api.invoke('profiles:snapshot-create', { id });
+        toast(t('snapshotDone'));
+      } else if (act === 'rollback') {
+        const snaps = await api.invoke('profiles:snapshots', id);
+        if (!snaps.length) { toast(t('rollbackNone')); return; }
+        const lines = snaps.map((s, i) => (i + 1) + '. ' +
+          new Date(s.createdAt).toLocaleString() + ' ' + (s.label || '')).join('\n');
+        const pick = prompt(t('rollbackPick') + '\n' + lines, '1');
+        const idx = parseInt(pick, 10) - 1;
+        if (!snaps[idx]) return;
+        await api.invoke('profiles:snapshot-restore', { id, snapshotId: snaps[idx].id });
+        await refreshProfiles(); reloadProfile(id, true);
+        toast(t('rollbackDone'));
+      } else if (act === 'export') {
+        const out = await api.invoke('profiles:export', id);
+        if (out) toast(t('exportDone') + ' ' + out.path);
       } else if (act === 'permissions') {
         await openPermissions(id);
       } else if (act === 'update') {
