@@ -905,6 +905,8 @@
       (peer.away ? ' · ' + t('lanAwayTag') : '') +
       (peer.id === lan.state.selfId ? ' · ' + t('lanSelfTag') : '') +
       (!peer.host && peer.enc ? ' · ' + esc(lanEncLabel(peer.enc, peer.encVerified)) : '') +
+      (peer.role && peer.role !== 'player' ? ' · ' + esc(peer.role) : '') +
+      (peer.trust === 'approve' ? ' · 房主批准' : peer.trust === 'trusted' ? ' · 熟设备' : '') +
       '</li>').join('');
     renderRooms();
   }
@@ -924,8 +926,19 @@
       ' · ' + esc(encTag) + '</div></div>' +
       '<input class="input input-code" maxlength="4" inputmode="numeric" placeholder="0000" data-room-code="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
       '<button class="btn btn-glass btn-sm" data-room-join="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
-      esc(upgrade ? t('lanNeedsUpgrade') : t('lanJoin')) + '</button></div>';
+      esc(upgrade ? t('lanNeedsUpgrade') : t('lanJoin')) + '</button>' +
+      (room.allowApprove && !upgrade
+        ? '<button class="btn btn-glass btn-sm" data-room-approve="' + i + '">一键申请</button>' : '') +
+      (room.template ? '<span class="r-meta"> · ' + esc(room.template) + '</span>' : '') +
+      '</div>';
     }).join('');
+    box.querySelectorAll('[data-room-approve]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const i = Number(btn.dataset.roomApprove);
+        toast('已发送加入申请，等待房主批准…');
+        await lanJoin({ room: state.rooms[i], approve: true });
+      });
+    });
     box.querySelectorAll('[data-room-join]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const i = Number(btn.dataset.roomJoin);
@@ -1210,6 +1223,11 @@
       } else if (kind === 'sync') {
         const sync = payload || {};
         broadcastLanDetail({ kind: 'sync', syncKind: sync.kind, peer: sync.peer, peers: sync.peers, reason: sync.reason });
+      } else if (kind === 'join-request') {
+        const req = payload || {};
+        const okJoin = window.confirm(
+          '「' + (req.name || req.id || '?') + '」想加入房间（' + (req.role || 'player') + '），批准吗？\n批准后将记住这台设备，下次免码直入。');
+        api.invoke(okJoin ? 'lan:approve' : 'lan:deny', { requestId: req.requestId });
       } else if (kind === 'error') {
         const reason = (payload && (payload.reason || payload.message)) || String(payload || 'error');
         broadcastLanDetail({ kind: 'error', reason });
