@@ -1,0 +1,71 @@
+name: Update AltStore source (apps.json)
+
+# 发 Release 后自动把新 iOS 版本写进仓库根目录 apps.json，零人工维护。
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update-source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Update apps.json from latest release IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, re, subprocess, sys
+
+          out = subprocess.check_output(
+              ["gh", "release", "view", "--json", "tagName,publishedAt,assets,body"],
+              text=True)
+          rel = json.loads(out)
+          ipas = [a for a in rel["assets"] if a["name"].lower().endswith(".ipa")]
+          if not ipas:
+              print("No IPA asset in latest release; nothing to do.")
+              sys.exit(0)
+          ipa = ipas[0]
+          m = re.search(r"(\d+\.\d+(?:\.\d+)?)", ipa["name"])
+          version = m.group(1) if m else rel["tagName"].lstrip("v")
+          url = ipa["url"]
+
+          with open("apps.json", encoding="utf-8") as f:
+              src = json.load(f)
+          app = src["apps"][0]
+          entry = {
+              "version": version,
+              "date": rel["publishedAt"],
+              "localizedDescription": app["versions"][0]["localizedDescription"],
+              "downloadURL": url,
+              "size": ipa["size"],
+              "minOSVersion": "15.0",
+          }
+          versions = [v for v in app.get("versions", []) if v["version"] != version]
+          app["versions"] = [entry] + versions
+          app["version"] = version
+          app["versionDate"] = rel["publishedAt"]
+          app["downloadURL"] = url
+          app["size"] = ipa["size"]
+          with open("apps.json", "w", encoding="utf-8") as f:
+              json.dump(src, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(f"apps.json -> {version} {ipa['size']} bytes {url}")
+          PY
+      - name: Commit if changed
+        run: |
+          if git diff --quiet apps.json; then
+            echo "apps.json already up to date."
+          else
+            git config user.name "xiaoyuzhou21"
+            git config user.email "220328176+xiaoyuzhou21@users.noreply.github.com"
+            git add apps.json
+            git commit -m "chore: 自动更新 AltStore 源 apps.json"
+            git push origin main
+          fi

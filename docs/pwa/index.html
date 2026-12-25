@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星坞 StarDock PWA 轻量版</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#0b2a4a">
+<style>
+:root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+background:radial-gradient(800px 500px at 15% -10%,#1d4e7e 0,transparent 60%),linear-gradient(160deg,#071a30,#0b2a4a);min-height:100vh;padding:22px 16px 40px}
+.wrap{max-width:640px;margin:0 auto}h1{font-size:24px;margin:6px 0}.sub{color:var(--muted);line-height:1.6;font-size:14px}
+.card{margin:14px 0;padding:16px;border-radius:22px;background:linear-gradient(135deg,rgba(255,255,255,.16),rgba(255,255,255,.05));
+border:1px solid rgba(255,255,255,.28);box-shadow:inset 0 1px 0 rgba(255,255,255,.45);backdrop-filter:blur(16px) saturate(185%);-webkit-backdrop-filter:blur(16px) saturate(185%)}
+.btn{display:block;width:100%;margin:10px 0;padding:14px;border:0;border-radius:16px;font-weight:600;font-size:16px;color:#0b2a4a;cursor:pointer;
+background:linear-gradient(135deg,var(--cream),var(--mint))}
+.btn.ghost{background:rgba(255,255,255,.12);color:var(--ink);border:1px solid rgba(255,255,255,.35)}
+textarea{width:100%;min-height:130px;border-radius:14px;border:1px solid rgba(255,255,255,.3);background:rgba(0,0,0,.3);color:var(--ink);padding:12px;font-family:ui-monospace,monospace;font-size:13px}
+input[type=text]{width:100%;padding:12px;border-radius:14px;border:1px solid rgba(255,255,255,.3);background:rgba(0,0,0,.3);color:var(--ink);margin-bottom:8px}
+.item{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:12px 4px;border-bottom:1px solid rgba(255,255,255,.14)}
+.item button{border:0;border-radius:12px;padding:9px 14px;font-weight:600;cursor:pointer;background:var(--mint);color:#0b2a4a}
+.item .del{background:rgba(255,255,255,.14);color:var(--ink)}
+#viewer{position:fixed;inset:0;background:#fff;display:none;z-index:10}#viewer iframe{width:100%;height:100%;border:0}
+#closeBtn{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:11;border:0;border-radius:999px;padding:12px 20px;font-weight:700;
+background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-shadow:0 10px 26px rgba(0,0,0,.35);display:none}
+.note{font-size:13px;color:var(--muted);line-height:1.6}a{color:var(--mint)}
+</style>
+</head>
+<body><div class="wrap">
+<h1>⭐ 星坞 StarDock PWA 轻量版</h1>
+<p class="sub">导入 HTML、粘贴代码、本地保存、离线可用。Safari「分享 → 添加到主屏幕」即可当 App 用。<br>
+ZIP 整站、多开隔离与局域网联机请用<a href="../">原生版</a>。</p>
+
+<div class="card">
+<input type="text" id="title" placeholder="名称（可选）">
+<button class="btn" id="importBtn" type="button">导入 HTML 文件</button>
+<input type="file" id="file" accept=".html,.htm,text/html" hidden>
+<textarea id="code" placeholder="或在这里粘贴 HTML 代码…"></textarea>
+<button class="btn" id="saveBtn" type="button">保存并打开</button>
+</div>
+
+<div class="card"><h3 style="margin:4px 0">已保存</h3><div id="list"></div>
+<p class="note" id="empty">还没有保存的页面。</p></div>
+<p class="note">数据只存在本机浏览器（localStorage），不上传。清浏览器数据会丢失，请自行备份重要文件。</p>
+</div>
+<div id="viewer"><iframe id="frame" sandbox="allow-scripts allow-modals allow-forms allow-popups"></iframe></div>
+<button id="closeBtn" type="button">关闭</button>
+<script>
+var KEY='stardock-pwa-pages';
+function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){return[]}}
+function save(p){localStorage.setItem(KEY,JSON.stringify(p))}
+function render(){var pages=load(),list=document.getElementById('list');list.innerHTML='';
+document.getElementById('empty').style.display=pages.length?'none':'block';
+pages.forEach(function(p,i){var d=document.createElement('div');d.className='item';
+var s=document.createElement('span');s.textContent=p.title;d.appendChild(s);
+var o=document.createElement('button');o.textContent='打开';o.onclick=function(){open(p.html)};d.appendChild(o);
+var x=document.createElement('button');x.className='del';x.textContent='删除';
+x.onclick=function(){var a=load();a.splice(i,1);save(a);render()};d.appendChild(x);list.appendChild(d);});}
+function open(html){document.getElementById('frame').srcdoc=html;
+document.getElementById('viewer').style.display='block';document.getElementById('closeBtn').style.display='block';}
+function add(title,html){var a=load();a.unshift({title:title||'未命名页面',html:html});save(a);render();open(html);}
+document.getElementById('closeBtn').onclick=function(){document.getElementById('viewer').style.display='none';
+this.style.display='none';document.getElementById('frame').srcdoc='';};
+document.getElementById('importBtn').onclick=function(){document.getElementById('file').click()};
+document.getElementById('file').onchange=function(){var f=this.files[0];if(!f)return;
+f.text().then(function(t){add(document.getElementById('title').value||f.name.replace(/\.html?$/i,''),t)});this.value='';};
+document.getElementById('saveBtn').onclick=function(){var t=document.getElementById('code').value.trim();
+if(!t){alert('先粘贴 HTML 代码');return}add(document.getElementById('title').value,t);};
+render();
+if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').catch(function(){});}
+</script>
+</body></html>

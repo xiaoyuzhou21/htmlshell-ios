@@ -7,6 +7,7 @@
 *.key
 *.pem
 *.keystore
+*.jks
 signing/
 certs/
 

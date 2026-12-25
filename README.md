@@ -53,6 +53,19 @@
 
 ## 下载与安装
 
+**最省事：[安装页](https://xiaoyuzhou21.github.io/htmlshell-ios/)** — 一键添加
+SideStore/AltStore 源、复制源地址、下载 Android/电脑版、打开 PWA 轻量版。
+
+iOS 自签源（SideStore / AltStore / Feather / KSign 均可添加，发新版自动更新）：
+
+```
+https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json
+```
+
+国内镜像备用：`https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json`；
+不想自签可用 [PWA 轻量版](https://xiaoyuzhou21.github.io/htmlshell-ios/pwa/)。
+分发渠道与 Android 正式签名注意事项见 [docs/distribution.md](docs/distribution.md)。
+
 到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.6 / Android 1.5 / 电脑版 1.0**，对应 Release `v3.7.0`）：
 
 | 平台 | 系统要求 | 安装包 | 安装方式 |

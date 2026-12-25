@@ -1,0 +1,1 @@
+{"background_color":"#0b2a4a","description":"导入并运行本地 HTML 的轻量版，离线可用。","display":"standalone","icons":[{"purpose":"any","sizes":"1024x1024","src":"icon.png","type":"image/png"}],"lang":"zh-CN","name":"星坞 StarDock","scope":".","short_name":"星坞","start_url":".","theme_color":"#0b2a4a"}
