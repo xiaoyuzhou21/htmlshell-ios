@@ -7,7 +7,7 @@
       },
       "bundleIdentifier": "com.mystar.htmlshell",
       "developerName": "xiaoyuzhou21",
-      "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.10.0/StarDock-3.10.0-unsigned.ipa",
+      "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.10.1/StarDock-3.10.0-unsigned.ipa",
       "iconURL": "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/icon-1024.png",
       "localizedDescription": "星坞默认是空的：App 内导入单个 .html 或整站 .zip，全解析直接打开；App 内多开、单独存储；液态玻璃悬窗；屏幕适配；局域网联机（试验性）。中文默认，中英双语。未签名 IPA，需用自己的证书或免费 Apple ID 自签（Feather / SideStore / AltStore / KSign 均可添加本源）。",
       "name": "星坞 StarDock",
@@ -20,14 +20,14 @@
       "subtitle": "在 iPhone 上运行本地 HTML 的源码开放空壳 App（source-available，非商业许可：自用免费，商用需授权）",
       "tintColor": "0B2A4A",
       "version": "3.10.0",
-      "versionDate": "2026-12-25T07:18:19Z",
+      "versionDate": "2026-12-25T07:30:55Z",
       "versionDescription": "三轮轮审修复：崩溃/安全/交互/桌面遮罩全部 P0/P1 修复，无残留；DevPush 配对令牌三端闭环。详见 docs/crash-audit-2026-12-25.md。",
       "versions": [
         {
           "version": "3.10.0",
-          "date": "2026-12-25T07:18:19Z",
+          "date": "2026-12-25T07:30:55Z",
           "localizedDescription": "三轮轮审修复：崩溃/安全/交互/桌面遮罩全部 P0/P1 修复，无残留；DevPush 配对令牌三端闭环。详见 docs/crash-audit-2026-12-25.md。",
-          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.10.0/StarDock-3.10.0-unsigned.ipa",
+          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.10.1/StarDock-3.10.0-unsigned.ipa",
           "size": 761052,
           "minOSVersion": "15.0"
         },
