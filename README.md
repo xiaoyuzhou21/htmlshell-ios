@@ -172,7 +172,7 @@ HTML 与 `.stardock` 本质一样、照常不限制，App 内分享默认打包�
 ## 星坞精选游戏库
 
 精选游戏与内容包收集仓库：[xiaoyuzhou21/stardock-games](https://github.com/xiaoyuzhou21/stardock-games)，
-三端 App 内「星坞精选」页可直接逛、搜、一键导入（镜像优先、哈希校验、权限确认）；在线展示页 https://xiaoyuzhou21.github.io/stardock-games/ 也可下载 `.stardock` 包一键导入，欢迎投稿上传你的游戏。官方精选包启用加密与水印溯源，普通自用/分享包不加密不设限。
+三端 App 内「星坞精选」页可直接逛、搜、一键导入（镜像优先、哈希校验、权限确认）；在线展示页 https://xiaoyuzhou21.github.io/stardock-games/ 也可下载 `.stardock` 包一键导入，出于安全原因，公开上传与投稿审核通道已关闭展示，精选内容仅通过官方渠道发布；普通自用/分享包不加密不设限。官方精选包启用加密与水印溯源。
 
 ## 许可证与版权
 

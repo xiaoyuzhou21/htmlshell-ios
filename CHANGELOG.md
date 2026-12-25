@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.16.1 — 发布口径调整 (iOS 3.16.1 + Android 1.14.1 + 桌面 1.8.1)
+
+- 出于安全原因，公开上传与投稿审核通道关闭展示：精选页/安装页/README/App 内精选页隐藏投稿与订阅第三方源入口并标注暂停，精选内容仅通过官方渠道发布
+- 普通自用/分享包照常不限制；反馈通道（Bug/功能/联机/Android 测试/商业授权）照常
+
 ## v3.16.0 — AI 闭环补齐与快照回滚 (iOS 3.16.0 + Android 1.14.0 + 桌面 1.8.0)
 
 - AI 创作闭环补齐：截图推断（主色/themeColor/方向）、不兼容 API 专项检测（并入 check 门禁）、GitHub/Vite/React 导入（dist 打包/绝对路径改相对/未构建拒绝）、Fork/Remix 来源链（provenance forkedFrom*）、日志+截图 feedback 反馈包回传 AI、loop 一条龙；MCP 扩至 13 工具并修复 stdout 协议污染

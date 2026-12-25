@@ -213,7 +213,7 @@ Apple 限制同时最多 3 个。删掉不用的，或用 LiveContainer，或改
 
 ### 出问题了去哪反馈？
 
-[Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)，请用对应模板（Bug / 功能请求 / 联机问题 / Android 测试 / 商业授权），写明平台、系统版本、机型、App 版本、复现步骤，尽量附「设置 → 自检日志」截图。中英文均可。反馈闭环与示例投稿规范见 [community.md](community.md)。
+[Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)，请用对应模板（Bug / 功能请求 / 联机问题 / Android 测试 / 商业授权），写明平台、系统版本、机型、App 版本、复现步骤，尽量附「设置 → 自检日志」截图。中英文均可。反馈闭环见 [community.md](community.md)。
 
 ### 安全漏洞怎么报？
 

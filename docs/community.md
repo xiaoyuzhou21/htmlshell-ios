@@ -1,8 +1,10 @@
-# 星坞 StarDock 社区规范与投稿指南
+# 星坞 StarDock 社区规范
+
+> 🔒 **出于安全原因，公开上传与投稿审核通道已关闭展示。** 精选内容仅通过官方渠道发布；下文投稿相关内容为历史规范存档，当前不接受投稿。反馈通道（Bug/功能/联机/Android 测试/商业授权）照常。
 
 > 简体中文（默认）· [项目主页](https://github.com/xiaoyuzhou21/htmlshell-ios) · [常见问题](faq.md) · [快速上手](quickstart.md) · [参与贡献](../CONTRIBUTING.md) · [行为准则](../CODE_OF_CONDUCT.md)
 >
-> *English summary: Feedback goes through GitHub Issues with templates (bug / feature / LAN / Android test / commercial license). Example submissions are single-file or zipped HTML that runs offline in StarDock; `.stardock` package submissions follow the manifest spec below (draft). Be kind, no cert selling, no secrets in issues.*
+> *English summary: Feedback goes through GitHub Issues with templates (bug / feature / LAN / Android test / commercial license). For security reasons, public upload and submission/review channels are closed; curated content is published through official channels only. Be kind, no cert selling, no secrets in issues.*
 
 星坞是一个小项目：维护者精力有限，社区反馈的质量直接决定修复速度。这份规范的目标是让每条反馈都能被快速理解、复现、闭环，也让好示例能被更多人看见。
 
@@ -44,9 +46,9 @@
 
 ---
 
-## 二、示例投稿（examples/）
+## 二、示例投稿（已暂停）
 
-欢迎把你在星坞里跑得好的页面投成官方示例，让新用户一键试玩。现有示例：`examples/lan-party.html`（联机聊天+同步画板+点击竞速）。
+出于安全原因，公开上传与投稿审核通道已关闭展示，当前不接受示例投稿；以下为历史规范存档。现有示例：`examples/lan-party.html`（联机聊天+同步画板+点击竞速）。
 
 ### 收什么
 
@@ -63,15 +65,15 @@
 5. **体积克制**：示例文件建议 ≤ 2MB（大素材请压缩或外链说明），仓库不收大二进制。
 6. **说明齐全**：标题、一句话玩法/用途、操作方式、是否需要联机、测试过的平台与版本。
 
-### 投稿方式
+### 投稿方式（已暂停）
 
-- 首选 PR：把文件放进 `examples/`，在 `examples/README.md` 加一行索引（名称/说明/平台），PR 描述写清测试情况。
+- （暂停中）原首选 PR：把文件放进 `examples/`，在 `examples/README.md` 加一行索引（名称/说明/平台），PR 描述写清测试情况。
 - 不会 PR 也可以提 Issue 附文件/链接，维护者评估后代为收录（署名保留）。
 - 收录标准：能跑、有代表性、维护成本低。未收录不代表不好——也可以发在 Issue/Discussion 里分享，社区自取。
 
 ---
 
-## 三、.stardock 包投稿规范（草案）
+## 三、.stardock 包规范（投稿已暂停）
 
 > ⚠️ `.stardock` 包格式尚在推进中，本节为**投稿规范草案**：先把投稿侧的约定写清楚，格式细节以正式发布时的格式文档为准；在此之前，示例投稿请用单文件 HTML / ZIP（见上一节），不要按草案打包后宣称「官方格式」。
 

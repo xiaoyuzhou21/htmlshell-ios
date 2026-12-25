@@ -151,7 +151,7 @@ HTML and `.stardock` are essentially the same and HTML stays
 unrestricted; sharing in-app packages as `.stardock` by default with
 traceable provenance (author, source, sharer, time, content hash — shown
 at import confirmation, with a warning on hash mismatch), and only
-official curated listings require `.stardock`.
+official curated listings require `.stardock`. For security reasons, public upload and submission/review channels are closed; curated content is published through official channels only.
 
 ## License & copyright
 

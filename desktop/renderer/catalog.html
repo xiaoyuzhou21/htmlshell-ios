@@ -32,11 +32,11 @@ dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
 .hash{word-break:break-all;font-size:11px;opacity:.65}
 .note{font-size:13px;line-height:1.65;opacity:.9}
 </style></head><body>
-<h1 id="t">⭐ 星坞精选</h1><div class="sub" id="sub">官方精选内容包 · 一键导入 · 联邦目录可订阅第三方源</div>
+<h1 id="t">⭐ 星坞精选</h1><div class="sub" id="sub">官方精选内容包 · 一键导入 · 仅官方渠道发布</div>
 <div class="bar"><input type="search" id="q" placeholder="搜索名称 / 作者 / 简介">
 <button class="chip on" data-f="all">全部</button><button class="chip" data-f="flagship">🏆 旗舰</button>
 <button class="chip" data-f="lan">联机</button><button class="chip" data-f="solo">单机</button>
-<button class="chip" id="subscribeBtn">🌐 订阅源</button><button class="chip" id="refresh">↻ 刷新</button></div>
+<button class="chip" id="subscribeBtn" style="display:none" aria-hidden="true">🌐 订阅源</button><button class="chip" id="refresh">↻ 刷新</button></div>
 <div class="sources" id="sources"></div>
 <div id="list" class="grid"></div><div id="state" class="state">正在加载精选目录…</div>
 <dialog id="dlg"></dialog>
@@ -162,8 +162,8 @@ async function load(){
   const shas=new Set(byId[id].map(a=>a.sha256||''));
   if(byId[id].length>1&&shas.size>1)byId[id].forEach(a=>a._dupConflict=true);
  }
- $('sub').textContent=(EN?'Official picks + subscribed sources · ':'官方精选 + 已订阅源 · ')
-  +apps.length+(EN?' picks · subscriptions stay on this device':' 个 · 订阅列表只存本机');
+ $('sub').textContent=(EN?'Official picks only · ':'官方精选 · 仅官方渠道 · ')
+  +apps.length+(EN?' picks · official channel only':' 个 · 公开投稿通道已关闭');
  $('sources').innerHTML=srcRows.map((r,i)=>'<span class="src">'+r.label
   +(r.sub?' <button data-unsub="'+esc(r.sub.url)+'">退订</button>':'')+'</span>').join('');
  document.querySelectorAll('[data-unsub]').forEach(b=>b.onclick=()=>{
@@ -325,4 +325,4 @@ document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{
  b.classList.add('on');filter=b.dataset.f;render();});
 $('q').oninput=render;$('refresh').onclick=load;$('subscribeBtn').onclick=subscribeDialog;
 load();
-</script><footer style="text-align:center;opacity:.55;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: github.com/xiaoyuzhou21/htmlshell-ios · 官方只做审核推荐与安全标记</footer></body></html>
+</script><footer style="text-align:center;opacity:.55;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: github.com/xiaoyuzhou21/htmlshell-ios · 公开上传与投稿审核通道已关闭 · 精选仅官方渠道发布</footer></body></html>

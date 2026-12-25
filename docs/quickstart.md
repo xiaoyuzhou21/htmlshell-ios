@@ -74,5 +74,5 @@
 - 和其他方案的区别：[comparison.md](comparison.md)
 - 页面作者兼容性（哪些 API 可用/需降级）：[compatibility.zh-CN.md](compatibility.zh-CN.md)
 - 联机协议与 JS API：[lan-protocol.md](lan-protocol.md)
-- 反馈、投稿示例、社区规范：[community.md](community.md)
+- 反馈与社区规范（公开投稿通道已关闭，精选仅官方渠道发布）：[community.md](community.md)
 - 更新：覆盖安装保留数据；iOS 添加自签源自动提示，Android 可用 Obtainium 跟踪 Release。
