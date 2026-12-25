@@ -28,6 +28,10 @@
 //    restricted to private/loopback/link-local addresses.
 #import "HSLAN.h"
 #import <AVFoundation/AVFoundation.h>
+#import <Security/Security.h>
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 #import <CoreImage/CoreImage.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -84,6 +88,24 @@ static const NSTimeInterval kLANSeatRetention = 90.0;
 static const NSTimeInterval kLANReconnectWindow = 120.0;
 static const NSUInteger kLANMaxQueuedSends = 100;
 static const NSUInteger kLANMaxNameLength = 32;
+// LAN v2: caps advertised in hello / negotiated in welcome.
+// "enc" = P256-AES256GCM session encryption, "replay-log" =
+// host seq ring log + resume replay, "chunk" = oversize packet
+// splitting for snapshots.
+static NSArray<NSString *> *HSLANCaps(void) {
+    return @[@"resume", @"sync-hook", @"bye-reason",
+             @"enc", @"replay-log", @"chunk"];
+}
+static const NSUInteger kLANReplayLogMaxEntries = 500;
+static const NSUInteger kLANReplayLogMaxBytes = 2 * 1024 * 1024;
+// Chunking: raw slice per chunk frame (96KB, matching the
+// Android/desktop fragment size). Base64 in the chunk frame
+// (4/3) plus base64 of the sealed chunk frame (another 4/3)
+// keeps every wire line under the 256KB cap.
+static const NSUInteger kLANChunkSliceBytes = 96 * 1024;
+static const NSUInteger kLANChunkThreshold = 120 * 1024;
+static const NSUInteger kLANMaxChunkedPacket = 8 * 1024 * 1024;
+static const NSUInteger kLANMaxChunksPerPacket = 128;
 
 // Wire values are untrusted: only NSNumber may answer boolValue /
 // integerValue (NSDictionary/NSArray raise unrecognized-selector).
@@ -138,11 +160,16 @@ static BOOL HSLANJSONDepthOK(NSData *data, NSUInteger maxDepth) {
     }
     return YES;
 }
-static NSData *HSLANJSONLine(NSDictionary *dict) {
+static NSData *HSLANJSONData(NSDictionary *dict, NSUInteger maxLen) {
     if (![NSJSONSerialization isValidJSONObject:dict]) return nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:dict
                                                    options:0 error:nil];
-    if (!data || data.length > kLANMaxLine) return nil;
+    if (!data || data.length > maxLen) return nil;
+    return data;
+}
+static NSData *HSLANJSONLine(NSDictionary *dict) {
+    NSData *data = HSLANJSONData(dict, kLANMaxLine);
+    if (!data) return nil;
     NSMutableData *line = [data mutableCopy];
     [line appendBytes:"\n" length:1];
     return line;
@@ -172,6 +199,522 @@ static NSString *HSLANNewResumeToken(void) {
     for (NSUInteger i = 0; i < sizeof(bytes); i++)
         [token appendFormat:@"%02x", bytes[i]];
     return token;
+}
+#pragma mark - LAN v2 crypto core
+
+// Pure-C core (HKDF-SHA256 + AES-256-GCM + P-256 point check)
+// over CommonCrypto primitives only: SHA-256/HMAC from
+// CommonDigest/CommonHMAC and the AES block cipher via CCCrypt
+// ECB. GHASH, CTR keystream, HKDF and the curve check are
+// hand-written here so the exact wire construction is auditable
+// in one place. tools/check_lan.py extracts this marked region,
+// shims the three CommonCrypto calls with OpenSSL and runs
+// RFC 5869 / NIST GCM known-answer vectors against it.
+// HSLAN-CRYPTO-BEGIN
+static void hslan_hmac_sha256(const uint8_t *key, size_t keyLen,
+                              const uint8_t *data, size_t dataLen,
+                              uint8_t out[32]) {
+    CCHmac(kCCHmacAlgSHA256, key, keyLen, data, dataLen, out);
+}
+// RFC 5869 HKDF-SHA256. salt may be NULL/0 (zeros per RFC).
+static void hslan_hkdf_sha256(const uint8_t *ikm, size_t ikmLen,
+                              const uint8_t *salt, size_t saltLen,
+                              const uint8_t *info, size_t infoLen,
+                              uint8_t *out, size_t outLen) {
+    static const uint8_t zeros[32] = {0};
+    if (!salt || saltLen == 0) { salt = zeros; saltLen = 32; }
+    uint8_t prk[32];
+    hslan_hmac_sha256(salt, saltLen, ikm, ikmLen, prk);
+    uint8_t t[32];
+    size_t done = 0;
+    uint8_t counter = 1;
+    while (done < outLen) {
+        // T(i) = HMAC(PRK, T(i-1) || info || i)
+        CCHmacContext ctx;
+        CCHmacInit(&ctx, kCCHmacAlgSHA256, prk, 32);
+        if (counter > 1) CCHmacUpdate(&ctx, t, 32);
+        if (infoLen) CCHmacUpdate(&ctx, info, infoLen);
+        CCHmacUpdate(&ctx, &counter, 1);
+        CCHmacFinal(&ctx, t);
+        size_t take = outLen - done < 32 ? outLen - done : 32;
+        memcpy(out + done, t, take);
+        done += take;
+        counter++;
+    }
+    memset(prk, 0, sizeof(prk));
+    memset(t, 0, sizeof(t));
+}
+// LAN v2 session keys: ikm = ECDH shared secret || psk (psk is
+// the 16-byte QR secret for auth "qr", empty otherwise),
+// salt = clientNonce || hostNonce, one HKDF per direction.
+static void hslan_derive_keys(const uint8_t shared[32],
+                              const uint8_t *psk, size_t pskLen,
+                              const uint8_t clientNonce[16],
+                              const uint8_t hostNonce[16],
+                              uint8_t c2hKey[32], uint8_t h2cKey[32]) {
+    uint8_t ikm[32 + 16];
+    memcpy(ikm, shared, 32);
+    if (pskLen > 16) pskLen = 16;
+    if (pskLen) memcpy(ikm + 32, psk, pskLen);
+    uint8_t salt[32];
+    memcpy(salt, clientNonce, 16);
+    memcpy(salt + 16, hostNonce, 16);
+    static const char c2hInfo[] = "stardock-lan-v2/c2h";
+    static const char h2cInfo[] = "stardock-lan-v2/h2c";
+    hslan_hkdf_sha256(ikm, 32 + pskLen, salt, 32,
+                      (const uint8_t *)c2hInfo, sizeof(c2hInfo) - 1,
+                      c2hKey, 32);
+    hslan_hkdf_sha256(ikm, 32 + pskLen, salt, 32,
+                      (const uint8_t *)h2cInfo, sizeof(h2cInfo) - 1,
+                      h2cKey, 32);
+    memset(ikm, 0, sizeof(ikm));
+}
+// AES-256 block encryption of `blocks` 16-byte blocks (ECB).
+static int hslan_aes256_ecb_encrypt(const uint8_t key[32],
+                                    const uint8_t *in, uint8_t *out,
+                                    size_t blocks) {
+    size_t moved = 0;
+    CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES,
+        kCCOptionECBMode, key, 32, NULL, in, blocks * 16,
+        out, blocks * 16, &moved);
+    return st == kCCSuccess && moved == blocks * 16;
+}
+// GHASH multiplication in GF(2^128), SP 800-38D Algorithm 1
+// (bit-reflected convention, R = 11100001 || 0^120).
+static void hslan_gf128_mul(const uint8_t x[16], const uint8_t y[16],
+                            uint8_t out[16]) {
+    uint8_t z[16] = {0};
+    uint8_t v[16];
+    memcpy(v, y, 16);
+    for (int i = 0; i < 16; i++) {
+        for (int bit = 7; bit >= 0; bit--) {
+            if ((x[i] >> bit) & 1) {
+                for (int j = 0; j < 16; j++) z[j] ^= v[j];
+            }
+            int lsb = v[15] & 1;
+            for (int j = 15; j > 0; j--)
+                v[j] = (uint8_t)((v[j] >> 1) | ((v[j - 1] & 1) << 7));
+            v[0] >>= 1;
+            if (lsb) v[0] ^= 0xe1;
+        }
+    }
+    memcpy(out, z, 16);
+}
+static void hslan_ghash(const uint8_t h[16], const uint8_t *aad,
+                        size_t aadLen, const uint8_t *ct,
+                        size_t ctLen, uint8_t out[16]) {
+    uint8_t y[16] = {0};
+    const uint8_t *parts[2] = {aad, ct};
+    size_t lens[2] = {aadLen, ctLen};
+    for (int part = 0; part < 2; part++) {
+        size_t off = 0;
+        while (off < lens[part]) {
+            size_t take = lens[part] - off < 16
+                ? lens[part] - off : 16;
+            for (size_t i = 0; i < take; i++)
+                y[i] ^= parts[part][off + i];
+            hslan_gf128_mul(y, h, y);
+            off += take;
+        }
+    }
+    uint8_t lenBlock[16] = {0};
+    uint64_t aadBits = (uint64_t)aadLen * 8;
+    uint64_t ctBits = (uint64_t)ctLen * 8;
+    for (int i = 0; i < 8; i++) {
+        lenBlock[7 - i] = (uint8_t)(aadBits >> (8 * i));
+        lenBlock[15 - i] = (uint8_t)(ctBits >> (8 * i));
+    }
+    for (int i = 0; i < 16; i++) y[i] ^= lenBlock[i];
+    hslan_gf128_mul(y, h, y);
+    memcpy(out, y, 16);
+}
+// AES-256-GCM seal/open, 12-byte nonce, 16-byte tag.
+// ct may alias pt. Returns 1 on success (open: tag verified in
+// constant time before any plaintext is released).
+static int hslan_aes256_gcm(const uint8_t key[32],
+                            const uint8_t nonce[12],
+                            const uint8_t *in, size_t len,
+                            const uint8_t *aad, size_t aadLen,
+                            uint8_t *out, uint8_t tag[16],
+                            int encrypt) {
+    size_t blocks = (len + 15) / 16;
+    // Counter blocks: J0 = nonce||1 (tag mask), data counters
+    // start at nonce||2 (inc32). One ECB batch for all of them.
+    uint8_t *counters = malloc((blocks + 1) * 16);
+    uint8_t *stream = malloc((blocks + 1) * 16);
+    if (!counters || !stream) {
+        free(counters); free(stream);
+        return 0;
+    }
+    for (size_t i = 0; i <= blocks; i++) {
+        memcpy(counters + i * 16, nonce, 12);
+        uint32_t ctr = (uint32_t)(i + 1);
+        counters[i * 16 + 12] = (uint8_t)(ctr >> 24);
+        counters[i * 16 + 13] = (uint8_t)(ctr >> 16);
+        counters[i * 16 + 14] = (uint8_t)(ctr >> 8);
+        counters[i * 16 + 15] = (uint8_t)ctr;
+    }
+    int ok = hslan_aes256_ecb_encrypt(key, counters, stream,
+                                      blocks + 1);
+    if (!ok) { free(counters); free(stream); return 0; }
+    const uint8_t *ctForTag = encrypt ? out : in;
+    if (!encrypt) {
+        // Verify first: GHASH over the received ciphertext.
+        uint8_t h[16] = {0};
+        uint8_t hEnc[16];
+        if (!hslan_aes256_ecb_encrypt(key, h, hEnc, 1)) {
+            free(counters); free(stream);
+            return 0;
+        }
+        uint8_t s[16], expect[16];
+        hslan_ghash(hEnc, aad, aadLen, in, len, s);
+        for (int i = 0; i < 16; i++)
+            expect[i] = (uint8_t)(s[i] ^ stream[i]);
+        uint8_t diff = 0;
+        for (int i = 0; i < 16; i++) diff |= expect[i] ^ tag[i];
+        if (diff != 0) { free(counters); free(stream); return 0; }
+    }
+    for (size_t i = 0; i < len; i++)
+        out[i] = (uint8_t)(in[i] ^ stream[16 + i]);
+    if (encrypt) {
+        uint8_t h[16] = {0};
+        uint8_t hEnc[16];
+        if (!hslan_aes256_ecb_encrypt(key, h, hEnc, 1)) {
+            free(counters); free(stream);
+            return 0;
+        }
+        uint8_t s[16];
+        hslan_ghash(hEnc, aad, aadLen, ctForTag, len, s);
+        for (int i = 0; i < 16; i++)
+            tag[i] = (uint8_t)(s[i] ^ stream[i]);
+    }
+    free(counters);
+    free(stream);
+    return 1;
+}
+// P-256 on-curve check for a peer ephemeral public key
+// (invalid-curve defence; SecKey alone does not guarantee it).
+// 8x32-bit limbs, schoolbook multiply + bit-wise reduction:
+// slow but obviously correct, run once per handshake.
+typedef struct { uint32_t w[8]; } hslan_bn;
+static const hslan_bn hslan_p256_p = {{0xffffffff, 0xffffffff,
+    0xffffffff, 0x00000000, 0x00000000, 0x00000000, 0x00000001,
+    0xffffffff}};
+static const hslan_bn hslan_p256_b = {{0x27d2604b, 0x3bce3c3e,
+    0xcc53b0f6, 0x651d06b0, 0x769886bc, 0xb3ebbd55, 0xaa3a93e7,
+    0x5ac635d8}};
+static void hslan_bn_from_be(hslan_bn *r, const uint8_t in[32]) {
+    for (int i = 0; i < 8; i++) {
+        const uint8_t *b = in + (7 - i) * 4;
+        r->w[i] = ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
+                  ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+    }
+}
+static int hslan_bn_cmp(const hslan_bn *a, const hslan_bn *b) {
+    for (int i = 7; i >= 0; i--) {
+        if (a->w[i] != b->w[i]) return a->w[i] > b->w[i] ? 1 : -1;
+    }
+    return 0;
+}
+static void hslan_bn_mulmod(hslan_bn *r, const hslan_bn *a,
+                            const hslan_bn *b) {
+    uint32_t prod[16] = {0};
+    for (int i = 0; i < 8; i++) {
+        uint64_t carry = 0;
+        for (int j = 0; j < 8; j++) {
+            uint64_t cur = prod[i + j] + carry +
+                (uint64_t)a->w[i] * b->w[j];
+            prod[i + j] = (uint32_t)cur;
+            carry = cur >> 32;
+        }
+        prod[i + 8] = (uint32_t)carry;
+    }
+    uint32_t rem[9] = {0};
+    for (int bit = 511; bit >= 0; bit--) {
+        uint32_t carry = (prod[bit / 32] >> (bit % 32)) & 1;
+        for (int i = 0; i < 9; i++) {
+            uint32_t next = rem[i] >> 31;
+            rem[i] = (rem[i] << 1) | carry;
+            carry = next;
+        }
+        int ge = rem[8] != 0;
+        if (!ge) {
+            ge = 1;
+            for (int i = 7; i >= 0; i--) {
+                if (rem[i] != hslan_p256_p.w[i]) {
+                    ge = rem[i] > hslan_p256_p.w[i];
+                    break;
+                }
+            }
+        }
+        if (ge) {
+            uint64_t borrow = 0;
+            for (int i = 0; i < 8; i++) {
+                uint64_t cur = (uint64_t)rem[i] -
+                    hslan_p256_p.w[i] - borrow;
+                rem[i] = (uint32_t)cur;
+                borrow = (cur >> 63) & 1;
+            }
+            rem[8] -= (uint32_t)borrow;
+        }
+    }
+    memcpy(r->w, rem, sizeof(r->w));
+}
+static void hslan_bn_addmod(hslan_bn *r, const hslan_bn *a,
+                            const hslan_bn *b) {
+    uint64_t carry = 0;
+    hslan_bn sum;
+    for (int i = 0; i < 8; i++) {
+        uint64_t cur = (uint64_t)a->w[i] + b->w[i] + carry;
+        sum.w[i] = (uint32_t)cur;
+        carry = cur >> 32;
+    }
+    if (carry || hslan_bn_cmp(&sum, &hslan_p256_p) >= 0) {
+        uint64_t borrow = 0;
+        for (int i = 0; i < 8; i++) {
+            uint64_t cur = (uint64_t)sum.w[i] -
+                hslan_p256_p.w[i] - borrow;
+            sum.w[i] = (uint32_t)cur;
+            borrow = (cur >> 63) & 1;
+        }
+    }
+    *r = sum;
+}
+// 1 iff (x,y) is a non-identity point on P-256: x,y < p and
+// y^2 == x^3 - 3x + b (mod p).
+static int hslan_p256_point_valid(const uint8_t x[32],
+                                  const uint8_t y[32]) {
+    hslan_bn bx, by;
+    hslan_bn_from_be(&bx, x);
+    hslan_bn_from_be(&by, y);
+    if (hslan_bn_cmp(&bx, &hslan_p256_p) >= 0 ||
+        hslan_bn_cmp(&by, &hslan_p256_p) >= 0)
+        return 0;
+    hslan_bn lhs, x2, x3, threeX, negThreeX, rhs;
+    hslan_bn_mulmod(&lhs, &by, &by);
+    hslan_bn_mulmod(&x2, &bx, &bx);
+    hslan_bn_mulmod(&x3, &x2, &bx);
+    hslan_bn_addmod(&threeX, &bx, &bx);
+    hslan_bn_addmod(&threeX, &threeX, &bx);
+    // negThreeX = p - 3x (3x == 0 only when x == 0)
+    uint64_t borrow = 0;
+    for (int i = 0; i < 8; i++) {
+        uint64_t cur = (uint64_t)hslan_p256_p.w[i] -
+            threeX.w[i] - borrow;
+        negThreeX.w[i] = (uint32_t)cur;
+        borrow = (cur >> 63) & 1;
+    }
+    hslan_bn_addmod(&rhs, &x3, &negThreeX);
+    hslan_bn_addmod(&rhs, &rhs, &hslan_p256_b);
+    return hslan_bn_cmp(&lhs, &rhs) == 0;
+}
+// HSLAN-CRYPTO-END
+
+// ObjC wrappers around the core + Security-framework ECDH.
+static NSData *HSLANRandomData(NSUInteger length) {
+    NSMutableData *data = [NSMutableData dataWithLength:length];
+    arc4random_buf(data.mutableBytes, length);
+    return data;
+}
+static NSString *HSLANBase64URL(NSData *data) {
+    NSString *b64 = [data base64EncodedStringWithOptions:0];
+    b64 = [b64 stringByReplacingOccurrencesOfString:@"+"
+                                         withString:@"-"];
+    b64 = [b64 stringByReplacingOccurrencesOfString:@"/"
+                                         withString:@"_"];
+    return [b64 stringByReplacingOccurrencesOfString:@"="
+                                          withString:@""];
+}
+// Strict base64url (padding optional); nil on any bad character
+// or impossible length — a malformed QR secret must not decode
+// into a shorter/weaker one.
+static NSData *HSLANDataFromBase64URL(NSString *string) {
+    if (![string isKindOfClass:NSString.class] || !string.length ||
+        string.length > 64)
+        return nil;
+    NSCharacterSet *bad = [[NSCharacterSet
+        characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+            @"0123456789-_="] invertedSet];
+    if ([string rangeOfCharacterFromSet:bad].location != NSNotFound)
+        return nil;
+    NSString *b64 = [string
+        stringByReplacingOccurrencesOfString:@"-" withString:@"+"];
+    b64 = [b64 stringByReplacingOccurrencesOfString:@"_"
+                                         withString:@"/"];
+    while (b64.length % 4) b64 = [b64 stringByAppendingString:@"="];
+    return [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+}
+// Ephemeral P-256 keypair via Security. On success *privOut is a
+// retained SecKeyRef the caller owns; *pubOut is the 65-byte
+// uncompressed point (0x04 || X || Y) for the wire.
+static BOOL HSLANGenerateEphemeral(SecKeyRef *privOut,
+                                   NSData **pubOut) {
+    NSDictionary *attrs = @{
+        (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
+        (id)kSecAttrKeySizeInBits: @256,
+        (id)kSecAttrIsPermanent: @NO,
+    };
+    CFErrorRef error = NULL;
+    SecKeyRef priv = SecKeyCreateRandomKey(
+        (__bridge CFDictionaryRef)attrs, &error);
+    if (error) CFRelease(error);
+    if (!priv) return NO;
+    SecKeyRef pub = SecKeyCopyPublicKey(priv);
+    CFDataRef pubData = pub
+        ? SecKeyCopyExternalRepresentation(pub, &error) : NULL;
+    if (error) CFRelease(error);
+    if (pub) CFRelease(pub);
+    NSData *pubBytes = CFBridgingRelease(pubData);
+    if (pubBytes.length != 65 ||
+        ((const uint8_t *)pubBytes.bytes)[0] != 0x04) {
+        CFRelease(priv);
+        return NO;
+    }
+    *privOut = priv;
+    *pubOut = pubBytes;
+    return YES;
+}
+// ECDH with a peer 65-byte uncompressed point. The point is
+// curve-checked first; the shared secret is the 32-byte X
+// coordinate (left-padded, as other platforms derive it).
+static NSData *HSLANECDHSharedSecret(SecKeyRef priv, NSData *peerPub) {
+    if (!priv || peerPub.length != 65) return nil;
+    const uint8_t *bytes = peerPub.bytes;
+    if (bytes[0] != 0x04 ||
+        !hslan_p256_point_valid(bytes + 1, bytes + 33))
+        return nil;
+    NSDictionary *attrs = @{
+        (id)kSecAttrKeyType: (id)kSecAttrKeyTypeECSECPrimeRandom,
+        (id)kSecAttrKeyClass: (id)kSecAttrKeyClassPublic,
+        (id)kSecAttrKeySizeInBits: @256,
+    };
+    CFErrorRef error = NULL;
+    SecKeyRef peer = SecKeyCreateWithData(
+        (__bridge CFDataRef)peerPub,
+        (__bridge CFDictionaryRef)attrs, &error);
+    if (error) CFRelease(error);
+    if (!peer) return nil;
+    NSDictionary *params = @{
+        (id)kSecKeyKeyExchangeParameterRequestedSize: @32,
+    };
+    CFDataRef shared = SecKeyCopyKeyExchangeResult(priv,
+        kSecKeyAlgorithmECDHKeyExchangeStandard, peer,
+        (__bridge CFDictionaryRef)params, &error);
+    if (error) CFRelease(error);
+    CFRelease(peer);
+    NSData *secret = CFBridgingRelease(shared);
+    if (!secret.length || secret.length > 32) return nil;
+    if (secret.length == 32) return secret;
+    NSMutableData *padded = [NSMutableData dataWithLength:32];
+    memcpy((uint8_t *)padded.mutableBytes + (32 - secret.length),
+           secret.bytes, secret.length);
+    return padded;
+}
+// Derive the two directional keys (see hslan_derive_keys).
+static BOOL HSLANDeriveSessionKeys(NSData *shared, NSData *psk,
+                                   NSData *clientNonce,
+                                   NSData *hostNonce,
+                                   NSData **c2hOut, NSData **h2cOut) {
+    if (shared.length != 32 || clientNonce.length != 16 ||
+        hostNonce.length != 16 || psk.length > 16)
+        return NO;
+    NSMutableData *c2h = [NSMutableData dataWithLength:32];
+    NSMutableData *h2c = [NSMutableData dataWithLength:32];
+    hslan_derive_keys(shared.bytes, psk.bytes, psk.length,
+                      clientNonce.bytes, hostNonce.bytes,
+                      c2h.mutableBytes, h2c.mutableBytes);
+    *c2hOut = c2h;
+    *h2cOut = h2c;
+    return YES;
+}
+static NSString * const kLANEncAAD = @"stardock-lan-v2";
+// Seal one packet JSON into an enc frame dict, or nil.
+static NSDictionary *HSLANSealFrame(NSData *key, uint64_t counter,
+                                    NSData *plaintext) {
+    if (key.length != 32 || !plaintext) return nil;
+    NSData *nonce = HSLANRandomData(12);
+    NSMutableData *sealed = [NSMutableData
+        dataWithLength:12 + plaintext.length + 16];
+    uint8_t *out = sealed.mutableBytes;
+    memcpy(out, nonce.bytes, 12);
+    NSData *aad = [kLANEncAAD dataUsingEncoding:NSUTF8StringEncoding];
+    if (!hslan_aes256_gcm(key.bytes, nonce.bytes, plaintext.bytes,
+                          plaintext.length, aad.bytes, aad.length,
+                          out + 12, out + 12 + plaintext.length, 1))
+        return nil;
+    return @{@"t": @"enc", @"n": @(counter),
+             @"d": [sealed base64EncodedStringWithOptions:0]};
+}
+// Open an enc frame's d payload; nil on any malformation or tag
+// failure (caller treats nil as fatal for the connection).
+static NSData *HSLANOpenFrame(NSData *key, NSString *encoded) {
+    if (key.length != 32 ||
+        ![encoded isKindOfClass:NSString.class] ||
+        encoded.length > 512 * 1024)
+        return nil;
+    NSData *sealed = [[NSData alloc]
+        initWithBase64EncodedString:encoded options:0];
+    if (sealed.length < 12 + 16) return nil;
+    NSUInteger plainLen = sealed.length - 12 - 16;
+    NSMutableData *plain = [NSMutableData dataWithLength:plainLen];
+    const uint8_t *bytes = sealed.bytes;
+    NSData *aad = [kLANEncAAD dataUsingEncoding:NSUTF8StringEncoding];
+    if (!hslan_aes256_gcm(key.bytes, bytes, bytes + 12, plainLen,
+                          aad.bytes, aad.length,
+                          plain.mutableBytes,
+                          (uint8_t *)bytes + 12 + plainLen, 0))
+        return nil;
+    return plain;
+}
+// Validate an enc hello block from the wire. Returns
+// {eph (NSData 65B), nonce (NSData 16B), auth} or nil.
+static NSDictionary *HSLANValidatedEncBlock(id raw) {
+    if (![raw isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *enc = raw;
+    id suites = enc[@"suites"];
+    if (![suites isKindOfClass:NSArray.class] ||
+        ![(NSArray *)suites containsObject:@"P256-AES256GCM"])
+        return nil;
+    NSString *ephText = [enc[@"eph"] isKindOfClass:NSString.class]
+        ? enc[@"eph"] : nil;
+    NSString *nonceText =
+        [enc[@"nonce"] isKindOfClass:NSString.class]
+            ? enc[@"nonce"] : nil;
+    NSString *auth = [enc[@"auth"] isKindOfClass:NSString.class]
+        ? enc[@"auth"] : nil;
+    if (!ephText.length || ephText.length > 128 ||
+        !nonceText.length || nonceText.length > 64 ||
+        !([auth isEqualToString:@"qr"] ||
+          [auth isEqualToString:@"code"] ||
+          [auth isEqualToString:@"none"]))
+        return nil;
+    NSData *eph = [[NSData alloc]
+        initWithBase64EncodedString:ephText options:0];
+    NSData *nonce = [[NSData alloc]
+        initWithBase64EncodedString:nonceText options:0];
+    if (eph.length != 65 || nonce.length != 16 ||
+        ((const uint8_t *)eph.bytes)[0] != 0x04 ||
+        !hslan_p256_point_valid((const uint8_t *)eph.bytes + 1,
+                                (const uint8_t *)eph.bytes + 33))
+        return nil;
+    return @{@"eph": eph, @"nonce": nonce, @"auth": auth};
+}
+static NSDictionary *HSLANEncBlock(NSData *eph, NSData *nonce,
+                                   NSString *auth) {
+    return @{@"suites": @[@"P256-AES256GCM"],
+             @"eph": [eph base64EncodedStringWithOptions:0],
+             @"nonce": [nonce base64EncodedStringWithOptions:0],
+             @"auth": auth};
+}
+// Negotiated caps: intersection, in our canonical order.
+static NSArray<NSString *> *HSLANNegotiatedCaps(id rawCaps) {
+    if (![rawCaps isKindOfClass:NSArray.class]) return @[];
+    NSSet *theirs = [NSSet setWithArray:rawCaps];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *cap in HSLANCaps())
+        if ([theirs containsObject:cap]) [out addObject:cap];
+    return out;
 }
 static NSString *HSLANIPStringLen(const struct sockaddr *sa, NSUInteger len) {
     char buf[INET6_ADDRSTRLEN] = {0};
@@ -242,6 +785,37 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 @property (nonatomic, assign) NSUInteger joinGeneration;
 @property (atomic, copy) void (^onBackpressure)(HSLANConnection *conn);
 @property (atomic, copy) void (^onWriteError)(HSLANConnection *conn);
+// LAN v2 per-connection state. chunkEnabled/peerCaps are set on
+// the main queue once caps are negotiated; enqueue paths read
+// them from any thread. authLevel: qr/code/none/plain/nil.
+@property (atomic, assign) BOOL chunkEnabled;
+@property (nonatomic, copy) NSArray<NSString *> *peerCaps;
+@property (nonatomic, copy, readonly) NSString *authLevel;
+@property (nonatomic, assign, readonly) BOOL encActive;
+// Client side: generate the ephemeral keypair + nonce for the
+// hello enc block and stash the pending handshake (secret is
+// the QR psk, only mixed when auth is "qr"). Returns the enc
+// block to embed in hello, or nil if key generation failed.
+- (NSDictionary *)prepareClientHandshakeWithSecret:(NSData *)secret
+                                              auth:(NSString *)auth;
+// Client side, reader thread: enc-hello arrived — derive and
+// install session keys synchronously so the encrypted welcome
+// right behind it can be opened. NO on any inconsistency.
+- (BOOL)completeClientHandshakeWithEncBlock:(NSDictionary *)enc;
+// Host side, main queue: install derived keys (send = h2c,
+// recv = c2h) after enc-hello has been enqueued plaintext.
+- (void)installEncryptionSendKey:(NSData *)sendKey
+                         recvKey:(NSData *)recvKey
+                            auth:(NSString *)auth;
+- (void)markPlaintext;
+// Reader thread: open one enc frame (counter must strictly
+// increase). Returns the inner packet, nil = fatal.
+- (NSDictionary *)decryptEncPacket:(NSDictionary *)packet;
+// Reader thread: feed one chunk frame; returns the reassembled
+// inner packet when complete, nil while pending, and sets
+// *fatal on abuse (oversize/over-count/malformed).
+- (NSDictionary *)reassembleChunkPacket:(NSDictionary *)packet
+                                  fatal:(BOOL *)fatal;
 - (instancetype)initWithFD:(int)fd remoteAddress:(NSString *)remoteAddress;
 // Queues one JSON line for async sending. Returns NO when closed,
 // oversize, or the 4MB backlog cap is hit (onBackpressure fires).
@@ -275,8 +849,26 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     NSTimeInterval _msgLastRefill;
     double _pingTokens;
     NSTimeInterval _pingLastRefill;
+    // LAN v2 (keys/counters guarded by _lock; chunk assemblies
+    // are reader-thread only; pending handshake is written on
+    // main before hello and consumed once by the reader).
+    NSData *_sendKey;
+    NSData *_recvKey;
+    uint64_t _sendCounter;
+    int64_t _recvCounter;
+    BOOL _encActive;
+    NSString *_authLevel;
+    BOOL _chunkEnabled;
+    NSArray<NSString *> *_peerCaps;
+    SecKeyRef _pendingPriv;
+    NSData *_pendingNonce;
+    NSData *_pendingSecret;
+    NSString *_pendingAuth;
+    NSMutableDictionary<NSString *, NSMutableDictionary *>
+        *_chunkAssemblies;
+    uint64_t _chunkCounter;
 }
-@synthesize fd = _fd, closed = _closed, remoteAddress = _remoteAddress, peerID = _peerID, peerName = _peerName, authed = _authed, lastSeen = _lastSeen, joinGeneration = _joinGeneration, onBackpressure = _onBackpressure, onWriteError = _onWriteError;
+@synthesize fd = _fd, closed = _closed, remoteAddress = _remoteAddress, peerID = _peerID, peerName = _peerName, authed = _authed, lastSeen = _lastSeen, joinGeneration = _joinGeneration, onBackpressure = _onBackpressure, onWriteError = _onWriteError, chunkEnabled = _chunkEnabled, peerCaps = _peerCaps;
 - (instancetype)initWithFD:(int)fd remoteAddress:(NSString *)remoteAddress {
     if ((self = [super init])) {
         _fd = fd;
@@ -289,6 +881,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         _msgLastRefill = _lastSeen;
         _pingTokens = 4;
         _pingLastRefill = _lastSeen;
+        _recvCounter = -1;
+        _chunkAssemblies = [NSMutableDictionary dictionary];
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
@@ -323,29 +917,312 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _lastSeen = lastSeen;
     [_lock unlock];
 }
-- (BOOL)enqueueDictionary:(NSDictionary *)dict {
-    if (!dict) return NO;
-    return [self enqueueLineData:HSLANJSONLine(dict)];
-}
-- (BOOL)enqueueLineData:(NSData *)line {
-    if (!line) return NO;
+- (NSString *)authLevel {
     [_lock lock];
-    if (_closed || _closing || _fd < 0) {
+    NSString *auth = _authLevel;
+    [_lock unlock];
+    return auth;
+}
+- (BOOL)encActive {
+    [_lock lock];
+    BOOL active = _encActive;
+    [_lock unlock];
+    return active;
+}
+- (NSDictionary *)prepareClientHandshakeWithSecret:(NSData *)secret
+                                              auth:(NSString *)auth {
+    SecKeyRef priv = NULL;
+    NSData *pub = nil;
+    if (!HSLANGenerateEphemeral(&priv, &pub)) return nil;
+    [_lock lock];
+    if (_pendingPriv) CFRelease(_pendingPriv);
+    _pendingPriv = priv;
+    _pendingNonce = HSLANRandomData(16);
+    _pendingSecret = secret.length == 16 ? secret : nil;
+    _pendingAuth = [auth copy] ?: @"none";
+    NSData *nonce = _pendingNonce;
+    [_lock unlock];
+    return HSLANEncBlock(pub, nonce, auth ?: @"none");
+}
+- (BOOL)completeClientHandshakeWithEncBlock:(NSDictionary *)enc {
+    [_lock lock];
+    SecKeyRef priv = _pendingPriv;
+    _pendingPriv = NULL;
+    NSData *clientNonce = _pendingNonce;
+    NSData *secret = _pendingSecret;
+    NSString *auth = _pendingAuth;
+    _pendingNonce = nil;
+    _pendingSecret = nil;
+    _pendingAuth = nil;
+    BOOL already = _encActive;
+    [_lock unlock];
+    if (!priv || already || !clientNonce) {
+        if (priv) CFRelease(priv);
+        return NO;
+    }
+    // The host must echo the auth level it actually used: a QR
+    // join whose host answers "code" did not mix the secret
+    // (downgrade / wrong room), and vice versa.
+    if (![enc[@"auth"] isEqualToString:auth]) {
+        CFRelease(priv);
+        return NO;
+    }
+    NSData *shared = HSLANECDHSharedSecret(priv, enc[@"eph"]);
+    CFRelease(priv);
+    NSData *psk = [auth isEqualToString:@"qr"] ? secret : nil;
+    NSData *c2h = nil, *h2c = nil;
+    if (!shared ||
+        !HSLANDeriveSessionKeys(shared, psk, clientNonce,
+                                enc[@"nonce"], &c2h, &h2c))
+        return NO;
+    [self installEncryptionSendKey:c2h recvKey:h2c auth:auth];
+    return YES;
+}
+- (void)installEncryptionSendKey:(NSData *)sendKey
+                         recvKey:(NSData *)recvKey
+                            auth:(NSString *)auth {
+    [_lock lock];
+    _sendKey = [sendKey copy];
+    _recvKey = [recvKey copy];
+    _sendCounter = 0;
+    _recvCounter = -1;
+    _encActive = YES;
+    _authLevel = [auth copy];
+    [_lock unlock];
+}
+- (void)markPlaintext {
+    [_lock lock];
+    if (!_encActive) _authLevel = @"plain";
+    [_lock unlock];
+}
+- (NSDictionary *)decryptEncPacket:(NSDictionary *)packet {
+    id nValue = packet[@"n"];
+    if (![nValue isKindOfClass:NSNumber.class]) return nil;
+    double nDouble = [nValue doubleValue];
+    if (nDouble < 0 || nDouble > 9007199254740991.0 ||
+        nDouble != floor(nDouble))
+        return nil;
+    uint64_t counter = [nValue unsignedLongLongValue];
+    [_lock lock];
+    NSData *key = _recvKey;
+    BOOL active = _encActive;
+    int64_t last = _recvCounter;
+    [_lock unlock];
+    if (!active || !key || (int64_t)counter <= last) return nil;
+    NSData *plain = HSLANOpenFrame(key, packet[@"d"]);
+    if (!plain || !HSLANJSONDepthOK(plain, 100)) return nil;
+    id inner = [NSJSONSerialization JSONObjectWithData:plain
+                                               options:0 error:nil];
+    if (![inner isKindOfClass:NSDictionary.class] ||
+        ![inner[@"t"] isKindOfClass:NSString.class])
+        return nil;
+    [_lock lock];
+    if ((int64_t)counter > _recvCounter)
+        _recvCounter = (int64_t)counter;
+    [_lock unlock];
+    return inner;
+}
+- (NSDictionary *)reassembleChunkPacket:(NSDictionary *)packet
+                                  fatal:(BOOL *)fatal {
+    *fatal = NO;
+    NSString *cid = [packet[@"id"] isKindOfClass:NSString.class]
+        ? packet[@"id"] : nil;
+    id idxValue = packet[@"idx"];
+    id totalValue = packet[@"total"];
+    NSString *dataText =
+        [packet[@"data"] isKindOfClass:NSString.class]
+            ? packet[@"data"] : nil;
+    if (!cid.length || cid.length > 64 ||
+        ![idxValue isKindOfClass:NSNumber.class] ||
+        ![totalValue isKindOfClass:NSNumber.class] ||
+        !dataText.length || dataText.length > 200 * 1024) {
+        *fatal = YES;
+        return nil;
+    }
+    NSInteger idx = [idxValue integerValue];
+    NSInteger total = [totalValue integerValue];
+    if (total < 1 || total > (NSInteger)kLANMaxChunksPerPacket ||
+        idx < 0 || idx >= total) {
+        *fatal = YES;
+        return nil;
+    }
+    NSData *slice = [[NSData alloc]
+        initWithBase64EncodedString:dataText options:0];
+    if (!slice.length || slice.length > kLANChunkSliceBytes + 1024) {
+        *fatal = YES;
+        return nil;
+    }
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    // Expire stale assemblies so abandoned chunks cannot pin
+    // memory; cap concurrent assemblies per connection.
+    NSMutableArray *stale = [NSMutableArray array];
+    for (NSString *key in _chunkAssemblies) {
+        if (now - [_chunkAssemblies[key][@"created"] doubleValue] > 30)
+            [stale addObject:key];
+    }
+    [_chunkAssemblies removeObjectsForKeys:stale];
+    NSMutableDictionary *assembly = _chunkAssemblies[cid];
+    if (!assembly) {
+        if (_chunkAssemblies.count >= 4) {
+            *fatal = YES;
+            return nil;
+        }
+        assembly = [@{@"total": @(total),
+                      @"parts": [NSMutableDictionary dictionary],
+                      @"bytes": @0,
+                      @"created": @(now)} mutableCopy];
+        _chunkAssemblies[cid] = assembly;
+    }
+    if ([assembly[@"total"] integerValue] != total) {
+        *fatal = YES;
+        return nil;
+    }
+    NSMutableDictionary *parts = assembly[@"parts"];
+    if (!parts[@(idx)]) {
+        NSUInteger bytes = [assembly[@"bytes"] unsignedIntegerValue] +
+            slice.length;
+        if (bytes > kLANMaxChunkedPacket) {
+            [_chunkAssemblies removeObjectForKey:cid];
+            *fatal = YES;
+            return nil;
+        }
+        parts[@(idx)] = slice;
+        assembly[@"bytes"] = @(bytes);
+    }
+    if ((NSInteger)parts.count < total) return nil;
+    NSMutableData *whole = [NSMutableData data];
+    for (NSInteger i = 0; i < total; i++) {
+        NSData *part = parts[@(i)];
+        if (!part) return nil; // cannot happen, count checked
+        [whole appendData:part];
+    }
+    [_chunkAssemblies removeObjectForKey:cid];
+    if (!HSLANJSONDepthOK(whole, 100)) {
+        *fatal = YES;
+        return nil;
+    }
+    id inner = [NSJSONSerialization JSONObjectWithData:whole
+                                               options:0 error:nil];
+    NSString *innerType = [inner isKindOfClass:NSDictionary.class]
+        ? inner[@"t"] : nil;
+    if (![innerType isKindOfClass:NSString.class] ||
+        [innerType isEqualToString:@"chunk"] ||
+        [innerType isEqualToString:@"enc"]) {
+        *fatal = YES; // no nested chunk/enc wrapping
+        return nil;
+    }
+    return inner;
+}
+// Enqueue one already-serialised packet JSON, applying chunk
+// splitting (oversize + negotiated) and enc sealing. Counter
+// assignment and write-queue order are atomic under _lock so
+// frames can never reach the wire out of counter order.
+- (BOOL)enqueuePacketData:(NSData *)json {
+    if (!json.length || json.length > kLANMaxChunkedPacket)
+        return NO;
+    if (json.length > kLANChunkThreshold && self.chunkEnabled) {
+        NSUInteger total = (json.length + kLANChunkSliceBytes - 1) /
+            kLANChunkSliceBytes;
+        if (total > kLANMaxChunksPerPacket) return NO;
+        [_lock lock];
+        uint64_t chunkID = ++_chunkCounter;
+        [_lock unlock];
+        NSString *cid = [NSString stringWithFormat:@"c%llu-%u",
+            (unsigned long long)chunkID, arc4random()];
+        BOOL ok = YES;
+        for (NSUInteger i = 0; i < total; i++) {
+            NSUInteger off = i * kLANChunkSliceBytes;
+            NSUInteger len = MIN(kLANChunkSliceBytes,
+                                 json.length - off);
+            NSData *slice = [json subdataWithRange:
+                NSMakeRange(off, len)];
+            NSDictionary *chunk = @{
+                @"t": @"chunk", @"id": cid,
+                @"idx": @(i), @"total": @(total),
+                @"data": [slice base64EncodedStringWithOptions:0],
+            };
+            NSData *chunkJSON = HSLANJSONData(chunk, kLANMaxLine);
+            if (!chunkJSON ||
+                ![self enqueueWirePacketData:chunkJSON])
+                ok = NO;
+        }
+        return ok;
+    }
+    return [self enqueueWirePacketData:json];
+}
+- (BOOL)enqueueWirePacketData:(NSData *)json {
+    [_lock lock];
+    if (_encActive) {
+        // Sealed frame must still fit one line; without the
+        // chunk cap an oversize packet simply cannot go out.
+        NSUInteger sealedLen = 12 + json.length + 16;
+        NSUInteger frameLen = (sealedLen + 2) / 3 * 4 + 64;
+        if (frameLen > kLANMaxLine) {
+            [_lock unlock];
+            return NO;
+        }
+        NSDictionary *frame = HSLANSealFrame(_sendKey,
+                                             _sendCounter, json);
+        NSData *line = frame ? HSLANJSONLine(frame) : nil;
+        if (!line) {
+            [_lock unlock];
+            return NO;
+        }
+        _sendCounter++;
+        BOOL backpressure = NO;
+        BOOL ok = [self enqueueRawLineLocked:line
+                                backpressure:&backpressure];
+        [_lock unlock];
+        if (backpressure) [self fireBackpressure];
+        return ok;
+    }
+    if (json.length > kLANMaxLine) {
         [_lock unlock];
         return NO;
     }
+    NSMutableData *line = [json mutableCopy];
+    [line appendBytes:"\n" length:1];
+    BOOL backpressure = NO;
+    BOOL ok = [self enqueueRawLineLocked:line
+                            backpressure:&backpressure];
+    [_lock unlock];
+    if (backpressure) [self fireBackpressure];
+    return ok;
+}
+- (void)fireBackpressure {
+    void (^handler)(HSLANConnection *) = self.onBackpressure;
+    if (handler) {
+        dispatch_async(dispatch_get_main_queue(), ^{ handler(self); });
+    }
+}
+// _lock must be held. Returns NO when closed/closing/backlog.
+- (BOOL)enqueueRawLineLocked:(NSData *)line
+                backpressure:(BOOL *)backpressure {
+    *backpressure = NO;
+    if (_closed || _closing || _fd < 0) return NO;
     if (_queuedBytes + line.length > kLANMaxWriteBacklog) {
-        [_lock unlock];
-        void (^handler)(HSLANConnection *) = self.onBackpressure;
-        if (handler) {
-            dispatch_async(dispatch_get_main_queue(), ^{ handler(self); });
-        }
+        *backpressure = YES;
         return NO;
     }
     _queuedBytes += line.length;
-    [_lock unlock];
     dispatch_async(_writeQueue, ^{ [self writeLine:line]; });
     return YES;
+}
+- (BOOL)enqueueDictionary:(NSDictionary *)dict {
+    if (!dict) return NO;
+    return [self enqueuePacketData:
+        HSLANJSONData(dict, kLANMaxChunkedPacket)];
+}
+- (BOOL)enqueueLineData:(NSData *)line {
+    if (!line.length) return NO;
+    // Callers hand over a serialised JSON line; route it through
+    // the same chunk/enc pipeline as enqueueDictionary: so a
+    // broadcast serialised once still seals per connection.
+    NSData *json = line;
+    if (((const uint8_t *)line.bytes)[line.length - 1] == '\n')
+        json = [line subdataWithRange:
+            NSMakeRange(0, line.length - 1)];
+    return [self enqueuePacketData:json];
 }
 - (void)writeLine:(NSData *)line {
     [_lock lock];
@@ -436,6 +1313,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     return YES;
 }
 - (void)dealloc {
+    if (_pendingPriv) CFRelease(_pendingPriv);
     // Unified close: shutdown first so a reader still holding the
     // raw fd number wakes instead of reading a recycled socket.
     [_lock lock];
@@ -512,6 +1390,15 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     NSInteger _pendingAccepts;      // atomic; bounds main-queue pile-up
     BOOL _roomsRefreshScheduled;
     NSTimeInterval _backgroundedAt;
+    // LAN v2 session state.
+    NSData *_hostSecret;   // host: 128-bit QR secret, per room
+    NSData *_joinSecret;   // client: secret from QR/deep link
+    NSString *_joinAuth;   // client: qr / code / none
+    NSArray<NSString *> *_hostCaps; // client: negotiated caps
+    uint64_t _hostSeq;     // host: last assigned msg seq
+    NSMutableArray<NSDictionary *> *_replayLog; // {seq,packet,bytes}
+    NSUInteger _replayLogBytes;
+    uint64_t _lastSeq;     // client: highest host seq delivered
 }
 
 @synthesize state = _state, isHost = _isHost, pairingCode = _pairingCode, roomName = _roomName, selfID = _selfID, selfName = _selfName, lastError = _lastError, peers = _peers, discoveredRooms = _discoveredRooms, browsing = _browsing, onMessage = _onMessage, onState = _onState, onEvent = _onEvent;
@@ -529,6 +1416,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         _servicesByName = [NSMutableDictionary dictionary];
         _seats = [NSMutableDictionary dictionary];
         _codeFailures = [NSMutableDictionary dictionary];
+        _replayLog = [NSMutableArray array];
         _pendingSends = [NSMutableArray array];
         _peers = @[];
         _discoveredRooms = @[];
@@ -618,6 +1506,42 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 // {connected, role:'host'|'peer'|'none', room, selfId, peerCount,
 // reconnecting}; the legacy fields (state/isHost/selfName/peers/
 // code/error) ride along for one compatibility cycle.
+- (BOOL)encryptionOnly {
+    return [NSUserDefaults.standardUserDefaults
+        boolForKey:@"lan.encryptionOnly"];
+}
+- (void)setEncryptionOnly:(BOOL)encryptionOnly {
+    [NSUserDefaults.standardUserDefaults setBool:encryptionOnly
+                                          forKey:@"lan.encryptionOnly"];
+    [self notifyState];
+}
+// Weakest-link auth level of the live session (see HSLAN.h).
+- (NSString *)encAuth {
+    if (self.isHost) {
+        NSString *weakest = nil;
+        for (HSLANConnection *conn in _clients) {
+            if (!conn.authed) continue;
+            NSString *auth = conn.authLevel ?: @"plain";
+            if ([auth isEqualToString:@"plain"]) return @"plain";
+            if ([auth isEqualToString:@"code"] ||
+                [auth isEqualToString:@"none"])
+                weakest = auth;
+            else if (!weakest)
+                weakest = auth;
+        }
+        return weakest;
+    }
+    if (_hostConnection &&
+        ([self.state isEqualToString:@"connected"] ||
+         [self.state isEqualToString:@"joining"] ||
+         self.reconnecting))
+        return _hostConnection.authLevel;
+    return nil;
+}
+- (BOOL)encrypted {
+    NSString *auth = self.encAuth;
+    return auth && ![auth isEqualToString:@"plain"];
+}
 - (NSDictionary *)stateDictionary {
     BOOL hosting = [self.state isEqualToString:@"hosting"];
     BOOL connected = hosting ||
@@ -639,6 +1563,14 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     } mutableCopy];
     if (self.isHost && self.pairingCode) dict[@"code"] = self.pairingCode;
     if (self.lastError) dict[@"error"] = self.lastError;
+    // LAN v2: pages can label the session exactly like the
+    // native panel (qr verified / code unverified / plain).
+    dict[@"encrypted"] = @(self.encrypted);
+    dict[@"encAuth"] = self.encAuth ?: [NSNull null];
+    dict[@"encMode"] = self.encAuth ?: [NSNull null];
+    dict[@"auth"] = self.encAuth ?: [NSNull null];
+    dict[@"encOnly"] = @(self.encryptionOnly);
+    dict[@"caps"] = HSLANCaps();
     return dict;
 }
 - (void)notifyState {
@@ -736,6 +1668,14 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _joinAddress = nil;
     _resumeToken = nil;
     _joinCode = nil;
+    _joinSecret = nil;
+    _joinAuth = nil;
+    _hostCaps = nil;
+    _lastSeq = 0;
+    _hostSeq = 0;
+    [_replayLog removeAllObjects];
+    _replayLogBytes = 0;
+    _hostSecret = HSLANRandomData(16);
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         [self failWith:L(@"创建房间失败，请重试")];
@@ -778,6 +1718,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         @"v": HSLANTXTData(@"1"),
         @"room": HSLANTXTData(HSLANSanitized(self.roomName, 48)),
         @"host": HSLANTXTData(HSLANSanitized(self.selfName, 48)),
+        @"caps": HSLANTXTData([HSLANCaps()
+            componentsJoinedByString:@","]),
     };
     [_publishedService setTXTRecordData:
         [NSNetService dataFromTXTRecordDictionary:txt]];
@@ -882,7 +1824,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             [present addObject:conn.peerID];
             [peers addObject:@{@"id": conn.peerID,
                                 @"name": conn.peerName ?: @"",
-                                @"host": @NO}];
+                                @"host": @NO,
+                                @"auth": conn.authLevel ?: @"plain",
+                                @"enc": conn.authLevel ?: @"plain"}];
         }
     }
     // Retained resume seats stay visible, marked away, for 90s.
@@ -899,9 +1843,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 - (void)broadcastPeers {
     [self refreshHostPeers];
     NSDictionary *packet = @{@"t": @"peers", @"peers": self.peers};
-    NSData *line = HSLANJSONLine(packet); // serialise once for all
+    // Per-connection enqueue: each member may need its own enc
+    // sealing (and chunking) of the same packet.
     for (HSLANConnection *conn in [_clients copy]) {
-        if (conn.authed) [conn enqueueLineData:line];
+        if (conn.authed) [conn enqueueDictionary:packet];
     }
     [self notifyState];
 }
@@ -989,7 +1934,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         NSString *version = [[NSString alloc]
             initWithData:txt[@"v"] ?: [NSData data]
                 encoding:NSUTF8StringEncoding];
-        if (version.length && ![version isEqualToString:@"1"]) continue;
+        if (version.length && ![version isEqualToString:@"1"] &&
+            ![version isEqualToString:@"2"]) continue;
         [rooms addObject:@{
             @"name": service.name ?: @"",
             @"room": HSLANSanitized(room, 48).length
@@ -1105,9 +2051,13 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         [((NSArray *)schemes).firstObject isKindOfClass:NSString.class]
             ? ((NSArray *)schemes).firstObject : nil;
     if (declared.length) scheme = declared;
+    // s= carries the 128-bit LAN v2 secret: whoever scans this
+    // code can authenticate the host (auth "qr"). Treat the
+    // link like the pairing code — never post it publicly.
     return [NSString stringWithFormat:
-        @"%@://join?host=%@&port=%ld&code=%@&room=%@",
-        scheme, ip, (long)self.hostPort, self.pairingCode, room ?: @""];
+        @"%@://join?host=%@&port=%ld&code=%@&room=%@&s=%@",
+        scheme, ip, (long)self.hostPort, self.pairingCode,
+        room ?: @"", HSLANBase64URL(_hostSecret ?: [NSData data])];
 }
 + (NSDictionary *)joinParametersFromURLString:(NSString *)string {
     NSString *trimmed = [string
@@ -1146,13 +2096,31 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         characterSetWithCharactersInString:@"/\\@:?#[]% \t"];
     if ([host rangeOfCharacterFromSet:bad].location != NSNotFound)
         return nil;
-    return @{@"host": host, @"port": @(port), @"code": code,
-             @"room": HSLANSanitized(params[@"room"], 48)};
+    NSMutableDictionary *result = [@{
+        @"host": host, @"port": @(port), @"code": code,
+        @"room": HSLANSanitized(params[@"room"], 48)} mutableCopy];
+    if (params[@"s"]) {
+        // A present-but-malformed secret invalidates the link:
+        // silently dropping it would downgrade a QR join from
+        // verified to unverified without telling anyone.
+        NSData *secret = HSLANDataFromBase64URL(params[@"s"]);
+        if (secret.length != 16) return nil;
+        result[@"secret"] = secret;
+    }
+    return result;
 }
 - (void)joinHost:(NSString *)host
             port:(NSInteger)port
             code:(NSString *)code
         roomName:(NSString *)roomName {
+    [self joinHost:host port:port code:code roomName:roomName
+            secret:nil];
+}
+- (void)joinHost:(NSString *)host
+            port:(NSInteger)port
+            code:(NSString *)code
+        roomName:(NSString *)roomName
+          secret:(NSData *)secret {
     if (![self.state isEqualToString:@"idle"]) return;
     NSString *cleanHost = HSLANSanitized(host, 253);
     NSString *cleanCode = HSLANSanitized(code, 8);
@@ -1171,6 +2139,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         ? HSLANSanitized(roomName, 48) : cleanHost;
     NSUInteger generation = [self prepareJoinWithCode:cleanCode
                                              roomName:room];
+    if (secret.length == 16) {
+        _joinSecret = secret;
+        _joinAuth = @"qr";
+    }
     _joinViaDirect = YES;
     NSString *portString = [NSString stringWithFormat:@"%ld", (long)port];
     // getaddrinfo has no timeout; bound concurrent resolutions so
@@ -1281,6 +2253,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _joinCode = HSLANSanitized(code, 8);
     _resumeToken = nil;
     _joinAddress = nil;
+    _joinSecret = nil;
+    _joinAuth = _joinCode.length ? @"code" : @"none";
+    _hostCaps = nil;
+    _lastSeq = 0;
     _hasConnected = NO;
     _intentionalDisconnect = NO;
     _awaitingWelcome = NO;
@@ -1435,12 +2411,23 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         @"code": _joinCode ?: @"",
         @"name": self.selfName,
         @"id": self.selfID,
+        @"caps": HSLANCaps(),
     } mutableCopy];
+    // LAN v2: fresh ephemeral per (re)connect attempt. If key
+    // generation somehow fails we still send a v1 hello (the
+    // session will be labelled plain, or refused by an
+    // encryption-only host) instead of not joining at all.
+    NSDictionary *encBlock = [conn
+        prepareClientHandshakeWithSecret:_joinSecret
+                                    auth:_joinAuth ?: @"none"];
+    if (encBlock) hello[@"enc"] = encBlock;
     if (_resumeToken.length) {
         // Canonical field is resumeToken; token rides along as an
         // alias other implementations may read.
         hello[@"resumeToken"] = _resumeToken;
         hello[@"token"] = _resumeToken;
+        // Replay-log resume: host replays seq > lastSeq.
+        hello[@"lastSeq"] = @(_lastSeq);
     }
     _awaitingWelcome = YES;
     [conn enqueueDictionary:hello];
@@ -1620,6 +2607,89 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                     continue;
                 }
                 conn.lastSeen = NSDate.date.timeIntervalSince1970;
+                // LAN v2 unwrapping, in wire order on this
+                // reader thread: enc frame -> inner packet,
+                // chunk frames -> reassembled packet. Doing it
+                // here (not on main) means the encrypted
+                // welcome queued right behind enc-hello is
+                // opened with keys installed moments earlier,
+                // and ping/rate-limit logic sees inner types.
+                BOOL viaEnc = NO;
+                BOOL chunkPending = NO;
+                while (!fatalReason && !chunkPending) {
+                    if ([type isEqualToString:@"enc-hello"]) {
+                        // Plaintext by design, exactly once,
+                        // client side only, before keys exist.
+                        if (isHostSide || conn.encActive) {
+                            fatalReason = @"enc_failed";
+                            break;
+                        }
+                        NSDictionary *encBlock =
+                            HSLANValidatedEncBlock(packet[@"enc"]) ?:
+                            HSLANValidatedEncBlock(packet);
+                        if (!encBlock ||
+                            ![conn completeClientHandshakeWithEncBlock:
+                                encBlock]) {
+                            fatalReason = @"enc_failed";
+                            break;
+                        }
+                        badJSONStreak = 0;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [weakSelf handlePacket:packet
+                                    fromConnection:conn
+                                              type:@"enc-hello"];
+                        });
+                        chunkPending = YES; // consumed, no dispatch
+                        break;
+                    }
+                    if ([type isEqualToString:@"enc"]) {
+                        if (viaEnc) { // nested enc is never valid
+                            fatalReason = @"enc_failed";
+                            break;
+                        }
+                        NSDictionary *inner =
+                            [conn decryptEncPacket:packet];
+                        if (!inner) {
+                            fatalReason = @"enc_failed";
+                            break;
+                        }
+                        packet = inner;
+                        type = inner[@"t"];
+                        viaEnc = YES;
+                        continue;
+                    }
+                    // Once encryption is up, plaintext is a
+                    // downgrade/tamper signal: drop the link.
+                    if (conn.encActive && !viaEnc) {
+                        fatalReason = @"enc_failed";
+                        break;
+                    }
+                    if ([type isEqualToString:@"chunk"]) {
+                        if ((isHostSide ? conn.authed : YES) &&
+                            ![conn consumeMessageToken]) {
+                            chunkPending = YES; // over rate: drop
+                            break;
+                        }
+                        BOOL chunkFatal = NO;
+                        NSDictionary *inner = [conn
+                            reassembleChunkPacket:packet
+                                            fatal:&chunkFatal];
+                        if (chunkFatal) {
+                            fatalReason = @"bad_json";
+                            break;
+                        }
+                        badJSONStreak = 0;
+                        if (!inner) {
+                            chunkPending = YES; // awaiting parts
+                            break;
+                        }
+                        packet = inner;
+                        type = inner[@"t"];
+                        continue;
+                    }
+                    break;
+                }
+                if (fatalReason || chunkPending) continue;
                 if ([type isEqualToString:@"ping"]) {
                     badJSONStreak = 0;
                     if (![conn consumePingToken]) continue;
@@ -1649,7 +2719,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                 dispatch_once(&once, ^{
                     knownTypes = [NSSet setWithObjects:@"hello",
                         @"welcome", @"reject", @"peers", @"msg",
-                        @"bye", nil];
+                        @"bye", @"need_snapshot", @"enc-ack", nil];
                 });
                 if (![knownTypes containsObject:type]) {
                     // Unknown-type floods still cost a JSON parse;
@@ -1695,6 +2765,16 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         }
         BOOL protocolFatal = [reason isEqualToString:@"oversize"] ||
             [reason isEqualToString:@"bad_json"];
+        if ([reason isEqualToString:@"enc_failed"]) {
+            // Wrong QR secret, tampered frame, replayed counter
+            // or a plaintext downgrade attempt. Never fall back
+            // to plaintext silently; a fresh join is required.
+            [self failWith:L(@"加密连接校验失败（二维码可能已过期或连接被篡改），请重新扫码加入")];
+            [self emitErrorCode:@"enc_failed"
+                        message:@"Encrypted session verification failed"];
+            [self finishClientSession];
+            return;
+        }
         if (protocolFatal) {
             [self failWith:L(@"对方发来的消息过大，连接已断开")];
             [self emitErrorCode:@"message_too_large"
@@ -1735,6 +2815,17 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             @"host": @(HSLANBoolValue(item[@"host"])),
         } mutableCopy];
         if (HSLANBoolValue(item[@"away"])) peer[@"away"] = @YES;
+        NSString *auth = [item[@"auth"] isKindOfClass:NSString.class]
+            ? item[@"auth"]
+            : ([item[@"enc"] isKindOfClass:NSString.class]
+                   ? item[@"enc"] : nil);
+        if ([auth isEqualToString:@"qr"] ||
+            [auth isEqualToString:@"code"] ||
+            [auth isEqualToString:@"none"] ||
+            [auth isEqualToString:@"plain"]) {
+            peer[@"auth"] = auth;
+            peer[@"enc"] = auth;
+        }
         [peers addObject:peer];
         if (peers.count >= (NSUInteger)kLANMaxRoomMembers) break;
     }
@@ -1753,6 +2844,24 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 - (void)handleClientPacket:(NSDictionary *)packet
                   fromHost:(HSLANConnection *)conn
                       type:(NSString *)type {
+    if ([type isEqualToString:@"enc-hello"]) {
+        // Keys were installed by the reader thread before this
+        // was dispatched; just refresh the security labelling.
+        [self notifyState];
+        return;
+    }
+    if ([type isEqualToString:@"need_snapshot"]) {
+        // Resume gap beyond the host replay log: the host page
+        // has been asked (sync hook) to push a fresh snapshot,
+        // which will arrive as a normal msg with a newer seq.
+        id seqValue = packet[@"seq"];
+        if ([seqValue isKindOfClass:NSNumber.class] &&
+            [seqValue unsignedLongLongValue] > _lastSeq)
+            _lastSeq = [seqValue unsignedLongLongValue];
+        [self emitEvent:@{@"kind": @"need_snapshot",
+                          @"seq": @(_lastSeq)}];
+        return;
+    }
     if ([type isEqualToString:@"welcome"]) {
         if (!_awaitingWelcome) return; // duplicate welcome: ignore
         id version = packet[@"v"];
@@ -1772,11 +2881,32 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             : ([packet[@"token"] isKindOfClass:NSString.class]
                    ? packet[@"token"] : nil);
         if (token.length) _resumeToken = HSLANSanitized(token, 128);
+        // LAN v2 negotiation result. No enc-hello before this
+        // welcome means a legacy plaintext host: usable, but
+        // labelled plain everywhere (never silently "secure").
+        if (!conn.encActive) [conn markPlaintext];
+        _hostCaps = HSLANNegotiatedCaps(packet[@"caps"]);
+        conn.peerCaps = _hostCaps;
+        conn.chunkEnabled = [_hostCaps containsObject:@"chunk"];
+        id welcomeSeq = packet[@"seq"];
+        if ([welcomeSeq isKindOfClass:NSNumber.class] &&
+            !HSLANBoolValue(packet[@"resumed"])) {
+            // Fresh join: skip room history. On a resumed join
+            // the replay that follows must not be deduped away,
+            // so _lastSeq only advances as entries arrive.
+            _lastSeq = [welcomeSeq unsignedLongLongValue];
+        }
         self.peers = [self sanitizedPeers:packet[@"peers"]];
         if ([packet[@"room"] isKindOfClass:NSString.class]) {
             self.roomName = HSLANSanitized(packet[@"room"], 48);
         }
         self.lastError = nil;
+        if (conn.encActive) {
+            // Sealed proof of key (and QR secret) possession;
+            // must precede any queued msg on this connection.
+            [conn enqueueDictionary:@{@"t": @"enc-ack",
+                                      @"lastSeq": @(_lastSeq)}];
+        }
         [self setStateAndNotify:@"connected"];
         [self startHeartbeat];
         [self flushPendingSends];
@@ -1793,6 +2923,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             message = L(@"房间已满（最多 16 人）");
         } else if ([reason isEqualToString:@"bad_version"]) {
             message = L(@"对方版本不兼容，请升级星坞");
+        } else if ([reason isEqualToString:@"enc_required"]) {
+            message = L(@"房主只允许加密连接，请升级星坞后再加入");
+        } else if ([reason isEqualToString:@"bad_enc"]) {
+            message = L(@"加密协商失败，请升级星坞后重新加入");
         }
         [self failWith:message];
         [self emitErrorCode:reason message:message];
@@ -1803,6 +2937,15 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         [self notifyState];
     } else if ([type isEqualToString:@"msg"]) {
         if (![self.state isEqualToString:@"connected"]) return;
+        // Replay-log dedupe: host seq is monotonic and packets
+        // arrive in seq order on this connection, so anything
+        // at or below _lastSeq is a replay duplicate.
+        id seqValue = packet[@"seq"];
+        if ([seqValue isKindOfClass:NSNumber.class]) {
+            uint64_t seq = [seqValue unsignedLongLongValue];
+            if (seq <= _lastSeq) return;
+            _lastSeq = seq;
+        }
         [self deliverMessage:packet];
     } else if ([type isEqualToString:@"bye"]) {
         // Host dissolved the room: never auto-reconnect into it.
@@ -1849,6 +2992,25 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         record[@"count"] = @0;
     }
 }
+// Stamp the next host seq on a relay packet and append it to
+// the replay ring log (500 entries / 2MB, oldest evicted). A
+// single packet larger than the whole log budget is sequenced
+// but not retained; a resuming peer then gets need_snapshot.
+- (void)stampSeqAndLogRelay:(NSMutableDictionary *)relay {
+    relay[@"seq"] = @(++_hostSeq);
+    NSData *json = HSLANJSONData(relay, kLANMaxChunkedPacket);
+    if (!json || json.length > kLANReplayLogMaxBytes) return;
+    [_replayLog addObject:@{@"seq": @(_hostSeq),
+                            @"packet": [relay copy],
+                            @"bytes": @(json.length)}];
+    _replayLogBytes += json.length;
+    while (_replayLog.count > kLANReplayLogMaxEntries ||
+           _replayLogBytes > kLANReplayLogMaxBytes) {
+        _replayLogBytes -=
+            [_replayLog.firstObject[@"bytes"] unsignedIntegerValue];
+        [_replayLog removeObjectAtIndex:0];
+    }
+}
 - (void)handleHostPacket:(NSDictionary *)packet
               fromClient:(HSLANConnection *)conn
                     type:(NSString *)type {
@@ -1877,6 +3039,23 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         NSString *name = HSLANSanitized(packet[@"name"],
                                         kLANMaxNameLength);
         if (!name.length) name = @"StarDock";
+        // LAN v2 negotiation. A malformed enc block is refused,
+        // never silently downgraded to plaintext; a plaintext
+        // (pre-v2) hello is refused only when the host enabled
+        // encryptionOnly, otherwise labelled plain in the UI.
+        NSArray<NSString *> *caps =
+            HSLANNegotiatedCaps(packet[@"caps"]);
+        NSDictionary *encBlock = nil;
+        if (packet[@"enc"]) {
+            encBlock = HSLANValidatedEncBlock(packet[@"enc"]);
+            if (!encBlock) {
+                [self rejectClient:conn reason:@"bad_enc"];
+                return;
+            }
+        } else if (self.encryptionOnly) {
+            [self rejectClient:conn reason:@"enc_required"];
+            return;
+        }
         NSString *token = [packet[@"resumeToken"]
             isKindOfClass:NSString.class] ? packet[@"resumeToken"]
             : ([packet[@"token"] isKindOfClass:NSString.class]
@@ -1928,6 +3107,50 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                 [self dropClient:other keepSeat:NO];
             }
         }
+        conn.peerCaps = caps;
+        conn.chunkEnabled = [caps containsObject:@"chunk"];
+        if (encBlock) {
+            // Derive before mutating the seat: any failure here
+            // is a plain reject, no half-joined member.
+            SecKeyRef priv = NULL;
+            NSData *pub = nil;
+            NSString *auth = encBlock[@"auth"];
+            NSData *hostNonce = HSLANRandomData(16);
+            NSData *shared = nil;
+            if (HSLANGenerateEphemeral(&priv, &pub)) {
+                shared = HSLANECDHSharedSecret(priv, encBlock[@"eph"]);
+                CFRelease(priv);
+            }
+            NSData *psk = [auth isEqualToString:@"qr"]
+                ? _hostSecret : nil;
+            NSData *c2h = nil, *h2c = nil;
+            if (!shared ||
+                !HSLANDeriveSessionKeys(shared, psk,
+                                        encBlock[@"nonce"],
+                                        hostNonce, &c2h, &h2c)) {
+                [self rejectClient:conn reason:@"bad_enc"];
+                return;
+            }
+            NSDictionary *hostEnc =
+                HSLANEncBlock(pub, hostNonce, auth);
+            // enc-hello goes out plaintext (keys install right
+            // after; enqueue serialises synchronously), then
+            // welcome and everything after it is sealed. The
+            // enc fields are mirrored at top level as well as
+            // nested, matching either reading of the spec.
+            NSMutableDictionary *encHello = [@{
+                @"t": @"enc-hello", @"enc": hostEnc,
+            } mutableCopy];
+            [encHello addEntriesFromDictionary:hostEnc];
+            [conn enqueueDictionary:encHello];
+            [conn installEncryptionSendKey:h2c recvKey:c2h
+                                      auth:auth];
+            if (![caps containsObject:@"enc"])
+                caps = [caps arrayByAddingObject:@"enc"];
+            conn.peerCaps = caps;
+        } else {
+            [conn markPlaintext];
+        }
         if (!seat) {
             seat = [NSMutableDictionary dictionary];
             _seats[pid] = seat;
@@ -1949,15 +3172,64 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             @"peers": self.peers,
             @"resumeToken": seat[@"token"],
             @"token": seat[@"token"],
+            @"caps": caps,
+            @"seq": @(_hostSeq),
+            @"resumed": @(tokenOK),
+            @"auth": conn.authLevel ?: @"plain",
+            @"enc": @{@"suite": @"P256-AES256GCM",
+                      @"auth": conn.authLevel ?: @"plain"},
         }];
+        // Replay-log resume: re-send what this peer missed
+        // (broadcasts + directed to it) in seq order, or tell
+        // it the gap is beyond the log and a snapshot is due.
+        BOOL needSnapshot = NO;
+        uint64_t replayedThrough = 0;
+        id lastSeqValue = packet[@"lastSeq"];
+        if ([caps containsObject:@"replay-log"] &&
+            [lastSeqValue isKindOfClass:NSNumber.class]) {
+            uint64_t lastSeq =
+                [lastSeqValue unsignedLongLongValue];
+            uint64_t oldest = _replayLog.count
+                ? [_replayLog.firstObject[@"seq"]
+                      unsignedLongLongValue]
+                : _hostSeq + 1;
+            if (lastSeq > _hostSeq ||
+                (lastSeq < _hostSeq && oldest > lastSeq + 1)) {
+                needSnapshot = YES;
+                [conn enqueueDictionary:@{
+                    @"t": @"need_snapshot", @"seq": @(_hostSeq)}];
+            } else {
+                for (NSDictionary *entry in [_replayLog copy]) {
+                    NSDictionary *logged = entry[@"packet"];
+                    if ([entry[@"seq"] unsignedLongLongValue] <=
+                            lastSeq)
+                        continue;
+                    NSString *loggedTo = logged[@"to"];
+                    if (loggedTo.length &&
+                        ![loggedTo isEqualToString:pid])
+                        continue;
+                    NSMutableDictionary *replay =
+                        [logged mutableCopy];
+                    replay[@"replay"] = @YES;
+                    [conn enqueueDictionary:replay];
+                    replayedThrough =
+                        [entry[@"seq"] unsignedLongLongValue];
+                }
+            }
+        }
         [self broadcastPeers];
         // State-sync hook: the host page should answer by sending a
-        // snapshot directed to peerJoined.id (see HSLAN.h).
+        // snapshot directed to peerJoined.id (see HSLAN.h). On a
+        // replayed resume it may skip the snapshot unless
+        // needSnapshot is set.
         [self emitEvent:@{
             @"kind": @"sync",
             @"peerJoined": @{@"id": pid, @"name": name, @"host": @NO},
             @"peers": self.peers,
             @"room": self.roomName ?: @"",
+            @"resumed": @(tokenOK),
+            @"needSnapshot": @(needSnapshot),
+            @"replayedThrough": @(replayedThrough),
         }];
         return;
     }
@@ -1972,24 +3244,26 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             @"fromName": conn.peerName ?: @"",
         } mutableCopy];
         if (to.length) relay[@"to"] = to;
-        NSData *relayLine = HSLANJSONLine(relay);
-        if (!relayLine) return; // relay would exceed cap
+        if (!HSLANJSONData(relay, kLANMaxChunkedPacket)) return;
+        [self stampSeqAndLogRelay:relay];
         if (to.length && [to isEqualToString:self.selfID]) {
             [self deliverMessage:relay];
         } else if (to.length && [to isEqualToString:conn.peerID]) {
-            [conn enqueueLineData:relayLine]; // directed to self: echo
+            [conn enqueueDictionary:relay]; // directed to self: echo
         } else if (to.length) {
             for (HSLANConnection *other in _clients) {
                 if (other.authed && [other.peerID isEqualToString:to]) {
-                    [other enqueueLineData:relayLine];
+                    [other enqueueDictionary:relay];
                     break;
                 }
             }
-            // Unknown/away target: dropped silently by design.
+            // Away target: retained in the replay log and
+            // delivered on resume; unknown target: logged but
+            // never claimed (ring eviction bounds it).
         } else {
             for (HSLANConnection *other in [_clients copy]) {
                 if (other != conn && other.authed) {
-                    [other enqueueLineData:relayLine];
+                    [other enqueueDictionary:relay];
                 }
             }
             [self deliverMessage:relay]; // host page sees broadcasts
@@ -2009,6 +3283,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         detail[@"fromName"] = packet[@"fromName"];
     if ([packet[@"to"] isKindOfClass:NSString.class])
         detail[@"to"] = packet[@"to"];
+    if ([packet[@"seq"] isKindOfClass:NSNumber.class])
+        detail[@"seq"] = packet[@"seq"];
     self.onMessage(detail);
 }
 
@@ -2024,45 +3300,57 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     NSMutableDictionary *packet = [@{@"t": @"msg", @"data": data}
         mutableCopy];
     if (peerID.length) packet[@"to"] = peerID;
-    if (!HSLANJSONLine(packet)) {
+    NSData *packetJSON = HSLANJSONData(packet, kLANMaxChunkedPacket);
+    if (!packetJSON) {
         [self emitErrorCode:@"message_too_large"
-                    message:@"Message exceeds the 256KB line cap"];
+                    message:@"Message exceeds the 8MB chunked cap"];
         return NO;
     }
+    BOOL oversize = packetJSON.length > kLANChunkThreshold;
     BOOL directedToSelf = peerID.length &&
         [peerID isEqualToString:self.selfID];
     if ([self.state isEqualToString:@"hosting"]) {
-        if (directedToSelf) {
-            NSMutableDictionary *local = [packet mutableCopy];
-            local[@"from"] = self.selfID;
-            local[@"fromName"] = self.selfName;
-            [self deliverMessage:local];
-            return YES;
-        }
         NSMutableDictionary *relay = [packet mutableCopy];
         relay[@"from"] = self.selfID;
         relay[@"fromName"] = self.selfName;
-        NSData *relayLine = HSLANJSONLine(relay);
-        if (!relayLine) {
-            [self emitErrorCode:@"message_too_large"
-                        message:@"Message exceeds the 256KB line cap"];
-            return NO;
+        if (directedToSelf) {
+            [self stampSeqAndLogRelay:relay];
+            [self deliverMessage:relay];
+            return YES;
         }
-        BOOL anyTarget = NO;
-        BOOL sent = NO;
+        NSMutableArray<HSLANConnection *> *targets =
+            [NSMutableArray array];
         for (HSLANConnection *conn in [_clients copy]) {
             if (!conn.authed) continue;
             if (peerID.length && ![conn.peerID isEqualToString:peerID])
                 continue;
-            anyTarget = YES;
-            sent = [conn enqueueLineData:relayLine] || sent;
+            [targets addObject:conn];
         }
-        if (peerID.length && !anyTarget) {
+        // Directed to an away seat: accept into the replay log;
+        // it is delivered when that peer resumes.
+        BOOL awayTarget = peerID.length && !targets.count &&
+            _seats[peerID] &&
+            [_seats[peerID][@"awaySince"] doubleValue] > 0;
+        if (peerID.length && !targets.count && !awayTarget) {
             [self emitErrorCode:@"peer_not_found"
                         message:@"Directed peer is not in the room"];
             return NO;
         }
-        if (anyTarget && !sent) {
+        if (oversize) {
+            for (HSLANConnection *conn in targets) {
+                if (!conn.chunkEnabled) {
+                    [self emitErrorCode:@"message_too_large"
+                        message:@"Peer does not support chunked "
+                                 "messages over 120KB"];
+                    return NO;
+                }
+            }
+        }
+        [self stampSeqAndLogRelay:relay];
+        BOOL sent = awayTarget;
+        for (HSLANConnection *conn in targets)
+            sent = [conn enqueueDictionary:relay] || sent;
+        if (targets.count && !sent) {
             [self emitErrorCode:@"send_failed"
                         message:@"Message could not be queued"];
             return NO;
@@ -2076,6 +3364,13 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             local[@"fromName"] = self.selfName;
             [self deliverMessage:local];
             return YES;
+        }
+        if (oversize &&
+            ![_hostCaps containsObject:@"chunk"]) {
+            [self emitErrorCode:@"message_too_large"
+                message:@"Host does not support chunked messages "
+                         "over 120KB"];
+            return NO;
         }
         BOOL sent = [_hostConnection enqueueDictionary:packet];
         if (!sent) {
@@ -2158,6 +3453,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _resumeToken = nil;
     _joinCode = nil;
     _pendingRoomName = nil;
+    _joinSecret = nil;
+    _joinAuth = nil;
+    _hostCaps = nil;
+    _lastSeq = 0;
     self.isHost = NO;
     self.roomName = nil;
     self.peers = @[];
@@ -2204,6 +3503,14 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _resumeToken = nil;
     _joinCode = nil;
     _pendingRoomName = nil;
+    _joinSecret = nil;
+    _joinAuth = nil;
+    _hostCaps = nil;
+    _lastSeq = 0;
+    _hostSecret = nil;
+    _hostSeq = 0;
+    [_replayLog removeAllObjects];
+    _replayLogBytes = 0;
     self.isHost = NO;
     self.hostPort = 0;
     _joinViaDirect = NO;
@@ -2542,6 +3849,31 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
     }
     return L(@"未联机");
 }
+// LAN v2 security labelling: never let an unverified or
+// plaintext session look like a verified encrypted one.
+- (NSString *)securityText:(HSLANManager *)manager {
+    NSString *auth = manager.encAuth;
+    if ([manager.state isEqualToString:@"hosting"]) {
+        if (manager.peers.count <= 1) {
+            return manager.encryptionOnly
+                ? L(@"🔒 仅允许加密连接：扫码加入已验证加密，手动配对码为加密未验证")
+                : L(@"扫码加入为已验证加密，手动配对码为加密未验证，旧版本明文加入会被标注");
+        }
+        if ([auth isEqualToString:@"plain"])
+            return L(@"⚠ 有成员使用明文连接（旧版本），消息未加密");
+        if ([auth isEqualToString:@"qr"])
+            return L(@"🔒 已验证加密（成员扫码加入）");
+        return L(@"🔒 加密未验证（有成员用配对码加入）");
+    }
+    if ([auth isEqualToString:@"plain"])
+        return L(@"⚠ 明文连接（房主为旧版本），消息未加密");
+    if ([auth isEqualToString:@"qr"])
+        return L(@"🔒 已验证加密（扫码加入）");
+    if ([auth isEqualToString:@"code"] ||
+        [auth isEqualToString:@"none"])
+        return L(@"🔒 加密未验证（配对码加入，未验证房主身份）");
+    return L(@"正在协商加密连接…");
+}
 - (void)rebuild {
     if (!self.scrollView) return;
     // Never yank the manual-join fields away mid-typing when a
@@ -2593,6 +3925,21 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
     status.frame = CGRectMake(16, cy, width - 32, statusSize.height);
     [statusCard addSubview:status];
     cy += statusSize.height + 8;
+    if (![manager.state isEqualToString:@"idle"]) {
+        NSString *security = [self securityText:manager];
+        BOOL plainWarning =
+            [manager.encAuth isEqualToString:@"plain"];
+        UILabel *securityLabel = HSLANLabel(security, 13,
+            UIFontWeightSemibold,
+            plainWarning ? UIColor.systemOrangeColor
+                         : HSLANSecondary());
+        CGSize securitySize = [securityLabel sizeThatFits:
+            CGSizeMake(width - 32, CGFLOAT_MAX)];
+        securityLabel.frame = CGRectMake(16, cy, width - 32,
+                                         securitySize.height);
+        [statusCard addSubview:securityLabel];
+        cy += securitySize.height + 10;
+    }
     if (manager.isHost && manager.pairingCode) {
         UILabel *codeLabel = HSLANLabel(
             [NSString stringWithFormat:L(@"配对码：%@"),
@@ -2685,11 +4032,23 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
         for (NSDictionary *peer in manager.peers) {
             BOOL isSelf = [peer[@"id"] isKindOfClass:NSString.class] &&
                 [peer[@"id"] isEqualToString:manager.selfID];
-            NSString *line = [NSString stringWithFormat:@"%@%@%@%@",
+            NSString *authLabel = @"";
+            if (!isSelf) {
+                NSString *peerAuth = peer[@"auth"];
+                if ([peerAuth isEqualToString:@"plain"])
+                    authLabel = L(@"（明文）");
+                else if ([peerAuth isEqualToString:@"qr"])
+                    authLabel = L(@"（已验证加密）");
+                else if ([peerAuth isEqualToString:@"code"] ||
+                         [peerAuth isEqualToString:@"none"])
+                    authLabel = L(@"（加密未验证）");
+            }
+            NSString *line = [NSString stringWithFormat:@"%@%@%@%@%@",
                 HSLANBoolValue(peer[@"host"]) ? L(@"房主 · ") : @"",
                 peer[@"name"] ?: @"",
                 isSelf ? L(@"（本机）") : @"",
-                HSLANBoolValue(peer[@"away"]) ? L(@"（暂时离开）") : @""];
+                HSLANBoolValue(peer[@"away"]) ? L(@"（暂时离开）") : @"",
+                authLabel];
             UILabel *row = HSLANLabel(line, 15, UIFontWeightMedium,
                                       HSLANText());
             row.numberOfLines = 1;
@@ -2841,7 +4200,29 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
     [hostButton addTarget:self action:@selector(hostTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [hostCard addSubview:hostButton];
-    CGFloat hostCardHeight = 12 + hostHintSize.height + 12 + 50 + 14;
+    CGFloat switchY = 12 + hostHintSize.height + 12 + 50 + 12;
+    UILabel *encOnlyLabel = HSLANLabel(L(@"仅允许加密连接"), 15,
+        UIFontWeightSemibold, HSLANText());
+    encOnlyLabel.frame = CGRectMake(16, switchY, width - 100, 28);
+    [hostCard addSubview:encOnlyLabel];
+    UISwitch *encOnlySwitch = [[UISwitch alloc] init];
+    encOnlySwitch.on = manager.encryptionOnly;
+    encOnlySwitch.frame = CGRectMake(width - 16 - 52, switchY - 2,
+                                     52, 32);
+    encOnlySwitch.accessibilityLabel = L(@"仅允许加密连接");
+    [encOnlySwitch addTarget:self
+                      action:@selector(encryptionOnlyChanged:)
+            forControlEvents:UIControlEventValueChanged];
+    [hostCard addSubview:encOnlySwitch];
+    UILabel *encOnlyHint = HSLANLabel(
+        L(@"打开后，旧版本（明文）设备将无法加入；扫码为已验证加密，手动配对码为加密未验证。"),
+        13, UIFontWeightRegular, HSLANSecondary());
+    CGSize encOnlyHintSize = [encOnlyHint sizeThatFits:
+        CGSizeMake(width - 32, CGFLOAT_MAX)];
+    encOnlyHint.frame = CGRectMake(16, switchY + 32, width - 32,
+                                   encOnlyHintSize.height);
+    [hostCard addSubview:encOnlyHint];
+    CGFloat hostCardHeight = switchY + 32 + encOnlyHintSize.height + 14;
     hostCard.frame = CGRectMake(0, y, width, hostCardHeight);
     y += hostCardHeight + 22;
 
@@ -2968,6 +4349,9 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
 - (void)hostTapped {
     [HSLANManager.sharedManager startHosting];
 }
+- (void)encryptionOnlyChanged:(UISwitch *)sender {
+    HSLANManager.sharedManager.encryptionOnly = sender.on;
+}
 - (void)disconnectTapped {
     [HSLANManager.sharedManager disconnect];
     [HSLANManager.sharedManager startBrowsing];
@@ -3083,7 +4467,7 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
     UIPasteboard.generalPasteboard.string = joinURL;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:L(@"加入链接已复制")
-        message:L(@"把链接发给对方，对方点开就会打开星坞并弹出加入确认（链接里含配对码，别发到公开场合）。")
+        message:L(@"把链接发给对方，对方点开就会打开星坞并弹出加入确认（链接里含配对码和加密秘密，别发到公开场合）。")
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:L(@"知道了")
         style:UIAlertActionStyleDefault handler:nil]];
@@ -3125,7 +4509,9 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
         alertControllerWithTitle:[NSString stringWithFormat:
             L(@"加入「%@」？"), room]
         message:[NSString stringWithFormat:
-            L(@"地址 %@:%ld，配对码已自动填好。确认是房主给你的码再加入。"),
+            params[@"secret"]
+                ? L(@"地址 %@:%ld，配对码已自动填好，将以已验证加密加入。确认是房主给你的码再加入。")
+                : L(@"地址 %@:%ld，配对码已自动填好，将以加密未验证加入（旧版二维码）。确认是房主给你的码再加入。"),
             params[@"host"], (long)[params[@"port"] integerValue]]
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:L(@"取消")
@@ -3137,7 +4523,8 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
                 joinHost:params[@"host"]
                     port:[params[@"port"] integerValue]
                     code:params[@"code"]
-                roomName:params[@"room"]];
+                roomName:params[@"room"]
+                  secret:params[@"secret"]];
         }]];
     [self presentViewController:alert animated:YES completion:nil];
 }

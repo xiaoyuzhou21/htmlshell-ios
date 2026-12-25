@@ -226,6 +226,13 @@ html[data-theme="light"] #console-log .lvl-warning { color: #8A6D00; }
 .warn { color: var(--cream); font-size: 13px; }
 html[data-theme="light"] .warn { color: #8A6D00; }
 .lan-status { color: var(--text-2); }
+.lan-enc-status { color: var(--mint); font-size: 13px; margin-top: -6px; }
+.lan-enc-status:empty { display: none; }
+.lan-enc-status.lan-enc-plain { color: var(--cream); }
+html[data-theme="light"] .lan-enc-status.lan-enc-plain { color: #8A6D00; }
+.lan-qr { background: #fff; border-radius: 12px; padding: 8px; line-height: 0; margin-left: auto; }
+.lan-qr svg { width: 132px; height: 132px; }
+.lan-enc-only { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--text-2); }
 .lan-code-box { display: flex; align-items: center; gap: 16px; border-radius: 18px; padding: 14px 18px;
   background: rgba(255,233,168,.14); margin-bottom: 8px; }
 .lan-code-box strong { font-size: 40px; letter-spacing: .3em; color: var(--cream); font-variant-numeric: tabular-nums; }

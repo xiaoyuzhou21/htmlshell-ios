@@ -55,6 +55,11 @@ static const NSTimeInterval kDevPushHeaderTimeout = 15;
 static const NSTimeInterval kDevPushConfirmTimeout = 60;
 static const NSTimeInterval kDevPushBodyIdleTimeout = 30;
 static const NSTimeInterval kDevPushImportTimeout = 600;
+// Resume （断点续传）: partial bodies are cached per sha256 for
+// 24h (bounded count) so an interrupted push continues from
+// the accept reply's offset instead of restarting.
+static const NSTimeInterval kDevPushPartialTTL = 24 * 60 * 60;
+static const NSUInteger kDevPushPartialMaxFiles = 8;
 
 // Wire values are untrusted: only NSNumber may answer boolValue /
 // integerValue (NSDictionary/NSArray raise unrecognized-selector).
@@ -571,6 +576,7 @@ static NSString *HSDevPushLocalIP(void) {
         @"platform": HSDevPushTXTData(@"ios"),
         @"app": HSDevPushTXTData(@"StarDock"),
         @"v": HSDevPushTXTData(@"1"),
+        @"resume": HSDevPushTXTData(@"1"),
     };
     [_publishedService setTXTRecordData:
         [NSNetService dataFromTXTRecordDictionary:txt]];
@@ -799,6 +805,24 @@ static NSString *HSDevPushLocalIP(void) {
         @"version": HSDevPushSanitized(rawManifest[@"version"], 40),
         @"permissions": permissions,
     } : nil;
+    // Resume: sender declares it understands accept.offset and
+    // may hint the offset it expects; the receiver's partial
+    // cache is authoritative. A malformed hint is refused.
+    BOOL resume = HSDevPushBoolValue(raw[@"resume"]);
+    long long offsetHint = 0;
+    if (raw[@"offset"]) {
+        if (![raw[@"offset"] isKindOfClass:NSNumber.class]) {
+            *reasonOut = @"bad_offset";
+            return nil;
+        }
+        double offsetValue = [raw[@"offset"] doubleValue];
+        if (offsetValue != floor(offsetValue) || offsetValue < 0 ||
+            offsetValue > (double)size) {
+            *reasonOut = @"bad_offset";
+            return nil;
+        }
+        offsetHint = (long long)offsetValue;
+    }
     NSString *name = HSDevPushSanitized(raw[@"name"], 120);
     if (!name.length)
         name = HSDevPushSanitized(manifest[@"name"], 120);
@@ -814,9 +838,68 @@ static NSString *HSDevPushLocalIP(void) {
         // Pairing token for auto-sync; stripped before the header
         // reaches the shell/UI/logs (see runConnection:).
         @"pairToken": HSDevPushPairTokenValue(raw[@"pairToken"]),
+        @"resume": @(resume),
+        @"offset": @(offsetHint),
         @"manifest": manifest ?: [NSNull null],
         @"manifestPermissions": permissions,
     };
+}
+- (NSString *)partialPathForSHA256:(NSString *)sha256
+                               ext:(NSString *)ext {
+    // sha256 is validated 64-hex before this is called, so the
+    // generated name cannot traverse anywhere.
+    return [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"devpush-partial-%@.%@",
+         sha256, ext]];
+}
+// Bytes of this exact file already held, or 0 when the partial
+// is absent, stale (>24h) or longer than the declared size.
+- (long long)validPartialLengthAtPath:(NSString *)path
+                                 size:(long long)size {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attrs = [fm attributesOfItemAtPath:path error:nil];
+    if (!attrs) return 0;
+    NSDate *modified = attrs[NSFileModificationDate];
+    if (!modified ||
+        NSDate.date.timeIntervalSince1970 -
+            modified.timeIntervalSince1970 > kDevPushPartialTTL) {
+        [fm removeItemAtPath:path error:nil];
+        return 0;
+    }
+    long long length = (long long)[attrs fileSize];
+    if (length < 0 || length > size) {
+        [fm removeItemAtPath:path error:nil];
+        return 0;
+    }
+    return length;
+}
+- (void)cleanupPartials {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = NSTemporaryDirectory();
+    NSMutableArray<NSDictionary *> *partials = [NSMutableArray array];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir
+                                                   error:nil]) {
+        if (![name hasPrefix:@"devpush-partial-"]) continue;
+        NSString *path = [dir stringByAppendingPathComponent:name];
+        NSDictionary *attrs =
+            [fm attributesOfItemAtPath:path error:nil];
+        NSDate *modified = attrs[NSFileModificationDate];
+        if (!modified ||
+            NSDate.date.timeIntervalSince1970 -
+                modified.timeIntervalSince1970 > kDevPushPartialTTL) {
+            [fm removeItemAtPath:path error:nil];
+            continue;
+        }
+        [partials addObject:@{@"path": path, @"date": modified}];
+    }
+    [partials sortUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            return [b[@"date"] compare:a[@"date"]];
+        }];
+    while (partials.count > kDevPushPartialMaxFiles) {
+        [fm removeItemAtPath:partials.lastObject[@"path"] error:nil];
+        [partials removeLastObject];
+    }
 }
 - (void)runConnection:(HSDevPushConnection *)conn {
     NSData *prefix = nil;
@@ -873,39 +956,66 @@ static NSString *HSDevPushLocalIP(void) {
         // and the import succeeds; confirming alone grants nothing.
         conn.rememberAfterImport = conn.decisionRemember;
     }
-    if (![conn sendDictionary:@{@"type": @"accept"}]) return;
+    // Resume offset is authoritative from our partial cache.
+    // A pipelining sender (body prefix already in flight) is
+    // streaming from byte 0, so it gets offset 0 + truncation.
+    [self cleanupPartials];
+    NSString *ext = [header[@"fileName"] pathExtension].lowercaseString;
+    NSString *partialPath =
+        [self partialPathForSHA256:header[@"sha256"] ext:ext];
+    long long offset = 0;
+    if (HSDevPushBoolValue(header[@"resume"]) && !prefix.length) {
+        offset = [self validPartialLengthAtPath:partialPath
+                                           size:[header[@"size"]
+                                               longLongValue]];
+    }
+    if (![conn sendDictionary:@{@"type": @"accept",
+                                @"offset": @(offset)}])
+        return;
     NSMutableDictionary *fullHeader = [header mutableCopy];
     fullHeader[@"autoSync"] = @(autoSync);
-    [self receiveBody:conn header:fullHeader prefix:prefix autoSync:autoSync];
+    [self receiveBody:conn header:fullHeader prefix:prefix
+             autoSync:autoSync offset:offset
+          partialPath:partialPath];
 }
 - (void)receiveBody:(HSDevPushConnection *)conn
              header:(NSDictionary *)header
              prefix:(NSData *)prefix
-           autoSync:(BOOL)autoSync {
+           autoSync:(BOOL)autoSync
+             offset:(long long)offset
+        partialPath:(NSString *)path {
     long long size = [header[@"size"] longLongValue];
     unsigned long long freeBytes = HSDevPushFreeDiskBytes();
     if (freeBytes > 0 &&
-        (unsigned long long)size + 16ULL * 1024 * 1024 > freeBytes) {
+        (unsigned long long)(size - offset) +
+            16ULL * 1024 * 1024 > freeBytes) {
         [conn sendDictionary:@{@"type": @"done", @"ok": @NO,
-                               @"error": @"receive_failed"}];
+                               @"error": @"receive_failed",
+                               @"offset": @(offset)}];
         [self setEvent:nil error:L(@"手机剩余空间不足，已拒绝这次推送")];
         return;
     }
-    NSString *ext = [header[@"fileName"] pathExtension].lowercaseString;
-    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"devpush-%@.%@",
-         [NSUUID.UUID.UUIDString substringToIndex:8], ext]];
     NSFileManager *fm = NSFileManager.defaultManager;
-    [fm createFileAtPath:path contents:nil attributes:nil];
+    if (offset == 0 || ![fm fileExistsAtPath:path]) {
+        // Fresh transfer (or a vanished partial): start clean.
+        // The partial path doubles as the temp file so an
+        // interrupted body is resumable by the next push.
+        offset = 0;
+        [fm createFileAtPath:path contents:nil attributes:nil];
+    }
     NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
     if (!handle) {
         [conn sendDictionary:@{@"type": @"done", @"ok": @NO,
-                               @"error": @"receive_failed"}];
+                               @"error": @"receive_failed",
+                               @"offset": @0}];
         return;
     }
+    if (offset > 0) [handle seekToEndOfFile];
+    else [handle truncateFileAtOffset:0];
     dispatch_async(dispatch_get_main_queue(), ^{
         self.receivingName = header[@"name"];
-        self.receivingProgress = 0;
+        self.receivingProgress = size > 0
+            ? (double)offset / (double)size : 0;
         [self notifyState];
         if (autoSync && self.onNotice) {
             self.onNotice([NSString stringWithFormat:
@@ -916,7 +1026,31 @@ static NSString *HSDevPushLocalIP(void) {
     [self setReceiveTimeout:kDevPushBodyIdleTimeout fd:conn.fd];
     CC_SHA256_CTX shaCtx;
     CC_SHA256_Init(&shaCtx);
-    long long received = 0;
+    if (offset > 0) {
+        // The final digest covers the whole file, held prefix
+        // included, so a poisoned partial can never verify.
+        NSFileHandle *reader =
+            [NSFileHandle fileHandleForReadingAtPath:path];
+        long long hashed = 0;
+        while (reader && hashed < offset) {
+            NSData *block = [reader readDataOfLength:
+                (NSUInteger)MIN(65536LL, offset - hashed)];
+            if (!block.length) break;
+            CC_SHA256_Update(&shaCtx, block.bytes,
+                             (CC_LONG)block.length);
+            hashed += (long long)block.length;
+        }
+        [reader closeFile];
+        if (hashed != offset) {
+            [handle closeFile];
+            [fm removeItemAtPath:path error:nil];
+            [conn sendDictionary:@{@"type": @"done", @"ok": @NO,
+                                   @"error": @"receive_failed",
+                                   @"offset": @0}];
+            return;
+        }
+    }
+    long long received = offset;
     BOOL failed = NO;
     NSTimeInterval bodyStarted = NSDate.date.timeIntervalSince1970;
     NSData *pending = prefix;
@@ -955,7 +1089,8 @@ static NSString *HSDevPushLocalIP(void) {
         // idle timeout alone allowed 1 byte / 29s forever).
         NSTimeInterval elapsed = now - bodyStarted;
         if (elapsed > 900 ||
-            (elapsed > 60 && received < (long long)(elapsed * 16384))) {
+            (elapsed > 60 &&
+             received - offset < (long long)(elapsed * 16384))) {
             failed = YES;
             break;
         }
@@ -970,12 +1105,14 @@ static NSString *HSDevPushLocalIP(void) {
     }
     [handle closeFile];
     if (failed || received != size) {
-        [fm removeItemAtPath:path error:nil];
+        // Keep the partial: the next push of this sha256
+        // resumes from `received` instead of restarting.
         [conn sendDictionary:@{@"type": @"done", @"ok": @NO,
-                               @"error": @"receive_failed"}];
+                               @"error": @"receive_failed",
+                               @"offset": @(received)}];
         if (!conn.cancelled) {
             NSString *message = [NSString stringWithFormat:
-                L(@"「%@」接收中断（已收 %@ / %@），原站点未动。请确认手机与电脑在同一 Wi-Fi、路由器未开 AP 隔离，然后在电脑上重新推送。"),
+                L(@"「%@」接收中断（已收 %@ / %@），原站点未动。已收部分已保留，在电脑上重新推送可断点续传；也请确认手机与电脑在同一 Wi-Fi、路由器未开 AP 隔离。"),
                 header[@"name"],
                 HSDevPushByteString((unsigned long long)received),
                 HSDevPushByteString((unsigned long long)size)];
@@ -993,9 +1130,12 @@ static NSString *HSDevPushLocalIP(void) {
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
         [hex appendFormat:@"%02x", digest[i]];
     if (![hex isEqualToString:header[@"sha256"]]) {
+        // Poisoned/corrupt partial: discard so a retry starts
+        // clean instead of resuming into the same mismatch.
         [fm removeItemAtPath:path error:nil];
         [conn sendDictionary:@{@"type": @"done", @"ok": @NO,
-                               @"error": @"sha256_mismatch"}];
+                               @"error": @"sha256_mismatch",
+                               @"offset": @0}];
         NSString *message = [NSString stringWithFormat:
             L(@"「%@」校验失败（SHA-256 不一致），文件已丢弃，原站点未动。请在电脑上重新推送；若反复失败，换一个 Wi-Fi 或关闭路由器 AP 隔离再试。"),
             header[@"name"]];
@@ -1061,6 +1201,7 @@ static NSString *HSDevPushLocalIP(void) {
         // not understand the field simply keep getting the manual
         // confirmation dialog (no flow breakage).
         if (issuedToken.length) done[@"pairToken"] = issuedToken;
+        if (offset > 0) done[@"resumedFrom"] = @(offset);
         [conn sendDictionary:done];
         [self setEvent:[NSString stringWithFormat:
                             L(@"已接收并导入「%@」（%@）"),

@@ -11,6 +11,16 @@
 // streamed to a temp file, SHA-256 verified, handed to the shell for
 // import, and the result is reported back as {"type":"done",...}.
 //
+// Resume （断点续传）: a sender that understands resume sends
+// header {"resume":true,"offset":<hint>}; the accept reply
+// carries the authoritative {"offset":M} = bytes of this exact
+// sha256 already held in the partial cache (keyed by sha256,
+// 24h, bounded count), and the sender streams only size-M
+// bytes. Interrupted transfers keep the partial; a sha256
+// mismatch discards it. Senders without "resume" get offset 0
+// behaviour exactly as before (their partial is still kept, so
+// a later resume-capable retry can continue).
+//
 // Pairing token: when the user authorises hot auto-sync and the
 // import succeeds, the done reply carries "pairToken" (64 hex
 // chars, 256-bit random; the phone stores only its SHA-256). The

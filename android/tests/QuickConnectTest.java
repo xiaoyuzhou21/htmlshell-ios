@@ -96,6 +96,28 @@ public class QuickConnectTest {
                 "stardock://join?host=192.168.1.5&port=54321"
                         + "&code=12") == null,
                 "join link rejects short code");
+        // v2 pairing-QR secret (s=base64url 16B, auth=qr)
+        String builtSecret = QuickConnect.buildJoinLink(
+                "192.168.1.5", 54321, "0123", "room",
+                "oKGio6SlpqeoqaqrrK2urw");
+        check(builtSecret.contains("&s=oKGio6SlpqeoqaqrrK2urw"),
+                "join link carries s secret");
+        QuickConnect.DeepLink joinSecret =
+                QuickConnect.parseDeepLink(builtSecret);
+        check(joinSecret != null
+                && "oKGio6SlpqeoqaqrrK2urw".equals(joinSecret.secret),
+                "join link secret round-trips");
+        check(join != null && join.secret.isEmpty(),
+                "link without s has empty secret (code join)");
+        check(QuickConnect.parseDeepLink(
+                "stardock://join?host=192.168.1.5&port=54321"
+                        + "&code=1234&s=tooshort") == null,
+                "malformed s rejected, never downgraded");
+        check(QuickConnect.parsePairingText(builtSecret) != null
+                && "oKGio6SlpqeoqaqrrK2urw".equals(
+                        QuickConnect.parsePairingText(
+                                builtSecret).secret),
+                "pasted pairing link keeps secret");
 
         // ---- deep link: lan / shortcuts / junk
         QuickConnect.DeepLink lan = QuickConnect.parseDeepLink(

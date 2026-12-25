@@ -29,7 +29,11 @@
       theme: '外观', themeDark: '深色', themeLight: '浅色', themeAuto: '跟随系统',
       autoReload: '文件变化自动刷新', autoReloadHint: '监听导入目录，文件保存后自动刷新页面',
       deviceName: '本机名称（局域网显示）', defaultDevice: '默认机型',
-      lan: '局域网联机', lanExperimental: '试验性 · 局域网明文传输，请勿发送敏感信息',
+      lan: '局域网联机', lanExperimental: '试验性 · 新版设备间加密传输；明文成员会在成员列表标注，请勿发送敏感信息',
+      lanEncQr: '加密 · 已验证（扫码）', lanEncQrPending: '加密 · 验证中', lanEncCode: '加密 · 未验证（配对码）',
+      lanEncNone: '加密 · 未验证', lanEncPlain: '明文（旧版设备）', lanEncOnly: '仅加密（拒绝明文旧版加入）',
+      lanQrHint: '用手机星坞扫码加入（已验证加密）；或手动输入配对码（加密未验证）',
+      lanEncRequired: '房主仅允许加密加入，请升级星坞后重试', lanEncFailed: '扫码验证失败，请重新扫码',
       lanConnectHint: '连接方式：①自动发现 ②手机扫码/配对链接 ③手动 IP+配对码 ④热点直连（先开热点再发现）⑤USB 传文件兜底。一种失败就换下一种；快捷导入：拖放、双击 .stardock、Ctrl/Cmd+Shift+I 导入剪贴板。',
       lanHost: '建房', lanRoomName: '房间名', lanCode: '配对码', lanCodeHint: '让加入者在自己的设备上输入这 4 位数字',
       lanDiscover: '发现房间', lanRescan: '重新搜索', lanNoRooms: '暂未发现房间。确认同一 Wi-Fi，避开访客网络 / AP 隔离。',
@@ -72,7 +76,11 @@
       theme: 'Appearance', themeDark: 'Dark', themeLight: 'Light', themeAuto: 'Follow system',
       autoReload: 'Auto-reload on file change', autoReloadHint: 'Watches the imported folder and reloads the page after you save',
       deviceName: 'This device name (shown on LAN)', defaultDevice: 'Default device',
-      lan: 'LAN multiplayer', lanExperimental: 'Experimental · plaintext on your LAN, do not send sensitive data',
+      lan: 'LAN multiplayer', lanExperimental: 'Experimental · encrypted between new versions; plaintext members are labelled in the member list — do not send sensitive data',
+      lanEncQr: 'Encrypted · verified (QR)', lanEncQrPending: 'Encrypted · verifying', lanEncCode: 'Encrypted · unverified (code)',
+      lanEncNone: 'Encrypted · unverified', lanEncPlain: 'Plaintext (old version)', lanEncOnly: 'Encryption only (reject plaintext joiners)',
+      lanQrHint: 'Scan with StarDock on your phone to join (verified encryption), or enter the code manually (encrypted, unverified)',
+      lanEncRequired: 'The host only allows encrypted joins — please upgrade StarDock', lanEncFailed: 'QR verification failed — please scan again',
       lanConnectHint: 'Ways to connect: 1) auto-discovery 2) scan / pairing link on the phone 3) manual IP + pairing code 4) hotspot direct (start the hotspot, then discover) 5) USB file transfer as fallback. If one fails, try the next. Quick import: drag & drop, double-click a .stardock file, or Ctrl/Cmd+Shift+I to import from the clipboard.',
       lanHost: 'Create room', lanRoomName: 'Room name', lanCode: 'Pairing code', lanCodeHint: 'Ask joiners to enter these 4 digits on their device',
       lanDiscover: 'Discover rooms', lanRescan: 'Rescan', lanNoRooms: 'No rooms found. Check you are on the same Wi-Fi; avoid guest networks / AP isolation.',
@@ -209,6 +217,35 @@
     return { host: m[1].replace(/^\[|\]$/g, ''), port: port };
   }
 
+  /**
+   * 解析 stardock://join?host=&port=&code=&room=&s= 加入链接（二维码内容粘贴兜底）。
+   * s 为 128-bit 秘密 base64url（扫码已验证加密）；合法返回
+   * {host, port, code, secret}，否则 null。addr=IP:端口 形态亦可。
+   */
+  function parseJoinLink(text) {
+    var m = String(text || '').trim().match(/^stardock:\/\/?join\?(.+)$/i);
+    if (!m) return null;
+    var params = {};
+    m[1].split('&').forEach(function (pair) {
+      var i = pair.indexOf('=');
+      if (i > 0) {
+        try { params[pair.slice(0, i)] = decodeURIComponent(pair.slice(i + 1)); } catch (e) {}
+      }
+    });
+    var host = params.host || '';
+    var port = params.port ? parseInt(params.port, 10) : null;
+    if (!host && params.addr) {
+      var parsed = parseHostPort(params.addr);
+      if (parsed) { host = parsed.host; port = parsed.port; }
+    }
+    if (!host || !port || port < 1 || port > 65535) return null;
+    return {
+      host: host, port: port,
+      code: params.code || '',
+      secret: params.s || '',
+    };
+  }
+
   function formatTime(ts, lang) {
     try {
       return new Date(ts).toLocaleString(lang === 'en' ? 'en-US' : 'zh-CN', { hour12: false });
@@ -219,7 +256,7 @@
     STRINGS: STRINGS, resolveLang: resolveLang, t: t,
     DEVICES: DEVICES, deviceById: deviceById, frameGeometry: frameGeometry,
     sanitizeEntryPath: sanitizeEntryPath, pickEntryFile: pickEntryFile,
-    parseHostPort: parseHostPort, formatTime: formatTime
+    parseHostPort: parseHostPort, parseJoinLink: parseJoinLink, formatTime: formatTime
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.StarDockShared = api;

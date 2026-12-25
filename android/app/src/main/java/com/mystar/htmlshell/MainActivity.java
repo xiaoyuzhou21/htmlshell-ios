@@ -261,6 +261,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private AlertDialog lanDialog;
     private TextView lanStatusText, lanCodeLabel, lanCodeText;
     private TextView lanAddressText, lanPeersTitle;
+    private TextView lanSecurityText;
+    private CheckBox lanEncOnlyCheck;
     private LinearLayout lanPeersBox, lanDiscoveredBox;
     private LinearLayout lanInputsBox, lanActionBox;
     private Button lanDiscoverBtn, lanDisconnectBtn;
@@ -4921,7 +4923,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
             case "join":
                 confirmLanJoin(link.host, link.port, link.code,
-                        link.room, QuickConnect.METHOD_SCAN);
+                        link.room, QuickConnect.METHOD_SCAN,
+                        link.secret);
                 break;
             case "lan":
                 openLanWithMethod(link.method.isEmpty()
@@ -4951,7 +4954,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      */
     private void confirmLanJoin(final String host, final int port,
                                 final String code, final String room,
-                                final String method) {
+                                final String method,
+                                final String secret) {
         if (!pkgAllows(PackageManifest.PERM_LAN)) {
             denyPkgPermission(PackageManifest.PERM_LAN);
             return;
@@ -4959,9 +4963,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         String where = host + ":" + port
                 + (room == null || room.isEmpty()
                         ? "" : " · " + room);
+        String prompt = getString(
+                R.string.incoming_deeplink_join_prompt, where)
+                + "\n" + getString(secret != null
+                        && !secret.isEmpty()
+                        ? R.string.lan_join_verified_qr
+                        : R.string.lan_join_unverified);
         builder()
-                .setMessage(getString(
-                        R.string.incoming_deeplink_join_prompt, where))
+                .setMessage(prompt)
                 .setPositiveButton(R.string.lan_join, (d, i) -> {
                     rememberLanMethod(method);
                     lanAttemptMethod = method;
@@ -4971,7 +4980,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         showLanPanel();
                     } else if (lan != null) {
                         lan.join(host, port, code,
-                                room == null ? "" : room);
+                                room == null ? "" : room, secret);
                         showLanPanel();
                     }
                 })
@@ -6724,7 +6733,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         .parsePairingText(scanned);
                 if (link != null) {
                     confirmLanJoin(link.host, link.port, link.code,
-                            link.room, QuickConnect.METHOD_SCAN);
+                            link.room, QuickConnect.METHOD_SCAN,
+                            link.secret);
                 } else if (QuickConnect.parseDeepLink(scanned)
                         != null
                         || SkillCenter.parseSkillDeepLink(scanned)
@@ -9371,6 +9381,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     case "nsd_register_failed":
                         msg = R.string.lan_err_nsd;
                         break;
+                    case "enc_required":
+                        msg = R.string.lan_err_enc_required;
+                        break;
+                    case "enc_auth_failed":
+                        msg = R.string.lan_err_enc_auth;
+                        break;
+                    case "bad_enc":
+                    case "enc_failed":
+                        msg = R.string.lan_err_enc_failed;
+                        break;
                     default:
                         msg = R.string.lan_err_connect;
                         break;
@@ -9410,6 +9430,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 refreshLanPanel();
             }
         }, id, name);
+        lan.setEncOnly(prefBool("lan_enc_only", false));
     }
 
     // ShellBridge.Host LAN methods. Sending is local-site only:
@@ -9563,6 +9584,25 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         lanStatusText.setTypeface(Typeface.create(
                 "sans-serif-medium", Typeface.NORMAL));
         statusCard.addView(lanStatusText, matchWrap(0, 0, 0, 0));
+        // v2 security label: verified QR / unverified code /
+        // plaintext v1, plus the host enc-only switch.
+        lanSecurityText = text("", 13, accentText());
+        lanSecurityText.setLineSpacing(0, 1.25f);
+        statusCard.addView(lanSecurityText,
+                matchWrap(0, dp(8), 0, 0));
+        lanEncOnlyCheck = new CheckBox(this);
+        lanEncOnlyCheck.setText(R.string.lan_enc_only);
+        lanEncOnlyCheck.setTextColor(ink());
+        lanEncOnlyCheck.setMinHeight(dp(48));
+        lanEncOnlyCheck.setChecked(
+                prefBool("lan_enc_only", false));
+        lanEncOnlyCheck.setOnCheckedChangeListener((v, on) -> {
+            prefs.edit().putBoolean("lan_enc_only", on).apply();
+            if (lan != null) lan.setEncOnly(on);
+            refreshLanPanel();
+        });
+        statusCard.addView(lanEncOnlyCheck,
+                matchWrap(0, dp(4), 0, 0));
         lanCodeLabel = text(getString(R.string.lan_code_label), 12,
                 ink2());
         lanCodeLabel.setGravity(Gravity.CENTER);
@@ -9726,7 +9766,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 return;
             }
             confirmLanJoin(link.host, link.port, link.code,
-                    link.room, QuickConnect.METHOD_SCAN);
+                    link.room, QuickConnect.METHOD_SCAN,
+                    link.secret);
         });
         scanSection.addView(scanPasteBtn, matchWrap(0, 0, 0, dp(8)));
 
@@ -9771,6 +9812,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             lan.join(hp[0], Integer.parseInt(hp[1]), joinCode, "");
         });
         manualSection.addView(manualJoinBtn, matchWrap(0, 0, 0, dp(8)));
+        TextView manualNote = text(getString(
+                R.string.lan_join_unverified), 12, amberText());
+        manualNote.setLineSpacing(0, 1.25f);
+        manualSection.addView(manualNote,
+                matchWrap(dp(4), 0, 0, dp(8)));
 
         // -- Hotspot direct-connect guide
         LinearLayout hotspotSection = lanMethodSection(
@@ -9882,6 +9928,55 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         lanStatusText.setText(status);
         boolean hosting = state == LanManager.State.HOSTING;
+        if (lanSecurityText != null) {
+            String security;
+            int securityColor = accentText();
+            if (hosting) {
+                int encPeers = lan.encryptedPeerCount();
+                int plainPeers = lan.plaintextPeerCount();
+                if (lan.encOnly()) {
+                    security = getString(
+                            R.string.lan_sec_host_enc_only,
+                            encPeers);
+                } else if (plainPeers > 0) {
+                    security = getString(
+                            R.string.lan_sec_host_mixed,
+                            encPeers, plainPeers);
+                    securityColor = amberText();
+                } else {
+                    security = getString(
+                            R.string.lan_sec_host_waiting);
+                }
+            } else if (state == LanManager.State.CONNECTED
+                    || state == LanManager.State.RECONNECTING
+                    || state == LanManager.State.JOINING) {
+                if (lan.sessionLegacy()) {
+                    security = getString(
+                            R.string.lan_sec_plaintext_v1);
+                    securityColor = amberText();
+                } else if (lan.sessionEncrypted()
+                        && "qr".equals(lan.sessionAuth())) {
+                    security = getString(
+                            R.string.lan_sec_verified_qr);
+                } else if (lan.sessionEncrypted()) {
+                    security = getString(
+                            R.string.lan_sec_enc_unverified);
+                    securityColor = amberText();
+                } else {
+                    security = getString(
+                            R.string.lan_sec_negotiating);
+                }
+            } else {
+                security = getString(R.string.lan_sec_idle_hint);
+                securityColor = ink2();
+            }
+            lanSecurityText.setText(security);
+            lanSecurityText.setTextColor(securityColor);
+        }
+        if (lanEncOnlyCheck != null
+                && lanEncOnlyCheck.isChecked() != lan.encOnly()) {
+            lanEncOnlyCheck.setChecked(lan.encOnly());
+        }
         lanCodeLabel.setVisibility(hosting ? View.VISIBLE : View.GONE);
         lanCodeText.setVisibility(hosting ? View.VISIBLE : View.GONE);
         if (hosting) lanCodeText.setText(lan.code());
@@ -9921,6 +10016,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
             if (peer.away) {
                 label += " · " + getString(R.string.lan_peer_away);
+            }
+            if (!peer.id.equals(lan.selfId())) {
+                if (peer.encrypted && "qr".equals(peer.auth)) {
+                    label += " · " + getString(
+                            R.string.lan_peer_verified_qr);
+                } else if (peer.encrypted) {
+                    label += " · " + getString(
+                            R.string.lan_peer_enc_unverified);
+                } else if (peer.legacy) {
+                    label += " · " + getString(
+                            R.string.lan_peer_plaintext_v1);
+                } else {
+                    label += " · " + getString(
+                            R.string.lan_peer_plaintext);
+                }
             }
             TextView row = text("●  " + label, 14, ink());
             row.setBackground(Glass.surface(glassSpec(14, false)));
@@ -9967,9 +10077,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (roomInfo.incompatible) {
                     subText += " · " + getString(
                             R.string.lan_room_needs_upgrade);
+                } else if (!roomInfo.encCapable) {
+                    subText += " · " + getString(
+                            R.string.lan_room_legacy_v1);
                 }
                 TextView sub = text(subText,
                         13, roomInfo.incompatible
+                                || !roomInfo.encCapable
                                 ? amberText() : ink2());
                 row.addView(sub, matchWrap(0, 0, 0, 0));
                 row.setContentDescription(roomInfo.room + "，"
@@ -9997,6 +10111,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         input.setInputType(InputType.TYPE_CLASS_NUMBER);
         builder().setTitle(getString(R.string.lan_join_room,
                         roomInfo.room))
+                .setMessage(getString(!roomInfo.encCapable
+                        ? R.string.lan_join_plaintext_v1
+                        : R.string.lan_join_unverified))
                 .setView(padInput(input))
                 .setPositiveButton(R.string.lan_join, (d, i) -> {
                     String joinCode =
@@ -10194,7 +10311,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         String[] hp = LanProtocol.parseHostPort(address);
         if (hp == null) return null;
         return QuickConnect.buildJoinLink(hp[0],
-                Integer.parseInt(hp[1]), lan.code(), lan.room());
+                Integer.parseInt(hp[1]), lan.code(), lan.room(),
+                lan.roomSecretB64());
     }
 
     private void copyLanPairingLink() {
@@ -10352,9 +10470,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "if(m.t==='msg'){var p={data:m.data,from:m.from};"
             + "if(m.fromName!==undefined)p.fromName=m.fromName;"
             + "if(m.to!==undefined)p.to=m.to;"
+            + "if(m.seq!==undefined)p.seq=m.seq;"
             + "d={kind:'message',t:'msg',data:p.data,from:p.from};"
             + "if(p.fromName!==undefined)d.fromName=p.fromName;"
             + "if(p.to!==undefined)d.to=p.to;"
+            + "if(p.seq!==undefined)d.seq=p.seq;"
             + "var cbs=lanCbs.slice();"
             + "for(var i=0;i<cbs.length;i++){try{cbs[i](p);}catch(e){}}}"
             + "else if(m.t==='peers'){d={kind:'peers',t:'peers',peers:m.peers||[]};}"
@@ -10362,6 +10482,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "for(var k in m){if(k!=='t')d[k]=m[k];}}"
             + "else if(m.t==='error'){var c=m.code||'error';"
             + "d={kind:'error',t:'error',code:c,error:c};}"
+            + "else if(m.t==='need_snapshot'){d={kind:'need_snapshot',"
+            + "t:'need_snapshot',seq:m.seq};}"
             + "else if(m.t==='sync'){d={kind:'sync',t:'sync',peer:m.peer,"
             + "peers:m.peers||[],resumed:!!m.resumed};"
             + "var scbs=lanSyncCbs.slice();"
@@ -10375,7 +10497,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "if(s===undefined){lanErr('not_serializable');return false;}"
             + "var bytes;try{bytes=new TextEncoder().encode(s).length;}"
             + "catch(e){bytes=unescape(encodeURIComponent(s)).length;}"
-            + "if(bytes>261632){lanErr('message_too_large');return false;}"
+            + "if(bytes>2097152){lanErr('message_too_large');return false;}"
             + "try{var ok=!!bridge().lanSend(s,to?String(to):'');"
             + "if(!ok){var code='send_failed';"
             + "try{code=bridge().lanSendError()||code;}catch(e){}"

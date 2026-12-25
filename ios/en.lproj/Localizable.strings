@@ -599,8 +599,6 @@
 "加入「%@」？" = "Join \"%@\"?";
 "加入房间有五种办法，从上往下试；上次用的会记住。创建房间在下面，建好后把二维码或地址给对方。" = "Five ways to join a room; try them top to bottom. The last one you used is remembered. Creating a room is below; share its QR code or address with the other device.";
 "加入链接已复制" = "Join link copied";
-"地址 %@:%ld，配对码已自动填好。确认是房主发给你的链接再加入。" = "Address %@:%ld, pairing code filled in. Make sure this link came from the host before joining.";
-"地址 %@:%ld，配对码已自动填好。确认是房主给你的码再加入。" = "Address %@:%ld, pairing code filled in. Make sure this code came from the host before joining.";
 "地址或配对码无效，请核对房主显示的 IP、端口和 4 位配对码" = "Invalid address or code; check the IP, port and 4-digit code shown by the host";
 "填房主联机页显示的本机地址、端口和 4 位配对码（例如 192.168.1.8 和 52341）。" = "Enter the address, port and 4-digit code shown on the host LAN page (e.g. 192.168.1.8 and 52341).";
 "复制加入链接" = "Copy join link";
@@ -615,7 +613,6 @@
 "扫房主屏幕上的联机二维码，地址和配对码自动填好" = "Scan the QR code on the host screen; address and code fill in";
 "扫码加入" = "Scan to join";
 "把房主屏幕上的联机二维码放进框里" = "Put the QR code on the host screen inside the frame";
-"把链接发给对方，对方点开就会打开星坞并弹出加入确认（链接里含配对码，别发到公开场合）。" = "Send this link to the other person; tapping it opens StarDock with a join confirmation (the link contains the pairing code, do not post it publicly).";
 "收到深链 stardock://%@" = "Deep link received: stardock://%@";
 "本机地址：%@:%ld" = "This device: %@:%ld";
 "来自深链：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装" = "From a deep link: %@ · downloads only after you confirm; .stardock packages show a permission dialog first, never a silent install";
@@ -660,7 +657,6 @@
 "DevPush 收到推送请求「%@」来自 %@ (%@) %@" = "DevPush push request \"%@\" from %@ (%@) %@";
 "⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 接收敏感内容。" = "⚠️ Experimental: plaintext transfer on the LAN. Do not receive sensitive content on public Wi-Fi.";
 "「%@」导入失败：%@" = "Import of \"%@\" failed: %@";
-"「%@」接收中断（已收 %@ / %@），原站点未动。请确认手机与电脑在同一 Wi-Fi、路由器未开 AP 隔离，然后在电脑上重新推送。" = "Receiving \"%@\" was interrupted (%@ of %@ received); the existing site was not changed. Make sure the phone and computer are on the same Wi-Fi with AP isolation off, then push again from your computer.";
 "「%@」校验失败（SHA-256 不一致），文件已丢弃，原站点未动。请在电脑上重新推送；若反复失败，换一个 Wi-Fi 或关闭路由器 AP 隔离再试。" = "Checksum failed for \"%@\" (SHA-256 mismatch); the file was discarded and the existing site was not changed. Push again from your computer; if it keeps failing, try another Wi-Fi or turn off AP isolation.";
 "下载失败：服务器返回 %ld（链接可能已过期或已被下载）" = "Download failed: server returned %ld (the link may have expired or already been used)";
 "下载文件为空或超过 200MB 上限，已取消导入。" = "The downloaded file is empty or over the 200MB limit; import cancelled.";
@@ -793,3 +789,27 @@
 
 "来源：%@ · 分享者：%@ · %@ · 哈希 %@" = "Source: %@ · Shared by: %@ · %@ · Hash %@";
 "来源：未知（旧包，无溯源信息）" = "Source: unknown (legacy package, no provenance)";
+" · ⚠明文" = " · ⚠ plaintext";
+"⚠ 明文连接（房主为旧版本），消息未加密" = "⚠ Plaintext connection (host is an older version); messages are not encrypted";
+"⚠ 有成员使用明文连接（旧版本），消息未加密" = "⚠ A member is connected in plaintext (older version); messages are not encrypted";
+"「%@」接收中断（已收 %@ / %@），原站点未动。已收部分已保留，在电脑上重新推送可断点续传；也请确认手机与电脑在同一 Wi-Fi、路由器未开 AP 隔离。" = "Receiving \"%@\" was interrupted (%@ / %@ received); your existing site is untouched. The received part is kept — push again from the computer to resume. Also check both devices are on the same Wi-Fi with AP isolation off.";
+"仅允许加密连接" = "Encrypted connections only";
+"加密协商失败，请升级星坞后重新加入" = "Encryption negotiation failed; update StarDock and join again";
+"加密连接校验失败（二维码可能已过期或连接被篡改），请重新扫码加入" = "Encrypted connection verification failed (the QR code may have expired or the connection was tampered with); scan again to join";
+"地址 %@:%ld，配对码已自动填好，将以加密未验证加入（旧版二维码）。确认是房主给你的码再加入。" = "Address %@:%ld, pairing code filled in. You will join with unverified encryption (older QR code). Make sure this code came from the host.";
+"地址 %@:%ld，配对码已自动填好，将以加密未验证加入（旧版链接）。确认是房主发给你的链接再加入。" = "Address %@:%ld, pairing code filled in. You will join with unverified encryption (older link). Make sure this link came from the host.";
+"地址 %@:%ld，配对码已自动填好，将以已验证加密加入。确认是房主发给你的链接再加入。" = "Address %@:%ld, pairing code filled in. You will join with verified encryption. Make sure this link came from the host.";
+"地址 %@:%ld，配对码已自动填好，将以已验证加密加入。确认是房主给你的码再加入。" = "Address %@:%ld, pairing code filled in. You will join with verified encryption. Make sure this code came from the host.";
+"房主只允许加密连接，请升级星坞后再加入" = "The host only allows encrypted connections; update StarDock and join again";
+"打开后，旧版本（明文）设备将无法加入；扫码为已验证加密，手动配对码为加密未验证。" = "When on, older (plaintext) devices cannot join. QR joins are verified-encrypted; manual pairing-code joins are encrypted but unverified.";
+"扫码加入为已验证加密，手动配对码为加密未验证，旧版本明文加入会被标注" = "QR joins are verified-encrypted, manual pairing-code joins are encrypted but unverified, and older plaintext joins are labelled";
+"把链接发给对方，对方点开就会打开星坞并弹出加入确认（链接里含配对码和加密秘密，别发到公开场合）。" = "Send the link to the other person; opening it launches StarDock with a join confirmation (the link contains the pairing code and encryption secret — do not post it publicly).";
+"正在协商加密连接…" = "Negotiating encrypted connection…";
+"（加密未验证）" = " (encrypted, unverified)";
+"（已验证加密）" = " (verified encryption)";
+"（明文）" = " (plaintext)";
+"🔒 仅允许加密连接：扫码加入已验证加密，手动配对码为加密未验证" = "🔒 Encrypted connections only: QR joins are verified, manual pairing-code joins are unverified";
+"🔒 加密未验证（有成员用配对码加入）" = "🔒 Encrypted, unverified (a member joined with the pairing code)";
+"🔒 加密未验证（配对码加入，未验证房主身份）" = "🔒 Encrypted, unverified (pairing-code join; host identity not verified)";
+"🔒 已验证加密（成员扫码加入）" = "🔒 Verified encryption (members joined by QR)";
+"🔒 已验证加密（扫码加入）" = "🔒 Verified encryption (joined by QR)";

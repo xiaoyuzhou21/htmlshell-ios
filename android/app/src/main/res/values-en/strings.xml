@@ -340,9 +340,31 @@
     <string name="lan_scan_paste_hint">Paste stardock://join?… or “IP:port code”</string>
     <string name="lan_scan_paste_join">Join with pairing link</string>
     <string name="lan_scan_invalid">That pairing link was not recognised. Check it and retry, or use manual IP + code.</string>
-    <string name="lan_pairing_link_label">Pairing link (copy it to your peer, or make a QR code with any tool)</string>
+    <string name="lan_pairing_link_label">Pairing link with secret key — treat it like a password (copy it to your peer, or make a QR code with any tool)</string>
     <string name="lan_copy_pairing_link">Copy pairing link</string>
     <string name="lan_pairing_link_copied">Pairing link copied</string>
+
+    <!-- LAN v2 encryption / security labels -->
+    <string name="lan_enc_only">Encryption only (host refuses plaintext / legacy joins)</string>
+    <string name="lan_sec_host_enc_only">🔒 Encryption only: plaintext and legacy joins are refused · %1$d encrypted member(s)</string>
+    <string name="lan_sec_host_mixed">🔒 %1$d encrypted · ⚠ %2$d plaintext member(s) (legacy/unencrypted)</string>
+    <string name="lan_sec_host_waiting">🔒 New members connect encrypted; pairing-link joins are verified, code joins are encrypted but unverified</string>
+    <string name="lan_sec_verified_qr">🔒 Verified encryption (QR pairing)</string>
+    <string name="lan_sec_enc_unverified">🔒 Encrypted, unverified (code join — peer identity not confirmed)</string>
+    <string name="lan_sec_plaintext_v1">⚠ Plaintext connection (legacy v1 peer, unencrypted)</string>
+    <string name="lan_sec_negotiating">Negotiating encrypted connection…</string>
+    <string name="lan_sec_idle_hint">Pairing link = verified encryption; 4-digit code = encrypted but unverified; legacy room = plaintext</string>
+    <string name="lan_peer_verified_qr">🔒 verified</string>
+    <string name="lan_peer_enc_unverified">🔒 encrypted, unverified</string>
+    <string name="lan_peer_plaintext_v1">⚠ plaintext v1</string>
+    <string name="lan_peer_plaintext">⚠ plaintext</string>
+    <string name="lan_room_legacy_v1">Legacy room · plaintext</string>
+    <string name="lan_join_verified_qr">🔒 This link carries the pairing secret — the connection will be verified-encrypted.</string>
+    <string name="lan_join_unverified">🔒 The connection will be encrypted, but a pairing code cannot verify the peer (encrypted, unverified). Scan the host pairing link for a verified join.</string>
+    <string name="lan_join_plaintext_v1">⚠ Legacy room — this connection will be plaintext (unencrypted).</string>
+    <string name="lan_err_enc_required">The host enabled encryption-only and refused this plaintext/legacy join. Update StarDock and retry.</string>
+    <string name="lan_err_enc_auth">Encryption verification failed: the pairing link may be stale, or someone is impersonating the host. Scan the host pairing link again.</string>
+    <string name="lan_err_enc_failed">Encryption handshake failed; connection aborted (no plaintext downgrade). Retry or scan again.</string>
     <string name="lan_hotspot_steps">1. One phone turns on its personal hotspot in system settings (set a password). 2. The other phone joins that hotspot. 3. The host creates a room in StarDock. 4. The peer joins via auto-discover or manual IP + code. Hotspot addresses are usually 192.168.x.x — trust the address on the host panel.</string>
     <string name="lan_open_hotspot_settings">Open hotspot settings</string>
     <string name="lan_open_wifi_settings">Open Wi-Fi settings</string>

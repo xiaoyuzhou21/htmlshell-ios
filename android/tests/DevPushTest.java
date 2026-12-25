@@ -166,13 +166,15 @@ public class DevPushTest {
 
         // ---- NSD TXT attributes (protocol)
         String[][] txt = DevPush.txtAttributes("小明的手机");
-        check(txt.length == 4
+        check(txt.length == 5
                 && "name".equals(txt[0][0]) && "小明的手机".equals(txt[0][1])
                 && "platform".equals(txt[1][0])
                 && "android".equals(txt[1][1])
                 && "app".equals(txt[2][0]) && "StarDock".equals(txt[2][1])
-                && "v".equals(txt[3][0]) && "1".equals(txt[3][1]),
-                "TXT attributes name/platform/app/v");
+                && "v".equals(txt[3][0]) && "1".equals(txt[3][1])
+                && "resume".equals(txt[4][0])
+                && "1".equals(txt[4][1]),
+                "TXT attributes name/platform/app/v/resume");
 
         // ---- body intake + sha256
         byte[] body = "hello stardock".getBytes(StandardCharsets.UTF_8);
@@ -203,6 +205,67 @@ public class DevPushTest {
                 sha256(body));
         check(!rr.ok && "truncated".equals(rr.error)
                 && rr.bytes == body.length, "truncated body reported");
+
+        // ---- resume （断点续传）: header, accept offset, body
+        DevPush.HeaderResult rh = DevPush.parseHeader(header(
+                "100", sha, "\"resume\":true,\"offset\":40"));
+        check(rh.header != null && rh.header.resume
+                && rh.header.offset == 40,
+                "resume header parses resume+offset");
+        check("bad_offset".equals(DevPush.parseHeader(header(
+                "100", sha, "\"resume\":true,\"offset\":101"))
+                .error), "offset past size refused");
+        check("bad_offset".equals(DevPush.parseHeader(header(
+                "100", sha, "\"offset\":-1")).error),
+                "negative offset refused");
+        check("{\"type\":\"accept\",\"offset\":40}".equals(
+                DevPush.acceptLine(40)), "accept carries offset");
+        check(DevPush.doneLineWithOffset("truncated", 40)
+                .contains("\"offset\":40"),
+                "done failure carries held offset");
+        // Held prefix 6 bytes + streamed remainder verifies.
+        byte[] prefix = java.util.Arrays.copyOf(body, 6);
+        byte[] rest = java.util.Arrays.copyOfRange(
+                body, 6, body.length);
+        ByteArrayOutputStream resumedOut =
+                new ByteArrayOutputStream();
+        resumedOut.write(prefix);
+        rr = DevPush.receiveBodyResumed(
+                new ByteArrayInputStream(rest),
+                new ByteArrayInputStream(prefix), resumedOut,
+                prefix.length, body.length, sha256(body));
+        check(rr.ok && rr.bytes == body.length
+                && java.util.Arrays.equals(
+                        resumedOut.toByteArray(), body),
+                "resumed body appends + verifies whole file");
+        // Complete prefix, zero body bytes (import-failed retry).
+        rr = DevPush.receiveBodyResumed(
+                new ByteArrayInputStream(new byte[0]),
+                new ByteArrayInputStream(body),
+                new ByteArrayOutputStream(),
+                body.length, body.length, sha256(body));
+        check(rr.ok && rr.bytes == body.length,
+                "full prefix resumes with no body bytes");
+        // Truncated resume reports total held for the next try.
+        rr = DevPush.receiveBodyResumed(
+                new ByteArrayInputStream(
+                        java.util.Arrays.copyOf(rest, 3)),
+                new ByteArrayInputStream(prefix),
+                new ByteArrayOutputStream(),
+                prefix.length, body.length, sha256(body));
+        check(!rr.ok && "truncated".equals(rr.error)
+                && rr.bytes == prefix.length + 3,
+                "truncated resume reports held total");
+        // Wrong prefix bytes fail the whole-file hash.
+        byte[] wrongPrefix = prefix.clone();
+        wrongPrefix[0] ^= 1;
+        rr = DevPush.receiveBodyResumed(
+                new ByteArrayInputStream(rest),
+                new ByteArrayInputStream(wrongPrefix),
+                new ByteArrayOutputStream(),
+                prefix.length, body.length, sha256(body));
+        check(!rr.ok && "sha256_mismatch".equals(rr.error),
+                "corrupt prefix fails sha256");
 
         // ---- capped copy (QR download)
         out = new ByteArrayOutputStream();

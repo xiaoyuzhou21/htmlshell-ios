@@ -340,9 +340,31 @@
     <string name="lan_scan_paste_hint">粘贴 stardock://join?… 或「IP:端口 配对码」</string>
     <string name="lan_scan_paste_join">用配对链接加入</string>
     <string name="lan_scan_invalid">配对链接无法识别，请核对后重试，或改用手动 IP + 配对码。</string>
-    <string name="lan_pairing_link_label">配对链接（复制发给同伴，或用任意工具生成二维码）</string>
+    <string name="lan_pairing_link_label">配对链接（含密钥，像密码一样保管；复制发给同伴，或用任意工具生成二维码）</string>
     <string name="lan_copy_pairing_link">复制配对链接</string>
     <string name="lan_pairing_link_copied">配对链接已复制</string>
+
+    <!-- LAN v2 加密 / 安全标识 -->
+    <string name="lan_enc_only">仅加密（房主拒绝明文 / 旧版加入）</string>
+    <string name="lan_sec_host_enc_only">🔒 仅加密已开：明文与旧版加入会被拒绝 · 加密成员 %1$d 人</string>
+    <string name="lan_sec_host_mixed">🔒 加密成员 %1$d 人 · ⚠ 明文成员 %2$d 人（旧版/未加密）</string>
+    <string name="lan_sec_host_waiting">🔒 新成员默认加密连接；扫配对链接加入为已验证，输配对码为加密未验证</string>
+    <string name="lan_sec_verified_qr">🔒 已验证加密（扫码配对）</string>
+    <string name="lan_sec_enc_unverified">🔒 加密未验证（配对码加入，无法确认对方身份）</string>
+    <string name="lan_sec_plaintext_v1">⚠ 明文连接（对方是旧版 v1，未加密）</string>
+    <string name="lan_sec_negotiating">正在协商加密连接…</string>
+    <string name="lan_sec_idle_hint">扫房主配对链接 = 已验证加密；输 4 位配对码 = 加密未验证；旧版房间 = 明文</string>
+    <string name="lan_peer_verified_qr">🔒 已验证</string>
+    <string name="lan_peer_enc_unverified">🔒 加密未验证</string>
+    <string name="lan_peer_plaintext_v1">⚠ 明文 v1</string>
+    <string name="lan_peer_plaintext">⚠ 明文</string>
+    <string name="lan_room_legacy_v1">旧版房间 · 明文连接</string>
+    <string name="lan_join_verified_qr">🔒 链接含配对密钥，加入后为已验证加密连接。</string>
+    <string name="lan_join_unverified">🔒 将加密连接，但配对码无法验证对方身份（加密未验证）。扫房主配对链接可已验证加入。</string>
+    <string name="lan_join_plaintext_v1">⚠ 对方是旧版房间，将以明文连接（未加密）。</string>
+    <string name="lan_err_enc_required">房主已开启「仅加密」，拒绝明文/旧版加入。请升级星坞后重试。</string>
+    <string name="lan_err_enc_auth">加密验证失败：配对链接可能已失效，或有人冒充房主。请重新扫房主的配对链接。</string>
+    <string name="lan_err_enc_failed">加密握手失败，连接已中止（不会降级为明文）。请重试或重新扫码。</string>
     <string name="lan_hotspot_steps">1. 一方在系统设置里开启个人热点（建议设密码）；2. 另一方连上这个热点；3. 房主在星坞创建房间；4. 同伴用自动发现或手动 IP + 配对码加入。热点下地址多为 192.168.x.x，以房主面板显示为准。</string>
     <string name="lan_open_hotspot_settings">打开热点设置</string>
     <string name="lan_open_wifi_settings">打开 Wi-Fi 设置</string>

@@ -4237,11 +4237,19 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // All stardock-lan events carry detail.kind:
     // 'message' | 'peers' | 'state' | 'error' | 'sync' (sync =
     // new member joined; host page should push a snapshot to
-    // detail.peerJoined.id). Legacy: message detail still has
-    // data/from/fromName/to, and 'stardock-lan-state' still fires.
+    // detail.peerJoined.id) | 'need_snapshot' (resume gap
+    // beyond the host replay log). LAN v2: message detail and
+    // onMessage payloads carry the host seq when present, and
+    // state() carries encrypted/encAuth ('qr' verified /
+    // 'code' unverified / 'plain' legacy). Oversize packets up
+    // to 8MB ride the chunk cap when negotiated; native still
+    // errors per-peer when the other side lacks it. Legacy:
+    // message detail still has data/from/fromName/to, and
+    // 'stardock-lan-state' still fires.
     "try{var lanCbs=[];"
     "var lanState={connected:false,role:'none',room:'',selfId:'',"
-    "peerCount:0,reconnecting:false,state:'idle',isHost:false,peers:[]};"
+    "peerCount:0,reconnecting:false,state:'idle',isHost:false,peers:[],"
+    "encrypted:false,encAuth:null,encOnly:false,caps:[]};"
     "var lanQueued=0;"
     "function lanEmit(d){try{window.dispatchEvent("
     "new CustomEvent('stardock-lan',{detail:d}));}catch(e){}}"
@@ -4260,8 +4268,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "lanError('invalid_data','data is not JSON-serializable');return false;}"
     "var bytes=window.TextEncoder?"
     "new TextEncoder().encode(text).length:text.length;"
-    "if(bytes>256*1024){"
-    "lanError('message_too_large','message exceeds the 256KB line cap');"
+    "if(bytes>8*1024*1024){"
+    "lanError('message_too_large','message exceeds the 8MB chunked cap');"
     "return false;}"
     "if(lanState.reconnecting){"
     "if(lanQueued>=100){lanError('queue_full',"
@@ -4283,9 +4291,11 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "var msg={data:d.data,from:d.from};"
     "if(d.fromName!=null)msg.fromName=d.fromName;"
     "if(d.to!=null)msg.to=d.to;"
+    "if(d.seq!=null)msg.seq=d.seq;"
     "var detail={kind:'message',data:msg.data,from:msg.from};"
     "if(msg.fromName!=null)detail.fromName=msg.fromName;"
     "if(msg.to!=null)detail.to=msg.to;"
+    "if(msg.seq!=null)detail.seq=msg.seq;"
     "lanEmit(detail);"
     "lanCbs.slice().forEach(function(cb){try{cb(msg);}catch(e){}});},"
     "_event:function(d){if(d&&d.kind)lanEmit(d);},"
@@ -10134,6 +10144,17 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             NSLocalizedString(@"联机 · %lu 人", nil),
             (unsigned long)manager.peers.count];
     }
+    // LAN v2: the pill must not make plaintext look encrypted.
+    if ([manager.state isEqualToString:@"hosting"] ||
+        [manager.state isEqualToString:@"connected"]) {
+        NSString *auth = manager.encAuth;
+        if ([auth isEqualToString:@"plain"]) {
+            title = [title stringByAppendingString:
+                NSLocalizedString(@" · ⚠明文", nil)];
+        } else if (auth) {
+            title = [title stringByAppendingString:@" 🔒"];
+        }
+    }
     [self.lanPill setTitle:title forState:UIControlStateNormal];
     self.lanPill.accessibilityLabel = [NSString stringWithFormat:
         NSLocalizedString(@"%@，点按打开局域网联机面板", nil), title];
@@ -10297,7 +10318,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         alertControllerWithTitle:[NSString stringWithFormat:
             NSLocalizedString(@"加入「%@」？", nil), room]
         message:[NSString stringWithFormat:
-            NSLocalizedString(@"地址 %@:%ld，配对码已自动填好。确认是房主发给你的链接再加入。", nil),
+            params[@"secret"]
+                ? NSLocalizedString(@"地址 %@:%ld，配对码已自动填好，将以已验证加密加入。确认是房主发给你的链接再加入。", nil)
+                : NSLocalizedString(@"地址 %@:%ld，配对码已自动填好，将以加密未验证加入（旧版链接）。确认是房主发给你的链接再加入。", nil),
             HSSanitizedDisplayString(params[@"host"], 80),
             (long)HSIntegerValue(params[@"port"], 0)]
         preferredStyle:UIAlertControllerStyleAlert];
@@ -10314,7 +10337,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [HSLANManager.sharedManager joinHost:HSStringValue(params[@"host"], 80)
                                         port:HSIntegerValue(params[@"port"], 0)
                                         code:HSStringValue(params[@"code"], 64)
-                                    roomName:HSSanitizedDisplayString(params[@"room"], 80)];
+                                    roomName:HSSanitizedDisplayString(params[@"room"], 80)
+                                      secret:params[@"secret"]];
         // Let the alert finish dismissing before presenting the
         // LAN sheet, or UIKit drops the presentation.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,

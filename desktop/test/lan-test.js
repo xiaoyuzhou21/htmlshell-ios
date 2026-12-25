@@ -184,11 +184,15 @@ async function main() {
   await waitFor(() => raw.lines.filter((l) => l.t === 'pong').length >= 2, 'pong after bad json');
   check('非法 JSON / 未知 t 被忽略不断线', !raw.closed);
 
-  // API 侧超限发送：拒绝 + error 事件
+  // API 侧大帧发送：v2 chunk 分片送达（300KB）；超 chunk 上限（8MB）拒绝 + error
   const errBefore = box1.errors.length;
-  const sentOversize = peer1.broadcast({ tag: 'too-big', blob: 'y'.repeat(300 * 1024) });
+  const sentChunked = peer1.broadcast({ tag: 'chunked-big', blob: 'y'.repeat(300 * 1024) });
+  await waitFor(() => findMsg(box2, 'chunked-big'), 'chunked big delivered');
+  check('API 大帧（300KB）chunk 分片送达且内容完整',
+    sentChunked === true && findMsg(box2, 'chunked-big').data.blob.length === 300 * 1024);
+  const sentOversize = peer1.broadcast({ tag: 'too-big', blob: 'y'.repeat(9 * 1024 * 1024) });
   await sleep(150);
-  check('API 超限发送返回 false 并派发 message_too_large',
+  check('API 超限发送（>8MB）返回 false 并派发 message_too_large',
     sentOversize === false &&
     box1.errors.slice(errBefore).some((e) => e.reason === 'message_too_large'));
   check('超限消息未到达其他成员', !findMsg(box2, 'too-big'));

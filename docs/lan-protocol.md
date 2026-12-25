@@ -1,6 +1,6 @@
-# 星坞 StarDock 局域网联机协议 v1（含 v1.1 向后兼容增补）
+# 星坞 StarDock 局域网联机协议 v1 + v2 能力增补（caps 协商，向后兼容）
 
-> ⚠️ **试验性功能（Experimental）**：仅限同一局域网（同一 Wi-Fi）内使用，不暴露公网、不经任何云服务器。v1 传输为**明文**，请勿传输敏感数据。iOS、Android 与电脑版共用本协议。
+> ⚠️ **试验性功能（Experimental）**：仅限同一局域网（同一 Wi-Fi）内使用，不暴露公网、不经任何云服务器。v2 起经 caps 协商可加密（§12：扫码已验证 / 手动码未验证 / 旧端明文分级）；未协商加密时仍为**明文**，请勿传输敏感数据。iOS、Android 与电脑版共用本协议。
 >
 > English version: [lan-protocol.en.md](lan-protocol.en.md)（两文件参数表必须一致，改一处改两处）
 >
@@ -13,7 +13,7 @@
 - **SHOULD（应）**：默认照做，偏离须记录理由。**MAY（可）**：可选。
 - 三个版本号各管一件事：
   - 协议大版本 `v`（整数，TXT `v` + `hello.v` + `welcome.v`）：破坏性变更才升；不兼容时回 `bad_version`，不静默错乱。
-  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`。
+  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+ `enc`、`replay-log`、`chunk`（v2，§12）。
   - 应用版本 `app`（v1.1 新增，`hello.app{platform,version}`）：仅排障，不参与协商判定。
 - 字段只增不删不改义；删字段/改义 = 升 `v`。功能增补走 caps，永不靠偷偷改字段。
 - 未知 `t`、未知字段：忽略，不回错误、不断线（向前兼容）。
@@ -59,7 +59,7 @@
 | 服务类型 | `_stardock._tcp`（域 `local.`） |
 | 实例名 | `StarDock-<短id>`（冲突时按 mDNS 规则自动改名） |
 | 端口 | 主机 TCP 监听端口（以 SRV 记录为准） |
-| TXT 记录 | `v=1`、`room=<房间名>`、`host=<主机设备名>`、`caps=resume,clock,sync-hook,bye-reason`（v1.1 可选） |
+| TXT 记录 | `v=1`、`room=<房间名>`、`host=<主机设备名>`、`caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk`（可选；v2 端宣告全集） |
 
 规则（MUST）：
 
@@ -82,7 +82,7 @@
 
 - 主机生成 4 位数字配对码（`0000`–`9999`，保留前导零），UI 醒目显示；加入者在自己设备上输入。
 - 主机 MUST：同来源失败限流（参数总表）、常量时间比较、配对码不进 TXT/日志/广播、关房即失效、重新建房生成新码。
-- 二维码配对为 v2 预留，握手语义不变。
+- 二维码配对见 §12.2/§12.3（扫码秘密入 HKDF，`auth:"qr"` 已验证分级）。
 
 ### 4.3 首包与回应（schema）
 
@@ -265,11 +265,14 @@ window.addEventListener('stardock-lan', (e) => {
 | `not_connected` | 未进房发送 | 还没加入房间 | 建房/加入 |
 | `send_queue_full` | 重连排队溢出 | 重连中发送过多 | 等恢复后重发 |
 | `kicked` | 被房主移除（预留） | 你已被房主移出房间 | 回列表 |
+| `enc_required` | 房主仅加密、加入端无 enc（§12.3） | 该房间仅允许加密加入，请升级星坞 | 升级 |
+| `bad_enc` | enc 握手字段畸形（§12.2） | 加密握手失败，请重试 | 重连 |
+| `enc_replay` | enc 重放帧被丢弃（§12.2） | —（内部事件） | 无需处理 |
 
 ## 9. 安全设计
 
 1. **仅局域网**：不做端口映射、不连公网、不经服务器；手动加入私网校验（§3）。文档与 UI 不得暗示可跨网使用。
-2. **明文边界**：v1 无加密，同网抓包可见内容；UI 醒目标注「试验性 · 局域网明文传输，请勿发送敏感信息」，禁止描述为加密/安全传输。
+2. **加密分级边界**：协商到 `enc` 的连接握手后加密（§12）；`qr` 已验证、`code/none` 未验证（防被动窃听、防不了主动中间人）、无 enc 明文。UI MUST 按 §12.3 分级标注；明文时醒目标注「试验性 · 局域网明文传输，请勿发送敏感信息」，未验证不得描述为已验证/安全。
 3. **配对码与 resumeToken**：见 §4.2/§4.4；限流、常量时间比较、不进 TXT/日志、关房失效。
 4. **身份不可伪造（房间内）**：`from/fromName` 由房主按连接覆盖；`name` 仅展示、清洗截断，不得当身份凭据；`hello.id` 校验防冒充房主。
 5. **资源上限**：参数总表全部上限（行长、人数、连接数、限流、背压）MUST 实现，防坏客户端拖垮房主与房间；慢成员背压断开不得阻塞房主 UI/中继其他成员。
@@ -286,16 +289,136 @@ window.addEventListener('stardock-lan', (e) => {
 | **Android** | 向量+冒烟待齐 | 向量+冒烟待齐 | 向量+冒烟待齐 |
 | **桌面** | 向量 ✓（桌面侧） | 向量 ✓（桌面侧，welcome.v 已补） | 向量 ✓ |
 
-协议版本轴：v1 房主 × v1.1 加入者、v1.1 房主 × v1 加入者 MUST 互通（caps 交集，旧端忽略新字段）；未来 v2 房主对 v1 加入者回 `bad_version`，发现列表标注需升级。
+协议版本轴：v1/v1.1/v2 任意组合 MUST 互通（wire `v=1` 不变、caps 交集、旧端忽略新字段；encOnly 房主对明文加入者回 `enc_required`，§12.7）；未来破坏性升版回 `bad_version`，发现列表标注需升级。
 
 `.stardock` 包衔接：`lan.protocol` 统一为字符串 `"stardock-lan/1"`；联机包作者应省略单值 `minAppVersion`（无法表达三端不同版本号）、只声明 `lan.protocol`，直至包规范支持按平台对象。
 
 ## 11. 版本演进与变更日志
 
-- v2 预留：TLS/PAKE 加密 + 指纹确认、二维码配对、房主迁移评估；在此之前保持「试验性明文」诚实标注。
+- v2 已落地为 caps 增补（§12）：P256-AES256GCM 加密 + 扫码秘密验证、replay-log 补发、chunk 分片、DevPush 断点续传。后续预留：手动码指纹确认（PAKE 评估）、房主迁移评估；分级诚实标注不变。
 
 | 日期 | 变更 | 兼容影响 |
 |---|---|---|
 | 2026-12-25 | v1 定版：mDNS 发现 + TCP NDJSON 星型中继 + 4 位配对码 + JS API | — |
 | 2026-12-25 | v1 收敛：参数总表 MUST 化；`welcome` 补 `v/id/host`、`peers[]` 补 `host/away`、`msg` 补 `fromName`；`hello.id` 校验；定向给自己本地回送；心跳统一 10s/30s 且 `ping ts/pong` 回显；配对码冷却回 `rate_limited`；应用消息限流统一 300/s 令牌桶突发 600；手动加入私网校验 `not_lan`；发现不兼容版本标注需升级 | 不升版，旧端忽略新字段 |
+| 2026-12-25 | v2 能力增补（§12）：caps `enc/replay-log/chunk`；ECDH P-256 + HKDF-SHA256 + AES-256-GCM enc 帧（counter 防重放）；扫码秘密已验证 / 手动码未验证 / 明文三级 + 房主仅加密 `enc_required`；房主 seq 环形日志补发与 `need_snapshot`；传输层 chunk 分片（≤8MB）；DevPush 分片位图/offset 断点续传 + HTTP Range；固定测试向量入 `lan-test-vectors.json` v2 组 | 向后兼容 v1（wire `v=1`，caps 交集） |
 | 2026-12-25 | v1.1 增补：`caps/app` 协商、resumeToken + 90s away 席位、加入端自动重连（退避 1/2/4/8/15s、窗口 120s、send 排队 ≤100）、`state:'reconnecting'`、sync 钩子事件、`bye reason`、错误码表、状态同步四模式、测试向量入仓 | 向后兼容 v1（caps 交集） |
+
+## 12. v2 能力增补（enc / replay-log / chunk，caps 协商）
+
+> v2 不是新的 wire 大版本：`v` 仍为 `1`，三项能力经 `caps` 交集协商（§0/§4.4），
+> 旧端忽略未知 cap 与字段、继续明文 v1 互通。房主可开启「仅加密」（encOnly）
+> 拒绝明文加入。实现：iOS 3.10.0 / Android 1.8.0 / 桌面 1.3.0（v3.10.0）。
+
+### 12.1 caps 与参数（MUST）
+
+现行 cap 全集：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+
+`enc`、`replay-log`、`chunk`（v2）。TXT `caps` 同步宣告全集（仍绝不放秘密）。
+
+| 参数 | 标准值 |
+|---|---|
+| 加密套件 | `P256-AES256GCM`（唯一；suites 不含它 = 按无 enc 处理） |
+| 临时密钥 | ECDH P-256，每连接全新；公钥未压缩 65B（`0x04‖X‖Y`）base64 |
+| 握手 nonce | 每端随机 16B，base64 |
+| 密钥派生 | HKDF-SHA256，`ikm=ECDH shared(32B X 坐标)‖psk`，`salt=clientNonce‖hostNonce`，`info="stardock-lan-v2/c2h"` / `"stardock-lan-v2/h2c"`，L=32 |
+| 帧加密 | AES-256-GCM，AAD=`"stardock-lan-v2"`，tag 16B |
+| GCM nonce | 4 零字节 ‖ counter 大端 8 字节；双向 counter 独立、自 1 单调递增 |
+| 扫码秘密 psk | 128-bit（16B），二维码 `stardock://join?…&s=<base64url 16B>`；仅 `auth:"qr"` 时入 ikm，其余为空 |
+| enc 解密失败 | 连续 3 次断开；重放帧（counter 未递增）只丢弃不断开 |
+| replay 日志 | 房主环形日志 ≤500 条且 ≤2MB（按帧 JSON 计），至少保留最新一条 |
+| chunk 分片 | 每片内层 ≤96KB（base64 后约 128KB，加密后仍 <256KB 行限）；重组后 ≤8MB；单帧 ≤128 片；并发重组 ≤8；未完成 30s 清理 |
+| DevPush 续传分片 | 默认 64KB（`chunkSize` 协商） |
+
+### 12.2 enc 握手与 enc 帧
+
+加入者在 `hello` 中携带（`caps` 含 `enc` 时）：
+
+```json
+{"t":"hello","v":1,"code":"1234","id":"uuid",
+ "caps":["resume","clock","sync-hook","bye-reason","enc","replay-log","chunk"],
+ "enc":{"suites":["P256-AES256GCM"],"eph":"<base64 65B>","nonce":"<base64 16B>","auth":"qr"}}
+```
+
+- 房主接受加密时先回明文 `{"t":"enc-hello","enc":{同结构，auth 回显协商结果}}`，
+  此后该连接**全部帧（含 `welcome`）**走 enc 帧；加入端解开 `welcome` 即证明
+  房主持有扫码秘密。移动端加入者 MAY 回密封的 `{"t":"enc-ack"}` 向房主证明
+  持有秘密；房主收到首个合法 enc 帧（或 enc-ack）后标记该成员已验证。
+  不认识 `enc-ack` 的端按未知 `t` 忽略（§5.5）。
+- enc 帧：`{"t":"enc","n":<counter>,"d":"<base64(nonce12‖ciphertext‖tag16)>"}`，
+  明文为内层帧 JSON 的 UTF-8 字节。接收端以 counter 严格递增防重放，
+  nonce 取自 `d` 前 12B。
+- `hello` 本身仍为明文（配对码/resumeToken 暴露面与 v1 相同）；加密保护的是
+  握手之后的内容。`enc` 字段畸形（eph 非 65B/首字节非 `0x04`、nonce 非 16B、
+  auth 非法）房主回 `reject bad_enc`，加入端加入失败——**绝不静默降明文**。
+  suites 不含 `P256-AES256GCM` 按无 enc 能力处理（明文或 encOnly 拒绝）。
+
+### 12.3 信任分级（UI MUST 如实标注）
+
+| `auth` | 加入方式 | psk | 分级 |
+|---|---|---|---|
+| `qr` | 扫码（二维码含 128-bit 秘密） | 有 | **加密 · 已验证**（防同网窃听与中间人） |
+| `code` | 手动输入 4 位配对码 | 无 | **加密 · 未验证**（防被动窃听；主动中间人可冒充，未做指纹确认） |
+| `none` | 无凭据（resume 等） | 无 | 加密 · 未验证 |
+| 无 enc | 旧端/不支持 | — | **明文**（`peers[].enc:"plain"`） |
+
+- `peers[]` 每项带 `enc:"qr"|"code"|"none"|"plain"` 与 `encVerified` 布尔；
+  旧房主不下发时不带字段，UI 按会话级 `encMode` 标注。`state()` 增
+  `encMode`（加入端 `qr|code|none|plain`，房主 `mixed` 逐成员看 `peers[].enc`）、
+  `encVerified`、`encOnly`。
+- **仅加密（encOnly）**：房主开启后，无 enc 能力的明文加入回
+  `reject enc_required`；已在房的明文成员不受影响（建议建房时开启）。
+- 不得把 `code/none` 标注为「已验证/安全」；明文成员存在时房间整体不得
+  标注为加密房间。
+
+### 12.4 replay-log：seq 补发与 need_snapshot
+
+- 房主为每条广播/定向应用消息分配全局单调 `seq`（自 1），帧带 `seq` 入环形
+  日志（上限见 §12.1，超限从最旧淘汰）。定向给房主/不存在目标的消息 seq 照常消耗。
+- 协商到 `replay-log` 时 `welcome` 带 `seq`（房主当前最大 seq）；首次加入对齐
+  该基线、不补历史。加入端按 `seq` 去重（`seq ≤ 已收最大` 丢弃），JS
+  `message` 事件带 `seq` 与 `replay` 标记。
+- 重连/恢复时 `hello` 带 `lastSeq`（已收最大 seq）：缺口全在日志内则房主按
+  seq 升序补发受众含该成员的条目（帧带 `replay:true`）；缺口超出日志（或
+  `lastSeq` 大于房主当前 seq，如房主重启）回
+  `{"t":"need_snapshot","seq":<房主当前 seq>}` 并触发 `sync` 钩子
+  （`kind:'need-snapshot'`），房主页面据此定向发全量 snapshot（可走 chunk）。
+
+### 12.5 chunk：传输层分片
+
+超单行上限（256KB）的内层帧在传输层分片（应用层无需再手动 `part/total`）：
+
+```json
+{"t":"chunk","id":"<同连接唯一>","idx":0,"total":3,"data":"<base64 内层字节切片>"}
+```
+
+- `data` 为内层帧 JSON UTF-8 字节切片的 base64；接收端集齐后重组并按内层帧
+  处理。重复 `idx` 忽略；`total` 不一致、总量超 8MB、单片异常大直接丢弃该重组。
+- 仅对协商到 `chunk` 的连接分片；对端无 chunk 能力时超限帧按 v1 规则处理
+  （发送失败派发 `message_too_large`，不静默截断）。chunk 帧本身在 enc
+  连接上同样被密封（先分片、后加密）。
+
+### 12.6 DevPush 断点续传
+
+- 发送端 `dev-push` 头增 `caps:["chunk-resume"]`、`chunkSize`（默认 64KB）、
+  `chunkCount`。接收端存有同 `sha256` 的部分数据时，`accept` 回
+  `have:"<base64 位图>"`（bit i = 第 i 片已收，字节 `i>>3`、位 `i&7`、LSB 优先），
+  发送端只补发缺片，帧式传输：`[4B 大端 idx][4B 大端 len][数据]`，
+  结束帧 `idx=0xFFFFFFFF,len=0`；移动接收端亦可按已收偏移（offset）续传，
+  部分文件按 sha256 缓存、校验后复用。
+- `accept` 无 `have` = 旧接收端，走 legacy 整包原始字节流（向后兼容）。
+  发送端自动重试时接收端按 sha256 回已有进度，即断点续传；完整性仍以
+  全包 sha256 校验为准，续传不降低校验。
+- 扫码一次性 HTTP 下载支持单区间 `Range: bytes=start-end|start-|-suffix`，
+  回 `206` + `Content-Range`（越界 `416`），响应带 `Accept-Ranges: bytes`；
+  客户端中断不作废链接，完整下完或 TTL 到期才失效。
+
+### 12.7 兼容策略
+
+- wire `v=1` 不变：v2 房主 × v1 加入者 = 明文 v1（或 encOnly 时
+  `enc_required` 明确拒绝）；v1 房主 × v2 加入者 = 房主忽略 `enc/lastSeq`
+  等新字段、明文互通，加入端 UI 标注明文；v2 × v2 按 caps 交集逐项启用。
+- 未来破坏性变更仍升 `v` 并回 `bad_version`（§0）；v2 能力只增不改义，
+  新套件经 `suites` 列表协商。
+- 诚实边界：`hello` 明文、`code/none` 未验证防不了主动中间人、DevPush
+  仍为明文信道（续传只解决断点，不解决保密）；真机跨端互通以发版说明为准，
+  未实测不得宣称。

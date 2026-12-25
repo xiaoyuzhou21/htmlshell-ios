@@ -2,27 +2,43 @@
 // PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
 /**
- * 星坞 StarDock 局域网联机协议 v1（含 v1.1 caps/resume 向后兼容）—— Node 实现，零依赖。
- * 协议来源：htmlshell-repo/docs/lan-protocol.md
+ * 星坞 StarDock 局域网联机协议 v1 + v2 能力增补（caps 协商，向后兼容）—— Node 实现，零依赖。
+ * 协议来源：htmlshell-repo/docs/lan-protocol.md（v1/v1.1）+ LAN v2 共同规范（三端一致）。
  *
  * - 发现：手写 mDNS/DNS-SD（224.0.0.251:5353，服务 _stardock._tcp，TXT v/room/host，
- *   绝不放配对码）。mDNS 失败不影响手动 IP:端口加入（join 兜底）。
+ *   绝不放配对码/秘密）。mDNS 失败不影响手动 IP:端口加入（join 兜底）。
  * - 传输：TCP 长连接，newline-delimited JSON，单行 ≤ 256KB。
  * - 拓扑：星型，主机中继广播/定向，转发时以真实连接 id 覆盖 from。
+ * - v2 caps：enc / replay-log / chunk（wire v 仍为 1，靠 caps 交集协商；
+ *   无 enc 能力旧端走明文 v1，房主可设 encOnly 拒绝明文）。
+ *   enc：hello.enc{suites:["P256-AES256GCM"],eph,nonce,auth} → 房主 enc-hello（同结构）
+ *   → 此后全部帧（含 welcome）走 {"t":"enc","n":counter,"d":b64(nonce12||ct+tag)}。
+ *   密钥 ECDH P-256 + HKDF-SHA256(ikm=shared||psk, salt=clientNonce||hostNonce,
+ *   info="stardock-lan-v2/c2h"|"/h2c")，AES-256-GCM，AAD="stardock-lan-v2"，
+ *   nonce=4 零字节||counter 大端 8 字节，counter 自 1 单调递增防重放。
+ *   auth=qr：psk=二维码携带的 128-bit 秘密（stardock://join?…&s=<base64url 16B>），
+ *   已验证；auth=code：手动 4 位码，加密未验证；auth=none：加密无凭据。
+ *   注意 hello 本身仍为明文（code/resumeToken 在 hello 内，与 v1 相同暴露面）。
+ * - replay-log：房主为广播/定向消息分配全局单调 seq（自 1），环形日志 500 条/2MB；
+ *   成员 hello 带 lastSeq，房主补发缺口（帧带 replay:true），缺口外回 need_snapshot
+ *   并触发 sync 钩子；客户端按 seq 去重，message 事件带 seq/replay。
+ * - chunk：超单行上限的帧传输层分片 {"t":"chunk","id","idx","total","data"}，
+ *   data 为内层帧 JSON UTF-8 字节切片的 base64，接收端重组后按内层帧处理。
  *
  * 用法：
  *   const { createLan } = require('./lan');
  *   const lan = createLan({ deviceName: '我的电脑', deviceId: '<uuid>' });
- *   lan.on('message', ({ data, from, to }) => {});
- *   lan.on('peers', (peers) => {});
- *   lan.on('state', (state) => {});
+ *   lan.on('message', ({ data, from, to, seq }) => {});
+ *   lan.on('peers', (peers) => {});   // 每项含 enc: 'qr'|'code'|'none'|'plain'|null
+ *   lan.on('state', (state) => {});   // 含 encMode/encVerified/encOnly
  *   lan.on('error', ({ reason }) => {});
- *   lan.on('sync', ({ kind, peer }) => {}); // peer-joined/peer-resumed/peer-away/peer-left/reconnected
- *   const { code, port } = await lan.host('房间名');        // 主机
+ *   lan.on('sync', ({ kind, peer }) => {}); // peer-joined/peer-resumed/peer-away/peer-left/reconnected/need-snapshot
+ *   const { code, port, secret } = await lan.host('房间名'); // secret 进二维码 s 参数
  *   const rooms = await lan.discover(3000);                  // 浏览房间
- *   await lan.join({ host: '192.168.1.5', port, code });     // 加入（手动 IP 兜底）
+ *   await lan.join({ host: '192.168.1.5', port, code });     // 手动码加入（auth=code）
+ *   await lan.join({ host, port, code, secret });            // 扫码加入（auth=qr）
  *   lan.broadcast({ hello: 'world' });
- *   lan.send({ secret: 1 }, peerId);                         // 定向
+ *   lan.send({ secret: 1 }, peerId);                         // 定向（大 snapshot 自动 chunk）
  *   await lan.leave();
  */
 
@@ -39,7 +55,10 @@ const MDNS_GROUP = '224.0.0.251';
 const MDNS_PORT = 5353;
 
 // 参数总表（docs/lan-protocol.md §2，MUST）：三端常量必须与此一致。
-const CAPS = ['resume', 'clock', 'sync-hook', 'bye-reason']; // v1.1 能力集（向后兼容）
+const CAPS = ['resume', 'clock', 'sync-hook', 'bye-reason', 'enc', 'replay-log', 'chunk']; // v1.1+v2 能力集
+const ENC_SUITE = 'P256-AES256GCM';
+const ENC_INFO = 'stardock-lan-v2'; // HKDF info 前缀 + GCM AAD
+const ENC_AUTHS = ['qr', 'code', 'none'];
 const DEFAULTS = {
   maxPeers: 16, // 房间成员上限（含主机，含 away 保留席位）
   helloTimeoutMs: 5000, // 连接后首包 hello 绝对时限（滴漏不重置）
@@ -59,6 +78,14 @@ const DEFAULTS = {
   reconnectDelaysMs: [1000, 2000, 4000, 8000, 15000], // 退避序列（末值重复）
   sendQueueMax: 100, // 重连期间 send 有界排队上限
   joinTimeoutMs: 5000, // 单次加入/重连尝试时限
+  encOnly: false, // 房主仅加密：拒绝无 enc 能力的明文加入（reject enc_required）
+  replayLogMaxEntries: 500, // 房主消息环形日志条数上限（v2 replay-log）
+  replayLogMaxBytes: 2 * 1024 * 1024, // 环形日志字节上限（按帧 JSON 计）
+  chunkFragmentBytes: 96 * 1024, // chunk 每片内层字节数（base64 后约 128KB，加密后仍 <256KB 行限）
+  maxChunkedBytes: 8 * 1024 * 1024, // chunk 重组后内层帧上限（snapshot 上限）
+  maxChunkTotal: 128, // 单帧分片数上限
+  chunkReassemblyTimeoutMs: 30000, // 分片重组未完成清理时限
+  maxEncFailures: 3, // 连续 enc 解密失败断开阈值（重放帧只丢弃不断开）
 };
 
 /* ---------------- 小工具 ---------------- */
@@ -86,12 +113,19 @@ function sanitizePeers(raw, maxPeers) {
     const id = sanitizeName(item.id, '', 64);
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    out.push({
+    const entry = {
       id,
       name: sanitizeName(item.name, '未知设备', 32),
       host: item.host === true,
       away: item.away === true,
-    });
+    };
+    // v2 加密状态标识（UI 标注）：qr 已验证 / code 加密未验证 / none 加密无凭据 /
+    // plain 明文成员；旧房主不下发则不带字段（UI 按会话 encMode 标注）
+    if (['qr', 'code', 'none', 'plain'].includes(item.enc)) {
+      entry.enc = item.enc;
+      entry.encVerified = item.encVerified === true;
+    }
+    out.push(entry);
     if (out.length >= cap) break;
   }
   return out;
@@ -177,6 +211,218 @@ function truncateUtf8(str, maxBytes) {
   buf = buf.subarray(0, maxBytes);
   // 避免截断多字节字符产生乱码
   return buf.toString('utf8').replace(/\uFFFD+$/, '');
+}
+
+/* ---------------- v2 enc：ECDH + HKDF + AES-256-GCM ---------------- */
+
+/** 生成临时 P-256 密钥对；pub 为未压缩公钥 65B（0x04||X||Y）。 */
+function generateEph() {
+  const ecdh = crypto.createECDH('prime256v1');
+  const pub = ecdh.generateKeys(null, 'uncompressed');
+  return { ecdh, pub };
+}
+
+/** hello.enc / enc-hello.enc 结构（auth 为加入方式，房主回包回显协商结果）。 */
+function encHelloField(ephPub, nonce, auth) {
+  return {
+    suites: [ENC_SUITE],
+    eph: ephPub.toString('base64'),
+    nonce: nonce.toString('base64'),
+    auth,
+  };
+}
+
+/**
+ * 解析对端 enc 字段。返回 {eph, nonce, auth}；
+ * {unsupported:true}=suites 不含本端套件（按无 enc 处理）；
+ * {invalid:true}=字段畸形（房主 reject bad_enc，加入端 join 失败，绝不静默降明文）。
+ */
+function parseEncField(enc) {
+  if (!enc || typeof enc !== 'object' || Array.isArray(enc)) return { invalid: true };
+  if (!Array.isArray(enc.suites) || !enc.suites.includes(ENC_SUITE)) {
+    return { unsupported: true };
+  }
+  if (!ENC_AUTHS.includes(enc.auth)) return { invalid: true };
+  if (typeof enc.eph !== 'string' || typeof enc.nonce !== 'string') return { invalid: true };
+  let eph;
+  let nonce;
+  try {
+    eph = Buffer.from(enc.eph, 'base64');
+    nonce = Buffer.from(enc.nonce, 'base64');
+  } catch (_) {
+    return { invalid: true };
+  }
+  if (eph.length !== 65 || eph[0] !== 0x04 || nonce.length !== 16) return { invalid: true };
+  return { eph, nonce, auth: enc.auth };
+}
+
+/**
+ * 派生双向密钥：HKDF-SHA256(ikm=ECDH shared(32B X 坐标)||psk,
+ * salt=clientNonce||hostNonce, info="stardock-lan-v2/c2h"|"/h2c", L=32)。
+ * psk 仅 auth=qr 时为二维码 16B 秘密，其余为空。peerPub 不在曲线上时抛错。
+ */
+function deriveEncKeys(ecdh, peerPub, psk, clientNonce, hostNonce) {
+  const shared = ecdh.computeSecret(peerPub);
+  const ikm = psk && psk.length ? Buffer.concat([shared, psk]) : shared;
+  const salt = Buffer.concat([clientNonce, hostNonce]);
+  const derive = (dir) => Buffer.from(
+    crypto.hkdfSync('sha256', ikm, salt, ENC_INFO + '/' + dir, 32));
+  return { c2h: derive('c2h'), h2c: derive('h2c') };
+}
+
+/** counter → GCM nonce：4 零字节 || counter 大端 8 字节（counter 自 1 递增）。 */
+function encNonce(counter) {
+  const nonce = Buffer.alloc(12);
+  nonce.writeBigUInt64BE(BigInt(counter), 4);
+  return nonce;
+}
+
+/** 密封一帧：{"t":"enc","n":counter,"d":base64(nonce12||ciphertext||tag16)}。 */
+function encSeal(key, counter, plaintext) {
+  const nonce = encNonce(counter);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  cipher.setAAD(Buffer.from(ENC_INFO, 'utf8'));
+  const body = Buffer.concat([
+    cipher.update(plaintext), cipher.final(), cipher.getAuthTag(),
+  ]);
+  return { t: 'enc', n: counter, d: Buffer.concat([nonce, body]).toString('base64') };
+}
+
+/**
+ * 解封一帧，成功返回明文字节，失败返回 null（调用方区分重放/解密失败）。
+ * nonce 取自 d 前 12B（容忍对端随机 nonce，防重放靠 counter 严格递增校验）。
+ */
+function encOpen(key, frame) {
+  if (!frame || !Number.isSafeInteger(frame.n) || frame.n < 1 ||
+      typeof frame.d !== 'string') return null;
+  let raw;
+  try { raw = Buffer.from(frame.d, 'base64'); } catch (_) { return null; }
+  if (raw.length < 12 + 16) return null;
+  const nonce = raw.subarray(0, 12);
+  const tag = raw.subarray(raw.length - 16);
+  const ct = raw.subarray(12, raw.length - 16);
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+    decipher.setAAD(Buffer.from(ENC_INFO, 'utf8'));
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(ct), decipher.final()]);
+  } catch (_) {
+    return null;
+  }
+}
+
+/** 一条连接的 enc 会话状态（双向 counter 独立，均自 1 起、严格递增）。 */
+function makeEncSession(sendKey, recvKey, auth) {
+  return {
+    sendKey, recvKey, auth,
+    sendCounter: 0, recvCounter: 0,
+    verified: false, // qr：对端证明持有秘密后置 true（加入端解开 welcome / 房主收到首个合法 enc 帧）
+    failures: 0, // 连续解密失败计数
+  };
+}
+
+/** 扫码秘密归一化：base64url 字符串或 Buffer → 16B Buffer，否则 null。 */
+function normalizeSecret(secret) {
+  if (Buffer.isBuffer(secret)) return secret.length === 16 ? secret : null;
+  if (typeof secret === 'string' && secret) {
+    try {
+      const buf = Buffer.from(secret, 'base64url');
+      return buf.length === 16 ? buf : null;
+    } catch (_) { return null; }
+  }
+  return null;
+}
+
+/* ---------------- v2 chunk：传输层分片重组 ---------------- */
+
+/**
+ * 分片重组器（每连接一个）：add(frame) 返回重组完成的内层帧 JSON 字符串，
+ * 未完成/畸形返回 null。id 同连接内唯一；重复 idx 忽略；总量/片数有界；
+ * 未完成重组超时清理，防恶意对端占内存。
+ */
+function makeChunkReassembler(opts) {
+  const pending = new Map(); // id -> {total, parts:Map, bytes, timer}
+  const drop = (id) => {
+    const entry = pending.get(id);
+    if (entry) { clearTimeout(entry.timer); pending.delete(id); }
+  };
+  return {
+    add(frame) {
+      if (!frame || typeof frame.id !== 'string' || !frame.id || frame.id.length > 64 ||
+          !Number.isInteger(frame.idx) || !Number.isInteger(frame.total) ||
+          frame.total < 1 || frame.total > opts.maxChunkTotal ||
+          frame.idx < 0 || frame.idx >= frame.total ||
+          typeof frame.data !== 'string') return null;
+      let part;
+      try { part = Buffer.from(frame.data, 'base64'); } catch (_) { return null; }
+      if (part.length > opts.chunkFragmentBytes * 2) return null; // 单片异常大直接丢
+      let entry = pending.get(frame.id);
+      if (!entry) {
+        if (pending.size >= 8) return null; // 并发重组上限
+        entry = { total: frame.total, parts: new Map(), bytes: 0, timer: null };
+        entry.timer = setTimeout(() => drop(frame.id), opts.chunkReassemblyTimeoutMs);
+        if (entry.timer.unref) entry.timer.unref();
+        pending.set(frame.id, entry);
+      }
+      if (entry.total !== frame.total) { drop(frame.id); return null; }
+      if (entry.parts.has(frame.idx)) return null; // 重复分片忽略
+      entry.bytes += part.length;
+      if (entry.bytes > opts.maxChunkedBytes) { drop(frame.id); return null; }
+      entry.parts.set(frame.idx, part);
+      if (entry.parts.size < entry.total) return null;
+      const ordered = [];
+      for (let i = 0; i < entry.total; i++) ordered.push(entry.parts.get(i));
+      drop(frame.id);
+      return Buffer.concat(ordered).toString('utf8');
+    },
+    clear() {
+      for (const id of [...pending.keys()]) drop(id);
+    },
+  };
+}
+
+/* ---------------- v2 replay-log：房主环形日志 ---------------- */
+
+/**
+ * 房主消息日志：seq 全局单调（自 1），条目 {seq, frame, audience:Set<memberId>, bytes}。
+ * 环形淘汰：条数 >500 或字节 >2MB 时从最旧淘汰（至少保留最新一条）。
+ */
+function makeReplayLog(opts) {
+  let entries = [];
+  let totalBytes = 0;
+  let lastSeq = 0;
+  return {
+    append(frame, audience) {
+      lastSeq += 1;
+      const entry = {
+        seq: lastSeq,
+        frame: { ...frame, seq: lastSeq },
+        audience: new Set(audience),
+        bytes: Buffer.byteLength(JSON.stringify(frame), 'utf8'),
+      };
+      entries.push(entry);
+      totalBytes += entry.bytes;
+      while (entries.length > 1 &&
+             (entries.length > opts.replayLogMaxEntries ||
+              totalBytes > opts.replayLogMaxBytes)) {
+        totalBytes -= entries.shift().bytes;
+      }
+      return entry;
+    },
+    get lastSeq() { return lastSeq; },
+    get size() { return entries.length; },
+    /** 缺口是否可补：lastSeq 之后条目都在日志内（或本就无缺口）。 */
+    canReplay(fromSeq) {
+      if (fromSeq >= lastSeq) return fromSeq === lastSeq;
+      if (!entries.length) return false;
+      return entries[0].seq <= fromSeq + 1;
+    },
+    /** 取 fromSeq 之后、受众含 memberId 的条目（按 seq 升序）。 */
+    since(fromSeq, memberId) {
+      return entries.filter((e) => e.seq > fromSeq && e.audience.has(memberId));
+    },
+    clear() { entries = []; totalBytes = 0; lastSeq = 0; },
+  };
 }
 
 /* ---------------- mDNS：DNS 报文编解码（手写，零依赖） ---------------- */
@@ -508,10 +754,120 @@ class Lan extends EventEmitter {
     this._reconnectAttempt = 0;
     this._attemptSocket = null; // peer 侧：正在尝试的重连 socket
     this._hostByeReason = null;
+    // v2
+    this._roomSecret = null; // host 侧：二维码 128-bit 秘密（仅内存，关房失效，绝不进 TXT/日志）
+    this._encOnly = !!this.opts.encOnly; // host 侧：仅加密拒绝明文
+    this._replayLog = makeReplayLog(this.opts); // host 侧：seq 分配 + 环形日志
+    this._encSession = null; // peer 侧：与房主的 enc 会话（明文会话为 null）
+    this._hostCaps = []; // peer 侧：welcome 协商 caps 交集
+    this._lastSeq = 0; // peer 侧：已收最大 seq（去重 + resume 补发基线）
   }
 
   _write(socket, obj) {
     return writeLine(socket, obj, this.opts.backpressureBytes);
+  }
+
+  /**
+   * 写一帧到连接（v2 统一出口）：ctx={encSession, chunkCap}。
+   * 超单行上限且对端协商 chunk 时传输层分片（chunk 帧本身再走 enc 密封）；
+   * 无 chunk 能力则返回 false（不静默截断）。
+   */
+  _writeFrame(socket, obj, ctx) {
+    const session = ctx && ctx.encSession;
+    const seal = (frameObj) => {
+      if (!session) return frameObj;
+      session.sendCounter += 1;
+      return encSeal(session.sendKey, session.sendCounter,
+        Buffer.from(JSON.stringify(frameObj), 'utf8'));
+    };
+    let json;
+    try { json = JSON.stringify(obj); } catch (_) { return false; }
+    if (json === undefined) return false;
+    const bytes = Buffer.from(json, 'utf8');
+    if (bytes.length <= this.opts.maxChunkedBytes) {
+      const frame = seal(obj);
+      if (Buffer.byteLength(JSON.stringify(frame), 'utf8') <= MAX_LINE_BYTES) {
+        return writeLine(socket, frame, this.opts.backpressureBytes);
+      }
+    }
+    if (!ctx || !ctx.chunkCap || bytes.length > this.opts.maxChunkedBytes) return false;
+    const total = Math.ceil(bytes.length / this.opts.chunkFragmentBytes);
+    if (total > this.opts.maxChunkTotal) return false;
+    const id = crypto.randomBytes(8).toString('hex');
+    let ok = true;
+    for (let idx = 0; idx < total; idx++) {
+      const part = bytes.subarray(
+        idx * this.opts.chunkFragmentBytes, (idx + 1) * this.opts.chunkFragmentBytes);
+      const chunkFrame = {
+        t: 'chunk', id, idx, total, data: part.toString('base64'),
+      };
+      ok = writeLine(socket, seal(chunkFrame), this.opts.backpressureBytes) && ok;
+    }
+    return ok;
+  }
+
+  /** host 侧：写帧给某成员（按其 enc 会话/chunk 能力）。 */
+  _writeMember(member, obj) {
+    if (!member || !member.socket || member.away) return false;
+    return this._writeFrame(member.socket, obj, {
+      encSession: member.encSession || null,
+      chunkCap: !!(member.caps && member.caps.includes('chunk')),
+    });
+  }
+
+  /** peer 侧：写帧给房主。 */
+  _writeHost(obj) {
+    if (!this._socket) return false;
+    return this._writeFrame(this._socket, obj, {
+      encSession: this._encSession,
+      chunkCap: this._hostCaps.includes('chunk'),
+    });
+  }
+
+  /**
+   * 入站帧解包（v2）：enc 解密（counter 严格递增防重放）→ chunk 重组 → 内层帧。
+   * conn={encSession, reassembler, onPlaintextDrop}；返回内层帧对象或 null（已丢弃）。
+   * enc 会话建立后明文帧一律丢弃（防降级注入）；重放帧丢弃不断开；
+   * 连续解密失败达阈值返回 {fatal:true} 由调用方断开。
+   */
+  _unwrapFrame(msg, conn, trusted) {
+    const session = conn.encSession;
+    if (msg.t === 'enc') {
+      if (!session) return null; // 未协商 enc 却来 enc 帧：丢弃
+      if (!Number.isSafeInteger(msg.n) || msg.n <= session.recvCounter) {
+        this._emitError('enc_replay');
+        return null; // 重放/乱序旧帧：拒绝
+      }
+      const plain = encOpen(session.recvKey, msg);
+      if (!plain) {
+        session.failures += 1;
+        this._emitError('enc_decrypt_failed');
+        return session.failures >= this.opts.maxEncFailures ? { fatal: true } : null;
+      }
+      session.failures = 0;
+      session.recvCounter = msg.n; // 仅 AEAD 验证成功后推进，防伪造高 counter 锁死
+      let inner;
+      try { inner = JSON.parse(plain.toString('utf8')); } catch (_) { return null; }
+      if (!inner || typeof inner !== 'object' || typeof inner.t !== 'string') return null;
+      if (!session.verified && session.auth === 'qr' && conn.markVerified) {
+        session.verified = true; // 对端能发合法 enc 帧 = 持有二维码秘密
+        conn.markVerified();
+      }
+      return this._unwrapFrame(inner, conn, true); // 解密所得内层帧可信（含 chunk）
+    }
+    if (session && !trusted && !conn.allowPlaintext) {
+      this._emitError('enc_plaintext_rejected');
+      return null; // 已加密会话的明文帧：降级注入，丢弃
+    }
+    if (msg.t === 'chunk') {
+      const joined = conn.reassembler.add(msg);
+      if (!joined) return null;
+      let inner;
+      try { inner = JSON.parse(joined); } catch (_) { return null; }
+      if (!inner || typeof inner !== 'object' || typeof inner.t !== 'string') return null;
+      return inner;
+    }
+    return msg;
   }
 
   _emitError(reason, extra) {
@@ -540,6 +896,13 @@ class Lan extends EventEmitter {
       room: connected ? this.room : null,
       selfId: this.deviceId,
       peerCount: connected ? this.peers().length : 0,
+      // v2 加密状态（UI 标注）：peer 侧 encMode=qr|code|none|plain；
+      // host 侧 encMode=mixed（逐成员看 peers[].enc），encOnly 为房主设置
+      encMode: !connected ? null
+        : this.role === 'host' ? 'mixed'
+        : this._encSession ? this._encSession.auth : 'plain',
+      encVerified: !!(this._encSession && this._encSession.verified),
+      encOnly: this.role === 'host' ? !!this._encOnly : false,
     };
     if (this.role === 'host') s.port = this._port;
     return s;
@@ -549,7 +912,11 @@ class Lan extends EventEmitter {
     if (this.role === 'host') {
       const list = [{ id: this.deviceId, name: this.deviceName, host: true, away: false }];
       for (const m of this._members.values()) {
-        list.push({ id: m.id, name: m.name, host: false, away: !!m.away });
+        list.push({
+          id: m.id, name: m.name, host: false, away: !!m.away,
+          enc: m.encSession ? m.encSession.auth : 'plain',
+          encVerified: !!(m.encSession && m.encSession.verified),
+        });
       }
       return list;
     }
@@ -574,8 +941,9 @@ class Lan extends EventEmitter {
   /* ---------- 主机 ---------- */
 
   /**
-   * 建房。返回 { code, port, room, mdns }；code 为 4 位配对码（主机 UI 显示）。
-   * opts: { port=0（系统分配）, bind='0.0.0.0', announce=true }
+   * 建房。返回 { code, port, room, mdns, secret, encOnly }；code 为 4 位配对码
+   * （主机 UI 显示），secret 为二维码 128-bit 秘密 base64url（拼 stardock://join?…&s=）。
+   * opts: { port=0（系统分配）, bind='0.0.0.0', announce=true, encOnly=false }
    */
   async host(roomName, opts = {}) {
     // 入口同步置 _hosting：await listen/announce 期间 role 仍为 none，
@@ -599,6 +967,9 @@ class Lan extends EventEmitter {
     }
     this.room = sanitizeName(roomName, '星坞房间', 48) || '星坞房间';
     this._code = String(crypto.randomInt(0, 10000)).padStart(4, '0');
+    this._roomSecret = crypto.randomBytes(16); // 二维码秘密，每次建房轮换
+    this._encOnly = opts.encOnly !== undefined ? !!opts.encOnly : !!this.opts.encOnly;
+    this._replayLog.clear();
     this._members.clear();
     this._failures.clear();
     this._leaving = false;
@@ -614,6 +985,7 @@ class Lan extends EventEmitter {
     }).catch((e) => {
       this._server = null;
       this._code = null;
+      this._roomSecret = null;
       this.room = null;
       throw e;
     });
@@ -632,7 +1004,10 @@ class Lan extends EventEmitter {
     }
     this._startHeartbeat();
     this._emitStateAndPeers();
-    return { code: this._code, port: this._port, room: this.room, mdns: mdnsOk };
+    return {
+      code: this._code, port: this._port, room: this.room, mdns: mdnsOk,
+      secret: this._roomSecret.toString('base64url'), encOnly: this._encOnly,
+    };
   }
 
   _onHostConnection(socket) {
@@ -653,6 +1028,12 @@ class Lan extends EventEmitter {
     let member = null; // 握手成功后赋值
     let badJson = 0;
     const bucket = makeTokenBucket(this.opts.maxMsgsPerSecond, this.opts.msgBurst);
+    // v2 每连接解包状态：encSession 握手成功后由 _handleHello 填入
+    const conn = {
+      encSession: null,
+      reassembler: makeChunkReassembler(this.opts),
+      markVerified: () => this._broadcastPeers(), // qr 验证完成 → 更新成员 enc 标识
+    };
 
     // hello 5s 绝对时限：连接建立即起算，滴漏字节不重置（§2 MUST）
     const helloTimer = setTimeout(() => {
@@ -684,12 +1065,17 @@ class Lan extends EventEmitter {
         if (!member) {
           // 握手前只能是 hello（§5.5）
           if (msg.t !== 'hello') { socket.destroy(); return; }
-          member = this._handleHello(socket, remoteIp, msg, reject);
+          member = this._handleHello(socket, remoteIp, msg, reject, conn);
           if (member) { clearTimeout(helloTimer); settlePending(); }
           return;
         }
         if (member.socket !== socket) return; // 已被同 id 新连接替换的旧连接
 
+        // v2 解包：enc 解密/防重放、chunk 重组；enc 会话的明文帧丢弃
+        const inner = this._unwrapFrame(msg, conn);
+        if (!inner) return;
+        if (inner.fatal) { socket.destroy(); return; }
+        msg = inner;
         member.lastSeenAt = Date.now();
         switch (msg.t) {
           case 'msg':
@@ -699,7 +1085,7 @@ class Lan extends EventEmitter {
           case 'ping': {
             const pong = { t: 'pong' };
             if (typeof msg.ts === 'number') pong.ts = msg.ts; // ts 回显（时钟/RTT）
-            this._write(socket, pong);
+            this._writeMember(member, pong);
             break;
           }
           case 'pong':
@@ -718,6 +1104,7 @@ class Lan extends EventEmitter {
     socket.on('close', () => {
       clearTimeout(helloTimer);
       settlePending();
+      conn.reassembler.clear();
       this._connectionCount -= 1;
       if (member && !member.replaced && member.socket === socket) {
         if (member.explicitBye) this._removeMember(member, true, 'left');
@@ -728,7 +1115,7 @@ class Lan extends EventEmitter {
   }
 
   /** 校验 hello；成功返回 member 并发 welcome+广播 peers，失败发 reject 返回 null。 */
-  _handleHello(socket, remoteIp, msg, reject) {
+  _handleHello(socket, remoteIp, msg, reject, conn) {
     if (msg.v !== undefined && msg.v !== PROTOCOL_VERSION) { reject('bad_version'); return null; }
     // hello.id 校验：拒空 / >64 / 等于房主 id / 控制字符（防冒充房主与路由歧义）
     if (msg.v === undefined || typeof msg.id !== 'string' || !msg.id.trim() ||
@@ -739,6 +1126,15 @@ class Lan extends EventEmitter {
     }
     const caps = Array.isArray(msg.caps)
       ? CAPS.filter((c) => msg.caps.includes(c)) : [];
+    // v2 enc 协商：caps 含 enc 且 hello.enc 合法才加密；畸形 enc 直接拒（不降明文）；
+    // suites 不支持/无 enc 能力 = 明文旧端，encOnly 房主拒绝（enc_required）
+    let encOffer = null;
+    if (msg.enc !== undefined && caps.includes('enc')) {
+      const parsed = parseEncField(msg.enc);
+      if (parsed.invalid) { reject('bad_enc'); return null; }
+      if (!parsed.unsupported) encOffer = parsed;
+    }
+    if (!encOffer && this._encOnly) { reject('enc_required'); return null; }
     const existing = this._members.get(msg.id);
     const now = Date.now();
 
@@ -785,8 +1181,9 @@ class Lan extends EventEmitter {
       if (member.awayTimer) { clearTimeout(member.awayTimer); member.awayTimer = null; }
       if (member.socket && member.socket !== socket && !member.socket.destroyed) {
         // 通知旧连接已被同 id 新连接替换，避免旧端自动重连互相踢下线
+        // （旧连接若已加密，bye 同样加密发出）
         const old = member.socket;
-        this._write(old, { t: 'bye', reason: 'replaced' });
+        this._writeMember(member, { t: 'bye', reason: 'replaced' });
         try { old.end(); } catch (_) {}
         setTimeout(() => { try { old.destroy(); } catch (_) {} }, 200).unref();
       }
@@ -798,6 +1195,7 @@ class Lan extends EventEmitter {
       member.replaced = false;
       member.lastSeenAt = now;
       member.caps = caps;
+      member.encSession = null; // 新连接重新协商（下方按 encOffer 重建）
     } else {
       member = {
         id: msg.id,
@@ -811,24 +1209,65 @@ class Lan extends EventEmitter {
         explicitBye: false,
         caps,
         resumeToken: null,
+        encSession: null,
       };
       this._members.set(member.id, member);
     }
     // resumeToken 仅在协商到 resume cap 时下发；每次 welcome 轮换新 token
     member.resumeToken = caps.includes('resume')
       ? crypto.randomBytes(24).toString('base64url') : null;
+    // v2 enc：welcome 前先回 enc-hello（明文，同结构），此后 welcome 起全部加密。
+    // auth=qr 时 psk=房间二维码秘密：不知道秘密的加入端解不开 welcome（即验证）；
+    // 房主侧 verified 待收到该成员首个合法 enc 帧后置 true（conn.markVerified）。
+    if (encOffer) {
+      try {
+        const hostEph = generateEph();
+        const hostNonce = crypto.randomBytes(16);
+        const keys = deriveEncKeys(hostEph.ecdh, encOffer.eph,
+          encOffer.auth === 'qr' ? this._roomSecret : null,
+          encOffer.nonce, hostNonce);
+        member.encSession = makeEncSession(keys.h2c, keys.c2h, encOffer.auth);
+        conn.encSession = member.encSession;
+        this._write(socket, {
+          t: 'enc-hello',
+          enc: encHelloField(hostEph.pub, hostNonce, encOffer.auth),
+        });
+      } catch (_) {
+        // eph 不在曲线上等：撤销席位并拒绝，绝不降明文
+        this._members.delete(member.id);
+        reject('bad_enc');
+        return null;
+      }
+    }
     const welcome = {
       t: 'welcome',
       v: PROTOCOL_VERSION, // P0-1：Android 加入端要求 welcome.v==1
       id: member.id,
       room: this.room,
-      peers: this.peers(), // 每项含 id/name/host/away，恰一个 host:true
+      peers: this.peers(), // 每项含 id/name/host/away/enc，恰一个 host:true
       host: { id: this.deviceId, name: this.deviceName },
       caps,
     };
     if (member.resumeToken) welcome.resumeToken = member.resumeToken;
     if (resumed) welcome.resumed = true;
-    this._write(socket, welcome);
+    if (member.encSession) {
+      welcome.enc = { suite: ENC_SUITE, auth: member.encSession.auth };
+    }
+    if (caps.includes('replay-log')) welcome.seq = this._replayLog.lastSeq;
+    this._writeMember(member, welcome);
+    // v2 replay-log：hello 带 lastSeq 时补发缺口（replay:true），缺口超出日志
+    // 回 need_snapshot 并触发 sync 钩子（房主页面据此定向发 snapshot，可 chunk 分片）
+    let needSnapshot = false;
+    if (caps.includes('replay-log') && Number.isSafeInteger(msg.lastSeq) && msg.lastSeq >= 0) {
+      if (this._replayLog.canReplay(msg.lastSeq)) {
+        for (const entry of this._replayLog.since(msg.lastSeq, member.id)) {
+          this._writeMember(member, { ...entry.frame, replay: true });
+        }
+      } else {
+        needSnapshot = true;
+        this._writeMember(member, { t: 'need_snapshot', seq: this._replayLog.lastSeq });
+      }
+    }
     this._broadcastPeers();
     // sync 钩子：房主页面据此向新成员/恢复成员定向发 snapshot（§7 模式二）
     this.emit('sync', {
@@ -836,6 +1275,13 @@ class Lan extends EventEmitter {
       peer: { id: member.id, name: member.name, host: false, away: false },
       peers: this.peers(),
     });
+    if (needSnapshot) {
+      this.emit('sync', {
+        kind: 'need-snapshot',
+        peer: { id: member.id, name: member.name, host: false, away: false },
+        peers: this.peers(),
+      });
+    }
     return member;
   }
 
@@ -844,29 +1290,48 @@ class Lan extends EventEmitter {
     const to = typeof msg.to === 'string' ? msg.to : undefined;
     // from/fromName 一律以连接真实身份覆盖，防伪造（§5.1）
     const base = { t: 'msg', data, from: sender.id, fromName: sender.name };
+    if (to !== undefined) base.to = to;
+    // v2 replay-log：全局单调 seq + 受众入环形日志（away 席位也在受众内，
+    // 恢复时按 lastSeq 补发；定向给房主/不存在目标受众为空，seq 照常消耗）
+    let audience;
     if (to === undefined) {
-      this.emit('message', { data, from: sender.id, fromName: sender.name });
+      audience = [...this._members.keys()].filter((id) => id !== sender.id);
+    } else if (to === sender.id) {
+      audience = [sender.id];
+    } else if (to !== this.deviceId && this._members.has(to)) {
+      audience = [to];
+    } else {
+      audience = [];
+    }
+    const entry = this._replayLog.append(base, audience);
+    const frame = entry.frame;
+    if (to === undefined) {
+      this.emit('message', { data, from: sender.id, fromName: sender.name, seq: entry.seq });
       for (const m of this._members.values()) {
-        if (m.id !== sender.id && m.socket && !m.away) this._write(m.socket, base);
+        if (m.id !== sender.id && m.socket && !m.away &&
+            !this._writeMember(m, frame)) {
+          this._emitError('message_too_large'); // 该成员无 chunk 能力收不了大帧
+        }
       }
     } else if (to === this.deviceId) {
-      this.emit('message', { data, from: sender.id, fromName: sender.name, to });
+      this.emit('message', { data, from: sender.id, fromName: sender.name, to, seq: entry.seq });
     } else if (to === sender.id) {
-      // 定向给自己：本地回送（经原连接回送一份，带 to/from/fromName）
-      this._write(sender.socket, { ...base, to });
+      // 定向给自己：本地回送（经原连接回送一份，带 to/from/fromName/seq）
+      this._writeMember(sender, frame);
     } else {
       const target = this._members.get(to);
-      if (target && target.socket && !target.away) {
-        this._write(target.socket, { ...base, to });
+      if (target && target.socket && !target.away &&
+          !this._writeMember(target, frame)) {
+        this._emitError('message_too_large');
       }
-      // 目标不存在/away：丢弃，不报错不断线（§5.1）
+      // 目标不存在：丢弃；away：已入日志，恢复时补发（v1 为直接丢弃）
     }
   }
 
   _broadcastPeers() {
     const list = this.peers();
     for (const m of this._members.values()) {
-      if (m.socket && !m.away) this._write(m.socket, { t: 'peers', peers: list });
+      this._writeMember(m, { t: 'peers', peers: list });
     }
     this._emitStateAndPeers();
   }
@@ -913,12 +1378,16 @@ class Lan extends EventEmitter {
 
   /**
    * 加入房间（手动 IP:端口兜底，不依赖 mDNS）。
-   * join({ host, port, code, timeoutMs })；host 必须是私网/回环/.local，
+   * join({ host, port, code, secret, timeoutMs })；host 必须是私网/回环/.local，
    * 否则 throw 且 err.reason='not_lan'。被拒 err.reason 为
-   * bad_code / rate_limited / bad_version / room_full / bad_hello。
-   * 加入成功后意外断线自动重连（退避 1/2/4/8/15s，总窗口 120s，resume 免码恢复）。
+   * bad_code / rate_limited / bad_version / room_full / bad_hello /
+   * enc_required（房主仅加密）/ bad_enc / enc_failed（扫码秘密不符或降级）。
+   * 带 secret（二维码 s 参数，base64url 16B）→ auth=qr 已验证加密；
+   * 只带 code → auth=code 加密未验证；旧房主无 enc → 明文（state.encMode='plain'）。
+   * 加入成功后意外断线自动重连（退避 1/2/4/8/15s，总窗口 120s，resume 免码恢复，
+   * hello 带 lastSeq 补发缺口）。
    */
-  async join({ host, port, code, timeoutMs } = {}) {
+  async join({ host, port, code, secret, timeoutMs } = {}) {
     if (this.role !== 'none' || this._joining || this._hosting) throw new Error('already connected; call leave() first');
     if (!host || !port) throw new Error('join requires {host, port, code}');
     if (!isPrivateLanAddress(host)) {
@@ -927,11 +1396,23 @@ class Lan extends EventEmitter {
       this._emitError('not_lan', { host: String(host) });
       throw err;
     }
+    const secretBuf = normalizeSecret(secret);
+    if (secret !== undefined && secret !== null && secret !== '' && !secretBuf) {
+      const err = new Error('join rejected: bad_enc');
+      err.reason = 'bad_enc';
+      throw err;
+    }
     this._leaving = false;
     this._hostByeReason = null;
-    this._joinTarget = { host, port, code: String(code == null ? '' : code) };
+    this._joinTarget = {
+      host, port, code: String(code == null ? '' : code),
+      secret: secretBuf, // 仅内存，重连复用；auth 由此决定
+    };
     this._resumeToken = null;
     this._sendQueue = [];
+    this._lastSeq = 0; // 新会话重置 seq 基线（welcome.seq 对齐）
+    this._encSession = null;
+    this._hostCaps = [];
     this._joining = true;
     this._emitStateAndPeers();
     try {
@@ -945,6 +1426,8 @@ class Lan extends EventEmitter {
       this.room = null;
       this._peers = [];
       this._joinTarget = null;
+      this._encSession = null;
+      this._hostCaps = [];
       this._emitError(e.reason || 'connect_error', { message: e.message });
       this._emitStateAndPeers();
       throw e;
@@ -953,7 +1436,8 @@ class Lan extends EventEmitter {
 
   /** 单次连接尝试（首次加入与每次重连共用）；welcome 后 resolve state()。 */
   _connectOnce(timeoutMs) {
-    const { host, port, code } = this._joinTarget;
+    const { host, port, code, secret } = this._joinTarget;
+    const auth = secret ? 'qr' : (code ? 'code' : 'none');
     return new Promise((resolve, rejectPromise) => {
       const socket = net.createConnection({ host, port });
       socket.setNoDelay(true);
@@ -962,6 +1446,15 @@ class Lan extends EventEmitter {
       let settled = false;
       let badJson = 0;
       const bucket = makeTokenBucket(this.opts.maxMsgsPerSecond, this.opts.msgBurst);
+      // v2：每次连接全新临时密钥；enc-hello 到达后 conn.encSession 建立，
+      // welcome 必须以 enc 帧到达（auth=qr 时明文 welcome = 未验证，直接失败）
+      const clientEph = generateEph();
+      const clientNonce = crypto.randomBytes(16);
+      const conn = {
+        encSession: null,
+        reassembler: makeChunkReassembler(this.opts),
+        markVerified: null,
+      };
       const fail = (reason, message) => {
         if (settled) return;
         settled = true;
@@ -985,10 +1478,51 @@ class Lan extends EventEmitter {
           name: this.deviceName, id: this.deviceId,
           caps: CAPS.slice(),
           app: { platform: this.platform, version: this.appVersion },
+          enc: encHelloField(clientEph.pub, clientNonce, auth),
         };
         if (this._resumeToken) hello.resumeToken = this._resumeToken;
+        if (this._lastSeq > 0) hello.lastSeq = this._lastSeq; // replay-log 补发基线
         this._write(socket, hello);
       });
+
+      const handleWelcome = (msg) => {
+        if (this._leaving) { fail('closed', 'left during join'); socket.destroy(); return; }
+        if (msg.v !== undefined && msg.v !== PROTOCOL_VERSION) {
+          fail('bad_version');
+          socket.destroy();
+          return;
+        }
+        welcomed = true;
+        settled = true;
+        clearTimeout(timer);
+        this._socket = socket;
+        this._attemptSocket = null;
+        this._encSession = conn.encSession; // 明文会话为 null（UI 标注 plain）
+        this._hostCaps = Array.isArray(msg.caps)
+          ? CAPS.filter((c) => msg.caps.includes(c)) : [];
+        const wasReconnecting = this._reconnecting;
+        this._reconnecting = false;
+        this.role = 'peer';
+        this.room = typeof msg.room === 'string' ? msg.room : this.room;
+        this._peers = sanitizePeers(msg.peers, this.opts.maxPeers);
+        if (typeof msg.resumeToken === 'string' && msg.resumeToken) {
+          this._resumeToken = msg.resumeToken;
+        }
+        // seq 基线：首次加入对齐 welcome.seq（不补历史）；重连保留 _lastSeq 等补发；
+        // 房主 seq 小于本地基线（房主重启）则重置，后续 need_snapshot 再对齐
+        if (Number.isSafeInteger(msg.seq) && msg.seq >= 0) {
+          if (!wasReconnecting || msg.seq < this._lastSeq) this._lastSeq = msg.seq;
+        }
+        this._startHeartbeat();
+        // enc 会话立即发一帧 ping：房主据此完成 qr 验证（证明持有二维码秘密）
+        if (this._encSession) this._writeHost({ t: 'ping', ts: Date.now() });
+        this._emitStateAndPeers();
+        if (wasReconnecting) {
+          this.emit('sync', { kind: 'reconnected', peers: this.peers() });
+        }
+        this._flushSendQueue();
+        resolve(this.state());
+      };
 
       attachLineReader(socket, this.opts,
         (text) => {
@@ -999,47 +1533,70 @@ class Lan extends EventEmitter {
           }
           badJson = 0;
           if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') return;
-          this._lastInboundAt = Date.now();
 
           if (!welcomed) {
-            if (msg.t === 'welcome') {
-              if (this._leaving) { fail('closed', 'left during join'); socket.destroy(); return; }
-              if (msg.v !== undefined && msg.v !== PROTOCOL_VERSION) {
-                fail('bad_version');
+            if (msg.t === 'enc-hello') {
+              const parsed = parseEncField(msg.enc);
+              if (parsed.invalid || parsed.unsupported || conn.encSession) {
+                fail('bad_enc');
                 socket.destroy();
                 return;
               }
-              welcomed = true;
-              settled = true;
-              clearTimeout(timer);
-              this._socket = socket;
-              this._attemptSocket = null;
-              const wasReconnecting = this._reconnecting;
-              this._reconnecting = false;
-              this.role = 'peer';
-              this.room = typeof msg.room === 'string' ? msg.room : this.room;
-              this._peers = sanitizePeers(msg.peers, this.opts.maxPeers);
-              if (typeof msg.resumeToken === 'string' && msg.resumeToken) {
-                this._resumeToken = msg.resumeToken;
+              try {
+                const keys = deriveEncKeys(clientEph.ecdh, parsed.eph,
+                  auth === 'qr' ? secret : null, clientNonce, parsed.nonce);
+                conn.encSession = makeEncSession(keys.c2h, keys.h2c, auth);
+              } catch (_) {
+                fail('bad_enc');
+                socket.destroy();
               }
-              this._startHeartbeat();
-              this._emitStateAndPeers();
-              if (wasReconnecting) {
-                this.emit('sync', { kind: 'reconnected', peers: this.peers() });
-              }
-              this._flushSendQueue();
-              resolve(this.state());
-            } else if (msg.t === 'reject') {
+              return;
+            }
+            if (msg.t === 'reject') {
               fail(typeof msg.reason === 'string' ? msg.reason : 'bad_hello');
               socket.destroy();
+              return;
             }
-            return;
+            if (msg.t === 'enc') {
+              // 加密 welcome：解不开 = 秘密不符/伪房主，join 失败不降明文
+              const inner = conn.encSession ? this._unwrapFrame(msg, conn) : null;
+              if (!inner || inner.t !== 'welcome') {
+                fail('enc_failed');
+                socket.destroy();
+                return;
+              }
+              if (auth === 'qr') conn.encSession.verified = true; // 房主证明持有秘密
+              handleWelcome(inner);
+              return;
+            }
+            if (msg.t === 'welcome') {
+              // 明文 welcome：旧房主（无 enc）或降级。扫码加入必须验证，拒绝明文；
+              // 手动码加入允许明文 v1（state.encMode='plain'，UI 标注）
+              if (auth === 'qr' || conn.encSession) {
+                fail('enc_failed');
+                socket.destroy();
+                return;
+              }
+              handleWelcome(msg);
+              return;
+            }
+            return; // 握手前其它帧忽略
           }
           if (this._socket !== socket) return;
 
+          const inner = this._unwrapFrame(msg, conn);
+          if (!inner) return;
+          if (inner.fatal) { socket.destroy(); return; }
+          msg = inner;
+          this._lastInboundAt = Date.now(); // 仅合法解包帧计入心跳存活
           switch (msg.t) {
             case 'msg': {
               if (!bucket.take()) return; // 入站应用消息同样 300/s 令牌桶
+              // v2 replay-log 去重：seq 不大于已收基线的是补发重复，丢弃
+              if (Number.isSafeInteger(msg.seq)) {
+                if (msg.seq <= this._lastSeq) return;
+                this._lastSeq = msg.seq;
+              }
               const payload = {
                 data: msg.data === undefined ? null : msg.data,
                 from: msg.from,
@@ -1047,6 +1604,8 @@ class Lan extends EventEmitter {
                   ? msg.fromName : this._peerName(msg.from),
               };
               if (typeof msg.to === 'string') payload.to = msg.to;
+              if (Number.isSafeInteger(msg.seq)) payload.seq = msg.seq;
+              if (msg.replay === true) payload.replay = true;
               this.emit('message', payload);
               break;
             }
@@ -1056,10 +1615,16 @@ class Lan extends EventEmitter {
                 this._emitStateAndPeers();
               }
               break;
+            case 'need_snapshot': // 缺口超出房主日志：对齐 seq 基线，触发 sync 钩子
+              if (Number.isSafeInteger(msg.seq) && msg.seq >= 0) {
+                this._lastSeq = msg.seq;
+              }
+              this.emit('sync', { kind: 'need-snapshot', peers: this.peers() });
+              break;
             case 'ping': {
               const pong = { t: 'pong' };
               if (typeof msg.ts === 'number') pong.ts = msg.ts;
-              this._write(socket, pong);
+              this._writeHost(pong);
               break;
             }
             case 'pong':
@@ -1078,6 +1643,7 @@ class Lan extends EventEmitter {
 
       socket.on('close', () => {
         clearTimeout(timer);
+        conn.reassembler.clear();
         if (this._attemptSocket === socket) this._attemptSocket = null;
         if (!welcomed) {
           fail('closed', 'connection closed before welcome');
@@ -1085,6 +1651,7 @@ class Lan extends EventEmitter {
         }
         if (this._socket === socket) {
           this._socket = null;
+          this._encSession = null;
           this._stopHeartbeat();
           this._onPeerDisconnected();
         }
@@ -1131,8 +1698,9 @@ class Lan extends EventEmitter {
         // welcome 处理里已清 reconnecting 并 flush 队列
       } catch (e) {
         if (this._leaving) return;
-        // 明确拒绝（码错/版本/房满）不再重试；限流与网络错误继续退避
-        if (['bad_code', 'bad_version', 'room_full', 'bad_hello', 'not_lan']
+        // 明确拒绝（码错/版本/房满/加密要求）不再重试；限流与网络错误继续退避
+        if (['bad_code', 'bad_version', 'room_full', 'bad_hello', 'not_lan',
+             'enc_required', 'enc_failed', 'bad_enc']
           .includes(e.reason)) {
           this._finishPeerSession(e.reason);
           return;
@@ -1153,6 +1721,8 @@ class Lan extends EventEmitter {
     this._sendQueue = [];
     this._joinTarget = null;
     this._resumeToken = null;
+    this._encSession = null;
+    this._hostCaps = [];
     this.role = 'none';
     this.room = null;
     this._peers = [];
@@ -1172,6 +1742,10 @@ class Lan extends EventEmitter {
   /**
    * send(data, to?)：省略 to 等同广播；to 为 peerId 时定向。
    * - 定向给自己：本地回送（emit message，from/to 均为自己），返回 true。
+   * - 房主发送分配 seq 并入 replay 日志；定向给 away 成员靠其恢复时补发，返回 true；
+   *   定向目标不存在返回 false。广播对无 chunk 能力的成员超限时该成员收不到、
+   *   整体返回 false 并派发 error/message_too_large（其余成员照常收到）。
+   * - 大帧（>256KB 行限、≤8MB）对协商 chunk 的对端自动分片（snapshot 场景）。
    * - reconnecting 期间：有界排队（≤100），恢复后按序发出，返回 true；
    *   队列满返回 false 并派发 error/send_queue_full。
    * - 未连接/超限/不可序列化：返回 false 并派发 error 事件，不静默丢弃。
@@ -1188,6 +1762,7 @@ class Lan extends EventEmitter {
       probe = JSON.stringify({
         t: 'msg', data: payload, to: to || undefined,
         from: this.deviceId, fromName: this.deviceName,
+        seq: 0, // 预留 seq 字段长度，实际帧只会更长几字节
       });
     } catch (_) {
       this._emitError('not_serializable');
@@ -1197,7 +1772,8 @@ class Lan extends EventEmitter {
       this._emitError('not_serializable');
       return false;
     }
-    if (Buffer.byteLength(probe, 'utf8') > MAX_LINE_BYTES) {
+    const probeBytes = Buffer.byteLength(probe, 'utf8');
+    if (probeBytes > this.opts.maxChunkedBytes) {
       this._emitError('message_too_large');
       return false;
     }
@@ -1211,19 +1787,31 @@ class Lan extends EventEmitter {
 
     if (this.role === 'host') {
       const base = { t: 'msg', data: payload, from: this.deviceId, fromName: this.deviceName };
-      if (to === undefined) {
-        let ok = true;
-        for (const m of this._members.values()) {
-          if (m.socket && !m.away) ok = this._write(m.socket, base) && ok;
-        }
+      if (to !== undefined) {
+        const target = this._members.get(to);
+        if (!target) return false;
+        base.to = to;
+        const entry = this._replayLog.append(base, [to]);
+        if (target.away || !target.socket) return true; // 已入日志，恢复时补发
+        const ok = this._writeMember(target, entry.frame);
+        if (!ok) this._emitError('message_too_large');
         return ok;
       }
-      const target = this._members.get(to);
-      if (!target || !target.socket || target.away) return false;
-      return this._write(target.socket, { ...base, to });
+      const entry = this._replayLog.append(base, [...this._members.keys()]);
+      let ok = true;
+      for (const m of this._members.values()) {
+        if (m.socket && !m.away) ok = this._writeMember(m, entry.frame) && ok;
+      }
+      if (!ok) this._emitError('message_too_large');
+      return ok;
     }
 
-    // peer：交给主机中继，from/fromName 由主机覆盖补全
+    // peer：交给主机中继，from/fromName/seq 由主机覆盖补全
+    if (probeBytes > MAX_LINE_BYTES && !this._hostCaps.includes('chunk') &&
+        !this._reconnecting) {
+      this._emitError('message_too_large');
+      return false;
+    }
     if (this._reconnecting || !this._socket) {
       if (this._sendQueue.length >= this.opts.sendQueueMax) {
         this._emitError('send_queue_full');
@@ -1234,7 +1822,9 @@ class Lan extends EventEmitter {
     }
     const msg = { t: 'msg', data: payload };
     if (to !== undefined) msg.to = to;
-    return this._write(this._socket, msg);
+    const ok = this._writeHost(msg);
+    if (!ok) this._emitError('message_too_large');
+    return ok;
   }
 
   broadcast(data) {
@@ -1245,12 +1835,10 @@ class Lan extends EventEmitter {
   ping() {
     const msg = { t: 'ping', ts: Date.now() };
     if (this.role === 'host') {
-      for (const m of this._members.values()) {
-        if (m.socket && !m.away) this._write(m.socket, msg);
-      }
+      for (const m of this._members.values()) this._writeMember(m, msg);
       return true;
     }
-    if (this.role === 'peer' && this._socket) return this._write(this._socket, msg);
+    if (this.role === 'peer' && this._socket) return this._writeHost(msg);
     return false;
   }
 
@@ -1280,18 +1868,20 @@ class Lan extends EventEmitter {
       for (const m of this._members.values()) {
         if (m.awayTimer) clearTimeout(m.awayTimer);
         if (m.socket && !m.away) {
-          this._write(m.socket, { t: 'bye', reason: 'host_left' });
+          this._writeMember(m, { t: 'bye', reason: 'host_left' });
           m.socket.end();
         }
       }
       this._members.clear();
       this._failures.clear();
+      this._replayLog.clear();
       await this._stopAnnounce();
       const server = this._server;
       this._server = null;
       this.role = 'none';
       this.room = null;
       this._code = null;
+      this._roomSecret = null;
       this._port = null;
       if (server) {
         await Promise.race([
@@ -1308,11 +1898,18 @@ class Lan extends EventEmitter {
       this._peers = [];
       this._joinTarget = null;
       this._resumeToken = null;
+      this._hostCaps = [];
       if (socket && !socket.destroyed) {
-        this._write(socket, { t: 'bye', reason: 'left' });
+        // 已加密会话 bye 加密发出；握手未完成（attempt）则明文 bye 对端忽略即可
+        if (this._encSession && socket === this._socket) this._writeHost({ t: 'bye', reason: 'left' });
+        else if (this._encSession) {
+          this._writeFrame(socket, { t: 'bye', reason: 'left' },
+            { encSession: this._encSession, chunkCap: false });
+        } else this._write(socket, { t: 'bye', reason: 'left' });
         socket.end();
         setTimeout(() => { try { socket.destroy(); } catch (_) {} }, 200).unref();
       }
+      this._encSession = null;
     }
     this._emitStateAndPeers();
   }
@@ -1330,7 +1927,7 @@ class Lan extends EventEmitter {
           if (now - m.lastSeenAt > this.opts.heartbeatTimeoutMs) {
             m.socket.destroy(); // close 处理里转 away 保留席位 / 移除
           } else {
-            this._write(m.socket, { t: 'ping', ts: now });
+            this._writeMember(m, { t: 'ping', ts: now });
           }
         }
       } else if (this.role === 'peer' && this._socket && !this._reconnecting) {
@@ -1338,7 +1935,7 @@ class Lan extends EventEmitter {
           this._emitError('host_timeout');
           this._socket.destroy(); // close 处理里进入 reconnecting
         } else {
-          this._write(this._socket, { t: 'ping', ts: now });
+          this._writeHost({ t: 'ping', ts: now });
         }
       }
     }, this.opts.heartbeatMs);
@@ -1628,10 +2225,17 @@ module.exports = {
   MAX_LINE_BYTES,
   SERVICE_TYPE,
   CAPS,
+  ENC_SUITE,
   DEFAULTS,
   isPrivateLanAddress,
   // 供向量认证测试的内部函数（非协议 API）
-  _internals: { writeLine, makeTokenBucket, sanitizeName, sanitizePeers, timingSafeEqualStr, roomCompatibility },
+  _internals: {
+    writeLine, makeTokenBucket, sanitizeName, sanitizePeers, timingSafeEqualStr,
+    roomCompatibility,
+    // v2 向量：密钥派生 / enc 帧 / chunk 重组 / replay 日志 / 秘密归一化
+    generateEph, encHelloField, parseEncField, deriveEncKeys, encSeal, encOpen,
+    encNonce, makeEncSession, normalizeSecret, makeChunkReassembler, makeReplayLog,
+  },
   // 供测试/调试的内部编解码（非协议 API）
   _dns: { buildPacket, parsePacket, encodeName, decodeName, encodeTxt, DNS_TYPE },
 };

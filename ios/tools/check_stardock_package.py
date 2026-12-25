@@ -25,8 +25,8 @@ def check(cond, msg):
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info.get('CFBundleShortVersionString') == '3.9.5'
-      and info.get('CFBundleVersion') == '395', 'version 3.9.5 (395)')
+check(info.get('CFBundleShortVersionString') == '3.10.0'
+      and info.get('CFBundleVersion') == '3100', 'version 3.10.0 (3100)')
 check('Copyright © 2026 xiaoyuzhou21' in
       info.get('NSHumanReadableCopyright', '')
       and 'PolyForm Noncommercial' in info.get('NSHumanReadableCopyright', ''),

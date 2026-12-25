@@ -20,6 +20,11 @@ import java.util.Map;
  * MainActivity — nothing is imported or joined silently):
  *   stardock://import?url=https%3A%2F%2Fexample.com%2Fapp.stardock
  *   stardock://join?host=192.168.1.5&port=54321&code=1234&room=Name
+ *     &s=<base64url 16B>   (v2 pairing-QR secret, auth=qr: the
+ *     secret is mixed into the ECDH key derivation, so scanning
+ *     the host's QR code verifies the encrypted channel; a
+ *     malformed s is rejected outright, never silently dropped
+ *     to an unverified join)
  *   stardock://join?addr=192.168.1.5%3A54321&code=1234
  *   stardock://lan?method=scan|nsd|manual|hotspot|usb
  *   stardock://paste   stardock://file   stardock://scan
@@ -81,6 +86,9 @@ final class QuickConnect {
         String code = "";
         String room = "";
         String method = "";
+        /** v2 pairing-QR secret (base64url 16B), "" when the
+         *  link carries none (manual-code join, unverified). */
+        String secret = "";
     }
 
     static boolean isValidMethod(String method) {
@@ -345,10 +353,16 @@ final class QuickConnect {
                         || !isValidHostChars(host)) {
                     return null;
                 }
+                String secret = trimOrEmpty(params.get("s"));
+                if (!secret.isEmpty()
+                        && LanProtocol.decodeSecret(secret) == null) {
+                    return null; // malformed s: never downgrade
+                }
                 link.kind = "join";
                 link.host = host;
                 link.port = port;
                 link.code = code;
+                link.secret = secret;
                 String room = trimOrEmpty(params.get("room"));
                 link.room = room.length() > MAX_ROOM_CHARS
                         ? room.substring(0, MAX_ROOM_CHARS) : room;
@@ -408,12 +422,23 @@ final class QuickConnect {
      *  camera opens StarDock via the stardock:// intent filter). */
     static String buildJoinLink(String host, int port, String code,
                                 String room) {
+        return buildJoinLink(host, port, code, room, null);
+    }
+
+    /** Pairing link with the v2 QR secret (s=...). Whoever holds
+     *  the link can join as QR-verified, so the UI labels it as a
+     *  credential, not a plain address. */
+    static String buildJoinLink(String host, int port, String code,
+                                String room, String secret) {
         StringBuilder sb = new StringBuilder("stardock://join?host=");
         sb.append(encode(host == null ? "" : host));
         sb.append("&port=").append(port);
         sb.append("&code=").append(encode(code == null ? "" : code));
         if (room != null && !room.trim().isEmpty()) {
             sb.append("&room=").append(encode(room.trim()));
+        }
+        if (secret != null && !secret.isEmpty()) {
+            sb.append("&s=").append(encode(secret));
         }
         return sb.toString();
     }

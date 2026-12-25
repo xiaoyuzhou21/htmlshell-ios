@@ -1,6 +1,7 @@
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 // 星坞 StarDock — experimental LAN multiplayer (protocol v1,
-// dialect convergence R-01…R-09). v3.8 adds direct join (manual
+// dialect convergence R-01…R-09; LAN v2 encryption / replay /
+// chunk layer below). v3.8 adds direct join (manual
 // IP:port + code, QR scan and the stardock://join deep link) for
 // networks where mDNS discovery is blocked (AP isolation, personal
 // hotspot, ...). All join paths end in the same TCP hello +
@@ -24,6 +25,33 @@
 // should answer with a state snapshot directed to peerJoined.id.
 // LAN only: manual joins accept private/loopback/link-local
 // addresses only, so nothing here is reachable from the internet.
+// LAN v2 (caps "enc","replay-log","chunk" on top of the v1
+// framing; hello/welcome keep v=1 so old hosts still accept us):
+// hello carries caps + enc:{suites:["P256-AES256GCM"],
+// eph:<base64 65B uncompressed P-256 public key>,
+// nonce:<base64 16B>, auth:"qr"|"code"|"none"} and the host
+// answers enc-hello with the same enc structure before welcome.
+// Keys: ECDH + HKDF-SHA256(ikm=shared||psk, salt=
+// clientNonce||hostNonce, info="stardock-lan-v2/c2h" | "/h2c"),
+// psk = the 128-bit secret in the QR/deep-link s= parameter
+// (auth "qr", host authenticated); manual-code joins mix no psk
+// (auth "code", encrypted but unauthenticated — UI says so) and
+// old plaintext peers stay usable unless the host enables
+// encryptionOnly (reject reason "enc_required"), labelled plain
+// in the UI. After enc-hello every packet travels as
+// {"t":"enc","n":counter,"d":"<base64 nonce12||ct+tag>"}
+// AES-256-GCM, AAD "stardock-lan-v2", counter strictly
+// increasing per direction (replay/reorder drops the link).
+// Replay: the host stamps a monotonic seq on every relayed msg,
+// keeps a ring log (500 entries / 2MB) and, on a resume hello
+// carrying lastSeq, replays the missed entries relevant to that
+// peer; beyond the log it sends {"t":"need_snapshot"} and fires
+// the sync hook so the host page pushes a snapshot. Clients
+// dedupe by seq; JS onMessage detail carries seq. Chunk: a
+// packet too large for one line (snapshot) is split into
+// {"t":"chunk","id","idx","total","data":<base64 slice>} frames
+// and reassembled by the receiver (<=4MB packet) when both
+// sides negotiated the chunk cap.
 #import <UIKit/UIKit.h>
 
 extern NSString * const HSLANStateChangedNotification;
@@ -55,6 +83,17 @@ extern NSString * const HSLANStateChangedNotification;
 // plain IP otherwise, nil when no LAN address is available.
 @property (nonatomic, copy, readonly) NSString *localAddress;
 @property (nonatomic, assign, readonly) NSInteger listenPort;
+// LAN v2 security state for UI labelling. encAuth is the weakest
+// link of the current session: "qr" (encrypted, QR-secret
+// authenticated), "code" (encrypted, manual code — host identity
+// unverified), "none" (encrypted, no auth material), "plain"
+// (legacy plaintext peer/host) or nil when idle. As host it is
+// the weakest authed member (nil while the room is empty).
+@property (nonatomic, copy, readonly) NSString *encAuth;
+@property (nonatomic, assign, readonly) BOOL encrypted;
+// Host setting (persisted): refuse plaintext (pre-v2) joiners
+// with reject reason "enc_required" instead of labelling them.
+@property (nonatomic, assign) BOOL encryptionOnly;
 
 // Page bridge callbacks (always invoked on the main queue).
 // onMessage: application messages only, {data, from, fromName?, to?}.
@@ -79,12 +118,24 @@ extern NSString * const HSLANStateChangedNotification;
             port:(NSInteger)port
             code:(NSString *)code
         roomName:(NSString *)roomName;
-// Host only: stardock://join?host=..&port=..&code=..&room=.. for the
-// QR code / copyable invite link; nil unless hosting with a LAN IP.
+// LAN v2: secret is the 16-byte QR/deep-link secret (s= param);
+// with it the session is auth "qr" (host authenticated), without
+// it auth "code" (encrypted, unverified). nil/invalid secret
+// behaves exactly like joinHost:port:code:roomName:.
+- (void)joinHost:(NSString *)host
+            port:(NSInteger)port
+            code:(NSString *)code
+        roomName:(NSString *)roomName
+          secret:(NSData *)secret;
+// Host only: stardock://join?host=..&port=..&code=..&room=..&s=..
+// (s = base64url 128-bit LAN v2 secret) for the QR code /
+// copyable invite link; nil unless hosting with a LAN IP.
 - (NSString *)joinURLString;
 // Parse a scanned / deep-linked join string. Accepts the
 // stardock://join?... form above. Returns
-// {host, port (NSNumber), code, room} or nil when malformed.
+// {host, port (NSNumber), code, room, secret? (NSData 16B)} or
+// nil when malformed (a malformed s= is malformed, never a
+// silent downgrade to unverified).
 + (NSDictionary *)joinParametersFromURLString:(NSString *)string;
 // Manual fallback: host is an IP literal (v4 or v6, optional %zone).
 // Returns NO and sets lastError for malformed/non-LAN addresses.

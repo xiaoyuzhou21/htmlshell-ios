@@ -39,7 +39,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Experimental LAN multiplayer engine, protocol v1 (standardized
+ * Experimental LAN multiplayer engine, protocol v2 (standardized
  * dialect shared with iOS/desktop; parameters live in
  * LanProtocol's standard table):
  *
@@ -102,6 +102,10 @@ import java.util.concurrent.TimeUnit;
 final class LanManager {
 
     static final String SERVICE_TYPE = "_stardock._tcp.";
+    /** Wire version stays 1 across all three platforms; v2
+     *  features (enc / replay-log / chunk) negotiate via caps
+     *  and the hello enc block. Peers without enc are legacy
+     *  plaintext, labelled as such unless enc-only refuses. */
     static final int PROTOCOL_V = 1;
     private static final int CONNECT_TIMEOUT_MS = 8_000;
     private static final int WELCOME_TIMEOUT_MS = 8_000;
@@ -113,12 +117,26 @@ final class LanManager {
         final String name;
         final boolean host;
         final boolean away;
+        /** v2 security label: encrypted channel, and how it was
+         *  authenticated ("qr" verified / "code" unverified /
+         *  "none"); legacy = plaintext v1 peer. */
+        final boolean encrypted;
+        final String auth;
+        final boolean legacy;
 
         Peer(String id, String name, boolean host, boolean away) {
+            this(id, name, host, away, false, "none", false);
+        }
+
+        Peer(String id, String name, boolean host, boolean away,
+             boolean encrypted, String auth, boolean legacy) {
             this.id = id;
             this.name = name;
             this.host = host;
             this.away = away;
+            this.encrypted = encrypted;
+            this.auth = auth == null ? "none" : auth;
+            this.legacy = legacy;
         }
     }
 
@@ -131,15 +149,36 @@ final class LanManager {
         /** TXT protocol version differs from ours: show the room
          *  as needing an upgrade instead of hiding it. */
         final boolean incompatible;
+        /** TXT protocol version (wire v, always 1 today). */
+        final int version;
+        /** TXT caps advertised enc: false = legacy plaintext
+         *  room (joinable, labelled 明文 v1 in the UI). */
+        final boolean encCapable;
 
         Discovered(String serviceName, String room, String hostName,
                    String address, int port, boolean incompatible) {
+            this(serviceName, room, hostName, address, port,
+                    incompatible, PROTOCOL_V);
+        }
+
+        Discovered(String serviceName, String room, String hostName,
+                   String address, int port, boolean incompatible,
+                   int version) {
+            this(serviceName, room, hostName, address, port,
+                    incompatible, version, true);
+        }
+
+        Discovered(String serviceName, String room, String hostName,
+                   String address, int port, boolean incompatible,
+                   int version, boolean encCapable) {
             this.serviceName = serviceName;
             this.room = room;
             this.hostName = hostName;
             this.address = address;
             this.port = port;
             this.incompatible = incompatible;
+            this.version = version;
+            this.encCapable = encCapable;
         }
     }
 
@@ -193,6 +232,21 @@ final class LanManager {
         volatile String byeReason = "";
         volatile boolean timedOut = false;
         volatile long lastPongAtMs = 0;
+        // v2 session state.
+        volatile LanProtocol.EncSession enc;
+        volatile String auth = "none";
+        volatile boolean legacy = false;
+        volatile boolean activated = false;
+        volatile boolean resumedJoin = false;
+        volatile long joinLastSeq = -1;
+        volatile LanProtocol.ResumeSeats.Seat claimedSeat;
+        final Set<String> peerCaps = Collections.newSetFromMap(
+                new java.util.concurrent.ConcurrentHashMap<>());
+        final LanProtocol.ChunkAssembler chunkAssembler =
+                new LanProtocol.ChunkAssembler();
+        private final java.util.concurrent.atomic.AtomicLong
+                chunkSeq = new java.util.concurrent.atomic
+                .AtomicLong(0);
 
         Conn(Socket socket) throws IOException {
             this.socket = socket;
@@ -227,7 +281,60 @@ final class LanManager {
         }
 
         boolean send(JSONObject obj) {
+            return sendEnvelope(obj.toString());
+        }
+
+        /** Handshake/reject frames only: always plaintext, even
+         *  once a session exists (enc-hello precedes it). */
+        boolean sendPlain(JSONObject obj) {
             return sendLine(obj.toString());
+        }
+
+        /**
+         * One application envelope: chunked when large and the
+         * peer advertised "chunk", then sealed when this
+         * connection negotiated encryption. Chunk frames ride
+         * inside the enc layer, so a snapshot is never visible
+         * as plaintext slices.
+         */
+        boolean sendEnvelope(String json) {
+            int bytes = json.getBytes(
+                    StandardCharsets.UTF_8).length;
+            if (bytes > LanProtocol.CHUNK_THRESHOLD_BYTES
+                    && peerCaps.contains("chunk")) {
+                String id = "c" + chunkSeq.incrementAndGet();
+                for (LanProtocol.Chunk chunk
+                        : LanProtocol.splitChunks(json, id)) {
+                    JSONObject frame = new JSONObject();
+                    try {
+                        frame.put("t", "chunk");
+                        frame.put("id", chunk.id);
+                        frame.put("idx", chunk.idx);
+                        frame.put("total", chunk.total);
+                        frame.put("data", chunk.data);
+                    } catch (Exception e) {
+                        return false;
+                    }
+                    if (!sendFrame(frame.toString())) return false;
+                }
+                return true;
+            }
+            return sendFrame(json);
+        }
+
+        private boolean sendFrame(String json) {
+            LanProtocol.EncSession session = enc;
+            if (session == null) return sendLine(json);
+            try {
+                LanProtocol.EncFrame sealed = session.seal(json);
+                JSONObject frame = new JSONObject();
+                frame.put("t", "enc");
+                frame.put("n", sealed.counter);
+                frame.put("d", sealed.data);
+                return sendLine(frame.toString());
+            } catch (Throwable e) {
+                return false;
+            }
         }
 
         private void writeLoop() {
@@ -333,6 +440,25 @@ final class LanManager {
     private volatile int joinPort = 0;
     private volatile String joinCode = "";
     private volatile String resumeToken = "";
+    // v2 security / replay state.
+    private volatile boolean encOnly = false;
+    private volatile byte[] roomSecret;      // host QR psk
+    private volatile byte[] joinSecret;      // scanned QR psk
+    private volatile boolean sessionEncrypted = false;
+    private volatile String sessionAuth = "none";
+    private volatile boolean sessionLegacy = false;
+    private final Set<String> hostCaps = Collections.newSetFromMap(
+            new java.util.concurrent.ConcurrentHashMap<>());
+    private final LanProtocol.SeqDedup seqDedup =
+            new LanProtocol.SeqDedup();
+    private final LanProtocol.ReplayLog replayLog =
+            new LanProtocol.ReplayLog();
+    /** Serialises seq assignment + log append + delivery and
+     *  resume replay, so a member can never see live messages
+     *  ahead of its replayed backlog (dedup would drop them).
+     *  Lock order: seqLock -> this. */
+    private final Object seqLock = new Object();
+    private final Set<Conn> pendingAck = new HashSet<>();
     private final LanProtocol.SendQueue sendQueue =
             new LanProtocol.SendQueue();
     private final LanProtocol.RateLimiter pageSendRate =
@@ -419,6 +545,56 @@ final class LanManager {
         return lastSendError;
     }
 
+    /** Host enc-only switch: refuse plaintext (v1 / no-enc)
+     *  joins. Existing members are unaffected. */
+    void setEncOnly(boolean on) {
+        encOnly = on;
+    }
+
+    boolean encOnly() {
+        return encOnly;
+    }
+
+    /** Base64url QR secret for the pairing link, or null when
+     *  not hosting. Holding the link = holding the credential. */
+    String roomSecretB64() {
+        byte[] secret = roomSecret;
+        return state == State.HOSTING && secret != null
+                ? LanProtocol.encodeSecret(secret) : null;
+    }
+
+    boolean sessionEncrypted() {
+        return sessionEncrypted;
+    }
+
+    String sessionAuth() {
+        return sessionAuth;
+    }
+
+    boolean sessionLegacy() {
+        return sessionLegacy;
+    }
+
+    int encryptedPeerCount() {
+        int n = 0;
+        synchronized (this) {
+            for (Conn c : clients.values()) {
+                if (c.enc != null) n++;
+            }
+        }
+        return n;
+    }
+
+    int plaintextPeerCount() {
+        int n = 0;
+        synchronized (this) {
+            for (Conn c : clients.values()) {
+                if (c.enc == null) n++;
+            }
+        }
+        return n;
+    }
+
     void setSelfName(String name) {
         if (state == State.IDLE) {
             selfName = LanProtocol.sanitizeName(name, selfName);
@@ -493,6 +669,9 @@ final class LanManager {
         if (state != State.IDLE) return false;
         room = LanProtocol.sanitizeName(roomName, selfName);
         code = LanProtocol.generateCode(random);
+        roomSecret = LanProtocol.generateSecret(random);
+        replayLog.clear();
+        pendingAck.clear();
         hostId = selfId;
         clients.clear();
         seats.clear();
@@ -606,7 +785,8 @@ final class LanManager {
                 reject(conn, "bad_hello");
                 return;
             }
-            if (hello.optInt("v", 0) != PROTOCOL_V) {
+            int helloV = hello.optInt("v", 0);
+            if (helloV != PROTOCOL_V) {
                 reject(conn, "bad_version");
                 return;
             }
@@ -617,6 +797,49 @@ final class LanManager {
             }
             String peerName = LanProtocol.sanitizeName(
                     hello.optString("name"), "StarDock");
+            parseCaps(hello.optJSONArray("caps"), conn.peerCaps);
+
+            // v2 encryption negotiation. A present-but-malformed
+            // enc block is a hard failure (bad_enc), never a
+            // silent plaintext downgrade; an absent enc block is
+            // a plaintext peer, refused only under enc-only.
+            JSONObject encBlock = hello.optJSONObject("enc");
+            LanProtocol.EncHandshake handshake = null;
+            String auth = "none";
+            if (encBlock != null) {
+                auth = encBlock.optString("auth", "none");
+                if (!"qr".equals(auth) && !"code".equals(auth)
+                        && !"none".equals(auth)) {
+                    reject(conn, "bad_enc");
+                    return;
+                }
+                if (!capsContain(encBlock.optJSONArray("suites"),
+                        LanProtocol.ENC_SUITE)) {
+                    reject(conn, "bad_enc");
+                    return;
+                }
+                handshake = new LanProtocol.EncHandshake(random);
+                try {
+                    conn.enc = handshake.finish(
+                            encBlock.optString("eph"),
+                            encBlock.optString("nonce"),
+                            "qr".equals(auth) ? roomSecret : null,
+                            false, random);
+                } catch (Throwable e) {
+                    conn.enc = null;
+                    reject(conn, "bad_enc");
+                    return;
+                }
+                conn.auth = auth;
+            } else {
+                conn.legacy = !conn.peerCaps.contains("enc");
+                conn.auth = "none";
+                if (encOnly) {
+                    reject(conn, "enc_required");
+                    return;
+                }
+            }
+
             long now = System.currentTimeMillis();
             // Resume first: a valid token reclaims the held seat
             // without the pairing code and bypasses code
@@ -647,47 +870,71 @@ final class LanManager {
             }
             String newToken =
                     LanProtocol.generateResumeToken(random);
+            conn.id = peerId;
+            conn.name = peerName;
+            conn.resumeToken = newToken;
+            conn.resumedJoin = resumed;
+            conn.claimedSeat = claimed;
+            conn.joinLastSeq = hello.has("lastSeq")
+                    ? hello.optLong("lastSeq", -1) : -1;
+            if (conn.joinLastSeq < 0) conn.joinLastSeq = -1;
+
+            // Capacity check before welcome (pending-ack
+            // connections hold their spot too).
             synchronized (this) {
                 if (state != State.HOSTING) {
                     conn.closeNow();
                     return;
                 }
-                Conn old = clients.get(peerId);
                 int people = 1 + clients.size()
-                        + seats.size(now);
-                if (old == null
+                        + seats.size(now) + pendingAck.size();
+                if (!clients.containsKey(peerId)
                         && people >= LanProtocol.MAX_ROOM_PEOPLE) {
                     if (claimed != null) seats.reserve(claimed);
+                    conn.claimedSeat = null;
                     reject(conn, "room_full");
                     return;
                 }
-                if (old != null) old.closeNow(); // same id returns
-                conn.id = peerId;
-                conn.name = peerName;
-                conn.resumeToken = newToken;
-                conn.authenticated = true;
-                clients.put(peerId, conn);
-                unauthenticatedConns--;
-                rebuildRosterLocked();
             }
-            JSONObject welcome = new JSONObject();
-            welcome.put("t", "welcome");
-            welcome.put("v", PROTOCOL_V);
-            welcome.put("id", selfId);
-            welcome.put("name", selfName);
-            welcome.put("room", room);
-            welcome.put("peers", rosterJson());
-            welcome.put("resumeToken", newToken);
-            welcome.put("caps", capsJson());
-            if (!conn.send(welcome)) {
-                conn.cleanBye = true; // never welcomed: no seat
+
+            if (handshake != null) {
+                // enc-hello (plaintext handshake), then the
+                // welcome sealed. The seat activates only when
+                // the client's first sealed frame (enc-ack)
+                // proves it derived the same keys — for auth=qr
+                // that proves possession of the QR secret.
+                JSONObject encHello = new JSONObject();
+                encHello.put("t", "enc-hello");
+                encHello.put("v", PROTOCOL_V);
+                encHello.put("caps", capsJson());
+                encHello.put("enc", encBlockJson(handshake, auth));
+                synchronized (this) {
+                    pendingAck.add(conn);
+                }
+                if (!conn.sendPlain(encHello)) {
+                    conn.cleanBye = true;
+                    return;
+                }
+                JSONObject welcome = welcomeJson(conn, helloV);
+                if (!conn.send(welcome)) {
+                    conn.cleanBye = true; // never welcomed
+                    return;
+                }
+                readLoop(conn, true);
+                return;
+            }
+
+            // Plaintext (v1 legacy or v2 without enc): activate
+            // immediately, welcome + replay under seqLock so no
+            // live message can overtake them.
+            if (!activateClient(conn, helloV, true)) {
+                conn.cleanBye = true;
                 return;
             }
             broadcastPeers(conn.id);
             postPeers();
             postMessage(peersEnvelope());
             postMessage(syncEnvelope(conn, resumed));
-
             readLoop(conn, true);
         } catch (Throwable ignored) {
             // Timeout / unbounded line / reset / hostile payload:
@@ -702,6 +949,7 @@ final class LanManager {
                             unauthenticatedConns--;
                         }
                     }
+                    pendingAck.remove(conn);
                     wasMember = conn.id != null
                             && clients.get(conn.id) == conn;
                     if (wasMember) {
@@ -717,10 +965,19 @@ final class LanManager {
                                             conn.resumeToken,
                                             System.currentTimeMillis()
                                                     + LanProtocol
-                                                    .RESUME_SEAT_MS));
+                                                    .RESUME_SEAT_MS,
+                                            conn.enc != null,
+                                            conn.auth, conn.legacy));
                         }
                         rebuildRosterLocked();
+                    } else if (conn.claimedSeat != null
+                            && state == State.HOSTING
+                            && !conn.cleanBye) {
+                        // Encrypted join never proved itself:
+                        // hand the held seat back untouched.
+                        seats.reserve(conn.claimedSeat);
                     }
+                    conn.claimedSeat = null;
                 }
                 if (!conn.isGracefulClosing()) conn.closeNow();
                 if (wasMember && state == State.HOSTING) {
@@ -737,12 +994,123 @@ final class LanManager {
         }
     }
 
+    private JSONObject encBlockJson(
+            LanProtocol.EncHandshake handshake, String auth)
+            throws Exception {
+        JSONObject enc = new JSONObject();
+        JSONArray suites = new JSONArray();
+        suites.put(LanProtocol.ENC_SUITE);
+        enc.put("suites", suites);
+        enc.put("eph", handshake.ephBase64());
+        enc.put("nonce", handshake.nonceBase64());
+        enc.put("auth", auth);
+        return enc;
+    }
+
+    /** Welcome envelope; roster includes the joining member
+     *  even while its enc-ack is still pending. */
+    private JSONObject welcomeJson(Conn conn, int helloV)
+            throws Exception {
+        JSONObject welcome = new JSONObject();
+        welcome.put("t", "welcome");
+        welcome.put("v", helloV);
+        welcome.put("id", selfId);
+        welcome.put("name", selfName);
+        welcome.put("room", room);
+        welcome.put("peers", rosterJsonWith(conn));
+        welcome.put("resumeToken", conn.resumeToken);
+        welcome.put("caps", capsJson());
+        welcome.put("seq", replayLog.currentSeq());
+        welcome.put("encrypted", conn.enc != null);
+        welcome.put("auth", conn.auth);
+        if (conn.enc != null) {
+            JSONObject encInfo = new JSONObject();
+            encInfo.put("suite", LanProtocol.ENC_SUITE);
+            encInfo.put("auth", conn.auth);
+            welcome.put("enc", encInfo);
+        }
+        return welcome;
+    }
+
+    /**
+     * Move a welcomed connection into the room and deliver its
+     * replay backlog (or need_snapshot) atomically against live
+     * routing. sendWelcome=true for the plaintext path (welcome
+     * inside the lock); the encrypted path already sent it.
+     */
+    private boolean activateClient(Conn conn, int helloV,
+                                   boolean sendWelcome) {
+        synchronized (seqLock) {
+            synchronized (this) {
+                if (state != State.HOSTING) return false;
+                Conn old = clients.get(conn.id);
+                if (old != null && old != conn) old.closeNow();
+                clients.put(conn.id, conn);
+                if (!conn.authenticated) {
+                    conn.authenticated = true;
+                    unauthenticatedConns--;
+                }
+                pendingAck.remove(conn);
+                conn.activated = true;
+                conn.claimedSeat = null;
+                rebuildRosterLocked();
+            }
+            try {
+                if (sendWelcome
+                        && !conn.send(welcomeJson(conn, helloV))) {
+                    return false;
+                }
+                replayTo(conn);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Caller holds seqLock. Replay what the member missed, or
+     *  answer need_snapshot when the gap left the ring. Fresh
+     *  joins (no lastSeq, not resumed) get neither — the host
+     *  page's sync hook pushes them a snapshot instead. */
+    private void replayTo(Conn conn) {
+        if (!conn.peerCaps.contains("replay-log")) {
+            return;
+        }
+        long lastSeq = conn.joinLastSeq;
+        if (lastSeq < 0 && !conn.resumedJoin) return;
+        if (lastSeq < 0) lastSeq = 0;
+        List<LanProtocol.ReplayLog.Entry> missed =
+                replayLog.since(lastSeq, conn.id);
+        if (missed == null) {
+            JSONObject need = new JSONObject();
+            try {
+                need.put("t", "need_snapshot");
+                need.put("seq", replayLog.currentSeq());
+            } catch (Exception ignored) {
+            }
+            conn.send(need);
+            return;
+        }
+        for (LanProtocol.ReplayLog.Entry e : missed) {
+            JSONObject env = parseObject(e.envelope);
+            if (env != null) {
+                try {
+                    env.put("replay", true);
+                } catch (Exception ignored) {
+                }
+                conn.sendEnvelope(env.toString());
+            } else {
+                conn.sendEnvelope(e.envelope);
+            }
+        }
+    }
+
     private void reject(Conn conn, String reason) {
         try {
             JSONObject r = new JSONObject();
             r.put("t", "reject");
             r.put("reason", reason);
-            conn.send(r);
+            conn.sendPlain(r);
         } catch (Exception ignored) {
         }
         conn.closeGracefully();
@@ -750,10 +1118,24 @@ final class LanManager {
 
     private static JSONArray capsJson() {
         JSONArray caps = new JSONArray();
-        caps.put("resume");
-        caps.put("sync-hook");
-        caps.put("bye-reason");
+        for (String cap : LanProtocol.CAPS_V2) caps.put(cap);
         return caps;
+    }
+
+    private static void parseCaps(JSONArray arr, Set<String> out) {
+        if (arr == null) return;
+        for (int i = 0; i < arr.length() && i < 32; i++) {
+            String cap = arr.optString(i).trim();
+            if (!cap.isEmpty() && cap.length() <= 32) out.add(cap);
+        }
+    }
+
+    private static boolean capsContain(JSONArray arr, String want) {
+        if (arr == null) return false;
+        for (int i = 0; i < arr.length() && i < 32; i++) {
+            if (want.equals(arr.optString(i))) return true;
+        }
+        return false;
     }
 
     /** Host-page hook: a member joined/resumed, push a snapshot. */
@@ -766,6 +1148,9 @@ final class LanManager {
             peer.put("name", member.name);
             peer.put("host", false);
             peer.put("away", false);
+            peer.put("encrypted", member.enc != null);
+            peer.put("auth", member.auth);
+            peer.put("legacy", member.legacy);
             env.put("peer", peer);
             env.put("peers", rosterJson());
             env.put("resumed", resumed);
@@ -774,10 +1159,19 @@ final class LanManager {
         return env;
     }
 
+
     // --------------------------------------------------------- client
 
     synchronized boolean join(String host, int port, String joinCode,
                               String roomHint) {
+        return join(host, port, joinCode, roomHint, null);
+    }
+
+    /** secretB64: base64url QR secret from the pairing link
+     *  (auth=qr, verified), or null for a manual-code join
+     *  (auth=code, encrypted but unverified). */
+    synchronized boolean join(String host, int port, String joinCode,
+                              String roomHint, String secretB64) {
         if (state != State.IDLE) return false;
         if (!LanProtocol.isValidCode(joinCode)) {
             postError("bad_code");
@@ -797,6 +1191,18 @@ final class LanManager {
         joinHost = host.trim();
         joinPort = port;
         this.joinCode = joinCode;
+        joinSecret = secretB64 == null || secretB64.isEmpty()
+                ? null : LanProtocol.decodeSecret(secretB64);
+        if (secretB64 != null && !secretB64.isEmpty()
+                && joinSecret == null) {
+            postError("enc_failed");
+            return false;
+        }
+        sessionEncrypted = false;
+        sessionAuth = "none";
+        sessionLegacy = false;
+        hostCaps.clear();
+        seqDedup.reset();
         resumeToken = "";
         sendQueue.clear();
         final int gen = ++joinGen;
@@ -851,6 +1257,11 @@ final class LanManager {
             room = "";
             hostId = "";
             resumeToken = "";
+            joinSecret = null;
+            sessionEncrypted = false;
+            sessionAuth = "none";
+            sessionLegacy = false;
+            seqDedup.reset();
             sendQueue.clear();
             stopPinger();
         }
@@ -864,6 +1275,13 @@ final class LanManager {
      * Initial attempts report failures immediately; reconnect
      * attempts stay quiet and return RETRY for transient causes
      * so the backoff loop can try again.
+     *
+     * Wire v stays 1; hello carries caps + enc{...}. A v2 host
+     * answers enc-hello + sealed welcome and we prove the keys
+     * with a sealed enc-ack. A legacy host ignores enc and
+     * answers a plaintext welcome: accepted only without a QR
+     * secret (a scanned secret must never be downgraded away)
+     * and labelled legacy plaintext in the UI.
      */
     private Attempt attemptConnect(int gen, boolean reconnecting) {
         Conn conn = null;
@@ -881,6 +1299,11 @@ final class LanManager {
             socket.setTcpNoDelay(true);
             conn = new Conn(socket);
             pendingConn = conn;
+            boolean hadPriorSession = !resumeToken.isEmpty()
+                    || seqDedup.last() > 0;
+            String auth = joinSecret != null ? "qr" : "code";
+            LanProtocol.EncHandshake handshake =
+                    new LanProtocol.EncHandshake(random);
             JSONObject hello = new JSONObject();
             hello.put("t", "hello");
             hello.put("v", PROTOCOL_V);
@@ -888,21 +1311,21 @@ final class LanManager {
             hello.put("name", selfName);
             hello.put("id", selfId);
             hello.put("caps", capsJson());
+            hello.put("enc", encBlockJson(handshake, auth));
+            if (hadPriorSession) {
+                hello.put("lastSeq", seqDedup.last());
+            }
             if (!resumeToken.isEmpty()) {
                 hello.put("resumeToken", resumeToken);
             }
-            if (!conn.send(hello)) {
+            if (!conn.sendPlain(hello)) {
                 return attemptFailed(gen, reconnecting,
                         "connect_failed");
             }
             long deadline = System.currentTimeMillis()
                     + WELCOME_TIMEOUT_MS;
-            LanProtocol.Frame frame = LanProtocol.readFrame(
-                    conn.in, LanProtocol.MAX_LINE_BYTES, deadline,
-                    ms -> socket.setSoTimeout(ms));
-            JSONObject reply = frame.kind
-                    == LanProtocol.FrameKind.LINE
-                    ? parseObject(frame.line) : null;
+            JSONObject reply = readHandshakeFrame(conn, socket,
+                    deadline);
             if (reply == null) {
                 return attemptFailed(gen, reconnecting,
                         "connect_failed");
@@ -916,14 +1339,79 @@ final class LanManager {
                 return attemptFailed(gen, reconnecting,
                         mapRejectReason(reason));
             }
-            if (!"welcome".equals(reply.optString("t"))) {
+            JSONObject welcome;
+            boolean encryptedSession =
+                    "enc-hello".equals(reply.optString("t"));
+            if (encryptedSession) {
+                JSONObject encBlock = reply.optJSONObject("enc");
+                if (encBlock == null || !capsContain(
+                        encBlock.optJSONArray("suites"),
+                        LanProtocol.ENC_SUITE)) {
+                    return attemptFailed(gen, reconnecting,
+                            "enc_failed");
+                }
+                hostCaps.clear();
+                parseCaps(reply.optJSONArray("caps"), hostCaps);
+                try {
+                    conn.enc = handshake.finish(
+                            encBlock.optString("eph"),
+                            encBlock.optString("nonce"),
+                            joinSecret, true, random);
+                } catch (Throwable e) {
+                    return attemptFailed(gen, reconnecting,
+                            "enc_failed");
+                }
+                conn.auth = auth;
+                JSONObject sealed = readHandshakeFrame(conn,
+                        socket, deadline);
+                if (sealed == null
+                        || !"enc".equals(sealed.optString("t"))) {
+                    return attemptFailed(gen, reconnecting,
+                            "enc_failed");
+                }
+                try {
+                    String plain = conn.enc.open(
+                            sealed.optLong("n", -1),
+                            sealed.optString("d"));
+                    welcome = parseObject(plain);
+                } catch (Throwable e) {
+                    // Wrong QR secret or a man in the middle:
+                    // the welcome does not open. Never retry
+                    // as plaintext.
+                    return attemptFailed(gen, reconnecting,
+                            "enc_auth_failed");
+                }
+                if (welcome == null) {
+                    return attemptFailed(gen, reconnecting,
+                            "enc_failed");
+                }
+            } else if ("welcome".equals(reply.optString("t"))) {
+                // Legacy host ignored enc. With a QR secret this
+                // is a downgrade and is refused; a code join
+                // proceeds as labelled plaintext v1.
+                if (joinSecret != null) {
+                    return attemptFailed(gen, reconnecting,
+                            "enc_auth_failed");
+                }
+                welcome = reply;
+                conn.legacy = true;
+                conn.auth = "none";
+                hostCaps.clear();
+            } else {
+                return attemptFailed(gen, reconnecting,
+                        "enc_failed");
+            }
+            if (!"welcome".equals(welcome.optString("t"))) {
                 return attemptFailed(gen, reconnecting,
                         "connect_failed");
             }
-            if (reply.optInt("v", 0) != PROTOCOL_V) {
+            int welcomeV = welcome.optInt("v", 0);
+            if (welcomeV != PROTOCOL_V) {
                 return attemptFailed(gen, reconnecting,
                         "bad_version");
             }
+            parseCaps(welcome.optJSONArray("caps"), hostCaps);
+            long welcomeSeq = welcome.optLong("seq", 0);
             synchronized (this) {
                 if (gen != joinGen || (state != State.JOINING
                         && state != State.RECONNECTING)) {
@@ -932,16 +1420,36 @@ final class LanManager {
                 }
                 hostConn = conn;
                 pendingConn = null;
-                hostId = truncate(reply.optString("id"), 64);
+                hostId = truncate(welcome.optString("id"), 64);
                 String welcomeRoom =
-                        truncate(reply.optString("room"), 64);
+                        truncate(welcome.optString("room"), 64);
                 if (!welcomeRoom.isEmpty()) room = welcomeRoom;
-                roster = parseRoster(reply.optJSONArray("peers"));
+                roster = parseRoster(
+                        welcome.optJSONArray("peers"));
                 resumeToken = truncate(
-                        reply.optString("resumeToken"), 128);
+                        welcome.optString("resumeToken"), 128);
+                sessionEncrypted = conn.enc != null;
+                sessionAuth = conn.auth;
+                sessionLegacy = conn.legacy;
                 state = State.CONNECTED;
             }
             welcomed = true;
+            if (!hadPriorSession && encryptedSession) {
+                // Fresh join: history before the welcome is the
+                // sync snapshot's job, not replay's.
+                seqDedup.advanceTo(welcomeSeq);
+            }
+            if (encryptedSession) {
+                // Prove key (and QR secret) possession; the host
+                // activates the seat and replays from lastSeq.
+                JSONObject ack = new JSONObject();
+                ack.put("t", "enc-ack");
+                ack.put("lastSeq", hadPriorSession
+                        ? seqDedup.last() : welcomeSeq);
+                if (!conn.send(ack)) {
+                    return sessionEnded(gen, conn);
+                }
+            }
             synchronized (this) {
                 if (gen == joinGen && state == State.CONNECTED) {
                     startPinger();
@@ -967,11 +1475,26 @@ final class LanManager {
         }
     }
 
+    private JSONObject readHandshakeFrame(Conn conn, Socket socket,
+                                          long deadline) {
+        try {
+            LanProtocol.Frame frame = LanProtocol.readFrame(
+                    conn.in, LanProtocol.MAX_LINE_BYTES, deadline,
+                    ms -> socket.setSoTimeout(ms));
+            return frame.kind == LanProtocol.FrameKind.LINE
+                    ? parseObject(frame.line) : null;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
     private static String mapRejectReason(String reason) {
         if ("bad_code".equals(reason)
                 || "rate_limited".equals(reason)
                 || "bad_version".equals(reason)
-                || "room_full".equals(reason)) {
+                || "room_full".equals(reason)
+                || "enc_required".equals(reason)
+                || "bad_enc".equals(reason)) {
             return reason;
         }
         return "connect_failed";
@@ -1011,6 +1534,11 @@ final class LanManager {
                 room = "";
                 hostId = "";
                 resumeToken = "";
+                joinSecret = null;
+                sessionEncrypted = false;
+                sessionAuth = "none";
+                sessionLegacy = false;
+                seqDedup.reset();
                 sendQueue.clear();
             } else if (live) {
                 state = State.RECONNECTING;
@@ -1036,6 +1564,11 @@ final class LanManager {
             room = "";
             hostId = "";
             resumeToken = "";
+            joinSecret = null;
+            sessionEncrypted = false;
+            sessionAuth = "none";
+            sessionLegacy = false;
+            seqDedup.reset();
             sendQueue.clear();
             stopPinger();
         }
@@ -1050,6 +1583,7 @@ final class LanManager {
             if (state == State.JOINING) {
                 state = State.IDLE;
                 room = "";
+                joinSecret = null;
             }
         }
         postState();
@@ -1066,21 +1600,17 @@ final class LanManager {
 
     // ------------------------------------------------------ read loop
 
-    /**
-     * Shared per-connection read loop. asHost=true: this conn is
-     * a client of our room (relay its messages); false: this
-     * conn is our link to the host (deliver to the page).
-     *
-     * The dead-peer deadline is absolute per frame: only a
-     * complete inbound line proves liveness, so a drip of
-     * partial bytes cannot keep a dead peer alive past
-     * DEAD_AFTER_MS. Consecutive invalid JSON (10) and
-     * consecutive oversize lines (3) disconnect the sender;
-     * application messages are rate-limited per connection.
-     */
     private void readLoop(Conn conn, boolean asHost) {
+        // Encrypted host-side joins must prove themselves with
+        // enc-ack promptly; the ack deadline is absolute too.
+        long ackDeadline = asHost && conn.enc != null
+                && !conn.activated
+                ? System.currentTimeMillis() + WELCOME_TIMEOUT_MS
+                : 0;
         long deadline = System.currentTimeMillis()
                 + LanProtocol.DEAD_AFTER_MS;
+        if (ackDeadline > 0) deadline = Math.min(deadline,
+                ackDeadline);
         int badJson = 0;
         int oversize = 0;
         while (conn.open) {
@@ -1099,6 +1629,12 @@ final class LanManager {
             if (frame.kind == LanProtocol.FrameKind.EOF) return;
             deadline = System.currentTimeMillis()
                     + LanProtocol.DEAD_AFTER_MS;
+            if (ackDeadline > 0 && !conn.activated) {
+                if (System.currentTimeMillis() > ackDeadline) {
+                    return; // never proved the keys
+                }
+                deadline = Math.min(deadline, ackDeadline);
+            }
             if (frame.kind == LanProtocol.FrameKind.OVERSIZE) {
                 if (++oversize
                         >= LanProtocol.OVERSIZE_LINE_LIMIT) {
@@ -1121,54 +1657,151 @@ final class LanManager {
                     System.currentTimeMillis())) {
                 continue; // flood: drop frame, keep connection
             }
-            String t = obj.optString("t");
-            switch (t) {
-                case "ping": {
-                    // Legit pings arrive every 10s; cap pong
-                    // replies so a ping flood cannot amplify.
-                    long nowMs = System.currentTimeMillis();
-                    if (nowMs - conn.lastPongAtMs < 500) break;
-                    conn.lastPongAtMs = nowMs;
-                    JSONObject pong = new JSONObject();
-                    try {
-                        pong.put("t", "pong");
-                        if (obj.has("ts")) {
-                            pong.put("ts", obj.get("ts"));
-                        }
-                    } catch (Exception ignored) {
-                    }
-                    conn.send(pong);
-                    break;
-                }
-                case "pong":
-                    break;
-                case "bye":
-                    conn.cleanBye = true;
-                    conn.byeReason =
-                            truncate(obj.optString("reason"), 64);
-                    return;
-                case "msg":
-                    if (!conn.msgRate.tryAcquire(
-                            System.currentTimeMillis())) {
-                        break; // over 300/s: drop, stay connected
-                    }
-                    if (asHost) {
-                        relayFromClient(conn, obj);
-                    } else {
-                        postMessage(obj);
-                    }
-                    break;
-                case "peers":
-                    if (!asHost) {
-                        roster = parseRoster(
-                                obj.optJSONArray("peers"));
-                        postPeers();
-                        postMessage(obj);
-                    }
-                    break;
-                default:
-                    break; // unknown types ignored (forward-compat)
+            if (!handleWireFrame(conn, asHost, obj)) return;
+        }
+    }
+
+    /**
+     * One wire frame: unseal enc, reassemble chunk, then handle
+     * the inner envelope. Returns false when the connection must
+     * close (plaintext on an encrypted connection, failed tag,
+     * replayed counter, hostile chunking, bye).
+     */
+    private boolean handleWireFrame(Conn conn, boolean asHost,
+                                    JSONObject obj) {
+        String t = obj.optString("t");
+        if ("enc".equals(t)) {
+            if (conn.enc == null) return false;
+            final String plain;
+            try {
+                plain = conn.enc.open(obj.optLong("n", -1),
+                        obj.optString("d"));
+            } catch (Throwable e) {
+                return false; // tag failure / counter replay
             }
+            JSONObject inner = parseObject(plain);
+            if (inner == null) return false;
+            return handleEnvelope(conn, asHost, inner);
+        }
+        if (conn.enc != null) {
+            return false; // plaintext after enc handshake
+        }
+        return handleEnvelope(conn, asHost, obj);
+    }
+
+    private boolean handleEnvelope(Conn conn, boolean asHost,
+                                   JSONObject obj) {
+        String t = obj.optString("t");
+        if (asHost && conn.enc != null && !conn.activated
+                && !"enc-ack".equals(t) && !"bye".equals(t)) {
+            // First valid sealed frame = proof of key/secret
+            // possession (some platforms send no enc-ack).
+            if (!activateClient(conn, PROTOCOL_V, false)) {
+                conn.cleanBye = true;
+                return false;
+            }
+            broadcastPeers(conn.id);
+            postPeers();
+            postMessage(peersEnvelope());
+            postMessage(syncEnvelope(conn, conn.resumedJoin));
+        }
+        switch (t) {
+            case "chunk": {
+                final String complete;
+                try {
+                    complete = conn.chunkAssembler.accept(
+                            new LanProtocol.Chunk(
+                                    obj.optString("id"),
+                                    obj.optInt("idx", -1),
+                                    obj.optInt("total", -1),
+                                    obj.optString("data")),
+                            System.currentTimeMillis());
+                } catch (Throwable e) {
+                    return false; // hostile chunking
+                }
+                if (complete == null) return true;
+                JSONObject inner = parseObject(complete);
+                if (inner == null) return false;
+                if ("chunk".equals(inner.optString("t"))
+                        || "enc".equals(inner.optString("t"))) {
+                    return false; // no nested wrapping
+                }
+                return handleEnvelope(conn, asHost, inner);
+            }
+            case "enc-ack": {
+                if (!asHost || conn.activated) return true;
+                if (obj.has("lastSeq")) {
+                    long ackSeq = obj.optLong("lastSeq", -1);
+                    if (ackSeq >= 0) conn.joinLastSeq = ackSeq;
+                }
+                if (!activateClient(conn, PROTOCOL_V, false)) {
+                    conn.cleanBye = true;
+                    return false;
+                }
+                broadcastPeers(conn.id);
+                postPeers();
+                postMessage(peersEnvelope());
+                postMessage(syncEnvelope(conn, conn.resumedJoin));
+                return true;
+            }
+            case "ping": {
+                // Legit pings arrive every 10s; cap pong
+                // replies so a ping flood cannot amplify.
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - conn.lastPongAtMs < 500) return true;
+                conn.lastPongAtMs = nowMs;
+                JSONObject pong = new JSONObject();
+                try {
+                    pong.put("t", "pong");
+                    if (obj.has("ts")) {
+                        pong.put("ts", obj.get("ts"));
+                    }
+                } catch (Exception ignored) {
+                }
+                conn.send(pong);
+                return true;
+            }
+            case "pong":
+                return true;
+            case "bye":
+                conn.cleanBye = true;
+                conn.byeReason =
+                        truncate(obj.optString("reason"), 64);
+                return false;
+            case "msg": {
+                if (!conn.msgRate.tryAcquire(
+                        System.currentTimeMillis())) {
+                    return true; // over 300/s: drop, stay connected
+                }
+                if (asHost) {
+                    relayFromClient(conn, obj);
+                } else {
+                    // Seq de-duplication: replay overlap and
+                    // retransmits never reach the page twice.
+                    if (obj.has("seq") && !seqDedup.accept(
+                            obj.optLong("seq", 0))) {
+                        return true;
+                    }
+                    postMessage(obj);
+                }
+                return true;
+            }
+            case "peers":
+                if (!asHost) {
+                    roster = parseRoster(
+                            obj.optJSONArray("peers"));
+                    postPeers();
+                    postMessage(obj);
+                }
+                return true;
+            case "need_snapshot":
+                if (!asHost) {
+                    seqDedup.advanceTo(obj.optLong("seq", 0));
+                    postMessage(obj);
+                }
+                return true;
+            default:
+                return true; // unknown types ignored (forward-compat)
         }
     }
 
@@ -1188,30 +1821,50 @@ final class LanManager {
         }
     }
 
+    /**
+     * Assign the next room seq, append to the replay log and
+     * deliver — atomically under seqLock, so per-connection
+     * delivery order always matches seq order and resume replay
+     * cannot interleave with live traffic.
+     */
     private void routeFromHost(JSONObject env, String to,
-                               String excludeId) {
-        if (to != null && !to.isEmpty()) {
-            if (to.equals(selfId)) {
-                postMessage(env);
+                               String fromId) {
+        synchronized (seqLock) {
+            try {
+                long seq = replayLog.nextSeq();
+                env.put("seq", seq);
+                replayLog.append(new LanProtocol.ReplayLog.Entry(
+                        seq, env.toString(),
+                        to == null ? "" : to, fromId));
+            } catch (Exception ignored) {
+            }
+            String json = env.toString();
+            if (to != null && !to.isEmpty()) {
+                if (to.equals(selfId)) {
+                    postMessage(env);
+                    return;
+                }
+                Conn target;
+                synchronized (this) {
+                    target = clients.get(to);
+                }
+                // Missing or away target: drop (no offline
+                // mailbox; the replay log covers resume).
+                if (target != null) target.sendEnvelope(json);
                 return;
             }
-            Conn target;
+            // Broadcast: host page (unless host is the sender)
+            // + every other live client.
+            if (!selfId.equals(fromId)) postMessage(env);
+            List<Conn> targets;
             synchronized (this) {
-                target = clients.get(to);
+                targets = new ArrayList<>(clients.values());
             }
-            // Missing or away target: drop (no offline mailbox).
-            if (target != null) target.send(env);
-            return;
-        }
-        // Broadcast: host page (unless host is the sender, handled
-        // by caller) + every other live client.
-        if (!selfId.equals(excludeId)) postMessage(env);
-        List<Conn> targets;
-        synchronized (this) {
-            targets = new ArrayList<>(clients.values());
-        }
-        for (Conn c : targets) {
-            if (c.id != null && !c.id.equals(excludeId)) c.send(env);
+            for (Conn c : targets) {
+                if (c.id != null && !c.id.equals(fromId)) {
+                    c.sendEnvelope(json);
+                }
+            }
         }
     }
 
@@ -1233,8 +1886,17 @@ final class LanManager {
             lastSendError = "message_too_deep";
             return false;
         }
-        if (dataJson.getBytes(StandardCharsets.UTF_8).length
-                > LanProtocol.MAX_LINE_BYTES - 512) {
+        int dataBytes = dataJson.getBytes(
+                StandardCharsets.UTF_8).length;
+        if (dataBytes > LanProtocol.MAX_PAGE_MSG_BYTES) {
+            lastSendError = "message_too_large";
+            return false;
+        }
+        // A large snapshot needs chunk support on the far end;
+        // without it the frame would exceed the line cap.
+        if (state == State.CONNECTED
+                && dataBytes > LanProtocol.CHUNK_THRESHOLD_BYTES
+                && !hostCaps.contains("chunk")) {
             lastSendError = "message_too_large";
             return false;
         }
@@ -1277,10 +1939,6 @@ final class LanManager {
                 env.put("from", selfId);
                 env.put("fromName", selfName);
                 if (!to.isEmpty()) env.put("to", to);
-                if (to.equals(selfId)) {
-                    postMessage(env);
-                    return true;
-                }
                 routeFromHost(env, to, selfId);
                 return true;
             }
@@ -1373,6 +2031,15 @@ final class LanManager {
         roster = Collections.emptyList();
         room = "";
         code = "";
+        roomSecret = null;
+        joinSecret = null;
+        sessionEncrypted = false;
+        sessionAuth = "none";
+        sessionLegacy = false;
+        hostCaps.clear();
+        seqDedup.reset();
+        replayLog.clear();
+        pendingAck.clear();
         hostId = "";
         resumeToken = "";
         sendQueue.clear();
@@ -1461,6 +2128,9 @@ final class LanManager {
         info.setServiceType(SERVICE_TYPE);
         info.setPort(listenPort);
         info.setAttribute("v", Integer.toString(PROTOCOL_V));
+        info.setAttribute("caps", String.join(",",
+                LanProtocol.CAPS_V2));
+        info.setAttribute("enc", encOnly ? "only" : "1");
         info.setAttribute("room", room);
         info.setAttribute("host", selfName);
         final NsdManager.RegistrationListener[] self =
@@ -1702,11 +2372,20 @@ final class LanManager {
         if (address == null) return;
         Map<String, byte[]> attrs = info.getAttributes();
         String v = attr(attrs, "v");
-        // Incompatible rooms stay visible, flagged, so the user
-        // learns an upgrade is needed instead of seeing an
-        // empty list and blaming the network.
-        boolean incompatible = v != null
-                && !v.equals(Integer.toString(PROTOCOL_V));
+        int version = PROTOCOL_V;
+        try {
+            if (v != null) version = Integer.parseInt(v.trim());
+        } catch (NumberFormatException ignored) {
+            version = -1;
+        }
+        // Other-version rooms stay visible, flagged
+        // incompatible, so the user learns an upgrade is
+        // needed instead of seeing an empty list. Rooms whose
+        // TXT caps lack enc are legacy plaintext, labelled.
+        boolean incompatible = version != PROTOCOL_V;
+        String txtCaps = attr(attrs, "caps");
+        boolean encCapable = txtCaps != null
+                && ("," + txtCaps + ",").contains(",enc,");
         String roomName = attr(attrs, "room");
         String hostName = attr(attrs, "host");
         String serviceName = info.getServiceName() == null
@@ -1717,7 +2396,8 @@ final class LanManager {
                 LanProtocol.sanitizeName(roomName,
                         hostName == null ? serviceName : hostName),
                 LanProtocol.sanitizeName(hostName, ""),
-                address, info.getPort(), incompatible);
+                address, info.getPort(), incompatible, version,
+                encCapable);
         synchronized (discovered) {
             if (!discovered.containsKey(serviceName)
                     && discovered.size()
@@ -1769,15 +2449,18 @@ final class LanManager {
      *  members in join order, then away seats. */
     private void rebuildRosterLocked() {
         List<Peer> list = new ArrayList<>();
-        list.add(new Peer(selfId, selfName, true, false));
+        list.add(new Peer(selfId, selfName, true, false,
+                true, "none", false));
         for (Conn c : clients.values()) {
-            list.add(new Peer(c.id, c.name, false, false));
+            list.add(new Peer(c.id, c.name, false, false,
+                    c.enc != null, c.auth, c.legacy));
         }
         List<LanProtocol.ResumeSeats.Seat> away =
                 seats.seats(System.currentTimeMillis());
         away.sort((a, b) -> a.id.compareTo(b.id));
         for (LanProtocol.ResumeSeats.Seat s : away) {
-            list.add(new Peer(s.id, s.name, false, true));
+            list.add(new Peer(s.id, s.name, false, true,
+                    s.encrypted, s.auth, s.legacy));
         }
         roster = list;
     }
@@ -1785,19 +2468,47 @@ final class LanManager {
     /** Wire roster: every entry carries id/name/host, plus
      *  away:true for held resume seats. */
     private JSONArray rosterJson() {
+        return rosterJsonWith(null);
+    }
+
+    /** Roster JSON; extra (a joining member whose enc-ack is
+     *  still pending) is appended when not already present. */
+    private JSONArray rosterJsonWith(Conn extra) {
         JSONArray arr = new JSONArray();
+        boolean extraSeen = extra == null;
         for (Peer p : roster) {
-            JSONObject o = new JSONObject();
-            try {
-                o.put("id", p.id);
-                o.put("name", p.name);
-                o.put("host", p.host || isHostPeer(p.id));
-                if (p.away) o.put("away", true);
-            } catch (Exception ignored) {
+            if (extra != null && p.id.equals(extra.id)) {
+                extraSeen = true;
             }
-            arr.put(o);
+            arr.put(peerJson(p.id, p.name,
+                    p.host || isHostPeer(p.id), p.away,
+                    p.encrypted, p.auth, p.legacy));
+        }
+        if (!extraSeen) {
+            arr.put(peerJson(extra.id, extra.name, false, false,
+                    extra.enc != null, extra.auth, extra.legacy));
         }
         return arr;
+    }
+
+    private static JSONObject peerJson(String id, String name,
+                                       boolean host, boolean away,
+                                       boolean encrypted,
+                                       String auth, boolean legacy) {
+        JSONObject o = new JSONObject();
+        try {
+            o.put("id", id);
+            o.put("name", name);
+            o.put("host", host);
+            if (away) o.put("away", true);
+            o.put("encrypted", encrypted);
+            o.put("auth", auth);
+            // iOS/desktop roster shape: enc = auth level/plain.
+            o.put("enc", encrypted ? auth : "plain");
+            if (legacy) o.put("legacy", true);
+        } catch (Exception ignored) {
+        }
+        return o;
     }
 
     private JSONObject peersEnvelope() {
@@ -1839,16 +2550,37 @@ final class LanManager {
             }
             boolean host = o.optBoolean("host", false);
             anyHost |= host;
+            String peerAuth = o.optString("auth", "none");
+            boolean peerEncrypted =
+                    o.optBoolean("encrypted", false);
+            boolean peerLegacy = o.optBoolean("legacy", false);
+            String encLabel = o.optString("enc", "");
+            if (peerAuth.equals("none")
+                    && ("qr".equals(encLabel)
+                    || "code".equals(encLabel)
+                    || "none".equals(encLabel))) {
+                // iOS/desktop roster: enc carries the auth level.
+                peerAuth = encLabel;
+                peerEncrypted = true;
+            } else if ("plain".equals(encLabel)
+                    && !o.has("encrypted")) {
+                peerLegacy = true;
+            }
+            if (!"qr".equals(peerAuth) && !"code".equals(peerAuth)) {
+                peerAuth = "none";
+            }
             list.add(new Peer(id, LanProtocol.sanitizeName(
                     o.optString("name"), "StarDock"),
-                    host, o.optBoolean("away", false)));
+                    host, o.optBoolean("away", false),
+                    peerEncrypted, peerAuth, peerLegacy));
         }
         // Older hosts omitted the wire host flag; the roster is
         // host-first by convention, so infer it.
         if (!anyHost && !list.isEmpty()) {
             Peer first = list.get(0);
             list.set(0, new Peer(first.id, first.name,
-                    true, first.away));
+                    true, first.away, first.encrypted,
+                    first.auth, first.legacy));
         }
         return list;
     }
@@ -1881,6 +2613,16 @@ final class LanManager {
             if (state == State.HOSTING) o.put("code", code);
             o.put("peers", roster.size());
             o.put("v", PROTOCOL_V);
+            // v2 security label for the page/UI.
+            o.put("encrypted", state == State.HOSTING
+                    ? plaintextPeerCount() == 0
+                    : sessionEncrypted);
+            o.put("auth", state == State.HOSTING
+                    ? "none" : sessionAuth);
+            o.put("legacy", sessionLegacy);
+            o.put("encOnly", encOnly);
+            o.put("lastSeq", state == State.HOSTING
+                    ? replayLog.currentSeq() : seqDedup.last());
         } catch (Exception ignored) {
         }
         return o.toString();
@@ -1897,6 +2639,9 @@ final class LanManager {
                 o.put("host", p.host || isHostPeer(p.id));
                 o.put("self", selfId.equals(p.id));
                 o.put("away", p.away);
+                o.put("encrypted", p.encrypted);
+                o.put("auth", p.auth);
+                o.put("legacy", p.legacy);
             } catch (Exception ignored) {
             }
             arr.put(o);

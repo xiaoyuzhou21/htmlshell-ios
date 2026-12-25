@@ -96,16 +96,19 @@ const received = [];
 const unsub = LAN.onMessage((m) => received.push(m));
 check(typeof unsub === 'function', 'onMessage returns unsubscribe');
 window.__sdLanDispatch(JSON.stringify(
-  { t: 'msg', data: { x: 1 }, from: 'host1', fromName: 'Host' }));
+  { t: 'msg', data: { x: 1 }, from: 'host1', fromName: 'Host',
+    seq: 42 }));
 check(received.length === 1 && received[0].data.x === 1
   && received[0].from === 'host1'
   && received[0].fromName === 'Host'
+  && received[0].seq === 42
   && !('t' in received[0]) && !('kind' in received[0]),
-  'onMessage payload {data,from,fromName}');
+  'onMessage payload {data,from,fromName,seq}');
 let ev = events[events.length - 1];
 check(ev.type === 'stardock-lan' && ev.detail.kind === 'message'
-  && ev.detail.t === 'msg' && ev.detail.from === 'host1',
-  'event kind=message with legacy t');
+  && ev.detail.t === 'msg' && ev.detail.from === 'host1'
+  && ev.detail.seq === 42,
+  'event kind=message with legacy t and seq');
 
 window.__sdLanDispatch(JSON.stringify(
   { t: 'peers', peers: [{ id: 'a', name: 'A', host: true }] }));
@@ -164,7 +167,9 @@ check(ev.detail.kind === 'error'
   && ev.detail.code === 'not_serializable',
   'circular send error event');
 
-check(LAN.send('x'.repeat(300 * 1024)) === false,
+check(LAN.send('x'.repeat(300 * 1024)) === true,
+  'large snapshot send allowed (chunked natively)');
+check(LAN.send('x'.repeat(3 * 1024 * 1024)) === false,
   'oversize send returns false');
 ev = events[events.length - 1];
 check(ev.detail.code === 'message_too_large',
@@ -176,5 +181,12 @@ window.__sdLanDispatch(JSON.stringify(
 ev = events[events.length - 1];
 check(ev.detail.kind === 'error' && ev.detail.code === 'host_left',
   'native error envelope kind=error');
+
+// need_snapshot: replay gap signal reaches the page.
+window.__sdLanDispatch(JSON.stringify(
+  { t: 'need_snapshot', seq: 99 }));
+ev = events[events.length - 1];
+check(ev.detail.kind === 'need_snapshot' && ev.detail.seq === 99,
+  'event kind=need_snapshot with seq');
 
 console.log('LanJsApiTest: ' + passed + ' passed');

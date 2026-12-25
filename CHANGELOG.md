@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.10.0 — LAN v2 加密与续传（iOS 3.10.0 / Android 1.8.0 / 桌面 1.3.0）
+
+- LAN v2 能力增补（wire v=1 不变，caps 协商 `enc/replay-log/chunk`，规范见 `docs/lan-protocol.md` §12）：ECDH P-256 + HKDF-SHA256 + AES-256-GCM 加密帧（counter 防重放），与旧端明文互通
+- 信任分级如实标注：扫码加入（二维码 128-bit 秘密）= 加密已验证；手动 4 位码 = 加密未验证（防被动窃听、防不了主动中间人）；旧端 = 明文。房主可开启「仅加密」拒绝明文加入（`enc_required`）
+- 断线补发：房主 seq 环形日志（500 条/2MB），重连带 `lastSeq` 补缺口，缺口外 `need_snapshot` 触发全量同步；超大帧传输层 chunk 分片（≤8MB），大 snapshot 不再受 256KB 单行限
+- DevPush 断点续传：分片位图/offset 只补缺片、扫码 HTTP Range 续下，旧接收端自动降级整包；全包 sha256 校验不变
+- 协议文档双语升 v2 章节，固定测试向量入 `docs/lan-test-vectors.json` v2 组；三端自动化测试覆盖加密往返/重放拒绝/补发去重/chunk 重组/续传
+- 未验证：真机跨端互通（iOS↔Android↔桌面实机）尚未实测，自动化向量与本机回环测试通过不等于真机互通已确认
+
 ## v3.9.5 — 国内访问兜底（iOS 3.9.5 / Android 1.7.5 / 桌面 1.2.5）
 
 - 三端更新自检兜底链：GitHub API → jsDelivr 镜像 version.json → raw version.json，全部失败才报失败，无网静默不误报

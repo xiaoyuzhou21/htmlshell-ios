@@ -192,44 +192,44 @@
         "inputDesc": "hello.name 含控制字符且超 32 字符"
       },
       {
+        "clause": "§4.3",
+        "expect": "welcome.caps 为交集且含 resumeToken、id=加入者 id、host{id,name}",
         "id": "handshake.welcome-caps-resume",
-        "clause": "§4.3",
-        "inputDesc": "hello 带 caps:[resume,clock,sync-hook,bye-reason]",
-        "expect": "welcome.caps 为交集且含 resumeToken、id=加入者 id、host{id,name}"
+        "inputDesc": "hello 带 caps:[resume,clock,sync-hook,bye-reason]"
       },
       {
+        "clause": "§4.3",
+        "expect": "免码 welcome 且 resumed:true，席位不重复",
         "id": "handshake.resume-token-no-code",
-        "clause": "§4.3",
-        "inputDesc": "断线后 90s 内 hello 带有效 resumeToken 且 code 为空",
-        "expect": "免码 welcome 且 resumed:true，席位不重复"
+        "inputDesc": "断线后 90s 内 hello 带有效 resumeToken 且 code 为空"
       },
       {
-        "id": "handshake.id-empty-or-long",
         "clause": "§4.2",
-        "inputDesc": "hello.id 为空或长度 >64",
         "expect": {
           "reply": {
-            "t": "reject",
-            "reason": "bad_hello"
+            "reason": "bad_hello",
+            "t": "reject"
           }
-        }
+        },
+        "id": "handshake.id-empty-or-long",
+        "inputDesc": "hello.id 为空或长度 >64"
       },
       {
-        "id": "handshake.rate-limited-reason",
         "clause": "§2/§8",
-        "inputDesc": "同来源连续 5 次码错后冷却期内再试（即使码对）",
         "expect": {
           "reply": {
-            "t": "reject",
-            "reason": "rate_limited"
+            "reason": "rate_limited",
+            "t": "reject"
           }
-        }
+        },
+        "id": "handshake.rate-limited-reason",
+        "inputDesc": "同来源连续 5 次码错后冷却期内再试（即使码对）"
       },
       {
-        "id": "handshake.not-lan",
         "clause": "§8",
-        "inputDesc": "手动加入公网 IP 或普通域名",
-        "expect": "本地拒绝 reason=not_lan，不发起连接"
+        "expect": "本地拒绝 reason=not_lan，不发起连接",
+        "id": "handshake.not-lan",
+        "inputDesc": "手动加入公网 IP 或普通域名"
       }
     ],
     "jsapi": [
@@ -275,22 +275,22 @@
         "id": "jsapi.available-false-guidance"
       },
       {
-        "id": "jsapi.state-reconnecting",
         "clause": "§6",
-        "inputDesc": "加入端意外断线进入自动重连",
-        "expect": "state() connected:true、role:'peer'、state:'reconnecting'、reconnecting:true；send 排队 ≤100"
+        "expect": "state() connected:true、role:'peer'、state:'reconnecting'、reconnecting:true；send 排队 ≤100",
+        "id": "jsapi.state-reconnecting",
+        "inputDesc": "加入端意外断线进入自动重连"
       },
       {
-        "id": "jsapi.sync-hook",
         "clause": "§6/§7",
-        "inputDesc": "新成员加入/恢复/离开",
-        "expect": "sync 事件 kind 为 peer-joined/peer-resumed/peer-away/peer-left，房主页面据此发 snapshot"
+        "expect": "sync 事件 kind 为 peer-joined/peer-resumed/peer-away/peer-left，房主页面据此发 snapshot",
+        "id": "jsapi.sync-hook",
+        "inputDesc": "新成员加入/恢复/离开"
       },
       {
-        "id": "jsapi.discover-needs-upgrade",
         "clause": "§2",
-        "inputDesc": "发现 TXT v 不兼容房间",
-        "expect": "房间仍展示且 compatible:false、needsUpgrade:true，UI 显示需升级"
+        "expect": "房间仍展示且 compatible:false、needsUpgrade:true，UI 显示需升级",
+        "id": "jsapi.discover-needs-upgrade",
+        "inputDesc": "发现 TXT v 不兼容房间"
       }
     ],
     "relay": [
@@ -380,47 +380,168 @@
         "inputDesc": "某成员停止读取，房主持续广播"
       },
       {
+        "clause": "§5.1",
+        "expect": "转发含 from 与 fromName（真实身份覆盖）",
         "id": "relay.from-name",
-        "clause": "§5.1",
-        "inputDesc": "成员广播/定向 msg",
-        "expect": "转发含 from 与 fromName（真实身份覆盖）"
+        "inputDesc": "成员广播/定向 msg"
       },
       {
+        "clause": "§5.1",
+        "expect": "本地回送一份（带 to/from/fromName），其他成员不收",
         "id": "relay.directed-to-self",
-        "clause": "§5.1",
-        "inputDesc": "定向 to=发送者本人",
-        "expect": "本地回送一份（带 to/from/fromName），其他成员不收"
+        "inputDesc": "定向 to=发送者本人"
       },
       {
-        "id": "relay.ping-ts-echo",
         "clause": "§5.3",
-        "input": {
-          "t": "ping",
-          "ts": 12345
-        },
         "expect": {
           "reply": {
             "t": "pong",
             "ts": 12345
           }
+        },
+        "id": "relay.ping-ts-echo",
+        "input": {
+          "t": "ping",
+          "ts": 12345
         }
       },
       {
-        "id": "relay.bye-reason",
         "clause": "§5.4",
-        "inputDesc": "房主关房 / 成员离开",
-        "expect": "bye 带 reason（host_left / left），加入端不自动重连"
+        "expect": "bye 带 reason（host_left / left），加入端不自动重连",
+        "id": "relay.bye-reason",
+        "inputDesc": "房主关房 / 成员离开"
       },
       {
-        "id": "relay.away-seat",
         "clause": "§4.3",
-        "inputDesc": "resume 成员意外断开",
-        "expect": "peers 标注 away:true 并保留席位 90s，定向消息丢弃"
+        "expect": "peers 标注 away:true 并保留席位 90s，定向消息丢弃",
+        "id": "relay.away-seat",
+        "inputDesc": "resume 成员意外断开"
+      }
+    ],
+    "v2": [
+      {
+        "clause": "§12.1/§12.2",
+        "expect": {
+          "c2hHex": "8f191bd418f01352564cf3cd843fc5055fadf6726ff858627307b3d26a14fd3c",
+          "h2cHex": "f82a3348de9eb9078da51066700cb5905203829ecdef792f58071662a5ea24d9",
+          "sharedHex": "eb459a6b30d70eb4c0ddcd34ea96ed59e8f8d1843c22dd895ab603aa13d9a81d"
+        },
+        "id": "v2.enc.key-derivation-qr",
+        "input": {
+          "clientNonceHex": "000102030405060708090a0b0c0d0e0f",
+          "clientPrivHex": "0101010101010101010101010101010101010101010101010101010101010101",
+          "clientPubB64": "BG/wO5SSQc4drdQ1GeaWDgqFtBppoFwygQOqK84VlMoWPE91OlW/AdxT9sCwx+7ni0DG/30lqW4igrmJzvccFEo=",
+          "hkdf": "HKDF-SHA256(ikm=shared||psk, salt=clientNonce||hostNonce, info=stardock-lan-v2/c2h|h2c, L=32)",
+          "hostNonceHex": "f0e1d2c3b4a5968778695a4b3c2d1e0f",
+          "hostPrivHex": "0202020202020202020202020202020202020202020202020202020202020202",
+          "hostPubB64": "BFUPRxAD89+Xw99QaseX9nIfsaH7e49vg9IkSYplyI4kE2CT1wEuUJpzcVy9CwCjzA/0tcAbP/oZarH7MnA2uOY=",
+          "pskB64url": "EBESExQVFhcYGRobHB0eHw",
+          "pskHex": "101112131415161718191a1b1c1d1e1f",
+          "suite": "P256-AES256GCM"
+        }
+      },
+      {
+        "clause": "§12.1/§12.3",
+        "expect": {
+          "c2hHex": "5904d41d048c62183fee129a81a78d93aae836b20c0ecd1b72c05480a7379df2",
+          "h2cHex": "91a1f2294b1f1955b4bf5bad17dc36e35bf10ca2cd87ac205800b9418f7a9868"
+        },
+        "id": "v2.enc.key-derivation-code-no-psk",
+        "inputDesc": "同 v2.enc.key-derivation-qr，但 auth=code/none，psk 为空（ikm=shared）"
+      },
+      {
+        "clause": "§12.2",
+        "expect": {
+          "d": "AAAAAAAAAAAAAAABGaaJE86mDcPwGsc40o486puzM6A2nBYUa29JisJSz7PjGKjG3Z4Im/b1tkggG6sWqlk19Wb8gw/uy+UXfFo+WfJqLi6Tc15RZw==",
+          "n": 1,
+          "t": "enc"
+        },
+        "id": "v2.enc.frame-seal",
+        "input": {
+          "aad": "stardock-lan-v2",
+          "counter": 1,
+          "keyHex": "8f191bd418f01352564cf3cd843fc5055fadf6726ff858627307b3d26a14fd3c",
+          "nonce": "00000000||counter 大端 8 字节",
+          "plaintext": "{\"t\":\"msg\",\"data\":{\"hello\":\"stardock\"},\"from\":\"client-1\"}"
+        }
+      },
+      {
+        "clause": "§12.2",
+        "expect": "丢弃该帧并派发 enc_replay，不断线；连续解密失败 3 次才断开",
+        "id": "v2.enc.replay-dropped",
+        "inputDesc": "同连接重复发送 counter 未递增的 enc 帧"
+      },
+      {
+        "clause": "§12.2",
+        "expect": {
+          "reply": {
+            "reason": "bad_enc",
+            "t": "reject"
+          },
+          "then": "绝不静默降明文"
+        },
+        "id": "v2.enc.bad-enc-no-downgrade",
+        "inputDesc": "hello.enc 畸形（eph 非 65B/首字节非 0x04、nonce 非 16B 或 auth 非法）"
+      },
+      {
+        "clause": "§12.3",
+        "expect": {
+          "reply": {
+            "reason": "enc_required",
+            "t": "reject"
+          }
+        },
+        "id": "v2.enc.enc-only-rejects-plaintext",
+        "inputDesc": "无 enc cap 或 suites 不含 P256-AES256GCM 的 hello",
+        "precondition": "房主 encOnly 开启"
+      },
+      {
+        "clause": "§12.3",
+        "expect": "peers[].enc 为 qr/code/none/plain 之一并带 encVerified；qr 已验证、code/none 加密未验证、plain 明文；state() 带 encMode/encVerified/encOnly",
+        "id": "v2.enc.trust-tiers"
+      },
+      {
+        "clause": "§12.4",
+        "expect": "房主按 seq 升序补发受众含该成员的帧（replay:true）；客户端按 seq 去重，message 事件带 seq/replay",
+        "id": "v2.replay.seq-catchup",
+        "inputDesc": "重连 hello 带 lastSeq，缺口全在房主环形日志（≤500 条/≤2MB）内"
+      },
+      {
+        "clause": "§12.4",
+        "expect": {
+          "reply.t": "need_snapshot",
+          "then": "触发 sync 钩子 kind=need-snapshot，房主定向发全量 snapshot（可 chunk）"
+        },
+        "id": "v2.replay.need-snapshot",
+        "inputDesc": "hello.lastSeq 缺口超出日志，或 lastSeq 大于房主当前 seq"
+      },
+      {
+        "clause": "§12.5",
+        "expect": "集齐后重组按内层帧处理；重复 idx 忽略；重组 >8MB 或 total 不一致丢弃；30s 未完成清理",
+        "id": "v2.chunk.reassemble",
+        "inputDesc": "内层帧 >256KB 切为 ≤96KB/片的 chunk 帧（id/idx/total/data base64），乱序到达"
+      },
+      {
+        "clause": "§12.6",
+        "expect": "发送端只补缺片，帧 [4B BE idx][4B BE len][数据]，结束帧 idx=0xFFFFFFFF len=0；accept 无 have 走 legacy 整包流；全包 sha256 校验不变",
+        "id": "v2.devpush.chunk-resume",
+        "inputDesc": "dev-push 头 caps=[chunk-resume] chunkSize=65536；接收端 accept 回 have 位图（bit i=第 i 片已收，LSB 优先）"
+      },
+      {
+        "clause": "§12.6",
+        "expect": "206 + Content-Range + Accept-Ranges: bytes；越界 416；中断不作废链接",
+        "id": "v2.devpush.http-range",
+        "input": "Range: bytes=start-end"
+      },
+      {
+        "clause": "§12.7",
+        "expect": "wire v 仍为 1；v2 房主×v1 加入者明文互通（encOnly 时 enc_required）；v1 房主忽略 enc/lastSeq 明文互通；未知 cap/字段忽略",
+        "id": "v2.compat.wire-v1-caps"
       }
     ]
   },
   "name": "stardock-lan-test-vectors",
-  "note": "期望输出只断言规范字段，允许附加字段。id 稳定不变，新增只追加。对应条款见 docs/lan-protocol.md 参数总表与各节。桌面认证：desktop/test/lan-vectors-test.js。",
+  "note": "期望输出只断言规范字段，允许附加字段。id 稳定不变，新增只追加。对应条款见 docs/lan-protocol.md 参数总表与各节（含 §12 v2）。桌面认证：desktop/test/lan-vectors-test.js + desktop/test/lan-v2-test.js（v2 固定向量源头）。",
   "protocol": "stardock-lan/1",
-  "version": "1.1.0"
+  "version": "2.0.0"
 }

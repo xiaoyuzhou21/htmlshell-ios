@@ -179,15 +179,18 @@
   <div class="modal glass-strong modal-wide" role="dialog" aria-modal="true" aria-labelledby="lan-title" tabindex="-1">
     <div class="eyebrow">LAN · EXPERIMENTAL</div>
     <h2 id="lan-title" data-i18n="lan">局域网联机</h2>
-    <p class="warn" data-i18n="lanExperimental">试验性 · 局域网明文传输，请勿发送敏感信息</p>
+    <p class="warn" data-i18n="lanExperimental">试验性 · 新版设备间加密传输；明文成员会在成员列表标注，请勿发送敏感信息</p>
     <p id="lan-unavailable" class="warn" hidden></p>
     <p id="lan-status" class="lan-status"></p>
+    <p id="lan-enc-status" class="lan-enc-status"></p>
     <p class="hint" data-i18n="lanConnectHint">连接方式：①自动发现 ②手机扫码/配对链接 ③手动 IP+配对码 ④热点直连（先开热点再发现）⑤USB 传文件兜底。一种失败就换下一种；快捷导入：拖放、双击 .stardock、Ctrl/Cmd+Shift+I 导入剪贴板。</p>
 
     <div id="lan-code-box" class="lan-code-box" hidden>
       <span data-i18n="lanCode">配对码</span>
       <strong id="lan-code"></strong>
       <small data-i18n="lanCodeHint">让加入者在自己的设备上输入这 4 位数字</small>
+      <div id="lan-qr" class="lan-qr" hidden></div>
+      <small id="lan-qr-hint" data-i18n="lanQrHint" hidden>用手机星坞扫码加入（已验证加密）；或手动输入配对码（加密未验证）</small>
     </div>
 
     <div class="lan-columns">
@@ -195,6 +198,9 @@
         <h3 data-i18n="lanHost">建房</h3>
         <label class="field"><span data-i18n="lanRoomName">房间名</span>
           <input id="lan-room-name" class="input" type="text" maxlength="40">
+        </label>
+        <label class="field lan-enc-only"><input id="lan-enc-only" type="checkbox">
+          <span data-i18n="lanEncOnly">仅加密（拒绝明文旧版加入）</span>
         </label>
         <button id="btn-lan-host" class="btn btn-primary" data-i18n="lanHost">建房</button>
       </section>

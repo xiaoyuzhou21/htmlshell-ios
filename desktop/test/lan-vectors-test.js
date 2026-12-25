@@ -275,7 +275,7 @@ async function main() {
       idle.state().connected === false && idle.peers().length === 0);
     // send 省略 to = 广播（已由 relay 广播覆盖，此处查返回值与 error 事件）
     const errBefore = box1.errors.length;
-    const tooBig = peer1.broadcast({ blob: 'y'.repeat(300 * 1024) });
+    const tooBig = peer1.broadcast({ blob: 'y'.repeat(9 * 1024 * 1024) }); // 超 v2 chunk 上限 8MB
     check('jsapi.send-returns-bool-and-error-event',
       tooBig === false &&
       box1.errors.slice(errBefore).some((e) => e.reason === 'message_too_large'));
@@ -333,7 +333,7 @@ async function main() {
     check('jsapi.event-kind',
       kinds.includes('message') && kinds.includes('peers') && kinds.includes('state'));
     const sentBefore = sentToHost.length;
-    const okSend = api.send({ blob: '星'.repeat(100000) }); // 字节超限
+    const okSend = api.send({ blob: '星'.repeat(3000000) }); // 9MB 字节超 v2 chunk 上限
     check('jsapi.send-returns-bool-and-error-event',
       okSend === false && sentToHost.length === sentBefore && kinds.includes('error'));
   }

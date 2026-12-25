@@ -16,7 +16,7 @@
     running: new Map(),   // id -> {container, panes:[pane]}
     suspended: new Map(), // id -> {snapshot(dataURL|null), at}
     dockCollapsed: false,
-    lan: { available: false, state: { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 }, peers: [], code: '' },
+    lan: { available: false, state: { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 }, peers: [], code: '', qrSvg: '' },
     rooms: []
   };
   const t = (key) => S.t(state.lang, key);
@@ -639,6 +639,13 @@
   }
 
   /* ---------------- LAN UI ---------------- */
+  function lanEncLabel(enc, verified) {
+    if (enc === 'qr') return verified ? t('lanEncQr') : t('lanEncQrPending');
+    if (enc === 'code') return t('lanEncCode');
+    if (enc === 'none') return t('lanEncNone');
+    if (enc === 'plain') return t('lanEncPlain');
+    return '';
+  }
   function renderLan() {
     const lan = state.lan;
     const connected = lan.state.connected;
@@ -656,6 +663,20 @@
     const showCode = connected && lan.state.role === 'host' && lan.code;
     $('lan-code-box').hidden = !showCode;
     if (showCode) $('lan-code').textContent = lan.code;
+    const showQr = !!(showCode && lan.qrSvg);
+    $('lan-qr').hidden = !showQr;
+    $('lan-qr-hint').hidden = !showQr;
+    if (showQr && $('lan-qr').dataset.svg !== lan.qrSvg) {
+      $('lan-qr').dataset.svg = lan.qrSvg;
+      $('lan-qr').innerHTML = lan.qrSvg;
+    }
+    // 会话加密状态标识：加入端看 encMode；房主看仅加密设置 + 逐成员标识
+    $('lan-enc-status').textContent = !connected ? ''
+      : lan.state.role === 'host'
+        ? (lan.state.encOnly ? t('lanEncOnly') : '')
+        : lanEncLabel(lan.state.encMode, lan.state.encVerified);
+    $('lan-enc-status').classList.toggle('lan-enc-plain',
+      connected && lan.state.role !== 'host' && lan.state.encMode === 'plain');
     $('btn-lan-host').disabled = !lan.available || connected;
     $('btn-lan-rescan').disabled = !lan.available;
     $('btn-lan-manual-join').disabled = !lan.available || connected;
@@ -666,7 +687,9 @@
       '<li>' + esc(peer.name || peer.id) +
       (peer.host ? ' · ' + t('lanHostTag') : '') +
       (peer.away ? ' · ' + t('lanAwayTag') : '') +
-      (peer.id === lan.state.selfId ? ' · ' + t('lanSelfTag') : '') + '</li>').join('');
+      (peer.id === lan.state.selfId ? ' · ' + t('lanSelfTag') : '') +
+      (!peer.host && peer.enc ? ' · ' + esc(lanEncLabel(peer.enc, peer.encVerified)) : '') +
+      '</li>').join('');
     renderRooms();
   }
   function renderRooms() {
@@ -677,9 +700,12 @@
     }
     box.innerHTML = state.rooms.map((room, i) => {
       const upgrade = room.needsUpgrade || room.compatible === false;
+      const encTag = Array.isArray(room.caps) && room.caps.includes('enc')
+        ? t('lanEncCode') : t('lanEncPlain');
       return '<div class="lan-room glass-soft"><div><div>' + esc(room.room || room.name || room.host || ('Room ' + (i + 1))) +
       (upgrade ? ' · ' + esc(t('lanNeedsUpgrade')) : '') + '</div>' +
-      '<div class="r-meta">' + esc(room.host || '') + (room.port ? ' :' + room.port : '') + '</div></div>' +
+      '<div class="r-meta">' + esc(room.host || '') + (room.port ? ' :' + room.port : '') +
+      ' · ' + esc(encTag) + '</div></div>' +
       '<input class="input input-code" maxlength="4" inputmode="numeric" placeholder="0000" data-room-code="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
       '<button class="btn btn-glass btn-sm" data-room-join="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
       esc(upgrade ? t('lanNeedsUpgrade') : t('lanJoin')) + '</button></div>';
@@ -699,6 +725,8 @@
     if (m.includes('room_full')) return t('lanRoomFull');
     if (m.includes('bad_version')) return t('lanBadVersion');
     if (m.includes('host_left')) return t('lanHostLeft');
+    if (m.includes('enc_required')) return t('lanEncRequired');
+    if (m.includes('enc_failed') || m.includes('bad_enc')) return t('lanEncFailed');
     return t('lanBadCode');
   }
   async function lanJoin(payload) {
@@ -860,13 +888,26 @@
     $('btn-lan-close').addEventListener('click', () => closeModal('lan-modal'));
     $('btn-lan-host').addEventListener('click', async () => {
       try {
-        state.lan = await api.invoke('lan:host', { roomName: $('lan-room-name').value.trim() });
+        state.lan = await api.invoke('lan:host', {
+          roomName: $('lan-room-name').value.trim(),
+          encOnly: $('lan-enc-only').checked,
+        });
         renderLan();
       } catch (err) { fail(err); }
     });
     $('btn-lan-rescan').addEventListener('click', discoverRooms);
     $('btn-lan-manual-join').addEventListener('click', async () => {
-      const parsed = S.parseHostPort($('lan-manual-addr').value);
+      const text = $('lan-manual-addr').value.trim();
+      const link = S.parseJoinLink(text); // 粘贴 stardock://join 链接（含扫码秘密 s）
+      if (link) {
+        await lanJoin({
+          host: link.host, port: link.port,
+          code: link.code || $('lan-manual-code').value.trim(),
+          secret: link.secret || undefined,
+        });
+        return;
+      }
+      const parsed = S.parseHostPort(text);
       if (!parsed) { toast(t('lanManualHint')); return; }
       await lanJoin({ host: parsed.host, port: parsed.port, code: $('lan-manual-code').value.trim() });
     });
@@ -916,13 +957,17 @@
         if (profileId === state.activeId) toast(t('filesChanged'));
       }
     });
-    api.on('evt:lan', ({ kind, payload, state: lanState, peers, code }) => {
+    api.on('evt:lan', ({ kind, payload, state: lanState, peers, code, qrSvg }) => {
       if (lanState) state.lan.state = lanState;
       if (peers) state.lan.peers = peers;
       if (code !== undefined) state.lan.code = code;
+      if (qrSvg !== undefined) state.lan.qrSvg = qrSvg;
       if (kind === 'message') {
         const msg = payload || {};
-        broadcastLanDetail({ kind: 'message', data: msg.data, from: msg.from, fromName: msg.fromName, to: msg.to });
+        broadcastLanDetail({
+          kind: 'message', data: msg.data, from: msg.from, fromName: msg.fromName,
+          to: msg.to, seq: msg.seq, replay: msg.replay,
+        });
       } else if (kind === 'peers') {
         broadcastLanDetail({ kind: 'peers', peers: state.lan.peers });
       } else if (kind === 'state') {

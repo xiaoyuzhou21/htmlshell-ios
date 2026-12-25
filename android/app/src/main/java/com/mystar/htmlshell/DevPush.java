@@ -47,6 +47,16 @@ import java.util.Set;
  *   Channel B (QR): stardock://import?url=<http://LAN-IP:port/d/token>
  *   one-time download link.
  *
+ *   Resume (断点续传): a sender that understands resume sends
+ *   header {"resume":true,"offset":<hint>}; the accept reply
+ *   carries the authoritative {"offset":M} = bytes of this exact
+ *   sha256 the phone already holds in its partial cache, and the
+ *   sender streams only size-M bytes. Interrupted transfers keep
+ *   the partial (keyed by sha256, 24h) so the next push of the
+ *   same package continues instead of restarting; a sha256
+ *   mismatch discards it. Senders without "resume" get offset 0
+ *   behaviour exactly as before.
+ *
  * No Android or org.json dependency (the tiny JSON reader below is
  * enough for headers/manifests), so everything here is unit-tested
  * on the desktop JVM (tests/DevPushTest.java). Socket/NSD/UI live
@@ -93,6 +103,13 @@ final class DevPush {
          *  null). Stripped by DevPushManager right after the
          *  auto-sync gate so it never reaches UI/import/logs. */
         String pairToken;
+        /** Sender understands accept.offset resume. */
+        boolean resume;
+        /** Sender's offset hint (receiver is authoritative). */
+        long offset;
+        /** Bytes already held for this sha256, filled in by
+         *  DevPushManager before confirmation (UI/log only). */
+        long resumeOffset;
         Manifest manifest;      // may be null
     }
 
@@ -136,6 +153,7 @@ final class DevPush {
         h.fileName = sanitizeFileName(str(m, "fileName"));
         h.sender = sanitizeDisplay(str(m, "sender"), 64, "电脑");
         h.hot = Boolean.TRUE.equals(m.get("hot"));
+        h.resume = Boolean.TRUE.equals(m.get("resume"));
         h.pairToken = normalizePairToken(str(m, "pairToken"));
 
         Object sizeObj = m.get("size");
@@ -154,6 +172,19 @@ final class DevPush {
         String sha = str(m, "sha256");
         if (!isSha256Hex(sha)) return new HeaderResult(null, "bad_sha256");
         h.sha256 = sha.toLowerCase(Locale.ROOT);
+
+        Object offsetObj = m.get("offset");
+        if (offsetObj != null) {
+            if (!(offsetObj instanceof Number)) {
+                return new HeaderResult(null, "bad_offset");
+            }
+            double offsetD = ((Number) offsetObj).doubleValue();
+            if (offsetD != Math.floor(offsetD) || offsetD < 0
+                    || offsetD > h.size) {
+                return new HeaderResult(null, "bad_offset");
+            }
+            h.offset = (long) offsetD;
+        }
 
         Object man = m.get("manifest");
         if (man instanceof Map) h.manifest = parseManifest(man);
@@ -208,6 +239,22 @@ final class DevPush {
         return "{\"type\":\"accept\"}";
     }
 
+    /** Accept with the authoritative resume offset: the sender
+     *  streams only size-offset bytes. Old senders ignore the
+     *  extra field and stream the whole body (offset is 0 for
+     *  them, since they never ask to resume). */
+    static String acceptLine(long offset) {
+        return "{\"type\":\"accept\",\"offset\":" + offset + "}";
+    }
+
+    /** Failure done reply carrying how many bytes the phone
+     *  holds, so the sender knows a retry will resume. */
+    static String doneLineWithOffset(String error, long offset) {
+        return "{\"type\":\"done\",\"ok\":false,\"error\":"
+                + Json.quote(error == null ? "import_failed" : error)
+                + ",\"offset\":" + offset + "}";
+    }
+
     static String rejectLine(String reason) {
         return "{\"type\":\"reject\",\"reason\":"
                 + Json.quote(reason == null ? "rejected" : reason) + "}";
@@ -244,6 +291,7 @@ final class DevPush {
                 {"platform", "android"},
                 {"app", "StarDock"},
                 {"v", Integer.toString(PROTOCOL_V)},
+                {"resume", "1"},
         };
     }
 
@@ -303,6 +351,74 @@ final class DevPush {
             return new ReceiveResult(false, "sha256_mismatch", total);
         }
         return new ReceiveResult(true, null, total);
+    }
+
+    /**
+     * Resume variant of receiveBody: hash the already-held
+     * prefix (read from prefixIn, exactly alreadyHave bytes),
+     * then stream the remaining totalSize-alreadyHave bytes from
+     * in into out (opened in append mode by the caller), hashing
+     * as we go, and verify the whole file. Result bytes is the
+     * total now held, so a truncated retry can resume again
+     * from there. alreadyHave == totalSize is legal (a previous
+     * attempt received everything but the import failed): no
+     * body bytes are read, the prefix hash alone decides.
+     */
+    static ReceiveResult receiveBodyResumed(
+            InputStream in, InputStream prefixIn, OutputStream out,
+            long alreadyHave, long totalSize,
+            String expectedSha256) {
+        if (alreadyHave < 0 || alreadyHave > totalSize) {
+            return new ReceiveResult(false, "io_error", 0);
+        }
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (Exception e) {
+            return new ReceiveResult(false, "io_error", alreadyHave);
+        }
+        byte[] buf = new byte[64 * 1024];
+        long total = alreadyHave;
+        try {
+            long prefixLeft = alreadyHave;
+            while (prefixLeft > 0) {
+                int want = (int) Math.min(buf.length, prefixLeft);
+                int n = prefixIn == null ? -1
+                        : prefixIn.read(buf, 0, want);
+                if (n < 0) {
+                    return new ReceiveResult(
+                            false, "io_error", alreadyHave);
+                }
+                if (n == 0) continue;
+                digest.update(buf, 0, n);
+                prefixLeft -= n;
+            }
+            long remaining = totalSize - alreadyHave;
+            while (remaining > 0) {
+                int want = (int) Math.min(buf.length, remaining);
+                int n = in.read(buf, 0, want);
+                if (n < 0) {
+                    out.flush();
+                    return new ReceiveResult(
+                            false, "truncated", total);
+                }
+                if (n == 0) continue;
+                digest.update(buf, 0, n);
+                out.write(buf, 0, n);
+                remaining -= n;
+                total += n;
+            }
+            out.flush();
+        } catch (IOException e) {
+            return new ReceiveResult(false, "io_error", total);
+        }
+        String actual = hex(digest.digest());
+        if (expectedSha256 != null
+                && !constantTimeEquals(actual, expectedSha256)) {
+            return new ReceiveResult(
+                    false, "sha256_mismatch", totalSize);
+        }
+        return new ReceiveResult(true, null, totalSize);
     }
 
     /**

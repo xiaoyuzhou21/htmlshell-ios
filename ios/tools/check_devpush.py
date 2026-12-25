@@ -30,8 +30,8 @@ main = (ROOT / 'main.m').read_text(encoding='utf-8')
 build = (ROOT / 'build.sh').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.9.5'
-      and info['CFBundleVersion'] == '395', 'version 3.9.5 (395)')
+check(info['CFBundleShortVersionString'] == '3.10.0'
+      and info['CFBundleVersion'] == '3100', 'version 3.10.0 (3100)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged (in-place upgrade keeps data)')
 check('_stardock-dev._tcp' in info.get('NSBonjourServices', []),
@@ -109,6 +109,31 @@ for needle, msg in [
 ]:
     check(needle in dev, f'HSDevPush: {msg}')
 check('pairToken' in devh, 'pairing token documented in HSDevPush.h')
+
+# Resume （断点续传）: header resume/offset hint, authoritative
+# accept offset, partial cache keyed by sha256 (24h, bounded),
+# held-prefix hashing, keep-on-interrupt / discard-on-mismatch.
+for needle, msg in [
+    ('@"resume": HSDevPushTXTData(@"1")', 'TXT resume=1'),
+    ('HSDevPushBoolValue(raw[@"resume"])', 'header resume flag'),
+    ('@"bad_offset"', 'malformed offset hint rejected'),
+    ('partialPathForSHA256', 'partial keyed by sha256'),
+    ('devpush-partial-%@', 'partial file naming'),
+    ('kDevPushPartialTTL = 24 * 60 * 60', 'partial kept 24h'),
+    ('kDevPushPartialMaxFiles = 8', 'partial count bounded'),
+    ('validPartialLengthAtPath', 'authoritative held length'),
+    ('@"offset": @(offset)', 'accept carries resume offset'),
+    ('seekToEndOfFile', 'append from held offset'),
+    ('received = offset', 'body resumes at offset'),
+    ('@"resumedFrom"', 'done reports resumedFrom'),
+    ('断点续传', 'interrupt message mentions resume'),
+]:
+    check(needle in dev, f'DevPush resume: {msg}')
+check('断点续传' in devh, 'resume documented in HSDevPush.h')
+check(dev.index('dispatch_semaphore_wait(\n            conn.decisionSemaphore')
+      < dev.index('@"offset": @(offset)')
+      < dev.index('[self receiveBody:conn'),
+      'confirm precedes accept-with-offset precedes body')
 
 for needle, msg in [
     ('setupDevPush', 'receiver wired at launch'),

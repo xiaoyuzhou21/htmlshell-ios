@@ -12,7 +12,7 @@ import java.security.SecureRandom;
 import java.util.Arrays;
 
 /**
- * Desktop-JVM tests for the 1.5 LAN protocol v1 pure logic:
+ * Desktop-JVM tests for the LAN protocol v1/v2 pure logic:
  * line framing with the 256KB cap, pairing codes, manual
  * host:port parsing, LAN-only address checks and name/id
  * sanitising. Socket/NSD behaviour needs real devices on one
@@ -30,6 +30,21 @@ public class LanProtocolTest {
         if (!cond) throw new AssertionError("FAIL: " + name);
         passed++;
         System.out.println("ok - " + name);
+    }
+
+    private static byte[] hex(String s) {
+        byte[] out = new byte[s.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(
+                    s.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    private static String hex(byte[] raw) {
+        StringBuilder sb = new StringBuilder();
+        for (byte b : raw) sb.append(String.format("%02x", b));
+        return sb.toString();
     }
 
     private static ByteArrayInputStream in(String s) {
@@ -382,6 +397,279 @@ public class LanProtocolTest {
         check(!queue.offer("{}", ""), "queue overflow refused");
         check("{\"i\":0}".equals(queue.poll()[0]),
                 "queue is FIFO");
+
+
+        // ---- v2 caps / QR secret
+        check(java.util.Arrays.asList(LanProtocol.CAPS_V2)
+                .containsAll(java.util.Arrays.asList(
+                        "enc", "replay-log", "chunk")),
+                "v2 caps enc/replay-log/chunk");
+        byte[] psk = new byte[16];
+        for (int i = 0; i < 16; i++) psk[i] = (byte) (0xa0 + i);
+        check("oKGio6SlpqeoqaqrrK2urw".equals(
+                LanProtocol.encodeSecret(psk)),
+                "secret base64url vector");
+        check(Arrays.equals(psk, LanProtocol.decodeSecret(
+                "oKGio6SlpqeoqaqrrK2urw")), "secret round-trip");
+        check(LanProtocol.decodeSecret("oKGio6SlpqeoqaqrrK2ur") == null,
+                "short secret refused");
+        check(LanProtocol.decodeSecret(
+                "oKGio6SlpqeoqaqrrK2ur!") == null,
+                "bad secret chars refused");
+        check(LanProtocol.decodeSecret(null) == null,
+                "null secret refused");
+
+        // ---- v2 ECDH + HKDF known-answer vectors (computed
+        // independently: client priv 01..20, host priv 21..40,
+        // psk a0..af, clientNonce 10..1f, hostNonce 30..3f)
+        java.security.KeyFactory kf =
+                java.security.KeyFactory.getInstance("EC");
+        java.math.BigInteger clientPriv = new java.math.BigInteger(
+                "0102030405060708090a0b0c0d0e0f10"
+                        + "1112131415161718191a1b1c1d1e1f20", 16);
+        java.security.PrivateKey clientKey = kf.generatePrivate(
+                new java.security.spec.ECPrivateKeySpec(
+                        clientPriv, LanProtocol.p256Params()));
+        java.security.PublicKey hostPub = LanProtocol
+                .decodePublicKey(hex(
+                        "041f140146bfb1b251f84f4ddbe0d4cdcfd77afd984a"
+                        + "9520e35794021f8312bb9eec995a08b1fa7704df3dc"
+                        + "c0b50a9665263fb7711f95f9f8a449c5096e47c892b"));
+        byte[] shared = LanProtocol.ecdh(clientKey, hostPub);
+        check("4fe243908f378aa1c2a69538822e6ed908c3225d869257550"
+                .concat("7c649901245150a").equals(hex(shared)),
+                "ECDH shared-secret vector");
+        byte[] clientNonce = new byte[16];
+        byte[] hostNonce = new byte[16];
+        for (int i = 0; i < 16; i++) {
+            clientNonce[i] = (byte) (0x10 + i);
+            hostNonce[i] = (byte) (0x30 + i);
+        }
+        byte[][] keysQr = LanProtocol.deriveSessionKeys(
+                shared, psk, clientNonce, hostNonce);
+        check("4abeb390e4e8e1270b2bb461b2d7b890bf4a684eb387b537b"
+                .concat("3138e934ee9d93b").equals(hex(keysQr[0])),
+                "HKDF c2h vector (qr psk)");
+        check("b1669ba9577a4b3d3c5e3e06519a3d734529897d2e44c690d"
+                .concat("1131e06be036e63").equals(hex(keysQr[1])),
+                "HKDF h2c vector (qr psk)");
+        byte[][] keysNoPsk = LanProtocol.deriveSessionKeys(
+                shared, null, clientNonce, hostNonce);
+        check("c117931c858cad16250821709d5ecb0164012e143498158a"
+                .concat("52c42ee37058ba7d").equals(hex(keysNoPsk[0])),
+                "HKDF c2h vector (no psk)");
+
+        // ---- v2 AES-256-GCM frame vector (c2h qr key, nonce
+        // 000102...0b, AAD stardock-lan-v2)
+        LanProtocol.EncSession sealer = new LanProtocol.EncSession(
+                keysQr[0], keysQr[1], rnd);
+        LanProtocol.EncFrame sealed = sealer.sealWithNonce(
+                "{\"t\":\"msg\",\"data\":\"hi\",\"seq\":7}",
+                hex("000102030405060708090a0b"));
+        check(sealed.counter == 1, "enc counter starts at 1");
+        check("AAECAwQFBgcICQoL8em/yaXVwtW1xz+ZEODsrY0BTx7rZQIdbh"
+                .concat("hm2T5nrLSvzSLIbvXYW+YIqt38cfk=")
+                .equals(sealed.data), "AES-GCM frame vector");
+        LanProtocol.EncSession opener = new LanProtocol.EncSession(
+                keysQr[1], keysQr[0], rnd);
+        check("{\"t\":\"msg\",\"data\":\"hi\",\"seq\":7}".equals(
+                opener.open(sealed.counter, sealed.data)),
+                "enc frame opens");
+        boolean replayThrew = false;
+        try {
+            opener.open(sealed.counter, sealed.data);
+        } catch (Exception e) {
+            replayThrew = true;
+        }
+        check(replayThrew, "enc counter replay rejected");
+        // Tampered ciphertext and wrong-psk keys never open.
+        LanProtocol.EncFrame second = sealer.seal(
+                "{\"t\":\"ping\"}");
+        check(second.counter == 2, "enc counter increments");
+        char[] tampered = second.data.toCharArray();
+        tampered[20] = tampered[20] == 'A' ? 'B' : 'A';
+        boolean tamperThrew = false;
+        try {
+            opener.open(second.counter, new String(tampered));
+        } catch (Exception e) {
+            tamperThrew = true;
+        }
+        check(tamperThrew, "tampered enc frame rejected");
+        check(opener.recvCounter() == 1,
+                "failed tag does not advance recv counter");
+        LanProtocol.EncSession wrongPsk =
+                new LanProtocol.EncSession(
+                        keysNoPsk[1], keysNoPsk[0], rnd);
+        boolean wrongThrew = false;
+        try {
+            wrongPsk.open(second.counter, second.data);
+        } catch (Exception e) {
+            wrongThrew = true;
+        }
+        check(wrongThrew, "wrong QR secret cannot open frames");
+
+        // ---- handshake round-trip + invalid peer keys
+        LanProtocol.EncHandshake clientHs =
+                new LanProtocol.EncHandshake(rnd);
+        LanProtocol.EncHandshake hostHs =
+                new LanProtocol.EncHandshake(rnd);
+        check(LanProtocol.unb64(clientHs.ephBase64()).length == 65,
+                "eph is 65B uncompressed point");
+        check(LanProtocol.unb64(clientHs.nonceBase64()).length == 16,
+                "handshake nonce is 16B");
+        LanProtocol.EncSession clientSession = clientHs.finish(
+                hostHs.ephBase64(), hostHs.nonceBase64(),
+                psk, true, rnd);
+        LanProtocol.EncSession hostSession = hostHs.finish(
+                clientHs.ephBase64(), clientHs.nonceBase64(),
+                psk, false, rnd);
+        LanProtocol.EncFrame ack = clientSession.seal(
+                "{\"t\":\"enc-ack\",\"lastSeq\":0}");
+        check("{\"t\":\"enc-ack\",\"lastSeq\":0}".equals(
+                hostSession.open(ack.counter, ack.data)),
+                "handshake c2h direction");
+        LanProtocol.EncFrame welcomeFrame = hostSession.seal(
+                "{\"t\":\"welcome\"}");
+        check("{\"t\":\"welcome\"}".equals(clientSession.open(
+                welcomeFrame.counter, welcomeFrame.data)),
+                "handshake h2c direction");
+        boolean badKeyThrew = false;
+        try {
+            byte[] offCurve = LanProtocol.unb64(
+                    clientHs.ephBase64());
+            offCurve[64] ^= 1;
+            LanProtocol.decodePublicKey(offCurve);
+        } catch (Exception e) {
+            badKeyThrew = true;
+        }
+        check(badKeyThrew, "off-curve eph key rejected");
+        badKeyThrew = false;
+        try {
+            LanProtocol.decodePublicKey(new byte[33]);
+        } catch (Exception e) {
+            badKeyThrew = true;
+        }
+        check(badKeyThrew, "short eph key rejected");
+
+        // ---- replay log: seq, visibility, gap, ring caps
+        LanProtocol.ReplayLog log = new LanProtocol.ReplayLog();
+        long s1 = log.nextSeq();
+        log.append(new LanProtocol.ReplayLog.Entry(
+                s1, "{\"t\":\"msg\",\"seq\":1}", "", "u1"));
+        long s2 = log.nextSeq();
+        log.append(new LanProtocol.ReplayLog.Entry(
+                s2, "{\"t\":\"msg\",\"seq\":2}", "u2", "u1"));
+        long s3 = log.nextSeq();
+        log.append(new LanProtocol.ReplayLog.Entry(
+                s3, "{\"t\":\"msg\",\"seq\":3}", "", "host"));
+        check(s1 == 1 && s2 == 2 && s3 == 3
+                && log.currentSeq() == 3, "seq monotonic from 1");
+        java.util.List<LanProtocol.ReplayLog.Entry> forU2 =
+                log.since(0, "u2");
+        check(forU2.size() == 3, "replay: broadcast+directed to u2");
+        java.util.List<LanProtocol.ReplayLog.Entry> forU1 =
+                log.since(0, "u1");
+        check(forU1.size() == 1 && forU1.get(0).seq == 3,
+                "replay: own broadcasts and others' directed hidden");
+        check(log.since(3, "u2").isEmpty(),
+                "replay: already current is empty");
+        check(log.since(99, "u2") == null,
+                "replay: lastSeq ahead -> need_snapshot");
+        LanProtocol.ReplayLog ring = new LanProtocol.ReplayLog();
+        for (int i = 0; i < 600; i++) {
+            long seq = ring.nextSeq();
+            ring.append(new LanProtocol.ReplayLog.Entry(
+                    seq, "{\"i\":" + i + "}", "", "host"));
+        }
+        check(ring.size() == LanProtocol.REPLAY_LOG_MAX_ENTRIES,
+                "replay ring capped at 500");
+        check(ring.since(50, "u2") == null,
+                "replay: gap outside ring -> need_snapshot");
+        check(ring.since(100, "u2").size() == 500,
+                "replay: ring edge still servable");
+        LanProtocol.ReplayLog byteRing =
+                new LanProtocol.ReplayLog();
+        char[] big = new char[300 * 1024];
+        Arrays.fill(big, 'x');
+        for (int i = 0; i < 20; i++) {
+            long seq = byteRing.nextSeq();
+            byteRing.append(new LanProtocol.ReplayLog.Entry(
+                    seq, new String(big), "", "host"));
+        }
+        check(byteRing.size() <= 7,
+                "replay ring capped at 2MB");
+
+        // ---- seq dedup
+        LanProtocol.SeqDedup dedup = new LanProtocol.SeqDedup();
+        check(dedup.accept(1) && dedup.accept(3),
+                "dedup accepts increasing seq");
+        check(!dedup.accept(3) && !dedup.accept(2),
+                "dedup drops replayed/older seq");
+        check(dedup.accept(0), "dedup passes legacy no-seq");
+        dedup.advanceTo(10);
+        check(!dedup.accept(10) && dedup.accept(11),
+                "need_snapshot floor advances dedup");
+
+        // ---- chunk split / reassembly
+        StringBuilder snapshot = new StringBuilder(
+                "{\"t\":\"msg\",\"data\":\"");
+        for (int i = 0; i < 500 * 1024; i++) {
+            snapshot.append((char) ('a' + i % 26));
+        }
+        snapshot.append("\"}");
+        String envelope = snapshot.toString();
+        java.util.List<LanProtocol.Chunk> chunks =
+                LanProtocol.splitChunks(envelope, "c1");
+        check(chunks.size() > 1
+                && chunks.get(0).total == chunks.size(),
+                "snapshot split into chunks");
+        boolean chunkFramesFit = true;
+        for (LanProtocol.Chunk c : chunks) {
+            if (c.data.length() > 140 * 1024) chunkFramesFit = false;
+        }
+        check(chunkFramesFit, "chunk data fits enc line cap");
+        LanProtocol.ChunkAssembler assembler =
+                new LanProtocol.ChunkAssembler();
+        String reassembled = null;
+        // Out of order + one exact duplicate.
+        for (int i = chunks.size() - 1; i >= 0; i--) {
+            reassembled = assembler.accept(chunks.get(i), 1000);
+            if (i == chunks.size() - 1) {
+                check(assembler.accept(chunks.get(i), 1000) == null,
+                        "exact chunk duplicate harmless");
+            }
+        }
+        check(envelope.equals(reassembled),
+                "chunk reassembly round-trip (500KB snapshot)");
+        boolean chunkThrew = false;
+        try {
+            assembler.accept(new LanProtocol.Chunk(
+                    "x", 0, LanProtocol.CHUNK_MAX_TOTAL + 1,
+                    LanProtocol.b64(new byte[4])), 1000);
+        } catch (IllegalArgumentException e) {
+            chunkThrew = true;
+        }
+        check(chunkThrew, "chunk total over cap rejected");
+        assembler.accept(new LanProtocol.Chunk("y", 0, 2,
+                LanProtocol.b64(new byte[]{1})), 1000);
+        chunkThrew = false;
+        try {
+            assembler.accept(new LanProtocol.Chunk("y", 1, 3,
+                    LanProtocol.b64(new byte[]{2})), 1000);
+        } catch (IllegalArgumentException e) {
+            chunkThrew = true;
+        }
+        check(chunkThrew, "chunk total change rejected");
+        assembler.accept(new LanProtocol.Chunk("z", 0, 2,
+                LanProtocol.b64(new byte[]{1})), 1000);
+        chunkThrew = false;
+        try {
+            assembler.accept(new LanProtocol.Chunk("z", 0, 2,
+                    LanProtocol.b64(new byte[]{9})), 1000);
+        } catch (IllegalArgumentException e) {
+            chunkThrew = true;
+        }
+        check(chunkThrew, "conflicting chunk duplicate rejected");
 
         System.out.println("LanProtocolTest: " + passed + " passed");
     }

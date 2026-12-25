@@ -27,7 +27,7 @@ function checkSerializable(data) {
   try { json = JSON.stringify(data); } catch (e) { return 'not_serializable'; }
   if (json === undefined) return 'not_serializable';
   const bytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(json).length : json.length;
-  if (bytes > 256 * 1024) return 'message_too_large'; // 协议单行 ≤256KB（字节计）
+  if (bytes > 8 * 1024 * 1024) return 'message_too_large'; // v2 chunk 上限 8MB（单行 256KB 由传输层分片）
   return null;
 }
 
@@ -67,6 +67,8 @@ ipcRenderer.on('stardock-lan', (_event, detail) => {
   if (detail.kind === 'message') {
     const msg = { data: detail.data, from: detail.from, fromName: detail.fromName };
     if (detail.to) msg.to = detail.to;
+    if (typeof detail.seq === 'number') msg.seq = detail.seq; // v2 replay-log 序号（已去重）
+    if (detail.replay) msg.replay = true; // 断线补发的消息
     messageCallbacks.forEach((cb) => { try { cb(msg); } catch (e) {} });
     dispatch(Object.assign({ kind: 'message' }, msg));
   } else if (detail.kind === 'peers') {

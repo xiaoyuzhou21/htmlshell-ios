@@ -4,7 +4,7 @@
 # build-tools 34.0.0. Point ANDROID_HOME at the SDK (or ANDROID_SDK_ROOT).
 #
 #   export ANDROID_HOME=$HOME/Android/Sdk
-#   ./build.sh            # -> build/StarDock-android-1.7.4-debug.apk
+#   ./build.sh            # -> build/StarDock-android-1.8.0-debug.apk
 #
 # The APK is signed with a locally generated DEBUG key (build/debug.keystore)
 # so it can be installed directly for testing. It is NOT a release signature.
@@ -31,7 +31,7 @@ echo "== aapt2 compile/link resources =="
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 28 --target-sdk-version 34 \
-  --version-code 21 --version-name 1.7.5 \
+  --version-code 22 --version-name 1.8.0 \
   "$OUT/compiled_res.zip"
 
 echo "== javac =="
@@ -63,6 +63,6 @@ if [ ! -f "$OUT/debug.keystore" ]; then
 fi
 "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
   --key-pass pass:android --ks-key-alias androiddebugkey \
-  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$OUT/StarDock-android-1.7.4-debug.apk" "$OUT/aligned.apk"
+  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$OUT/StarDock-android-1.8.0-debug.apk" "$OUT/aligned.apk"
 
-echo "Done: $OUT/StarDock-android-1.7.4-debug.apk"
+echo "Done: $OUT/StarDock-android-1.8.0-debug.apk"

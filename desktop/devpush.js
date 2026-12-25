@@ -4,6 +4,7 @@
 /*
  * devpush.js — 电脑开发 → 手机直接导入一条龙（DevPush 协议 v1）
  * 打包 .stardock / mDNS 发现手机 / TCP 直推（确认后传）/ 扫码一次性 HTTP / 热同步。
+ * 断点续传：accept 回已收分片位图 have 时只补缺片（帧式），扫码 HTTP 支持 Range。
  * 零第三方依赖。试验性：仅局域网、明文传输，勿在公共 Wi-Fi 传敏感数据。
  */
 const fs = require('fs');
@@ -19,6 +20,37 @@ const provenance = require('./provenance.js');
 
 const SERVICE = '_stardock-dev._tcp.local';
 const MAX_SIZE = 200 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE = 64 * 1024; // 断点续传分片大小（head.chunkSize 协商）
+
+/* ---------------- 断点续传：已收分片位图 ----------------
+ * 接收端在 accept 中回 have:"<base64 位图>"（bit i = 第 i 片已收，
+ * 字节 i>>3、位 i&7、LSB 优先），发送端只补发缺片，每片帧：
+ * [4B 大端 idx][4B 大端 len][数据]，结束帧 idx=0xFFFFFFFF,len=0。
+ * accept 无 have = 旧接收端，走 legacy 整包原始字节流（向后兼容）。
+ * pushToPhone 自动重试时接收端按 sha256 回已有位图，即断点续传。 */
+function encodeChunkBitmap(receivedIndexes, chunkCount) {
+  const bytes = Buffer.alloc(Math.ceil(chunkCount / 8));
+  for (const i of receivedIndexes) {
+    if (Number.isInteger(i) && i >= 0 && i < chunkCount) bytes[i >> 3] |= 1 << (i & 7);
+  }
+  return bytes.toString('base64');
+}
+function decodeChunkBitmap(have, chunkCount) {
+  const out = new Set();
+  if (typeof have !== 'string') return out;
+  let bytes;
+  try { bytes = Buffer.from(have, 'base64'); } catch (_) { return out; }
+  for (let i = 0; i < chunkCount; i++) {
+    if (bytes[i >> 3] & (1 << (i & 7))) out.add(i);
+  }
+  return out;
+}
+function missingChunkIndexes(have, chunkCount) {
+  const got = decodeChunkBitmap(have, chunkCount);
+  const missing = [];
+  for (let i = 0; i < chunkCount; i++) if (!got.has(i)) missing.push(i);
+  return missing;
+}
 const MAX_RESPONSE_BYTES = 64 * 1024; // 接收端回行上限：超限断开，防无换行洪水撑爆主进程
 const MAX_PACK_FILES = 10000;
 const MAX_PACK_DEPTH = 32;
@@ -379,7 +411,11 @@ function pushOnce(target, pkg, opts) {
       const head = {
         type: 'dev-push', v: 1, projectId: pkg.projectId, name: pkg.name,
         fileName: pkg.name + '.stardock', size: pkg.buffer.length, sha256: pkg.sha256,
-        manifest: pkg.manifest, sender, hot: !!opts.hot
+        manifest: pkg.manifest, sender, hot: !!opts.hot,
+        // 断点续传协商：接收端已存有同 sha256 的部分分片时 accept 回 have 位图
+        caps: ['chunk-resume'],
+        chunkSize: opts.chunkSize || DEFAULT_CHUNK_SIZE,
+        chunkCount: Math.ceil(pkg.buffer.length / (opts.chunkSize || DEFAULT_CHUNK_SIZE)),
       };
       // 仅热推送回传配对令牌（手机据此免确认）；无令牌不带字段，
       // 手机降级手动确认。手动推送不发令牌，减少明文信道暴露面。
@@ -407,16 +443,53 @@ function pushOnce(target, pkg, opts) {
           if (msg.type !== 'accept') continue;
           phase = 'sending';
           armDeadline(opts.sendTimeoutMs || 120000, '发送超时');
-          let sent = 0; const total = pkg.buffer.length;
-          const step = () => {
-            while (sent < total) {
-              const slice = pkg.buffer.slice(sent, sent + 65536);
-              sent += slice.length;
-              if (opts.onProgress) opts.onProgress(sent, total);
-              if (!sock.write(slice)) { sock.once('drain', step); return; }
+          const total = pkg.buffer.length;
+          if (typeof msg.have === 'string') {
+            // 断点续传：只补发缺片（帧 [idx:4B BE][len:4B BE][数据] + 结束帧）
+            const chunkSize = Number.isInteger(msg.chunkSize) && msg.chunkSize > 0
+              ? msg.chunkSize : (opts.chunkSize || DEFAULT_CHUNK_SIZE);
+            const chunkCount = Math.ceil(total / chunkSize);
+            const missing = missingChunkIndexes(msg.have, chunkCount);
+            let haveBytes = 0;
+            for (const i of decodeChunkBitmap(msg.have, chunkCount)) {
+              haveBytes += Math.min(chunkSize, total - i * chunkSize);
             }
-          };
-          step();
+            let sent = haveBytes;
+            if (opts.onProgress) opts.onProgress(sent, total);
+            let cursor = 0;
+            const stepChunked = () => {
+              while (cursor < missing.length) {
+                const idx = missing[cursor++];
+                const slice = pkg.buffer.slice(idx * chunkSize, (idx + 1) * chunkSize);
+                const frameHead = Buffer.alloc(8);
+                frameHead.writeUInt32BE(idx, 0);
+                frameHead.writeUInt32BE(slice.length, 4);
+                sent += slice.length;
+                if (opts.onProgress) opts.onProgress(sent, total);
+                if (!sock.write(Buffer.concat([frameHead, slice]))) {
+                  sock.once('drain', stepChunked);
+                  return;
+                }
+              }
+              const end = Buffer.alloc(8);
+              end.writeUInt32BE(0xffffffff, 0);
+              end.writeUInt32BE(0, 4);
+              sock.write(end);
+            };
+            stepChunked();
+          } else {
+            // legacy 整包原始字节流（旧接收端）
+            let sent = 0;
+            const step = () => {
+              while (sent < total) {
+                const slice = pkg.buffer.slice(sent, sent + 65536);
+                sent += slice.length;
+                if (opts.onProgress) opts.onProgress(sent, total);
+                if (!sock.write(slice)) { sock.once('drain', step); return; }
+              }
+            };
+            step();
+          }
         } else if (phase === 'sending') {
           if (msg.type === 'done') {
             if (!msg.ok) return fail(new Error(msg.error || '手机导入失败'));
@@ -470,13 +543,41 @@ function serveOnce(pkg, ttlMs) {
     };
     const server = http.createServer((req, res) => {
       if (used || req.url !== '/d/' + token) { res.writeHead(410); return res.end('gone'); }
+      res.on('error', () => {}); // 客户端中断不作废：Range 可续下，完整下完/TTL 才失效
+      const size = pkg.buffer.length;
+      const headers = {
+        'Content-Type': 'application/octet-stream',
+        'Accept-Ranges': 'bytes', // 断点续传：Range 请求补下缺失区间
+        'X-StarDock-Sha256': pkg.sha256,
+        'X-StarDock-Name': encodeURIComponent(pkg.name),
+      };
+      // Range: bytes=start-end | start- | -suffix（单区间）
+      const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || '').trim());
+      if (m && (m[1] || m[2])) {
+        let start;
+        let end;
+        if (!m[1]) { // suffix：最后 N 字节
+          const suffix = Number(m[2]);
+          start = Math.max(0, size - suffix);
+          end = size - 1;
+        } else {
+          start = Number(m[1]);
+          end = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+        }
+        if (start > end || start >= size) {
+          res.writeHead(416, { 'Content-Range': 'bytes */' + size });
+          return res.end();
+        }
+        if (end === size - 1) used = true; // 下到末尾才作废，区间补下可多次请求
+        headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+        headers['Content-Length'] = end - start + 1;
+        res.writeHead(206, headers);
+        return res.end(pkg.buffer.subarray(start, end + 1));
+      }
       used = true;
-      res.on('error', shutdown);
-      res.on('close', () => { if (!res.writableFinished) shutdown(); });
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream',
-        'Content-Length': pkg.buffer.length, 'X-StarDock-Sha256': pkg.sha256,
-        'X-StarDock-Name': encodeURIComponent(pkg.name) });
-      res.end(pkg.buffer, shutdown);
+      headers['Content-Length'] = size;
+      res.writeHead(200, headers);
+      res.end(pkg.buffer);
     });
     server.on('error', (e) => { if (!settled) { settled = true; reject(e); } });
     server.listen(0, '0.0.0.0', () => {
@@ -615,4 +716,5 @@ function qrSvg(text, scale) {
 
 module.exports = { packProject, discoverPhones, pushToPhone, serveOnce, qrMatrix, qrSvg, lanIp, zipStore, SERVICE, MAX_SIZE,
   createPairTokenStore, normalizePairToken,
+  encodeChunkBitmap, decodeChunkBitmap, missingChunkIndexes, DEFAULT_CHUNK_SIZE,
   _internals: { pushOnce, listFiles, zipStore, MAX_RESPONSE_BYTES } };

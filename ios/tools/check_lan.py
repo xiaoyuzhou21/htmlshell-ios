@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """LAN multiplayer checks (no iOS SDK needed).
 
-Static checks pin the protocol-v1 standard parameters and the
+Static checks pin the protocol-v1 standard parameters, the
 R-01…R-09 dialect-convergence contract (welcome shape, hello
 validation, pairing-code rate limit, async write queue with 4MB
 backpressure, heartbeat, message limits, reconnect/resume, manual
-IP fallback). The JS bridge injected by main.m is additionally
+IP fallback) and the LAN v2 layer (caps enc/replay-log/chunk,
+P256-AES256GCM hello/enc-hello, QR-secret auth labelling,
+encryption-only host switch, host seq ring log + resume replay +
+need_snapshot, chunk splitting/reassembly, enc-ack). The pure-C
+crypto core is extracted from HSLAN.m, shimmed onto OpenSSL and
+executed against RFC 5869 / NIST GCM known-answer vectors plus
+the stardock-lan-v2 key-derivation and frame vectors. The JS
+bridge injected by main.m is additionally
 extracted and executed under Node (when available) to verify the
 window.StarDockLAN contract from test-vectors.json `jsapi` group:
 state() shape, peers() shape, onMessage payload + unsubscribe,
@@ -36,8 +43,8 @@ header = (ROOT / 'HSLAN.h').read_text(encoding='utf-8')
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.9.5'
-      and info['CFBundleVersion'] == '395', 'version 3.9.5 (395)')
+check(info['CFBundleShortVersionString'] == '3.10.0'
+      and info['CFBundleVersion'] == '3100', 'version 3.10.0 (3100)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged (in-place upgrade keeps data)')
 check('_stardock._tcp' in info.get('NSBonjourServices', []),
@@ -184,6 +191,263 @@ for needle, msg in [
 ]:
     check(needle in header, f'HSLAN.h: {msg}')
 
+
+# --- LAN v2: caps / enc / replay-log / chunk -------------------
+for needle, msg in [
+    ('@"enc", @"replay-log", @"chunk"',
+     'caps add enc/replay-log/chunk'),
+    ('@"caps": HSLANCaps()', 'hello carries caps'),
+    ('hello[@"enc"] = encBlock', 'hello carries enc block'),
+    ('P256-AES256GCM', 'enc suite P256-AES256GCM'),
+    ('prepareClientHandshakeWithSecret', 'client ephemeral handshake'),
+    ('completeClientHandshakeWithEncBlock',
+     'enc-hello completes handshake in reader'),
+    ('@"t": @"enc-hello"', 'host answers enc-hello'),
+    ('installEncryptionSendKey', 'session keys installed per conn'),
+    ('stardock-lan-v2/c2h', 'HKDF info c2h'),
+    ('stardock-lan-v2/h2c', 'HKDF info h2c'),
+    ('kLANEncAAD = @"stardock-lan-v2"', 'GCM AAD stardock-lan-v2'),
+    ('hslan_p256_point_valid', 'peer point on-curve check'),
+    ('SecKeyCreateRandomKey', 'SecKey P-256 ephemeral'),
+    ('kSecKeyAlgorithmECDHKeyExchangeStandard', 'SecKey ECDH'),
+    ('@"t": @"enc"', 'enc frame type'),
+    ('decryptEncPacket', 'enc frame opening with counter check'),
+    ('enc_failed', 'tamper/replay/downgrade drops link'),
+    ('markPlaintext', 'legacy plaintext labelled'),
+    ('encryptionOnly', 'host encryption-only switch'),
+    ('@"enc_required"', 'enc_required reject reason'),
+    ('@"bad_enc"', 'bad_enc reject reason'),
+    ('lan.encryptionOnly', 'encryption-only persisted'),
+    ('HSLANRandomData(16)', '128-bit QR secret generated'),
+    ('&s=%@', 'join URL carries s= secret'),
+    ('HSLANDataFromBase64URL', 'QR secret base64url parsing'),
+    ('secret.length != 16', 'malformed s= invalidates link'),
+    ('@"qr"', 'auth qr (verified)'),
+    ('加密未验证', 'UI labels code auth unverified'),
+    ('明文连接', 'UI labels plaintext legacy'),
+    ('encAuth', 'stateDictionary encAuth'),
+    ('kLANReplayLogMaxEntries = 500', 'replay log 500 entries'),
+    ('kLANReplayLogMaxBytes = 2 * 1024 * 1024', 'replay log 2MB'),
+    ('stampSeqAndLogRelay', 'host seq stamp + ring log'),
+    ('hello[@"lastSeq"]', 'resume hello carries lastSeq'),
+    ('@"need_snapshot"', 'need_snapshot beyond log'),
+    ('replay[@"replay"] = @YES', 'replayed frames marked'),
+    ('seq <= _lastSeq', 'client seq dedupe'),
+    ('detail[@"seq"]', 'JS onMessage carries seq'),
+    ('@"t": @"chunk"', 'chunk frame type'),
+    ('reassembleChunkPacket', 'chunk reassembly'),
+    ('kLANChunkSliceBytes = 96 * 1024', 'chunk slice 96KB'),
+    ('kLANMaxChunkedPacket = 8 * 1024 * 1024', 'chunked cap 8MB'),
+    ('kLANMaxChunksPerPacket = 128', 'chunk total cap 128'),
+    ('@"t": @"enc-ack"', 'enc-ack key proof after welcome'),
+    ('joinHost:params[@"host"]', 'scan join passes secret'),
+]:
+    check(needle in lan or needle in main or needle in header,
+          f'LAN v2: {msg}')
+check('secret:(NSData *)secret' in header,
+      'HSLAN.h: joinHost secret variant declared')
+check('encryptionOnly' in header and 'encAuth' in header,
+      'HSLAN.h: encryptionOnly + encAuth declared')
+check('params[@"secret"]' in main,
+      'main.m: deep link passes QR secret to join')
+check('⚠明文' in main, 'main.m: pill labels plaintext sessions')
+
+# --- LAN v2 crypto known-answer vectors, executed --------------
+# Extract the marked pure-C core, shim CommonCrypto onto
+# OpenSSL, compile and run. Vectors: RFC 5869 HKDF case 1,
+# NIST/McGrew AES-256-GCM (zero + AAD cases), the
+# stardock-lan-v2 derivation (cross-checked with hashlib/hmac)
+# and one sealed enc frame payload (cross-checked with OpenSSL
+# EVP), P-256 generator/invalid point checks.
+core_match = re.search(
+    r'// HSLAN-CRYPTO-BEGIN(.*?)// HSLAN-CRYPTO-END', lan, re.S)
+check(bool(core_match), 'crypto core markers present')
+cc = shutil.which('clang') or shutil.which('cc')
+openssl_h = Path('/usr/include/openssl/evp.h').exists()
+if core_match and cc and openssl_h:
+    shim = r"""
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+typedef int CCCryptorStatus; enum { kCCSuccess = 0 };
+enum { kCCEncrypt = 0, kCCAlgorithmAES = 0,
+       kCCOptionECBMode = 2, kCCHmacAlgSHA256 = 3 };
+typedef struct { HMAC_CTX *ctx; } CCHmacContext;
+static void CCHmac(int alg, const void *k, size_t kl,
+                   const void *d, size_t dl, void *out) {
+    unsigned int l = 32;
+    (void)alg;
+    HMAC(EVP_sha256(), k, (int)kl, d, dl, out, &l);
+}
+static void CCHmacInit(CCHmacContext *c, int alg,
+                       const void *k, size_t kl) {
+    (void)alg;
+    c->ctx = HMAC_CTX_new();
+    HMAC_Init_ex(c->ctx, k, (int)kl, EVP_sha256(), NULL);
+}
+static void CCHmacUpdate(CCHmacContext *c, const void *d,
+                         size_t dl) {
+    HMAC_Update(c->ctx, d, dl);
+}
+static void CCHmacFinal(CCHmacContext *c, void *out) {
+    unsigned int l = 32;
+    HMAC_Final(c->ctx, out, &l);
+    HMAC_CTX_free(c->ctx);
+}
+static CCCryptorStatus CCCrypt(int op, int alg, int opts,
+    const void *key, size_t kl, const void *iv, const void *in,
+    size_t inlen, void *out, size_t outcap, size_t *moved) {
+    (void)op; (void)alg; (void)opts; (void)kl; (void)iv;
+    (void)outcap;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    int l1 = 0, l2 = 0;
+    EVP_EncryptInit_ex(ctx, EVP_aes_256_ecb(), NULL, key, NULL);
+    EVP_CIPHER_CTX_set_padding(ctx, 0);
+    EVP_EncryptUpdate(ctx, out, &l1, in, (int)inlen);
+    EVP_EncryptFinal_ex(ctx, (uint8_t *)out + l1, &l2);
+    EVP_CIPHER_CTX_free(ctx);
+    *moved = (size_t)(l1 + l2);
+    return 0;
+}
+"""
+    kat_main = r"""
+static int unhex(const char *s, uint8_t *out) {
+    int n = 0;
+    while (s[2 * n]) {
+        unsigned v;
+        sscanf(s + 2 * n, "%2x", &v);
+        out[n++] = (uint8_t)v;
+    }
+    return n;
+}
+static void phex(const char *label, const uint8_t *b, size_t n) {
+    printf("%s=", label);
+    for (size_t i = 0; i < n; i++) printf("%02x", b[i]);
+    printf("\n");
+}
+int main(void) {
+    uint8_t ikm[22]; memset(ikm, 0x0b, 22);
+    uint8_t salt[13], info[10], okm[42];
+    unhex("000102030405060708090a0b0c", salt);
+    unhex("f0f1f2f3f4f5f6f7f8f9", info);
+    hslan_hkdf_sha256(ikm, 22, salt, 13, info, 10, okm, 42);
+    phex("hkdf1", okm, 42);
+    uint8_t key[32] = {0}, nonce[12] = {0}, pt[16] = {0};
+    uint8_t ct[16], tag[16], back[16];
+    int ok = hslan_aes256_gcm(key, nonce, pt, 16, NULL, 0,
+                              ct, tag, 1);
+    printf("gcm0ok=%d\n", ok);
+    phex("gcm0ct", ct, 16);
+    phex("gcm0tag", tag, 16);
+    ok = hslan_aes256_gcm(key, nonce, ct, 16, NULL, 0,
+                          back, tag, 0);
+    printf("gcm0open=%d zero=%d\n", ok,
+           memcmp(back, pt, 16) == 0);
+    tag[0] ^= 1;
+    ok = hslan_aes256_gcm(key, nonce, ct, 16, NULL, 0,
+                          back, tag, 0);
+    printf("gcm0tamper_rejected=%d\n", !ok);
+    uint8_t k2[32], n2[12], p2[64], aad[20], c2[64], t2[16];
+    unhex("feffe9928665731c6d6a8f9467308308"
+          "feffe9928665731c6d6a8f9467308308", k2);
+    unhex("cafebabefacedbaddecaf888", n2);
+    int plen = unhex("d9313225f88406e5a55909c5aff5269a86a7a9531"
+                     "534f7da2e4c303d8a318a721c3c0c95956809532"
+                     "fcf0e2449a6b525b16aedf5aa0de657ba637b39", p2);
+    unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad);
+    ok = hslan_aes256_gcm(k2, n2, p2, plen, aad, 20, c2, t2, 1);
+    printf("gcmAADok=%d plen=%d\n", ok, plen);
+    phex("gcmAADct", c2, plen);
+    phex("gcmAADtag", t2, 16);
+    uint8_t shared[32], psk[16], cn[16], hn[16], c2h[32], h2c[32];
+    for (int i = 0; i < 32; i++) shared[i] = (uint8_t)i;
+    for (int i = 0; i < 16; i++) {
+        psk[i] = (uint8_t)(0xa0 + i);
+        cn[i] = (uint8_t)i;
+        hn[i] = (uint8_t)(0x50 + i);
+    }
+    hslan_derive_keys(shared, psk, 16, cn, hn, c2h, h2c);
+    phex("c2h", c2h, 32);
+    phex("h2c", h2c, 32);
+    hslan_derive_keys(shared, NULL, 0, cn, hn, c2h, h2c);
+    phex("c2h_nopsk", c2h, 32);
+    // One sealed enc frame payload: key=c2h(qr) above, nonce
+    // 00..0b, AAD stardock-lan-v2, pt a msg packet.
+    hslan_derive_keys(shared, psk, 16, cn, hn, c2h, h2c);
+    uint8_t fnonce[12];
+    for (int i = 0; i < 12; i++) fnonce[i] = (uint8_t)i;
+    const char *fpt = "{\"t\":\"msg\",\"data\":\"hi\"}";
+    uint8_t fct[64], ftag[16];
+    ok = hslan_aes256_gcm(c2h, fnonce, (const uint8_t *)fpt,
+                          strlen(fpt),
+                          (const uint8_t *)"stardock-lan-v2", 15,
+                          fct, ftag, 1);
+    printf("frameok=%d\n", ok);
+    phex("framect", fct, strlen(fpt));
+    phex("frametag", ftag, 16);
+    uint8_t gx[32], gy[32];
+    unhex("6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4"
+          "a13945d898c296", gx);
+    unhex("4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececb"
+          "b6406837bf51f5", gy);
+    printf("pointG=%d\n", hslan_p256_point_valid(gx, gy));
+    gy[31] ^= 1;
+    printf("pointBad=%d\n", hslan_p256_point_valid(gx, gy));
+    uint8_t zero[32] = {0};
+    printf("pointZero=%d\n", hslan_p256_point_valid(zero, zero));
+    return 0;
+}
+"""
+    expected = {
+        'hkdf1': '3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5'
+                 'db02d56ecc4c5bf34007208d5b887185865',
+        'gcm0ok': '1',
+        'gcm0ct': 'cea7403d4d606b6e074ec5d3baf39d18',
+        'gcm0tag': 'd0d1c8a799996bf0265b98b5d48ab919',
+        'gcm0open': '1 zero=1',
+        'gcm0tamper_rejected': '1',
+        'gcmAADok': '1 plen=60',
+        'gcmAADct': '522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0'
+                    'c97598a2bd2555d1aa8cb08e48590dbb3da7b08b10568'
+                    '28838c5f61e6393ba7a0abcc9f662',
+        'gcmAADtag': '76fc6ece0f4e1768cddf8853bb2d551b',
+        'c2h': '191f329025fbc3876a1717c0f1e3556b91463aaeedbb17f1e'
+               '706d8a11ff2dfe9',
+        'h2c': '5af465d443f66a85c1b627f01bfbefb7b552cf64a5a88132b'
+               'fd75b42c19a712d',
+        'c2h_nopsk': 'a8a66dee09142a6a970c25e8983cb9f97925fbbe4c7'
+                     'c32e135cf06c22b8cc913',
+        'frameok': '1',
+        'framect': '0dff70fbe23820b09394fd65d44a22a79176798ea4fc8c',
+        'frametag': 'c8c4190470af2d9b3f0b1f511390304b',
+        'pointG': '1',
+        'pointBad': '0',
+        'pointZero': '0',
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        src_path = Path(tmp) / 'kat.c'
+        bin_path = Path(tmp) / 'kat'
+        src_path.write_text(shim + core_match.group(1) + kat_main)
+        build = subprocess.run(
+            [cc, '-O2', '-w', '-o', str(bin_path), str(src_path),
+             '-lcrypto'], capture_output=True, text=True, timeout=60)
+        check(build.returncode == 0,
+              'crypto core compiles against OpenSSL shim')
+        if build.returncode == 0:
+            run = subprocess.run([str(bin_path)],
+                                 capture_output=True, text=True,
+                                 timeout=30)
+            got = dict(line.split('=', 1) for line in
+                       run.stdout.splitlines() if '=' in line)
+            for key_name, want in expected.items():
+                check(got.get(key_name) == want,
+                      f'crypto KAT {key_name}')
+else:
+    print('SKIP crypto KAT execution (no clang/OpenSSL headers)')
+
 # --- JS bridge contract, executed for real under Node -------------
 node = shutil.which('node')
 segment_match = re.search(
@@ -235,13 +499,17 @@ assert(errs.length >= 2 && errs[0].code === 'not_connected',
 __events.length = 0;
 LAN._setState({connected: true, role: 'host', room: 'Room',
   selfId: 'me', peerCount: 2, reconnecting: false, state: 'hosting',
-  isHost: true, selfName: 'Me',
+  isHost: true, selfName: 'Me', encrypted: true, encAuth: 'qr',
+  encOnly: false, caps: ['enc', 'replay-log', 'chunk'],
   peers: [{id: 'me', name: 'Me', host: true},
           {id: 'p2', name: 'Two', host: false}]});
 var s1 = LAN.state();
 assert(s1.connected === true && s1.role === 'host' &&
        s1.room === 'Room' && s1.selfId === 'me' && s1.peerCount === 2,
        'host state shape');
+assert(s1.encrypted === true && s1.encAuth === 'qr' &&
+       s1.caps.indexOf('chunk') >= 0,
+       'state carries LAN v2 encAuth/caps');
 var kinds = lanEvents().map(function (d) { return d.kind; });
 assert(kinds.indexOf('state') >= 0 && kinds.indexOf('peers') >= 0,
        'state + peers kind events [jsapi.event-kind]');
@@ -259,15 +527,18 @@ var received = [];
 var off = LAN.onMessage(function (m) { received.push(m); });
 assert(typeof off === 'function', 'onMessage returns unsubscribe');
 __events.length = 0;
-LAN._recv({data: {hi: 1}, from: 'p2', fromName: 'Two', to: 'me'});
+LAN._recv({data: {hi: 1}, from: 'p2', fromName: 'Two', to: 'me',
+           seq: 42});
 assert(received.length === 1 && received[0].data.hi === 1 &&
        received[0].from === 'p2' && received[0].fromName === 'Two' &&
-       received[0].to === 'me' && !('kind' in received[0]),
-       'onMessage payload {data,from,fromName,to} '
+       received[0].to === 'me' && received[0].seq === 42 &&
+       !('kind' in received[0]),
+       'onMessage payload {data,from,fromName,to,seq} '
        + '[jsapi.onmessage-only-app-messages]');
 var msgEvent = lanEvents()[0];
 assert(msgEvent.kind === 'message' && msgEvent.data.hi === 1 &&
-       msgEvent.from === 'p2', 'message kind event with legacy fields');
+       msgEvent.from === 'p2' && msgEvent.seq === 42,
+       'message kind event with legacy fields + seq');
 off();
 LAN._recv({data: 2, from: 'p2'});
 assert(received.length === 1,
@@ -281,10 +552,13 @@ assert(__posts.length === 3 && __posts[0].to === null &&
        __posts[2].to === 'p2',
        'send(data) is broadcast, send(data,to) directed '
        + '[jsapi.send-to-omitted-is-broadcast]');
-// oversize / unserializable
+// oversize / unserializable: chunk cap raises the JS limit
+// to 8MB (native still gates per-peer chunk negotiation)
 __events.length = 0;
-assert(LAN.send('x'.repeat(300000)) === false,
-       'oversize send returns false');
+assert(LAN.send('x'.repeat(300000)) === true,
+       '300KB snapshot send passes via chunk cap');
+assert(LAN.send('x'.repeat(8 * 1024 * 1024)) === false,
+       'over 8MB send returns false');
 var circ = {}; circ.self = circ;
 assert(LAN.send(circ) === false, 'circular send returns false');
 assert(LAN.send(undefined) === false, 'undefined send returns false');
@@ -293,19 +567,26 @@ var codes = lanEvents().filter(function (d) { return d.kind === 'error'; })
 assert(codes[0] === 'message_too_large' &&
        codes.indexOf('invalid_data') >= 0,
        'oversize/invalid error events');
-// exactly at the 256KB line cap passes, one byte over fails
+// exactly at the 256KB line cap and beyond pass via chunking;
+// the 8MB chunked cap is the JS ceiling
 var overhead = JSON.stringify({t: 'msg', data: ''}).length;
 assert(LAN.send('y'.repeat(256 * 1024 - overhead)) === true,
        'exactly 256KB packet passes [framing.exactly-256kb-passes]');
-assert(LAN.send('y'.repeat(256 * 1024 - overhead + 1)) === false,
-       '256KB+1 packet rejected');
+assert(LAN.send('y'.repeat(256 * 1024 - overhead + 1)) === true,
+       '256KB+1 packet passes via chunk');
+assert(LAN.send('y'.repeat(8 * 1024 * 1024 - overhead)) === true,
+       'exactly 8MB packet passes');
+assert(LAN.send('y'.repeat(8 * 1024 * 1024 - overhead + 1)) === false,
+       '8MB+1 packet rejected');
 // native error/sync events pass through with kind
 __events.length = 0;
 LAN._event({kind: 'sync', peerJoined: {id: 'p3', name: 'Tre', host: false}});
 LAN._event({kind: 'error', code: 'host_timeout'});
+LAN._event({kind: 'need_snapshot', seq: 99});
 var passthrough = lanEvents().map(function (d) { return d.kind; });
-assert(passthrough[0] === 'sync' && passthrough[1] === 'error',
-       'sync/error events dispatched');
+assert(passthrough[0] === 'sync' && passthrough[1] === 'error' &&
+       passthrough[2] === 'need_snapshot',
+       'sync/error/need_snapshot events dispatched');
 // reconnecting: state shape + bounded queue
 LAN._setState({connected: false, role: 'peer', room: 'Room',
   selfId: 'me', peerCount: 2, reconnecting: true,

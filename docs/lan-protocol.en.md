@@ -1,6 +1,6 @@
-# StarDock LAN Protocol v1 (with v1.1 backward-compatible additions)
+# StarDock LAN Protocol v1 + v2 capability additions (caps-negotiated, backward compatible)
 
-> ⚠️ **Experimental**: same LAN (same Wi-Fi) only; never exposed to the internet, no cloud server involved. v1 transport is **plaintext** — do not send sensitive data. iOS, Android and desktop share this protocol.
+> ⚠️ **Experimental**: same LAN (same Wi-Fi) only; never exposed to the internet, no cloud server involved. Since v2, encryption is caps-negotiated (§12: QR-verified / manual-code unverified / old-peer plaintext tiers); without negotiated encryption it stays **plaintext** — do not send sensitive data. iOS, Android and desktop share this protocol.
 >
 > 中文版：[lan-protocol.md](lan-protocol.md) (the parameter tables in both files MUST stay identical; edit both together)
 >
@@ -13,7 +13,7 @@
 - **SHOULD**: follow by default; record reasons for deviations. **MAY**: optional.
 - Three version numbers, three jobs:
   - Protocol major `v` (integer; TXT `v` + `hello.v` + `welcome.v`): bump only for breaking changes; reply `bad_version` on mismatch, never silently corrupt.
-  - Capability set `caps` (new in v1.1; `hello.caps[]` / `welcome.caps[]`): optional features, append-only, intersected by both sides, unknown caps ignored. Current caps: `resume`, `clock`, `sync-hook`, `bye-reason`.
+  - Capability set `caps` (new in v1.1; `hello.caps[]` / `welcome.caps[]`): optional features, append-only, intersected by both sides, unknown caps ignored. Current caps: `resume`, `clock`, `sync-hook`, `bye-reason` (v1.1) + `enc`, `replay-log`, `chunk` (v2, §12).
   - App version `app` (new in v1.1; `hello.app{platform,version}`): diagnostics only, never part of negotiation.
 - Fields are only added, never removed or redefined; removing/redefining a field means bumping `v`. Features ship via caps, never via quietly changed fields.
 - Unknown `t` values and unknown fields are ignored: no error reply, no disconnect (forward compatibility).
@@ -59,7 +59,7 @@ The host advertises an mDNS service:
 | Service type | `_stardock._tcp` (domain `local.`) |
 | Instance name | `StarDock-<shortid>` (renamed per mDNS rules on conflict) |
 | Port | Host TCP listen port (per SRV record) |
-| TXT records | `v=1`, `room=<room name>`, `host=<host device name>`, `caps=resume,clock,sync-hook,bye-reason` (optional, v1.1) |
+| TXT records | `v=1`, `room=<room name>`, `host=<host device name>`, `caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk` (optional; v2 peers advertise the full set) |
 
 Rules (MUST):
 
@@ -82,7 +82,7 @@ Rules (MUST):
 
 - The host generates a 4-digit code (`0000`–`9999`, leading zeros kept), shown prominently; joiners type it on their own device.
 - The host MUST: rate-limit failures per source (parameter table), compare in constant time, keep the code out of TXT/logs/broadcasts, invalidate it when the room closes, and generate a new one per room.
-- QR pairing is reserved for v2 with unchanged handshake semantics.
+- QR pairing: see §12.2/§12.3 (QR secret feeds HKDF, `auth:"qr"` verified tier).
 
 ### 4.3 First packet and reply (schema)
 
@@ -265,11 +265,14 @@ Shared by `reject.reason`, `bye.reason` and JS `error` events; new codes are app
 | `not_connected` | Send before joining | Not in a room yet | Create / join |
 | `send_queue_full` | Reconnect queue overflow | Too much sent while reconnecting | Resend after recovery |
 | `kicked` | Removed by host (reserved) | You were removed by the host | Back to list |
+| `enc_required` | Encryption-only host, joiner has no enc (§12.3) | This room only allows encrypted joins; please update StarDock | Update |
+| `bad_enc` | Malformed enc handshake field (§12.2) | Encryption handshake failed; please retry | Reconnect |
+| `enc_replay` | Replayed enc frame dropped (§12.2) | — (internal event) | No action |
 
 ## 9. Security design
 
 1. **LAN only**: no port mapping, no internet, no servers; manual join validates private addresses (§3). Docs and UI must not imply cross-network use.
-2. **Plaintext boundary**: v1 has no encryption; anyone capturing on the LAN can read content. UI must prominently label "Experimental · plaintext on your LAN, do not send sensitive information" and never describe v1 as encrypted/secure transport.
+2. **Encryption tiers**: connections that negotiate `enc` are encrypted after the handshake (§12); `qr` is verified, `code/none` unverified (passive eavesdropping only, not active MITM), no-enc is plaintext. UI MUST label per §12.3; plaintext must prominently read "Experimental · plaintext on your LAN, do not send sensitive information", and unverified must never be described as verified/secure.
 3. **Pairing code and resumeToken**: see §4.2/§4.4; rate limiting, constant-time comparison, never in TXT/logs, invalid when the room closes.
 4. **Unforgeable in-room identity**: the host overwrites `from/fromName` per connection; `name` is display-only, stripped/truncated, never an identity credential; `hello.id` validation prevents host impersonation.
 5. **Resource caps**: every cap in the parameter table (line size, capacity, connections, rate limits, backpressure) MUST be implemented so a bad client cannot drag down the host or room; disconnecting a slow member must not block the host UI or relay to others.
@@ -286,16 +289,161 @@ Goal: all 9 host×joiner cells interoperable, each backed by automated evidence 
 | **Android** | vectors+smoke pending | vectors+smoke pending | vectors+smoke pending |
 | **Desktop** | vectors ✓ (desktop side) | vectors ✓ (desktop side, welcome.v fixed) | vectors ✓ |
 
-Protocol-version axis: v1 host × v1.1 joiner and v1.1 host × v1 joiner MUST interoperate (caps intersection, old peers ignore new fields); a future v2 host replies `bad_version` to v1 joiners and discovery marks the room upgrade-needed.
+Protocol-version axis: any v1/v1.1/v2 combination MUST interoperate (wire `v=1` unchanged, caps intersection, old peers ignore new fields; an encOnly host replies `enc_required` to plaintext joiners, §12.7); a future breaking bump replies `bad_version` and discovery marks the room upgrade-needed.
 
 `.stardock` package link: `lan.protocol` is uniformly the string `"stardock-lan/1"`; LAN package authors should omit the single-value `minAppVersion` (it cannot express three platform version schemes) and declare only `lan.protocol`, until the package spec supports a per-platform object.
 
 ## 11. Evolution and changelog
 
-- Reserved for v2: TLS/PAKE encryption with fingerprint confirmation, QR pairing, host-migration evaluation; until then keep the honest "experimental plaintext" label.
+- v2 shipped as caps additions (§12): P256-AES256GCM encryption + QR-secret verification, replay-log catch-up, chunk fragmentation, DevPush resumable transfer. Still reserved: manual-code fingerprint confirmation (PAKE evaluation), host-migration evaluation; honest tier labelling unchanged.
 
 | Date | Change | Compatibility impact |
 |---|---|---|
 | 2026-12-25 | v1 finalized: mDNS discovery + TCP NDJSON star relay + 4-digit pairing code + JS API | — |
 | 2026-12-25 | v1 convergence: parameter table made MUST; `welcome` gained `v/id/host`, `peers[]` gained `host/away`, `msg` gained `fromName`; `hello.id` validation; directed-to-self local loopback; heartbeat unified at 10s/30s with `ping ts/pong` echo; pairing-code cooldown replies `rate_limited`; app-message limit unified at 300/s token bucket, burst 600; manual-join private-address check `not_lan`; incompatible discovery rooms marked upgrade-needed | No version bump; old peers ignore new fields |
+| 2026-12-25 | v2 capability additions (§12): caps `enc/replay-log/chunk`; ECDH P-256 + HKDF-SHA256 + AES-256-GCM enc frames (counter anti-replay); QR-secret verified / manual-code unverified / plaintext tiers + host encryption-only `enc_required`; host seq ring-log catch-up and `need_snapshot`; transport-layer chunk fragmentation (≤8MB); DevPush chunk-bitmap/offset resume + HTTP Range; fixed test vectors in the `lan-test-vectors.json` v2 group | Backward compatible with v1 (wire `v=1`, caps intersection) |
 | 2026-12-25 | v1.1 additions: `caps/app` negotiation, resumeToken + 90s away seats, joiner auto-reconnect (backoff 1/2/4/8/15s, 120s window, send queue ≤100), `state:'reconnecting'`, sync hook events, `bye reason`, error-code table, four state-sync patterns, test vectors in repo | Backward compatible with v1 (caps intersection) |
+
+## 12. v2 capability additions (enc / replay-log / chunk, caps-negotiated)
+
+> v2 is not a new wire major version: `v` stays `1`; the three capabilities are
+> negotiated via the `caps` intersection (§0/§4.4). Old peers ignore unknown caps
+> and fields and keep interoperating in plaintext v1. The host may enable
+> encryption-only mode (encOnly) to reject plaintext joiners.
+> Implemented in iOS 3.10.0 / Android 1.8.0 / Desktop 1.3.0 (v3.10.0).
+
+### 12.1 Caps and parameters (MUST)
+
+Full cap set: `resume`, `clock`, `sync-hook`, `bye-reason` (v1.1) +
+`enc`, `replay-log`, `chunk` (v2). The TXT `caps` record advertises the full
+set (still never any secret).
+
+| Parameter | Standard value |
+|---|---|
+| Cipher suite | `P256-AES256GCM` (only suite; absent from `suites` = treated as no enc) |
+| Ephemeral keys | ECDH P-256, fresh per connection; public key uncompressed 65B (`0x04‖X‖Y`), base64 |
+| Handshake nonce | 16 random bytes per side, base64 |
+| Key derivation | HKDF-SHA256, `ikm=ECDH shared (32B X coordinate)‖psk`, `salt=clientNonce‖hostNonce`, `info="stardock-lan-v2/c2h"` / `"stardock-lan-v2/h2c"`, L=32 |
+| Frame encryption | AES-256-GCM, AAD=`"stardock-lan-v2"`, 16B tag |
+| GCM nonce | 4 zero bytes ‖ counter as 8-byte big-endian; counters independent per direction, starting at 1, strictly increasing |
+| QR secret (psk) | 128-bit (16B) in the QR code `stardock://join?…&s=<base64url 16B>`; mixed into ikm only for `auth:"qr"`, empty otherwise |
+| enc decryption failures | disconnect after 3 consecutive; replayed frames (counter not increasing) are dropped without disconnecting |
+| Replay log | host ring log ≤500 entries and ≤2MB (by frame JSON), always keeping at least the newest |
+| Chunking | ≤96KB inner bytes per fragment (~128KB base64, still under the 256KB line cap after encryption); ≤8MB reassembled; ≤128 fragments per frame; ≤8 concurrent reassemblies; incomplete ones dropped after 30s |
+| DevPush resume chunk | 64KB default (negotiated via `chunkSize`) |
+
+### 12.2 enc handshake and enc frames
+
+The joiner carries in `hello` (when `caps` includes `enc`):
+
+```json
+{"t":"hello","v":1,"code":"1234","id":"uuid",
+ "caps":["resume","clock","sync-hook","bye-reason","enc","replay-log","chunk"],
+ "enc":{"suites":["P256-AES256GCM"],"eph":"<base64 65B>","nonce":"<base64 16B>","auth":"qr"}}
+```
+
+- When the host accepts encryption it first replies in plaintext with
+  `{"t":"enc-hello","enc":{same shape, auth echoing the negotiated result}}`;
+  from then on **every frame on that connection (including `welcome`)** is an
+  enc frame. The joiner decrypting `welcome` proves the host holds the QR
+  secret. Mobile joiners MAY send a sealed `{"t":"enc-ack"}` to prove secret
+  possession to the host; the host marks the member verified on the first valid
+  enc frame (or enc-ack). Peers that do not know `enc-ack` ignore it as an
+  unknown `t` (§5.5).
+- Enc frame: `{"t":"enc","n":<counter>,"d":"<base64(nonce12‖ciphertext‖tag16)>"}`;
+  plaintext is the inner frame's JSON UTF-8 bytes. Receivers enforce strictly
+  increasing counters against replay; the nonce is read from the first 12B of `d`.
+- `hello` itself stays plaintext (pairing-code/resumeToken exposure as in v1);
+  encryption protects post-handshake content. A malformed `enc` field (eph not
+  65B / first byte not `0x04`, nonce not 16B, bad auth) gets `reject bad_enc`
+  from the host and fails the join — **never a silent downgrade to plaintext**.
+  A `suites` list without `P256-AES256GCM` is treated as no enc capability
+  (plaintext, or rejection under encOnly).
+
+### 12.3 Trust tiers (UI MUST label honestly)
+
+| `auth` | Join method | psk | Tier |
+|---|---|---|---|
+| `qr` | QR scan (code carries the 128-bit secret) | yes | **Encrypted · verified** (resists LAN eavesdropping and MITM) |
+| `code` | Manual 4-digit pairing code | no | **Encrypted · unverified** (resists passive eavesdropping; an active MITM can impersonate — no fingerprint check yet) |
+| `none` | No credential (e.g. resume) | no | Encrypted · unverified |
+| no enc | Old peer / unsupported | — | **Plaintext** (`peers[].enc:"plain"`) |
+
+- Each `peers[]` entry carries `enc:"qr"|"code"|"none"|"plain"` and an
+  `encVerified` boolean; old hosts omit the fields and the UI falls back to the
+  session-level `encMode`. `state()` gains `encMode` (joiner:
+  `qr|code|none|plain`; host: `mixed`, see per-member `peers[].enc`),
+  `encVerified`, and `encOnly`.
+- **Encryption-only (encOnly)**: with it on, plaintext joiners without enc get
+  `reject enc_required`; plaintext members already in the room are unaffected
+  (enable it when creating the room).
+- Never label `code/none` as "verified/secure"; while any plaintext member is
+  present the room as a whole must not be labelled encrypted.
+
+### 12.4 replay-log: seq catch-up and need_snapshot
+
+- The host assigns every broadcast/directed app message a globally monotonic
+  `seq` (from 1), stamps it on the frame, and appends it to the ring log
+  (caps in §12.1, oldest evicted first). Messages directed at the host or a
+  nonexistent target still consume a seq.
+- When `replay-log` is negotiated, `welcome` carries `seq` (host's current max);
+  a first join aligns to that baseline without replaying history. Joiners dedupe
+  by `seq` (drop `seq ≤` highest seen); JS `message` events carry `seq` and a
+  `replay` flag.
+- On reconnect/resume, `hello` carries `lastSeq` (highest seq seen): if the gap
+  is fully in the log, the host replays the entries addressed to that member in
+  ascending seq order (frames marked `replay:true`); if the gap exceeds the log
+  (or `lastSeq` is ahead of the host, e.g. host restarted) it replies
+  `{"t":"need_snapshot","seq":<host current seq>}` and fires the `sync` hook
+  (`kind:'need-snapshot'`); the host page then sends a full snapshot to that
+  member (chunked if needed).
+
+### 12.5 chunk: transport-layer fragmentation
+
+Inner frames over the 256KB line cap are fragmented at the transport layer
+(apps no longer hand-roll `part/total`):
+
+```json
+{"t":"chunk","id":"<unique per connection>","idx":0,"total":3,"data":"<base64 inner byte slice>"}
+```
+
+- `data` is base64 of a slice of the inner frame's JSON UTF-8 bytes; the
+  receiver reassembles and processes it as the inner frame. Duplicate `idx` is
+  ignored; mismatched `total`, totals over 8MB, or oversized fragments drop the
+  reassembly.
+- Fragmentation only toward connections that negotiated `chunk`; without it,
+  oversized frames follow v1 rules (send fails with `message_too_large`, never
+  silent truncation). On enc connections chunk frames are sealed too
+  (fragment first, then encrypt).
+
+### 12.6 DevPush resumable transfer
+
+- The sender's `dev-push` header gains `caps:["chunk-resume"]`, `chunkSize`
+  (64KB default), and `chunkCount`. When the receiver already holds part of the
+  same `sha256`, its `accept` replies `have:"<base64 bitmap>"` (bit i = chunk i
+  held; byte `i>>3`, bit `i&7`, LSB first) and the sender sends only the missing
+  chunks as frames `[4B BE idx][4B BE len][data]`, ending with
+  `idx=0xFFFFFFFF,len=0`; mobile receivers may also resume by held-byte offset,
+  with partial files cached per sha256 and validated before reuse.
+- An `accept` without `have` means an old receiver: legacy whole-file raw byte
+  stream (backward compatible). On sender auto-retry the receiver reports held
+  progress by sha256 — that is the resume path; integrity is still the full-file
+  sha256 check, resume never weakens verification.
+- The one-time QR HTTP download supports single-range
+  `Range: bytes=start-end|start-|-suffix`, replying `206` + `Content-Range`
+  (`416` when unsatisfiable) with `Accept-Ranges: bytes`; a client disconnect
+  does not void the link — only a complete download or TTL expiry does.
+
+### 12.7 Compatibility policy
+
+- Wire `v=1` unchanged: v2 host × v1 joiner = plaintext v1 (or explicit
+  `enc_required` under encOnly); v1 host × v2 joiner = host ignores new fields
+  (`enc`/`lastSeq`/…) and interoperates in plaintext, joiner UI labels it
+  plaintext; v2 × v2 enables each capability by caps intersection.
+- Future breaking changes still bump `v` with `bad_version` (§0); v2
+  capabilities only grow, never change meaning; new suites negotiate via the
+  `suites` list.
+- Honest limits: `hello` is plaintext, `code/none` unverified encryption does
+  not stop an active MITM, and DevPush remains a plaintext channel (resume
+  fixes breakpoints, not confidentiality). Cross-device interop claims follow
+  the release notes; untested means unclaimed.

@@ -19,7 +19,7 @@ import java.util.Map;
 
 /**
  * Pure-logic helpers for the 1.5 experimental LAN multiplayer
- * protocol v1 (shared with iOS): newline-delimited JSON over TCP,
+ * protocol v1/v2 (shared with iOS/desktop): newline-delimited JSON over TCP,
  * one JSON object per line, UTF-8, at most 256KB per line.
  *
  * No Android or org.json dependency, so this class is unit-tested
@@ -379,13 +379,27 @@ final class LanProtocol {
             final String name;
             final String token;
             final long expiresAtMs;
+            /** v2 security label kept while the seat is held. */
+            final boolean encrypted;
+            final String auth;
+            final boolean legacy;
 
             Seat(String id, String name, String token,
                  long expiresAtMs) {
+                this(id, name, token, expiresAtMs,
+                        false, "none", false);
+            }
+
+            Seat(String id, String name, String token,
+                 long expiresAtMs, boolean encrypted,
+                 String auth, boolean legacy) {
                 this.id = id;
                 this.name = name;
                 this.token = token;
                 this.expiresAtMs = expiresAtMs;
+                this.encrypted = encrypted;
+                this.auth = auth == null ? "none" : auth;
+                this.legacy = legacy;
             }
         }
 
@@ -634,5 +648,642 @@ final class LanProtocol {
         }
         while (sb.length() < 6) sb.append('0');
         return sb.toString();
+    }
+
+    // ================================================================
+    // Protocol v2: encryption, replay log, chunking (shared spec).
+    //
+    // Handshake: client hello v=2 carries caps + enc{suites:
+    // ["P256-AES256GCM"], eph:<b64 uncompressed P-256 pubkey 65B>,
+    // nonce:<b64 16B>, auth:"qr"|"code"|"none"}. The host replies
+    // enc-hello with the same enc shape, then every later frame in
+    // both directions is {"t":"enc","n":counter,"d":<b64
+    // nonce12||ct+tag>} (AES-256-GCM, AAD "stardock-lan-v2",
+    // counter strictly increasing per direction, replay rejected).
+    // Keys: ECDH, HKDF-SHA256(ikm = shared || psk, salt =
+    // clientNonce || hostNonce, info "stardock-lan-v2/c2h" and
+    // ".../h2c"). psk is the 128-bit secret from the pairing QR
+    // (stardock://join?...&s=<base64url 16B>, auth=qr, verified);
+    // manual 4-digit code joins use auth=code with no psk
+    // (encrypted but unverified); legacy v1 peers stay plaintext
+    // and are labelled as such in the UI. The first encrypted
+    // frame the client sends (enc-ack) proves psk possession to
+    // the host before the seat is activated.
+    // ================================================================
+
+    /** Feature level; the wire "v" stays 1 on all platforms
+     *  and v2 features negotiate via caps + hello enc. */
+    static final int PROTOCOL_V2 = 2;
+    static final String[] CAPS_V2 = {"resume", "sync-hook",
+            "bye-reason", "enc", "replay-log", "chunk"};
+    static final String ENC_SUITE = "P256-AES256GCM";
+    static final String ENC_AAD = "stardock-lan-v2";
+    static final int ENC_NONCE_BYTES = 16;   // handshake nonce
+    static final int ENC_GCM_NONCE_BYTES = 12;
+    static final int PSK_BYTES = 16;         // 128-bit QR secret
+    /** Replay-log ring bounds (host side). */
+    static final int REPLAY_LOG_MAX_ENTRIES = 500;
+    static final int REPLAY_LOG_MAX_BYTES = 2 * 1024 * 1024;
+    /** Chunking: raw envelope bytes per chunk frame (base64 in
+     *  "data"); reassembled envelope cap; chunks per envelope. */
+    static final int CHUNK_RAW_BYTES = 96 * 1024;
+    static final int CHUNK_MAX_TOTAL = 128;
+    static final int CHUNK_MAX_ASSEMBLED_BYTES = 8 * 1024 * 1024;
+    static final int CHUNK_MAX_CONCURRENT = 4;
+    static final long CHUNK_ASSEMBLY_TTL_MS = 30_000;
+    /** Page send cap; larger snapshots travel as chunk frames. */
+    static final int MAX_PAGE_MSG_BYTES = 2 * 1024 * 1024;
+    /** Plaintext envelope above this is chunked (when the peer
+     *  advertised "chunk") so the enc frame stays under the
+     *  256KB line cap after base64 expansion. */
+    static final int CHUNK_THRESHOLD_BYTES = 150 * 1024;
+
+    static String b64(byte[] raw) {
+        return java.util.Base64.getEncoder().encodeToString(raw);
+    }
+
+    /** Strict standard-base64 decode; null on any malformation. */
+    static byte[] unb64(String s) {
+        if (s == null || s.length() > 512 * 1024) return null;
+        try {
+            return java.util.Base64.getDecoder().decode(s);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    /** Pairing-QR secret: base64url without padding, 16 bytes. */
+    static String encodeSecret(byte[] psk) {
+        return java.util.Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(psk);
+    }
+
+    static byte[] decodeSecret(String s) {
+        if (s == null) return null;
+        String t = s.trim();
+        if (t.length() != 22) return null; // 16B unpadded b64url
+        try {
+            byte[] raw = java.util.Base64.getUrlDecoder().decode(t);
+            return raw.length == PSK_BYTES ? raw : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    static byte[] generateSecret(SecureRandom random) {
+        byte[] raw = new byte[PSK_BYTES];
+        random.nextBytes(raw);
+        return raw;
+    }
+
+    // ---- P-256 parameters (secp256r1), spelled out so key specs
+    // behave identically on Android (Conscrypt) and desktop JVMs.
+    private static final java.math.BigInteger P256_P =
+            new java.math.BigInteger("ffffffff000000010000000000000000"
+                    + "00000000ffffffffffffffffffffffff", 16);
+    private static final java.math.BigInteger P256_B =
+            new java.math.BigInteger("5ac635d8aa3a93e7b3ebbd55769886bc"
+                    + "651d06b0cc53b0f63bce3c3e27d2604b", 16);
+    private static final java.math.BigInteger P256_N =
+            new java.math.BigInteger("ffffffff00000000ffffffffffffffff"
+                    + "bce6faada7179e84f3b9cac2fc632551", 16);
+
+    static java.security.spec.ECParameterSpec p256Params() {
+        java.security.spec.EllipticCurve curve =
+                new java.security.spec.EllipticCurve(
+                        new java.security.spec.ECFieldFp(P256_P),
+                        P256_P.subtract(java.math.BigInteger.valueOf(3)),
+                        P256_B);
+        java.security.spec.ECPoint g = new java.security.spec.ECPoint(
+                new java.math.BigInteger("6b17d1f2e12c4247f8bce6e563a440f2"
+                        + "77037d812deb33a0f4a13945d898c296", 16),
+                new java.math.BigInteger("4fe342e2fe1a7f9b8ee7eb4a7c0f9e1"
+                        + "62bce33576b315ececbb6406837bf51f5", 16));
+        return new java.security.spec.ECParameterSpec(
+                curve, g, P256_N, 1);
+    }
+
+    /** Uncompressed point encoding 0x04 || X(32) || Y(32). */
+    static byte[] encodePublicKey(java.security.PublicKey key) {
+        java.security.interfaces.ECPublicKey ec =
+                (java.security.interfaces.ECPublicKey) key;
+        byte[] out = new byte[65];
+        out[0] = 0x04;
+        byte[] x = fixed32(ec.getW().getAffineX());
+        byte[] y = fixed32(ec.getW().getAffineY());
+        System.arraycopy(x, 0, out, 1, 32);
+        System.arraycopy(y, 0, out, 33, 32);
+        return out;
+    }
+
+    private static byte[] fixed32(java.math.BigInteger v) {
+        byte[] raw = v.toByteArray();
+        byte[] out = new byte[32];
+        int src = Math.max(0, raw.length - 32);
+        int len = Math.min(32, raw.length);
+        System.arraycopy(raw, src, out, 32 - len, len);
+        return out;
+    }
+
+    /**
+     * Parse + validate a peer ephemeral public key. Rejects
+     * anything but a 65-byte uncompressed point actually on
+     * P-256 (invalid-curve points must never reach ECDH).
+     */
+    static java.security.PublicKey decodePublicKey(byte[] raw)
+            throws Exception {
+        if (raw == null || raw.length != 65 || raw[0] != 0x04) {
+            throw new IllegalArgumentException("bad eph key");
+        }
+        java.math.BigInteger x = new java.math.BigInteger(1,
+                java.util.Arrays.copyOfRange(raw, 1, 33));
+        java.math.BigInteger y = new java.math.BigInteger(1,
+                java.util.Arrays.copyOfRange(raw, 33, 65));
+        if (x.signum() < 0 || y.signum() < 0
+                || x.compareTo(P256_P) >= 0
+                || y.compareTo(P256_P) >= 0) {
+            throw new IllegalArgumentException("eph out of field");
+        }
+        // y^2 == x^3 - 3x + b (mod p)
+        java.math.BigInteger lhs = y.modPow(
+                java.math.BigInteger.valueOf(2), P256_P);
+        java.math.BigInteger rhs = x.modPow(
+                java.math.BigInteger.valueOf(3), P256_P)
+                .subtract(x.multiply(
+                        java.math.BigInteger.valueOf(3)))
+                .add(P256_B).mod(P256_P);
+        if (!lhs.equals(rhs)) {
+            throw new IllegalArgumentException("eph not on curve");
+        }
+        java.security.spec.ECPublicKeySpec spec =
+                new java.security.spec.ECPublicKeySpec(
+                        new java.security.spec.ECPoint(x, y),
+                        p256Params());
+        return java.security.KeyFactory.getInstance("EC")
+                .generatePublic(spec);
+    }
+
+    /** ECDH shared secret normalised to the 32-byte X coordinate
+     *  (some providers trim leading zero bytes). */
+    static byte[] ecdh(java.security.PrivateKey mine,
+                       java.security.PublicKey peer) throws Exception {
+        javax.crypto.KeyAgreement ka =
+                javax.crypto.KeyAgreement.getInstance("ECDH");
+        ka.init(mine);
+        ka.doPhase(peer, true);
+        byte[] secret = ka.generateSecret();
+        if (secret.length == 32) return secret;
+        if (secret.length > 32) {
+            // Defensive: keep the low 32 bytes (X coordinate).
+            return java.util.Arrays.copyOfRange(
+                    secret, secret.length - 32, secret.length);
+        }
+        byte[] out = new byte[32];
+        System.arraycopy(secret, 0, out, 32 - secret.length,
+                secret.length);
+        return out;
+    }
+
+    /** HKDF-SHA256 (RFC 5869), one expand block is all we need
+     *  but the loop is general. */
+    static byte[] hkdfSha256(byte[] ikm, byte[] salt, byte[] info,
+                             int length) throws Exception {
+        javax.crypto.Mac mac =
+                javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(
+                salt == null || salt.length == 0
+                        ? new byte[32] : salt, "HmacSHA256"));
+        byte[] prk = mac.doFinal(ikm);
+        ByteArrayOutputStream okm = new ByteArrayOutputStream();
+        byte[] t = new byte[0];
+        for (int i = 1; okm.size() < length; i++) {
+            mac.init(new javax.crypto.spec.SecretKeySpec(
+                    prk, "HmacSHA256"));
+            mac.update(t);
+            if (info != null) mac.update(info);
+            mac.update((byte) i);
+            t = mac.doFinal();
+            okm.write(t);
+        }
+        return java.util.Arrays.copyOf(okm.toByteArray(), length);
+    }
+
+    /**
+     * Directional session keys {clientToHost, hostToClient} per
+     * the v2 spec: ikm = shared || psk (psk empty when the join
+     * was not QR-verified), salt = clientNonce || hostNonce.
+     */
+    static byte[][] deriveSessionKeys(byte[] shared, byte[] psk,
+                                      byte[] clientNonce,
+                                      byte[] hostNonce)
+            throws Exception {
+        ByteArrayOutputStream ikm = new ByteArrayOutputStream();
+        ikm.write(shared);
+        if (psk != null) ikm.write(psk);
+        ByteArrayOutputStream salt = new ByteArrayOutputStream();
+        salt.write(clientNonce);
+        salt.write(hostNonce);
+        byte[] c2h = hkdfSha256(ikm.toByteArray(),
+                salt.toByteArray(),
+                "stardock-lan-v2/c2h".getBytes(
+                        StandardCharsets.UTF_8), 32);
+        byte[] h2c = hkdfSha256(ikm.toByteArray(),
+                salt.toByteArray(),
+                "stardock-lan-v2/h2c".getBytes(
+                        StandardCharsets.UTF_8), 32);
+        return new byte[][]{c2h, h2c};
+    }
+
+    /** One ephemeral handshake side (client or host). */
+    static final class EncHandshake {
+        final java.security.KeyPair keyPair;
+        final byte[] nonce;
+
+        EncHandshake(SecureRandom random) throws Exception {
+            java.security.KeyPairGenerator gen =
+                    java.security.KeyPairGenerator.getInstance("EC");
+            gen.initialize(new java.security.spec.ECGenParameterSpec(
+                    "secp256r1"), random);
+            keyPair = gen.generateKeyPair();
+            nonce = new byte[ENC_NONCE_BYTES];
+            random.nextBytes(nonce);
+        }
+
+        String ephBase64() {
+            return b64(encodePublicKey(keyPair.getPublic()));
+        }
+
+        String nonceBase64() {
+            return b64(nonce);
+        }
+
+        /**
+         * Finish against the peer's enc block. psk may be null
+         * (auth code/none). Throws on any malformed peer value —
+         * callers treat that as a failed handshake, never as a
+         * plaintext downgrade.
+         */
+        EncSession finish(String peerEphB64, String peerNonceB64,
+                          byte[] psk, boolean iAmClient,
+                          SecureRandom random) throws Exception {
+            byte[] peerEph = unb64(peerEphB64);
+            byte[] peerNonce = unb64(peerNonceB64);
+            if (peerNonce == null
+                    || peerNonce.length != ENC_NONCE_BYTES) {
+                throw new IllegalArgumentException("bad enc nonce");
+            }
+            java.security.PublicKey peerKey =
+                    decodePublicKey(peerEph);
+            byte[] shared = ecdh(keyPair.getPrivate(), peerKey);
+            byte[] clientNonce = iAmClient ? nonce : peerNonce;
+            byte[] hostNonce = iAmClient ? peerNonce : nonce;
+            byte[][] keys = deriveSessionKeys(
+                    shared, psk, clientNonce, hostNonce);
+            return new EncSession(
+                    iAmClient ? keys[0] : keys[1],
+                    iAmClient ? keys[1] : keys[0], random);
+        }
+    }
+
+    /** One sealed frame: {"t":"enc","n":counter,"d":...}. */
+    static final class EncFrame {
+        final long counter;
+        final String data; // b64 nonce12 || ciphertext+tag
+
+        EncFrame(long counter, String data) {
+            this.counter = counter;
+            this.data = data;
+        }
+    }
+
+    /**
+     * AES-256-GCM frame sealer/opener for one connection.
+     * Counters start at 1 and must strictly increase; a replayed
+     * or reordered counter is rejected before decryption, and a
+     * failed tag never advances the receive counter.
+     */
+    static final class EncSession {
+        private final javax.crypto.spec.SecretKeySpec sendKey;
+        private final javax.crypto.spec.SecretKeySpec recvKey;
+        private final SecureRandom random;
+        private long sendCounter = 0;
+        private long recvCounter = 0;
+
+        EncSession(byte[] sendKeyBytes, byte[] recvKeyBytes,
+                   SecureRandom random) {
+            this.sendKey = new javax.crypto.spec.SecretKeySpec(
+                    sendKeyBytes, "AES");
+            this.recvKey = new javax.crypto.spec.SecretKeySpec(
+                    recvKeyBytes, "AES");
+            this.random = random;
+        }
+
+        synchronized EncFrame seal(String plaintext) throws Exception {
+            byte[] nonce = new byte[ENC_GCM_NONCE_BYTES];
+            random.nextBytes(nonce);
+            return sealWithNonce(plaintext, nonce);
+        }
+
+        /** Fixed-nonce seal, for test vectors only. */
+        synchronized EncFrame sealWithNonce(String plaintext,
+                                            byte[] nonce)
+                throws Exception {
+            javax.crypto.Cipher cipher = javax.crypto.Cipher
+                    .getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, sendKey,
+                    new javax.crypto.spec.GCMParameterSpec(
+                            128, nonce));
+            cipher.updateAAD(ENC_AAD.getBytes(
+                    StandardCharsets.UTF_8));
+            byte[] ct = cipher.doFinal(plaintext.getBytes(
+                    StandardCharsets.UTF_8));
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            out.write(nonce);
+            out.write(ct);
+            return new EncFrame(++sendCounter,
+                    b64(out.toByteArray()));
+        }
+
+        synchronized String open(long counter, String dataB64)
+                throws Exception {
+            if (counter <= recvCounter) {
+                throw new IllegalArgumentException(
+                        "enc counter replay");
+            }
+            byte[] raw = unb64(dataB64);
+            if (raw == null || raw.length
+                    < ENC_GCM_NONCE_BYTES + 16) {
+                throw new IllegalArgumentException("bad enc frame");
+            }
+            byte[] nonce = java.util.Arrays.copyOfRange(
+                    raw, 0, ENC_GCM_NONCE_BYTES);
+            javax.crypto.Cipher cipher = javax.crypto.Cipher
+                    .getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, recvKey,
+                    new javax.crypto.spec.GCMParameterSpec(
+                            128, nonce));
+            cipher.updateAAD(ENC_AAD.getBytes(
+                    StandardCharsets.UTF_8));
+            byte[] pt = cipher.doFinal(raw, ENC_GCM_NONCE_BYTES,
+                    raw.length - ENC_GCM_NONCE_BYTES);
+            recvCounter = counter;
+            return new String(pt, StandardCharsets.UTF_8);
+        }
+
+        synchronized long sendCounter() {
+            return sendCounter;
+        }
+
+        synchronized long recvCounter() {
+            return recvCounter;
+        }
+    }
+
+    /**
+     * Host-side replay log: every routed application message gets
+     * the next monotonic seq and is kept in a ring of at most
+     * REPLAY_LOG_MAX_ENTRIES / REPLAY_LOG_MAX_BYTES. A resuming
+     * member presents lastSeq; entries after it that the member
+     * would have received are replayed, or null is returned when
+     * the gap reaches outside the ring (caller answers
+     * need_snapshot instead).
+     */
+    static final class ReplayLog {
+        static final class Entry {
+            final long seq;
+            final String envelope; // full msg JSON, seq included
+            final String toId;     // "" = broadcast
+            final String fromId;
+            final int bytes;
+
+            Entry(long seq, String envelope, String toId,
+                  String fromId) {
+                this.seq = seq;
+                this.envelope = envelope;
+                this.toId = toId == null ? "" : toId;
+                this.fromId = fromId == null ? "" : fromId;
+                this.bytes = envelope.getBytes(
+                        StandardCharsets.UTF_8).length;
+            }
+
+            boolean visibleTo(String peerId) {
+                if (!toId.isEmpty()) return toId.equals(peerId);
+                return !fromId.equals(peerId);
+            }
+        }
+
+        private final ArrayDeque<Entry> ring = new ArrayDeque<>();
+        private long currentSeq = 0;
+        private long ringBytes = 0;
+
+        synchronized long nextSeq() {
+            return ++currentSeq;
+        }
+
+        synchronized long currentSeq() {
+            return currentSeq;
+        }
+
+        synchronized void append(Entry entry) {
+            ring.addLast(entry);
+            ringBytes += entry.bytes;
+            while (ring.size() > REPLAY_LOG_MAX_ENTRIES
+                    || (ringBytes > REPLAY_LOG_MAX_BYTES
+                    && ring.size() > 1)) {
+                ringBytes -= ring.pollFirst().bytes;
+            }
+        }
+
+        synchronized void clear() {
+            ring.clear();
+            ringBytes = 0;
+            currentSeq = 0;
+        }
+
+        synchronized int size() {
+            return ring.size();
+        }
+
+        /**
+         * Entries with seq &gt; lastSeq visible to peerId, in
+         * order; empty when already current; null when lastSeq
+         * falls outside the retained window (too old, or ahead
+         * of this room — e.g. the host restarted) so the caller
+         * must answer need_snapshot.
+         */
+        synchronized List<Entry> since(long lastSeq, String peerId) {
+            if (lastSeq > currentSeq) return null;
+            if (lastSeq == currentSeq) return new ArrayList<>();
+            Entry oldest = ring.peekFirst();
+            if (oldest == null || lastSeq < oldest.seq - 1) {
+                return null;
+            }
+            List<Entry> out = new ArrayList<>();
+            for (Entry e : ring) {
+                if (e.seq > lastSeq && e.visibleTo(peerId)) {
+                    out.add(e);
+                }
+            }
+            return out;
+        }
+    }
+
+    /** Client-side seq de-duplication: accept only seq values
+     *  newer than everything already delivered to the page. */
+    static final class SeqDedup {
+        private long last = 0;
+
+        synchronized boolean accept(long seq) {
+            if (seq <= 0) return true; // legacy peer, no seq
+            if (seq <= last) return false;
+            last = seq;
+            return true;
+        }
+
+        synchronized long last() {
+            return last;
+        }
+
+        /** Floor from welcome / need_snapshot: anything at or
+         *  below seq is already reflected in the snapshot. */
+        synchronized void advanceTo(long seq) {
+            if (seq > last) last = seq;
+        }
+
+        synchronized void reset() {
+            last = 0;
+        }
+    }
+
+    /** One chunk frame's fields: {"t":"chunk","id","idx",
+     *  "total","data"} with data = base64 envelope slice. */
+    static final class Chunk {
+        final String id;
+        final int idx;
+        final int total;
+        final String data;
+
+        Chunk(String id, int idx, int total, String data) {
+            this.id = id;
+            this.idx = idx;
+            this.total = total;
+            this.data = data;
+        }
+    }
+
+    /** Split one envelope JSON into chunk frames. */
+    static List<Chunk> splitChunks(String envelope, String id) {
+        byte[] raw = envelope.getBytes(StandardCharsets.UTF_8);
+        int total = Math.max(1, (raw.length + CHUNK_RAW_BYTES - 1)
+                / CHUNK_RAW_BYTES);
+        List<Chunk> out = new ArrayList<>(total);
+        for (int i = 0; i < total; i++) {
+            int from = i * CHUNK_RAW_BYTES;
+            int to = Math.min(raw.length, from + CHUNK_RAW_BYTES);
+            out.add(new Chunk(id, i, total, b64(
+                    java.util.Arrays.copyOfRange(raw, from, to))));
+        }
+        return out;
+    }
+
+    /**
+     * Reassembles chunk frames from one peer. Bounded: at most
+     * CHUNK_MAX_CONCURRENT assemblies, CHUNK_MAX_TOTAL chunks
+     * each, CHUNK_MAX_ASSEMBLED_BYTES total, stale assemblies
+     * expire. Inconsistent frames (changing total, conflicting
+     * duplicate, oversize) drop that assembly and throw.
+     */
+    static final class ChunkAssembler {
+        private static final class Assembly {
+            final int total;
+            final byte[][] parts;
+            int have = 0;
+            long bytes = 0;
+            long updatedAtMs;
+
+            Assembly(int total, long nowMs) {
+                this.total = total;
+                this.parts = new byte[total][];
+                this.updatedAtMs = nowMs;
+            }
+        }
+
+        private final Map<String, Assembly> byId = new HashMap<>();
+
+        /** Completed envelope JSON, or null while incomplete. */
+        synchronized String accept(Chunk chunk, long nowMs) {
+            if (chunk == null || chunk.id == null
+                    || chunk.id.isEmpty()
+                    || chunk.id.length() > 64
+                    || chunk.total < 1
+                    || chunk.total > CHUNK_MAX_TOTAL
+                    || chunk.idx < 0 || chunk.idx >= chunk.total) {
+                throw new IllegalArgumentException("bad chunk");
+            }
+            byte[] part = unb64(chunk.data);
+            if (part == null || part.length > CHUNK_RAW_BYTES) {
+                throw new IllegalArgumentException("bad chunk data");
+            }
+            purgeExpired(nowMs);
+            Assembly a = byId.get(chunk.id);
+            if (a == null) {
+                if (byId.size() >= CHUNK_MAX_CONCURRENT) {
+                    throw new IllegalArgumentException(
+                            "too many chunk assemblies");
+                }
+                a = new Assembly(chunk.total, nowMs);
+                byId.put(chunk.id, a);
+            }
+            if (a.total != chunk.total) {
+                byId.remove(chunk.id);
+                throw new IllegalArgumentException(
+                        "chunk total changed");
+            }
+            a.updatedAtMs = nowMs;
+            if (a.parts[chunk.idx] != null) {
+                if (!java.util.Arrays.equals(
+                        a.parts[chunk.idx], part)) {
+                    byId.remove(chunk.id);
+                    throw new IllegalArgumentException(
+                            "conflicting chunk duplicate");
+                }
+                return null; // exact duplicate: harmless
+            }
+            a.parts[chunk.idx] = part;
+            a.have++;
+            a.bytes += part.length;
+            if (a.bytes > CHUNK_MAX_ASSEMBLED_BYTES) {
+                byId.remove(chunk.id);
+                throw new IllegalArgumentException(
+                        "chunk assembly too large");
+            }
+            if (a.have < a.total) return null;
+            byId.remove(chunk.id);
+            ByteArrayOutputStream out = new ByteArrayOutputStream(
+                    (int) a.bytes);
+            for (byte[] p : a.parts) {
+                out.write(p, 0, p.length);
+            }
+            return new String(out.toByteArray(),
+                    StandardCharsets.UTF_8);
+        }
+
+        synchronized void purgeExpired(long nowMs) {
+            Iterator<Assembly> it = byId.values().iterator();
+            while (it.hasNext()) {
+                if (nowMs - it.next().updatedAtMs
+                        > CHUNK_ASSEMBLY_TTL_MS) {
+                    it.remove();
+                }
+            }
+        }
+
+        synchronized int pending() {
+            return byId.size();
+        }
+
+        synchronized void clear() {
+            byId.clear();
+        }
     }
 }

@@ -10,6 +10,7 @@ import android.os.Looper;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -103,6 +104,12 @@ final class DevPushManager {
     /** Min gap between confirmation prompts from the same IP. */
     private static final long PROMPT_THROTTLE_MS = 3_000L;
     private static final int NSD_MAX_RETRIES = 5;
+    /** Partial-transfer cache (断点续传): one .part per sha256,
+     *  kept a day so an interrupted push resumes; bounded count
+     *  so abandoned partials cannot fill the cache. */
+    private static final long PARTIAL_TTL_MS =
+            24L * 60 * 60 * 1000;
+    private static final int PARTIAL_MAX_FILES = 8;
 
     private final Context appContext;
     private final Listener listener;
@@ -329,8 +336,12 @@ final class DevPushManager {
             }
             claimed = true;
 
+            File partial = partialFile(header.sha256);
+            long resumeOffset = header.resume
+                    ? validPartialLength(partial, header.size) : 0;
+            header.resumeOffset = resumeOffset;
             long usable = appContext.getCacheDir().getUsableSpace();
-            if (usable > 0 && usable < header.size
+            if (usable > 0 && usable < header.size - resumeOffset
                     + Importer.SPACE_RESERVE_BYTES) {
                 sendLine(out, DevPush.rejectLine("no_space"));
                 listener.onEvent("rejected_no_space", header.name);
@@ -367,32 +378,55 @@ final class DevPushManager {
                 rememberAutoSync = remember[0];
             }
 
-            // Confirmation is in — only now do we accept the body.
-            sendLine(out, DevPush.acceptLine());
+            // Confirmation is in — only now do we accept the
+            // body, telling a resume-capable sender how many
+            // bytes of this sha256 we already hold.
+            sendLine(out, DevPush.acceptLine(resumeOffset));
             socket.setSoTimeout(BODY_TIMEOUT_MS);
-            File dir = new File(appContext.getCacheDir(), "devpush");
-            //noinspection ResultOfMethodCallIgnored
-            dir.mkdirs();
-            temp = File.createTempFile("push-", ".pkg", dir);
+            temp = partial;
             DevPush.ReceiveResult received;
-            try (OutputStream fileOut = new BufferedOutputStream(
-                    new FileOutputStream(temp), 64 * 1024)) {
-                received = DevPush.receiveBody(
-                        in, fileOut, header.size, header.sha256);
+            try (InputStream prefixIn = resumeOffset > 0
+                            ? new BufferedInputStream(
+                                    new FileInputStream(partial),
+                                    64 * 1024)
+                            : null;
+                 OutputStream fileOut = new BufferedOutputStream(
+                         new FileOutputStream(partial,
+                                 resumeOffset > 0), 64 * 1024)) {
+                received = DevPush.receiveBodyResumed(
+                        in, prefixIn, fileOut, resumeOffset,
+                        header.size, header.sha256);
             }
             if (!received.ok) {
-                // sha256_mismatch / truncated / io_error: report
-                // verbatim, import nothing, desktop may retry.
-                sendLine(out, DevPush.doneLine(false, received.error));
+                // sha256_mismatch: the held bytes are wrong,
+                // discard them. truncated / io_error: keep the
+                // partial so the retry resumes from here.
+                if ("sha256_mismatch".equals(received.error)) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partial.delete();
+                    temp = null;
+                } else if (partial.length() > 0) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partial.setLastModified(
+                            System.currentTimeMillis());
+                    temp = null; // kept for resume
+                }
+                sendLine(out, DevPush.doneLineWithOffset(
+                        received.error, received.bytes));
                 listener.onEvent("receive_failed",
-                        received.error + " " + header.name);
+                        received.error + " " + header.name
+                                + " offset=" + received.bytes);
                 return;
             }
 
             String importError = listener.importPackage(
                     temp, header, silent);
             if (importError != null) {
-                sendLine(out, DevPush.doneLine(false, importError));
+                // Keep the verified complete file: a resume
+                // retry re-imports without re-sending the body.
+                temp = null;
+                sendLine(out, DevPush.doneLineWithOffset(
+                        importError, header.size));
                 listener.onEvent("import_failed",
                         importError + " " + header.name);
                 return;
@@ -430,6 +464,52 @@ final class DevPushManager {
                 socket.close();
             } catch (IOException ignored) {
             }
+        }
+    }
+
+    /** Partial file for one package sha256 (name is the hash,
+     *  already validated hex, so no path games are possible). */
+    private File partialFile(String sha256) {
+        File dir = new File(appContext.getCacheDir(),
+                "devpush-partial");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        prunePartials(dir);
+        return new File(dir, sha256 + ".part");
+    }
+
+    /** Held byte count when the partial is usable for a package
+     *  of this size; stale/oversize partials are discarded. */
+    private long validPartialLength(File partial, long size) {
+        if (!partial.isFile()) return 0;
+        long len = partial.length();
+        long age = System.currentTimeMillis()
+                - partial.lastModified();
+        if (len <= 0 || len > size || age > PARTIAL_TTL_MS) {
+            //noinspection ResultOfMethodCallIgnored
+            partial.delete();
+            return 0;
+        }
+        return len;
+    }
+
+    private void prunePartials(File dir) {
+        try {
+            File[] files = dir.listFiles();
+            if (files == null) return;
+            long now = System.currentTimeMillis();
+            java.util.Arrays.sort(files, (a, b) -> Long.compare(
+                    a.lastModified(), b.lastModified()));
+            int kept = 0;
+            for (int i = files.length - 1; i >= 0; i--) {
+                File f = files[i];
+                if (now - f.lastModified() > PARTIAL_TTL_MS
+                        || ++kept > PARTIAL_MAX_FILES) {
+                    //noinspection ResultOfMethodCallIgnored
+                    f.delete();
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 
