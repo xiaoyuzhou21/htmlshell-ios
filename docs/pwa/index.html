@@ -32,13 +32,15 @@ background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-sh
 </head>
 <body><div class="wrap">
 <h1>⭐ 星坞 StarDock PWA 轻量版</h1>
-<p class="sub">导入 HTML、粘贴代码、本地保存、离线可用。Safari「分享 → 添加到主屏幕」即可当 App 用。<br>
-ZIP 整站、多开隔离与局域网联机请用<a href="../">原生版</a>。</p>
+<p class="sub">导入 HTML / .stardock / .zip、粘贴代码、本地保存、离线可用。Safari「分享 → 添加到主屏幕」即可当 App 用。<br>
+多开隔离、保存进度与局域网联机请用<a href="../">原生版</a>。</p>
+<p class="note" id="status" role="status"></p>
+<div id="shareActions"></div>
 
 <div class="card">
 <input type="text" id="title" placeholder="名称（可选）">
-<button class="btn" id="importBtn" type="button">导入 HTML 文件</button>
-<input type="file" id="file" accept=".html,.htm,text/html" hidden>
+<button class="btn" id="importBtn" type="button">导入 HTML / .stardock / .zip 文件</button>
+<input type="file" id="file" accept=".html,.htm,.zip,.stardock,text/html,application/zip" hidden>
 <textarea id="code" placeholder="或在这里粘贴 HTML 代码…"></textarea>
 <button class="btn" id="saveBtn" type="button">保存并打开</button>
 </div>
@@ -61,38 +63,74 @@ var s=document.createElement('span');s.textContent=p.title;d.appendChild(s);
 var o=document.createElement('button');o.textContent='打开';o.onclick=function(){open(p.html)};d.appendChild(o);
 var x=document.createElement('button');x.className='del';x.textContent='删除';
 x.onclick=function(){var a=load();a.splice(i,1);save(a);render()};d.appendChild(x);list.appendChild(d);});}
+var currentPrepared=null;
 function open(html){document.getElementById('frame').srcdoc=html;
 document.getElementById('viewer').style.display='block';document.getElementById('closeBtn').style.display='block';}
+function openPrepared(prep){if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=prep;open(prep.html);}
+function setStatus(t){document.getElementById('status').textContent=t||'';}
 function add(title,html){var a=load();a.unshift({title:title||'未命名页面',html:html});save(a);render();open(html);}
 document.getElementById('closeBtn').onclick=function(){document.getElementById('viewer').style.display='none';
-this.style.display='none';document.getElementById('frame').srcdoc='';};
+this.style.display='none';document.getElementById('frame').srcdoc='';
+if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=null;};
 document.getElementById('importBtn').onclick=function(){document.getElementById('file').click()};
-document.getElementById('file').onchange=function(){var f=this.files[0];if(!f)return;
-f.text().then(function(t){add(document.getElementById('title').value||f.name.replace(/\.html?$/i,''),t)});this.value='';};
+document.getElementById('file').onchange=async function(){var f=this.files[0];this.value='';if(!f)return;
+if(f.size>20*1024*1024){alert('文件超过 20MB，PWA 试玩上限；请装星坞导入。');return}
+try{var prep=await StarDockPlay.prepareBuffer(await f.arrayBuffer());
+if(/\.(zip|stardock)$/i.test(f.name)){openPrepared(prep);setStatus('已打开 '+f.name+'（试玩不保存进度，装星坞可保存）');}
+else add(document.getElementById('title').value||f.name.replace(/\.html?$/i,''),prep.html);
+}catch(e){alert('没打开这个文件：'+(e&&e.message||'格式不支持')+'。加密包请装星坞打开。');}};
 document.getElementById('saveBtn').onclick=function(){var t=document.getElementById('code').value.trim();
 if(!t){alert('先粘贴 HTML 代码');return}add(document.getElementById('title').value,t);};
 render();
-/* 分享直达：?id=<精选id> 或 ?url=<https直链> 打开即玩，零门槛 */
+/* 分享直达：?id=<精选id> 打开即玩；?url=<https直链> 看清来源后手动试玩。
+ * 两者都给深链按钮：装了星坞导入保存进度（App 内确认，不静默安装）。 */
+function addDeepLink(downloadUrl,name){
+  var a=document.createElement('a');a.className='btn ghost';
+  a.textContent='已装星坞？在星坞打开，保存进度';
+  a.href='stardock://import?url='+encodeURIComponent(downloadUrl)+'&name='+encodeURIComponent(String(name||'').slice(0,80));
+  a.onclick=function(){setTimeout(function(){if(!document.hidden)
+    setStatus('没打开星坞，可能还没装：先在 PWA 里玩，或去安装页装好再回来。');},1800);};
+  document.getElementById('shareActions').appendChild(a);
+}
 (async function(){
   var qs=new URLSearchParams(location.search), id=qs.get('id'), url=qs.get('url');
+  var t0=performance.now();
   try{
     if(id){
+      setStatus('正在加载精选内容，马上就能玩…');
       var cats=['https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json','https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json'];
-      for(var i=0;i<cats.length;i++){var r=await fetch(cats[i],{cache:'no-store'});if(!r.ok)continue;
-        var d=await r.json();var app=(d.apps||[]).find(function(a){return String(a.id)===id});if(!app)break;
-        var mirror=String(app.downloadURL).replace('https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');
-        var prep=await StarDockPlay.preparePlay([mirror,app.downloadURL],'package');open(prep.html);return;}
+      var found=false;
+      for(var i=0;i<cats.length&&!found;i++){
+        var r; try{r=await fetch(cats[i],{cache:'no-store'});}catch(e){continue}
+        if(!r.ok)continue;
+        var d=await r.json();var app=(d.apps||[]).find(function(a){return String(a.id)===id});
+        if(!app)continue; found=true;
+        var dl=null;
+        try{var du=new URL(app.downloadURL);
+          if(du.protocol==='https:'&&/\.(zip|stardock)$/i.test(du.pathname))dl=du.href;}catch(e){}
+        if(!dl){setStatus('这个精选的下载链接不合法，已拒绝打开。');return}
+        var mirror=dl.replace('https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');
+        addDeepLink(mirror,app.name);
+        var prep=await StarDockPlay.preparePlay([mirror,dl],'package');
+        openPrepared(prep);
+        setStatus('已玩上，用时 '+((performance.now()-t0)/1000).toFixed(1)+' 秒（试玩不保存进度）');
+        return;
+      }
+      setStatus('没找到这个精选内容（可能已下架），可手动导入或装星坞浏览精选。');
     }else if(url){
       var parsed=new URL(url);
       if(parsed.protocol==='https:'&&/\.(html?|zip|stardock)$/i.test(parsed.pathname)){
         var btn=document.createElement('button');btn.className='btn';
         btn.textContent='试玩外部链接（来源 '+parsed.hostname+'）';
-        btn.onclick=async function(){btn.disabled=true;
-          try{var prep2=await StarDockPlay.preparePlay([parsed.href],/\.(zip|stardock)$/i.test(parsed.pathname)?'package':'html');open(prep2.html);}
-          catch(e){btn.textContent='试玩没打开，可装星坞导入';}};
-        document.querySelector('.wrap').prepend(btn);}
+        btn.onclick=async function(){btn.disabled=true;setStatus('正在加载…');
+          try{var prep2=await StarDockPlay.preparePlay([parsed.href],/\.(zip|stardock)$/i.test(parsed.pathname)?'package':'html');
+            openPrepared(prep2);setStatus('已玩上（外部来源 '+parsed.hostname+'，试玩不保存进度）');}
+          catch(e){btn.disabled=false;setStatus('试玩没打开（可能是跨域或加密包），可装星坞导入。');}};
+        document.getElementById('shareActions').appendChild(btn);
+        addDeepLink(parsed.href,qs.get('name')||'');
+      }else setStatus('这个链接不合法：只接受 https 的 .html/.zip/.stardock 直链。');
     }
-  }catch(e){/* 失败留在PWA首页，可手动导入 */}
+  }catch(e){setStatus('加载失败，可检查网络后刷新，或手动导入文件。');}
 })();
 if('serviceWorker'  in navigator){navigator.serviceWorker.register('sw.js').catch(function(){});}
 </script>

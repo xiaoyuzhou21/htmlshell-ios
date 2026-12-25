@@ -44,14 +44,20 @@
     var view = new DataView(buffer);
     var eocd = findEOCD(view);
     var count = view.getUint16(eocd + 10, true);
+    var cdSize = view.getUint32(eocd + 12, true);
     var cdOffset = view.getUint32(eocd + 16, true);
     if (count > MAX_ENTRIES) throw fail('too-many', '包内文件过多');
+    /* ZIP64 哨兵值与越界中央目录一律拒绝，不猜测解析 */
+    if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff ||
+        cdOffset > eocd || cdOffset + cdSize > buffer.byteLength) {
+      throw fail('bad-zip', '中央目录越界或为 ZIP64，浏览器试玩不支持');
+    }
     var dec = new TextDecoder('utf-8');
     var files = new Map();
     var total = 0;
     var p = cdOffset;
     for (var n = 0; n < count; n++) {
-      if (view.getUint32(p, true) !== 0x02014b50) throw fail('bad-zip', '中央目录损坏');
+      if (p + 46 > buffer.byteLength || view.getUint32(p, true) !== 0x02014b50) throw fail('bad-zip', '中央目录损坏');
       var flags = view.getUint16(p + 8, true);
       var method = view.getUint16(p + 10, true);
       var compSize = view.getUint32(p + 20, true);
@@ -60,15 +66,21 @@
       var extraLen = view.getUint16(p + 30, true);
       var commentLen = view.getUint16(p + 32, true);
       var localOffset = view.getUint32(p + 42, true);
+      if (p + 46 + nameLen + extraLen + commentLen > buffer.byteLength) throw fail('bad-zip', '中央目录条目越界');
+      if (compSize === 0xffffffff || rawSize === 0xffffffff || localOffset === 0xffffffff) {
+        throw fail('bad-zip', 'ZIP64 条目，浏览器试玩不支持');
+      }
       var name = dec.decode(new Uint8Array(buffer, p + 46, nameLen));
       p += 46 + nameLen + extraLen + commentLen;
       if (name.endsWith('/')) continue;
-      var norm = name.replace(/\\/g, '/').replace(/^\.\//, '');
-      if (norm.startsWith('/') || norm.split('/').includes('..')) throw fail('traversal', '包内路径不安全');
+      var norm = name.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+      if (!norm || norm.startsWith('/') || /^[a-zA-Z]:/.test(norm) ||
+          norm.split('/').includes('..') || norm.includes('\0')) throw fail('traversal', '包内路径不安全');
+      if (files.has(norm)) throw fail('bad-zip', '包内有重复路径，拒绝试玩');
       if (flags & 1) throw fail('encrypted', '加密包需在星坞 App 内打开');
       total += rawSize;
-      if (total > MAX_TOTAL) throw fail('too-large', '解包后超过 50MB');
-      if (view.getUint32(localOffset, true) !== 0x04034b50) throw fail('bad-zip', '本地头损坏');
+      if (rawSize > MAX_TOTAL || total > MAX_TOTAL) throw fail('too-large', '解包后超过 50MB');
+      if (localOffset + 30 > buffer.byteLength || view.getUint32(localOffset, true) !== 0x04034b50) throw fail('bad-zip', '本地头损坏');
       var lNameLen = view.getUint16(localOffset + 26, true);
       var lExtraLen = view.getUint16(localOffset + 28, true);
       var dataStart = localOffset + 30 + lNameLen + lExtraLen;
@@ -140,9 +152,27 @@
         if (!r.ok) { lastErr = fail('http-' + r.status, '下载失败 ' + r.status); continue; }
         var len = Number(r.headers.get('content-length') || 0);
         if (len > MAX_PACKAGE) throw fail('too-large', '包超过 20MB，浏览器试玩上限');
-        var buf = await r.arrayBuffer();
-        if (buf.byteLength > MAX_PACKAGE) throw fail('too-large', '包超过 20MB，浏览器试玩上限');
-        return buf;
+        /* 流式读取并在超限时立即中断：无 content-length 或谎报长度
+         * 的响应也不能把整包灌进内存后才被发现。 */
+        if (r.body && r.body.getReader) {
+          var reader = r.body.getReader(), chunks = [], got = 0;
+          for (;;) {
+            var part = await reader.read();
+            if (part.done) break;
+            got += part.value.byteLength;
+            if (got > MAX_PACKAGE) {
+              try { await reader.cancel(); } catch (e) {}
+              throw fail('too-large', '包超过 20MB，浏览器试玩上限');
+            }
+            chunks.push(part.value);
+          }
+          var buf = new Uint8Array(got), off = 0;
+          chunks.forEach(function (c) { buf.set(c, off); off += c.byteLength; });
+          return buf.buffer;
+        }
+        var buf2 = await r.arrayBuffer();
+        if (buf2.byteLength > MAX_PACKAGE) throw fail('too-large', '包超过 20MB，浏览器试玩上限');
+        return buf2;
       } catch (e) { lastErr = e; }
     }
     throw lastErr || fail('fetch-failed', '下载失败');
@@ -160,5 +190,24 @@
     return { html: new TextDecoder('utf-8').decode(buffer), entry: 'index.html', blobURLs: [] };
   }
 
-  global.StarDockPlay = { unzip: unzip, entryHTML: entryHTML, preparePlay: preparePlay, fetchFirst: fetchFirst };
+  /* 本地文件（PWA 导入 .stardock/.zip/.html）走同一套限额与解包。 */
+  async function prepareBuffer(buffer) {
+    if (buffer.byteLength > MAX_PACKAGE) throw fail('too-large', '文件超过 20MB，浏览器试玩上限');
+    var isZip = buffer.byteLength >= 4 &&
+      new DataView(buffer).getUint32(0, true) === 0x04034b50;
+    if (isZip) return entryHTML(await unzip(buffer));
+    return { html: new TextDecoder('utf-8').decode(buffer), entry: 'index.html', blobURLs: [] };
+  }
+
+  function revoke(prepared) {
+    (prepared && prepared.blobURLs || []).forEach(function (u) {
+      try { URL.revokeObjectURL(u); } catch (e) {}
+    });
+  }
+
+  global.StarDockPlay = {
+    unzip: unzip, entryHTML: entryHTML, preparePlay: preparePlay,
+    prepareBuffer: prepareBuffer, fetchFirst: fetchFirst, revoke: revoke,
+    limits: { maxPackage: MAX_PACKAGE, maxEntries: MAX_ENTRIES, maxTotal: MAX_TOTAL }
+  };
 })(typeof window !== 'undefined' ? window : globalThis);
