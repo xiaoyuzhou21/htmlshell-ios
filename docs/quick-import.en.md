@@ -60,30 +60,34 @@ If the file has a direct link (`.html` or `.zip`), copy it and paste
 it into StarDock's URL import. The link must download the file
 itself, not a file-hosting landing page.
 
-### 4. QR code ⚠️ workaround / 🚧 in-app scanning not shipped
+### 4. QR code ✅ in-app scanning / ⚠️ system-camera workaround
 
-In-app QR import and QR pairing are **not shipped** (QR pairing is
-reserved for LAN protocol v2, see
-[lan-protocol.en.md](lan-protocol.en.md)). Workaround that works
-today: encode the file's **direct download URL** as a QR code, scan
-it with the **system camera**, download the file, then share it into
-StarDock. One extra step, but no typing and no file-transfer app.
+In-app QR scanning is shipped: scan the host QR to join a LAN room
+(`stardock://join?…&s=`, verified encryption) or the desktop QR to
+import (`stardock://import?url=`, one-time link). Workaround without
+a QR code: encode the file's **direct download URL** as a QR code,
+scan it with the **system camera**, download the file, then share it
+into StarDock.
 
-### 5. Deep link `stardock://` 🚧 not shipped (reserved format)
+### 5. Deep link `stardock://` ✅ shipped (iOS 3.8 / Android 1.6.1 / Desktop 1.1)
 
-The current build does **not** register the `stardock://` URL scheme
-(no iOS URL Types, no Android intent-filter), so tapping such a link
-will not open StarDock. Reserved design — do not ship it as a working
-entry point until it lands:
+All three platforms register the `stardock://` URL scheme (iOS URL
+Types, Android intent-filter, desktop protocol registration), so
+tapping a link or scanning a QR code opens StarDock. Implemented forms:
 
 ```
-stardock://import?url=<URL-encoded direct file link>  # reserved: open StarDock + URL import
-stardock://join?room=<room id>&code=<4-digit code>    # reserved: QR join for LAN rooms
+stardock://import?url=<URL-encoded http(s) direct link>&name=<name>  # confirm, then download & import .html/.zip/.stardock
+stardock://import?text=<URL-encoded HTML code>&name=<name>            # confirm, then import code (html= equivalent)
+stardock://join?host=<IP>&port=<port>&code=<4-digit code>&room=<room>&s=<QR secret>  # join a LAN room (s optional; QR = verified encryption)
+stardock://skill/<id>                                                 # open that Skill Center entry
 ```
 
-When it lands it must still show the permission confirmation (deep
-links never bypass it), disclose the link source, and keep pairing
-codes out of logs. Until then, use share / URL import instead.
+Safety (implemented): import deep links always show a confirmation
+with the source, permission confirmation cannot be bypassed, nothing
+installs silently; `url=` accepts http/https direct links only and
+never reads local file paths; pairing codes / QR secrets stay out of
+logs. The share landing page (`docs/share/`) "Open in StarDock"
+button uses the `import?url=` form; see [share-card.md](share-card.md).
 
 ### 6. Shortcuts ⚠️ workaround / 🚧 official actions not shipped
 

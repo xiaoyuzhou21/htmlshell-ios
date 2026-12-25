@@ -459,4 +459,12 @@
     <string name="pkg_device_fingerprint">This device fingerprint (give it to the author for licensing): %1$s</string>
     <string name="catalog_title">StarDock Picks</string>
     <string name="catalog_close">Close</string>
+    <string name="share_card">Share card</string>
+    <string name="share_card_desc">Create a poster image and share it</string>
+    <string name="share_card_by_author">by %1$s</string>
+    <string name="share_card_open_note">Open this in StarDock Picks:</string>
+    <string name="share_card_local_note">Local content · install StarDock first, then ask the sharer for the package:</string>
+    <string name="share_card_footer">⭐ StarDock · HTML content shell</string>
+    <string name="share_card_text">I am using \"%1$s\" in StarDock — take a look: %2$s</string>
+    <string name="share_card_failed">Could not create the share card. Please retry.</string>
 </resources>

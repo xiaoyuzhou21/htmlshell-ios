@@ -18,8 +18,10 @@ import java.io.FileNotFoundException;
  * system camera app needs a writable content:// URI for
  * EXTRA_OUTPUT, and the project has no AndroidX FileProvider.
  *
- * Deliberately tiny attack surface: it serves exactly one directory
- * (cache/capture/), only files whose names pass isSafeCaptureName,
+ * Deliberately tiny attack surface: it serves exactly two
+ * directories (cache/capture/ for camera uploads, cache/sharecard/
+ * read-only for share-card posters), only files whose names pass
+ * isSafeCaptureName,
  * only for read/write of that single file, and is not exported
  * (access is via per-URI grants to the camera app and to our own
  * WebView). No query/insert/update/delete surface at all.
@@ -37,8 +39,23 @@ public class CaptureProvider extends ContentProvider {
         if (getContext() == null || uri == null) return null;
         String name = uri.getLastPathSegment();
         if (!isSafeCaptureName(name)) return null;
-        File dir = new File(getContext().getCacheDir(), "capture");
+        // content://…/sharecard/<name>.png -> cache/sharecard/;
+        // content://…/<name> -> cache/capture/ (camera uploads).
+        java.util.List<String> seg = uri.getPathSegments();
+        boolean shareCard = seg.size() == 2
+                && "sharecard".equals(seg.get(0))
+                && name.toLowerCase(java.util.Locale.ROOT)
+                        .endsWith(".png");
+        if (seg.size() > 1 && !shareCard) return null;
+        File dir = new File(getContext().getCacheDir(),
+                shareCard ? "sharecard" : "capture");
         return new File(dir, name);
+    }
+
+    static boolean isShareCardUri(Uri uri) {
+        if (uri == null) return false;
+        java.util.List<String> seg = uri.getPathSegments();
+        return seg.size() == 2 && "sharecard".equals(seg.get(0));
     }
 
     /** Pure name check (unit-tested): a single generated file name,
@@ -61,6 +78,11 @@ public class CaptureProvider extends ContentProvider {
             throws FileNotFoundException {
         File file = fileFor(uri);
         if (file == null) throw new FileNotFoundException("bad uri");
+        // Share-card posters are read-only for other apps.
+        if (isShareCardUri(uri) && mode != null
+                && !"r".equals(mode)) {
+            throw new FileNotFoundException("read only");
+        }
         File parent = file.getParentFile();
         if (parent != null) {
             //noinspection ResultOfMethodCallIgnored

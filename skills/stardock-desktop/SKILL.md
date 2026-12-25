@@ -226,3 +226,5 @@ to the phone (user confirms on-device, SHA-256 checked), opt-in
 hot-sync refresh, then verify on the real device
 (docs/dev-to-phone.en.md). Noncommercial license: personal use free,
 commercial use requires the author's written authorization.
+
+Host capability API: `window.StarDock` (capabilities/haptics/vibrate/keepAwake/device/share/openExternal; same shape across platforms, unsupported returns false — always feature-detect).

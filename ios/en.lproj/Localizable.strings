@@ -817,3 +817,13 @@
 "授权钥匙导入失败" = "License key import failed";
 "钥匙已存入本机钥匙串。现在导入对应的官方精选加密包即可打开；复制到其他设备无授权无法打开。" = "The key is stored in this device's Keychain. Import the matching curated encrypted package to open it; copied to another device without authorization it will not open.";
 "星坞精选" = "StarDock Picks";
+"星坞 StarDock" = "StarDock";
+"本地内容" = "Local content";
+"扫码查看这个精选内容" = "Scan to view this pick";
+"本地内容 · 扫码安装星坞" = "Local content · Scan to install StarDock";
+"分享卡生成失败" = "Could not create the share card";
+"「%@」在星坞里运行（本地内容，链接为星坞安装页）" = "“%@” runs in StarDock (local content; link is the StarDock install page)";
+"「%@」· 星坞精选，扫码或点链接查看" = "“%@” · StarDock Picks — scan or tap the link to view";
+"分享卡只能在星坞精选或配置菜单里生成。" = "Share cards can only be created from StarDock Picks or a profile menu.";
+"分享卡" = "Share card";
+"在浏览器打开？" = "Open in browser?";

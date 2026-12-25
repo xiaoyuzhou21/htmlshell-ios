@@ -459,4 +459,12 @@
     <string name="pkg_device_fingerprint">本机设备指纹（发给作者签发授权用）：%1$s</string>
     <string name="catalog_title">星坞精选</string>
     <string name="catalog_close">关闭</string>
+    <string name="share_card">生成分享卡</string>
+    <string name="share_card_desc">生成海报图并通过系统分享</string>
+    <string name="share_card_by_author">作者 %1$s</string>
+    <string name="share_card_open_note">在星坞精选里打开这个内容：</string>
+    <string name="share_card_local_note">本地内容 · 先安装星坞，再向分享者索取内容包：</string>
+    <string name="share_card_footer">⭐ 星坞 StarDock · HTML 内容运行壳</string>
+    <string name="share_card_text">我在星坞里玩「%1$s」，一起来看看：%2$s</string>
+    <string name="share_card_failed">分享卡生成失败，请重试。</string>
 </resources>

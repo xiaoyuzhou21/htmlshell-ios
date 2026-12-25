@@ -3,6 +3,10 @@
     package="com.mystar.htmlshell">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Content capability API (window.StarDock.haptics/vibrate)
+         and navigator.vibrate. Normal (install-time) permission,
+         no runtime prompt. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 1.5 experimental LAN multiplayer: NSD/mDNS discovery needs
          Wi-Fi state + a multicast lock on many OEM ROMs. Normal
@@ -75,6 +79,9 @@
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-stardock" />
+                <data android:mimeType="application/vnd.stardock" />
+                <data android:mimeType="application/x-stardock-skill" />
             </intent-filter>
             <!-- Open by file extension when the sender's MIME type
                  is missing/generic (typical for .stardock). -->
@@ -121,6 +128,23 @@
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-stardock" />
+                <data android:mimeType="application/vnd.stardock" />
+                <data android:mimeType="application/x-stardock-skill" />
+            </intent-filter>
+            <!-- Share several files at once: StarDock still appears
+                 in the share sheet; the first file goes through the
+                 same confirm-then-import path. -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/html" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-stardock" />
+                <data android:mimeType="application/vnd.stardock" />
+                <data android:mimeType="application/x-stardock-skill" />
             </intent-filter>
             <!-- 1.6 DevPush QR import: desktop shows a QR code with
                  stardock://import?url=<one-time LAN download link>;

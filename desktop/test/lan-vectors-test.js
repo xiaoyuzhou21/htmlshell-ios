@@ -306,7 +306,7 @@ async function main() {
         if (name === 'electron') {
           return {
             ipcRenderer: {
-              on: (ch, fn) => { ipcHandler = fn; },
+              on: (ch, fn) => { if (ch === 'stardock-lan') ipcHandler = fn; },
               sendToHost: (ch, payload) => sentToHost.push({ ch, payload }),
             },
           };

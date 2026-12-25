@@ -110,6 +110,7 @@
       actions.push('<button class="btn btn-glass btn-sm" data-act="resume">' + t('resume') + '</button>');
       actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
     }
+    actions.push('<button class="btn btn-glass btn-sm" data-act="share">' + t('shareLink') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="rename">' + t('rename') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="update">' + t('updateSite') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="folder">' + t('openFolder') + '</button>');
@@ -197,7 +198,11 @@
       else if (act === 'resume') { state.suspended.delete(id); openProfile(id); renderSuspended(); }
       else if (act === 'suspend') await suspendProfile(id);
       else if (act === 'close') closeProfile(id);
-      else if (act === 'rename') startRename(id, card);
+      else if (act === 'share') {
+        const prof = profileById(id);
+        await api.invoke('clipboard:write', S.buildShareUrl({ name: prof ? prof.name : '' }));
+        toast(t('shareLinkCopied') + ' · ' + t('shareLocalNote'));
+      } else if (act === 'rename') startRename(id, card);
       else if (act === 'folder') await api.invoke('profiles:open-folder', id);
       else if (act === 'clear') {
         if (!confirm(t('confirmClear'))) return;
@@ -336,6 +341,9 @@
   function destroyRunning(id) {
     const rec = state.running.get(id);
     if (!rec) return;
+    rec.panes.forEach((pane) => {
+      api.invoke('capability:action', { action: 'keepAwake', key: pane.capKey, payload: { on: false } }).catch(() => {});
+    });
     rec.container.remove();
     state.running.delete(id);
   }
@@ -395,7 +403,8 @@
     paneEl.querySelector('.device-screen').appendChild(webview);
 
     const pane = {
-      profileId, deviceId: deviceId || state.settings.defaultDevice,
+      profileId, capKey: profileId + ':' + Math.random().toString(36).slice(2, 10),
+      deviceId: deviceId || state.settings.defaultDevice,
       landscape: !!landscape, el: paneEl, webview,
       /* webview 方法在 dom-ready 前调用会同步抛错（Electron 规定），
        * 用此标志门控所有 guest 调用，见 injectSafeVars。 */
@@ -417,6 +426,7 @@
     paneEl.querySelector('.pane-remove').addEventListener('click', () => {
       if (rec.panes.length <= 1) return;
       rec.panes = rec.panes.filter((x) => x !== pane);
+      api.invoke('capability:action', { action: 'keepAwake', key: pane.capKey, payload: { on: false } }).catch(() => {});
       paneEl.remove(); layoutPanes();
     });
     wireWebview(pane);
@@ -665,6 +675,16 @@
         catch (err) { sendLanDetail(wv, { kind: 'error', reason: String(err.message || err) }); }
       } else if (e.channel === 'stardock-lan-ready') {
         pushLanToWebview(wv);
+      } else if (e.channel === 'stardock-capability') {
+        const req = e.args[0] || {};
+        let ok = false;
+        try {
+          const r = await api.invoke('capability:action',
+            { action: req.action, key: pane.capKey, payload: req.payload || {} });
+          ok = !!(r && r.ok);
+          if (ok && req.action === 'share') toast(state.lang === 'en' ? 'Share text copied' : '分享文案已复制到剪贴板');
+        } catch (err) { ok = false; }
+        try { wv.send('stardock-capability', { id: req.id, ok }); } catch (err) {}
       }
     });
   }

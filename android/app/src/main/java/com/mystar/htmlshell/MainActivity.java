@@ -46,12 +46,15 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.print.PrintDocumentAdapter;
 import android.print.PrintManager;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
+import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -307,6 +310,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private final Object importLock = new Object();
     private long lastShareAt = 0;
     private long lastPrintAt = 0;
+    // Content capability API (window.StarDock) abuse guards:
+    // haptics/vibrate share a sliding window, openExternal is
+    // throttled like share, keepAwake auto-resets (pause/destroy
+    // and a 30-minute ceiling) so a page cannot pin the screen.
+    private long capVibrateWindowStart = 0;
+    private int capVibrateCount = 0;
+    private long lastOpenExternalAt = 0;
+    private long lastKeepAwakeToggleAt = 0;
+    private volatile boolean keepAwakeOn = false;
+    private String cachedAppVersion = null;
     // 1.5.1 GitHub links + update self-check state. The ignored
     // version is the Android version the user chose "关闭该版本
     // 提醒" for; the silent startup check respects it, a manual
@@ -1117,6 +1130,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     protected void onPause() {
         activityResumed = false;
+        // keepAwake never survives backgrounding; the page must
+        // ask again after resume (wakeLock sentinel is released
+        // page-side by the same rule).
+        setKeepAwakeFlag(false);
         // Going to background / minimizing / switching apps: persist
         // now, then pause the WebView so page timers/animations stop
         // burning CPU/battery in the background (1.3). State is kept;
@@ -1161,6 +1178,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        setKeepAwakeFlag(false);
         // Flush only — destroying the view must not clear any data.
         flushWebData("destroy");
         handler.removeCallbacksAndMessages(null);
@@ -5162,6 +5180,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             } else {
                 confirmIncomingFile(data);
             }
+        } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            // Share sheet with several files: import is one site
+            // at a time, so only the first file is offered (still
+            // confirm-first).
+            Uri first = firstStreamUriFrom(intent);
+            if (first != null) {
+                confirmIncomingFile(first);
+            } else {
+                handled = false;
+            }
         } else if (Intent.ACTION_SEND.equals(action)) {
             Uri stream = streamUriFrom(intent);
             if (stream != null) {
@@ -5215,6 +5243,30 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
         }
         return uri;
+    }
+
+    /** First EXTRA_STREAM entry of an ACTION_SEND_MULTIPLE. */
+    private Uri firstStreamUriFrom(Intent intent) {
+        try {
+            java.util.ArrayList<Uri> list;
+            if (Build.VERSION.SDK_INT >= 33) {
+                list = intent.getParcelableArrayListExtra(
+                        Intent.EXTRA_STREAM, Uri.class);
+            } else {
+                @SuppressWarnings("deprecation")
+                java.util.ArrayList<Uri> raw =
+                        intent.getParcelableArrayListExtra(
+                                Intent.EXTRA_STREAM);
+                list = raw;
+            }
+            if (list != null) {
+                for (Uri uri : list) {
+                    if (uri != null) return uri;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return streamUriFrom(intent);
     }
 
     /** Confirm-then-import for a viewed/shared file. */
@@ -5568,6 +5620,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                         Toast.LENGTH_LONG).show();
                             }
                         }),
+                new SheetItem("↗", getString(R.string.share_card),
+                        getString(R.string.share_card_desc),
+                        false, () -> shareProfileCard(p)),
                 new SheetItem("✎", getString(R.string.profile_rename), null,
                         false, () -> renameProfile(p)),
                 new SheetItem("✕", getString(R.string.profile_delete), null,
@@ -8295,6 +8350,316 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         runOnUiThread(() -> applyThemeColor(color));
     }
 
+
+    // --------------------- content capability API (window.StarDock)
+    // Same shape as iOS: {available, version, platform, haptics,
+    // vibrate, keepAwake, device, share, openExternal}. Gated to
+    // the imported local site (like silent clipboard writes);
+    // remote pages keep their native web APIs. Everything is
+    // rate-limited so a page cannot buzz/pin/redirect-spam.
+
+    /** Sliding window: at most 20 haptic/vibrate calls per 5s. */
+    private synchronized boolean capVibrateAllowed() {
+        long now = System.currentTimeMillis();
+        if (now - capVibrateWindowStart >= 5000) {
+            capVibrateWindowStart = now;
+            capVibrateCount = 0;
+        }
+        if (capVibrateCount >= 20) return false;
+        capVibrateCount++;
+        return true;
+    }
+
+    private boolean vibratePattern(long[] pattern) {
+        if (pattern == null || pattern.length == 0) return false;
+        try {
+            Vibrator vib = (Vibrator) getSystemService(
+                    Context.VIBRATOR_SERVICE);
+            if (vib == null || !vib.hasVibrator()) return false;
+            boolean allZero = true;
+            for (long v : pattern) if (v > 0) { allZero = false; break; }
+            if (allZero) {
+                vib.cancel();
+                return true;
+            }
+            vib.vibrate(VibrationEffect.createWaveform(pattern, -1));
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    @Override
+    public boolean bridgeHaptics(String style) {
+        if (!isLocalTopPage() || !capVibrateAllowed()) return false;
+        return vibratePattern(ShellBridge.hapticPattern(style));
+    }
+
+    @Override
+    public boolean bridgeVibrate(String patternCsv) {
+        if (!isLocalTopPage() || !capVibrateAllowed()) return false;
+        return vibratePattern(
+                ShellBridge.parseVibratePattern(patternCsv));
+    }
+
+    @Override
+    public boolean bridgeKeepAwake(boolean on) {
+        if (!isLocalTopPage() && on) return false;
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastKeepAwakeToggleAt < 250
+                    && on != keepAwakeOn) {
+                return keepAwakeOn;
+            }
+            lastKeepAwakeToggleAt = now;
+        }
+        runOnUiThread(() -> setKeepAwakeFlag(on));
+        return on;
+    }
+
+    /** FLAG_KEEP_SCREEN_ON with a 30-minute ceiling; cleared on
+     *  pause/destroy. UI thread only (runOnUiThread-safe). */
+    private void setKeepAwakeFlag(boolean on) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread(() -> setKeepAwakeFlag(on));
+            return;
+        }
+        keepAwakeOn = on;
+        handler.removeCallbacks(keepAwakeTimeout);
+        try {
+            if (getWindow() != null) {
+                if (on) {
+                    getWindow().addFlags(
+                            WindowManager.LayoutParams
+                                    .FLAG_KEEP_SCREEN_ON);
+                } else {
+                    getWindow().clearFlags(
+                            WindowManager.LayoutParams
+                                    .FLAG_KEEP_SCREEN_ON);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (on) {
+            handler.postDelayed(keepAwakeTimeout, 30L * 60 * 1000);
+        }
+    }
+
+    private final Runnable keepAwakeTimeout = () -> {
+        log("keepAwake auto-reset after 30min");
+        setKeepAwakeFlag(false);
+    };
+
+    @Override
+    public String bridgeAppVersion() {
+        if (cachedAppVersion == null) {
+            try {
+                cachedAppVersion = getPackageManager()
+                        .getPackageInfo(getPackageName(), 0)
+                        .versionName;
+            } catch (Throwable e) {
+                cachedAppVersion = "";
+            }
+            if (cachedAppVersion == null) cachedAppVersion = "";
+        }
+        return cachedAppVersion;
+    }
+
+    @Override
+    public String bridgeDeviceInfo() {
+        try {
+            org.json.JSONObject o = new org.json.JSONObject();
+            o.put("platform", "android");
+            o.put("appVersion", bridgeAppVersion());
+            o.put("model", Build.MODEL == null ? "" : Build.MODEL);
+            o.put("manufacturer", Build.MANUFACTURER == null
+                    ? "" : Build.MANUFACTURER);
+            o.put("osVersion", Build.VERSION.RELEASE == null
+                    ? "" : Build.VERSION.RELEASE);
+            o.put("os", Build.VERSION.RELEASE == null
+                    ? "" : Build.VERSION.RELEASE);
+            o.put("sdkInt", Build.VERSION.SDK_INT);
+            o.put("language", Locale.getDefault().toLanguageTag());
+            o.put("locale", Locale.getDefault().toLanguageTag());
+            o.put("darkMode", darkMode);
+            o.put("dark", darkMode);
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            org.json.JSONObject screen = new org.json.JSONObject();
+            screen.put("width", dm.widthPixels);
+            screen.put("height", dm.heightPixels);
+            screen.put("density", dm.density);
+            screen.put("scale", dm.density);
+            o.put("screen", screen);
+            return o.toString();
+        } catch (Throwable e) {
+            return "{\"platform\":\"android\"}";
+        }
+    }
+
+    @Override
+    public boolean bridgeOpenExternal(String url) {
+        if (!isLocalTopPage() || !ShellBridge.isHttpUrl(url)) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastOpenExternalAt < 1000) return false;
+            lastOpenExternalAt = now;
+        }
+        runOnUiThread(() -> {
+            if (destroyed) return;
+            try {
+                Intent view = new Intent(Intent.ACTION_VIEW,
+                        Uri.parse(url));
+                view.addCategory(Intent.CATEGORY_BROWSABLE);
+                startActivity(view);
+            } catch (Exception e) {
+                log("openExternal failed");
+            }
+        });
+        return true;
+    }
+
+    // ----------------------------------------------------- share card
+
+    private ShareCard.Labels shareCardLabels() {
+        ShareCard.Labels labels = new ShareCard.Labels();
+        labels.byAuthor = getString(R.string.share_card_by_author,
+                "%1$s");
+        labels.openNote = getString(R.string.share_card_open_note);
+        labels.localNote = getString(R.string.share_card_local_note);
+        labels.footer = getString(R.string.share_card_footer);
+        return labels;
+    }
+
+    /** Profile （配置） share card: local content, install-page link. */
+    private void shareProfileCard(final Profiles.Profile profile) {
+        if (profile == null) return;
+        final String name = profile.pkg != null
+                && profile.pkg.name != null
+                ? profile.pkg.name : displayName(profile);
+        final String author = profile.pkg != null
+                ? profile.pkg.author : null;
+        bgExecute(() -> {
+            Bitmap icon = profileIconCache.get(profile.id);
+            if (icon == null) icon = profilePackageIcon(profile);
+            final Bitmap poster = ShareCard.render(icon, name, author,
+                    ShareCard.linkFor(null), true, shareCardLabels());
+            runOnUiThread(() -> sharePoster(poster, name,
+                    ShareCard.linkFor(null)));
+        });
+    }
+
+    /** Curated （精选） share card from catalog.html:
+     *  stardock://sharecard?id=&name=&author=&icon= (icon https). */
+    private void shareCatalogCard(Uri uri) {
+        final String id = uri.getQueryParameter("id");
+        final String name = uri.getQueryParameter("name");
+        final String author = uri.getQueryParameter("author");
+        final String iconUrl = uri.getQueryParameter("icon");
+        final String link = ShareCard.linkFor(id);
+        bgExecute(() -> {
+            Bitmap icon = fetchShareIcon(iconUrl);
+            final Bitmap poster = ShareCard.render(icon,
+                    name == null ? "" : name, author, link, false,
+                    shareCardLabels());
+            runOnUiThread(() -> sharePoster(poster,
+                    name == null ? "" : name, link));
+        });
+    }
+
+    /** Best-effort catalog icon download (https, 2MB cap). */
+    private Bitmap fetchShareIcon(String url) {
+        if (url == null || !url.startsWith("https://")
+                || url.length() > 2048) {
+            return null;
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(6000);
+            conn.setInstanceFollowRedirects(true);
+            try (InputStream in = conn.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 2 * 1024 * 1024) return null;
+                }
+                byte[] bytes = out.toByteArray();
+                return BitmapFactory.decodeByteArray(bytes, 0,
+                        bytes.length);
+            }
+        } catch (Throwable e) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** Write the poster to cache/sharecard/ and open the system
+     *  share sheet with image + text. UI thread. */
+    private void sharePoster(Bitmap poster, String name, String link) {
+        if (destroyed || poster == null) return;
+        bgExecute(() -> {
+            File file = null;
+            try {
+                File dir = new File(getCacheDir(), "sharecard");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                // Keep only the newest poster.
+                File[] old = dir.listFiles();
+                if (old != null) {
+                    for (File f : old) {
+                        //noinspection ResultOfMethodCallIgnored
+                        f.delete();
+                    }
+                }
+                file = new File(dir, "sharecard-"
+                        + System.currentTimeMillis() + ".png");
+                try (FileOutputStream out =
+                             new FileOutputStream(file)) {
+                    poster.compress(Bitmap.CompressFormat.PNG, 100,
+                            out);
+                }
+            } catch (Throwable e) {
+                file = null;
+            }
+            final File ready = file;
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                if (ready == null) {
+                    Toast.makeText(this, R.string.share_card_failed,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                Uri uri = new Uri.Builder()
+                        .scheme("content")
+                        .authority(CaptureProvider.AUTHORITY)
+                        .appendPath("sharecard")
+                        .appendPath(ready.getName())
+                        .build();
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("image/png");
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.putExtra(Intent.EXTRA_TEXT, getString(
+                        R.string.share_card_text,
+                        name == null ? "" : name, link));
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    startActivity(Intent.createChooser(send,
+                            getString(R.string.share_chooser)));
+                } catch (Exception e) {
+                    log("share card failed");
+                    Toast.makeText(this, R.string.share_card_failed,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
     /** Page theme-color -> status bar (align iOS reporting). */
     private void applyThemeColor(String color) {
         if (destroyed || getWindow() == null) return;
@@ -10989,6 +11354,25 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "requestPermission:function(){return Promise.resolve('denied');}};}}catch(e){}"
             + "try{if(navigator.vibrate){var vibrate=navigator.vibrate.bind(navigator);"
             + "navigator.vibrate=function(p){try{return vibrate(p);}catch(e){return false;}};}}catch(e){}"
+            // Content capability API: window.StarDock (same shape
+            // on iOS/Android): {available, version, platform,
+            // haptics(style), vibrate(pattern), keepAwake(on),
+            // device(), share({title,text,url}), openExternal(url)}.
+            // Sync boolean returns; share resolves a Promise.
+            // Native side gates to the local site + rate-limits.
+            + "try{if(!window.StarDock){var sdVersion='';try{sdVersion=String(bridge().appVersion()||'');}catch(e){}"
+            + "window.StarDock={available:true,version:sdVersion,platform:'android',"
+            + "haptics:function(style){try{return !!bridge().haptics(String(style||'light'));}catch(e){return false;}},"
+            + "vibrate:function(p){try{var a=Array.isArray(p)?p:[p];var csv=a.map(function(v){return Math.max(0,Math.round(Number(v)||0));}).join(',');return !!bridge().vibrate(csv);}catch(e){return false;}},"
+            + "keepAwake:function(on){try{return !!bridge().keepAwake(!!on);}catch(e){return false;}},"
+            + "device:function(){try{return JSON.parse(bridge().deviceInfo());}catch(e){return{platform:'android'};}},"
+            + "share:function(d){d=d||{};try{bridge().share(d.title||document.title||'',d.text||'',d.url||location.href);}catch(e){}return Promise.resolve(true);},"
+            + "openExternal:function(u){try{return !!bridge().openExternal(String(u));}catch(e){return false;}}};window.addEventListener('pagehide',function(){try{bridge().keepAwake(false);}catch(e){}});}}catch(e){}"
+            + "try{if(!navigator.canShare){navigator.canShare=function(d){return !!(d&&(d.title||d.text||d.url));};}}catch(e){}"
+            + "try{if(navigator.clipboard&&!navigator.clipboard.write){navigator.clipboard.write=function(items){try{var it=items&&items[0];if(it&&it.getType)return it.getType('text/plain').then(function(b){return b.text();}).then(function(t){return navigator.clipboard.writeText(t);});}catch(e){}return Promise.reject(new Error('unsupported'));};"
+            + "navigator.clipboard.read=function(){return navigator.clipboard.readText().then(function(t){return[{types:['text/plain'],getType:function(){return Promise.resolve(new Blob([t],{type:'text/plain'}));}}];});};}}catch(e){}"
+            + "try{if(!navigator.vibrate){navigator.vibrate=function(p){return window.StarDock?window.StarDock.vibrate(p):false;};}}catch(e){}"
+            + "try{if(!navigator.wakeLock){navigator.wakeLock={request:function(type){if(type&&type!=='screen')return Promise.reject(new Error('unsupported'));var ok=window.StarDock&&window.StarDock.keepAwake(true);if(!ok)return Promise.reject(new Error('denied'));var cbs=[];var sentinel={type:'screen',released:false,release:function(){if(!sentinel.released){sentinel.released=true;if(window.StarDock)window.StarDock.keepAwake(false);cbs.forEach(function(cb){try{cb();}catch(e){}});}return Promise.resolve();},addEventListener:function(n,cb){if(n==='release')cbs.push(cb);},removeEventListener:function(n,cb){var i=cbs.indexOf(cb);if(i>=0)cbs.splice(i,1);}};return Promise.resolve(sentinel);}};}}catch(e){}"
             // Experimental LAN multiplayer: window.StarDockLAN,
             // standard dialect (same shape on every platform):
             //   state() -> {connected, role:'host'|'peer'|'none',
@@ -11144,6 +11528,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override public boolean shouldOverrideUrlLoading(
                     WebView view, WebResourceRequest req) {
                 String u = String.valueOf(req.getUrl());
+                if (u.startsWith("stardock://sharecard")) {
+                    // Curated share card: handled in place, the
+                    // catalog dialog stays open behind the share
+                    // sheet. Only reachable from the bundled
+                    // catalog page, not from external deep links.
+                    shareCatalogCard(req.getUrl());
+                    return true;
+                }
                 if (u.startsWith("stardock://")) {
                     if (holder[0] != null) holder[0].dismiss();
                     handleDeepLinkText(u);

@@ -70,7 +70,8 @@ function render(){
   <div class="tags">${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':'<span class="tag">单机</span>'}
   ${(a.permissions||[]).map(p=>`<span class="tag">权限 ${esc(p)}</span>`).join('')}
   ${inst?`<span class="tag">${upd?'有更新 v'+esc(a.version):'已导入 v'+esc(inst)}</span>`:''}</div>
-  <button class="btn" onclick="detail(${apps.indexOf(a)})">${upd?'更新导入':inst?'重新导入':'一键导入'}</button></article>`;
+  <button class="btn" onclick="detail(${apps.indexOf(a)})">${upd?'更新导入':inst?'重新导入':'一键导入'}</button>
+  <button class="btn ghost" onclick="sharePick(${apps.indexOf(a)},this)">${EN?'Copy share link':'复制分享链接'}</button></article>`;
  }).join('');
 }
 function detail(i){
@@ -100,6 +101,13 @@ function detail(i){
    b.textContent='已交给星坞确认导入';setTimeout(()=>{d.close();render();},900);
   }catch(e){b.disabled=false;b.textContent=e.message==='hash'?'校验失败，点重试':'下载失败，点重试';}
  };
+}
+function sharePick(i,btn){
+ const a=apps[i];
+ const url='https://xiaoyuzhou21.github.io/htmlshell-ios/share/?id='+encodeURIComponent(a.id);
+ const done=()=>{const t=btn.textContent;btn.textContent=EN?'Copied ✓':'已复制 ✓';setTimeout(()=>btn.textContent=t,1800);};
+ if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(url).then(done).catch(()=>prompt(EN?'Copy this link':'复制这个链接',url));
+ else prompt(EN?'Copy this link':'复制这个链接',url);
 }
 document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');filter=b.dataset.f;render();});
 $('q').oninput=render;$('refresh').onclick=load;load();

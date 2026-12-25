@@ -120,6 +120,7 @@
 #import "HSPackageCrypto.h"
 #import "zip_min.h"
 #import <ImageIO/ImageIO.h>
+#import <CoreImage/CoreImage.h>
 
 #pragma mark - Untrusted input helpers (crash audit 2026-12-25)
 
@@ -865,6 +866,163 @@ static void HSFeedbackNotification(UINotificationFeedbackType type) {
     });
     [gen prepare];
     [gen notificationOccurred:type];
+}
+
+// MARK: v3.12 share card (poster + QR, CoreImage system only)
+// Catalog content links to the share landing page with its catalog
+// id; local content links only to the install/share page and the
+// poster says so plainly (never implies the local app is online).
+static NSString * const kHSSharePageURL =
+    @"https://xiaoyuzhou21.github.io/htmlshell-ios/share/";
+static UIImage *HSQRCodeImage(NSString *text, CGFloat side) {
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    if (!filter || !data.length) return nil;
+    [filter setValue:data forKey:@"inputMessage"];
+    [filter setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *image = filter.outputImage;
+    if (!image || image.extent.size.width <= 0) return nil;
+    CGFloat scale = side / image.extent.size.width;
+    CIImage *scaled = [image imageByApplyingTransform:
+        CGAffineTransformMakeScale(scale, scale)];
+    CIContext *context = [CIContext contextWithOptions:nil];
+    CGImageRef cg = [context createCGImage:scaled fromRect:scaled.extent];
+    if (!cg) return nil;
+    UIImage *result = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return result;
+}
+// Decode downloaded icon data with a pixel cap (same ImageIO
+// thumbnail route as HSSafeImageAtPath, for in-memory data).
+static UIImage *HSSafeImageWithData(NSData *data, CGFloat maxPixel) {
+    if (!data.length || data.length > 2 * 1024 * 1024) return nil;
+    CGImageSourceRef source = CGImageSourceCreateWithData(
+        (__bridge CFDataRef)data, NULL);
+    if (!source) return nil;
+    NSDictionary *options = @{
+        (NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel),
+        (NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(
+        source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!image) return nil;
+    UIImage *result = [UIImage imageWithCGImage:image];
+    CGImageRelease(image);
+    return result;
+}
+static void HSDrawCenteredText(NSString *text, CGRect rect, UIFont *font,
+                               UIColor *color, NSInteger maxLines) {
+    if (!text.length) return;
+    NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
+    style.alignment = NSTextAlignmentCenter;
+    style.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *attrs = @{NSFontAttributeName: font,
+                            NSForegroundColorAttributeName: color,
+                            NSParagraphStyleAttributeName: style};
+    CGFloat lineH = font.lineHeight;
+    CGRect r = rect;
+    if (maxLines > 0) r.size.height = MIN(rect.size.height, lineH * maxLines);
+    [text drawInRect:r withAttributes:attrs];
+}
+// 1080x1350 (4:5) poster: icon / name / author / one-liner / QR.
+static UIImage *HSShareCardImage(NSString *name, NSString *author,
+                                 NSString *desc, UIImage *icon,
+                                 NSString *link, BOOL isCatalog) {
+    CGSize size = CGSizeMake(1080, 1350);
+    UIGraphicsImageRendererFormat *format =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    format.scale = 1;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef cg = ctx.CGContext;
+        // Deep-navy brand gradient + soft cream/mint glows.
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        NSArray *colors = @[(id)HSColor(@"0B1E3A").CGColor,
+                            (id)HSColor(@"123A5E").CGColor,
+                            (id)HSColor(@"0D2B45").CGColor];
+        CGGradientRef grad = CGGradientCreateWithColors(
+            space, (__bridge CFArrayRef)colors, NULL);
+        CGContextDrawLinearGradient(cg, grad, CGPointMake(0, 0),
+            CGPointMake(size.width, size.height), 0);
+        CGGradientRelease(grad);
+        CGColorSpaceRelease(space);
+        [[HSColor(@"FFE9A8") colorWithAlphaComponent:0.16] setFill];
+        CGContextFillEllipseInRect(cg, CGRectMake(-260, -300, 640, 640));
+        [[HSColor(@"7FE7C4") colorWithAlphaComponent:0.13] setFill];
+        CGContextFillEllipseInRect(cg,
+            CGRectMake(size.width - 380, size.height - 420, 640, 640));
+        // Header: star + wordmark.
+        UIImage *star = HSStarImage();
+        if (star) [star drawInRect:CGRectMake(84, 72, 64, 64)];
+        NSDictionary *brandAttrs = @{
+            NSFontAttributeName: [UIFont systemFontOfSize:44
+                                                   weight:UIFontWeightBold],
+            NSForegroundColorAttributeName: UIColor.whiteColor};
+        [NSLocalizedString(@"星坞 StarDock", nil)
+            drawAtPoint:CGPointMake(168, 82) withAttributes:brandAttrs];
+        // Icon (rounded, aspect-fill) or the star fallback.
+        CGRect iconRect = CGRectMake((size.width - 240) / 2, 210, 240, 240);
+        UIBezierPath *iconPath = [UIBezierPath
+            bezierPathWithRoundedRect:iconRect cornerRadius:56];
+        CGContextSaveGState(cg);
+        [iconPath addClip];
+        [[UIColor colorWithWhite:1 alpha:0.14] setFill];
+        CGContextFillRect(cg, iconRect);
+        UIImage *art = icon ?: star;
+        if (art && art.size.width > 0 && art.size.height > 0) {
+            CGFloat scale = MAX(iconRect.size.width / art.size.width,
+                                iconRect.size.height / art.size.height);
+            CGSize draw = CGSizeMake(art.size.width * scale,
+                                     art.size.height * scale);
+            [art drawInRect:CGRectMake(
+                CGRectGetMidX(iconRect) - draw.width / 2,
+                CGRectGetMidY(iconRect) - draw.height / 2,
+                draw.width, draw.height)];
+        }
+        CGContextRestoreGState(cg);
+        [[UIColor colorWithWhite:1 alpha:0.45] setStroke];
+        iconPath.lineWidth = 2;
+        [iconPath stroke];
+        // Name / author / one-liner.
+        HSDrawCenteredText(name, CGRectMake(90, 492, size.width - 180, 170),
+            [UIFont systemFontOfSize:66 weight:UIFontWeightBold],
+            UIColor.whiteColor, 2);
+        NSString *authorLine = author.length
+            ? [NSString stringWithFormat:
+                NSLocalizedString(@"作者：%@", nil), author]
+            : (isCatalog ? NSLocalizedString(@"星坞精选", nil)
+                         : NSLocalizedString(@"本地内容", nil));
+        HSDrawCenteredText(authorLine,
+            CGRectMake(90, 668, size.width - 180, 52),
+            [UIFont systemFontOfSize:36 weight:UIFontWeightMedium],
+            [UIColor colorWithWhite:1 alpha:0.78], 1);
+        HSDrawCenteredText(desc, CGRectMake(130, 736, size.width - 260, 132),
+            [UIFont systemFontOfSize:37 weight:UIFontWeightRegular],
+            [UIColor colorWithWhite:1 alpha:0.92], 3);
+        // QR on a white card + honest caption.
+        CGRect card = CGRectMake((size.width - 372) / 2, 892, 372, 372);
+        UIBezierPath *cardPath = [UIBezierPath
+            bezierPathWithRoundedRect:card cornerRadius:36];
+        [UIColor.whiteColor setFill];
+        [cardPath fill];
+        UIImage *qr = HSQRCodeImage(link, 316);
+        if (qr) {
+            CGContextSaveGState(cg);
+            CGContextSetInterpolationQuality(cg, kCGInterpolationNone);
+            [qr drawInRect:CGRectInset(card, 28, 28)];
+            CGContextRestoreGState(cg);
+        }
+        HSDrawCenteredText(isCatalog
+                ? NSLocalizedString(@"扫码查看这个精选内容", nil)
+                : NSLocalizedString(@"本地内容 · 扫码安装星坞", nil),
+            CGRectMake(90, 1280, size.width - 180, 48),
+            [UIFont systemFontOfSize:34 weight:UIFontWeightSemibold],
+            HSColor(@"FFE9A8"), 1);
+    }];
 }
 
 // MARK: Liquid Glass material (v3.3 攻坚)
@@ -2232,6 +2390,15 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 // v3.8 stardock:// deep links (import / join). Returns YES when the
 // link was recognised (including a shown error); NO for other URLs.
 - (BOOL)handleDeepLinkURL:(NSURL *)url;
+// v3.12 share card + window.StarDock capability API support.
+- (void)presentShareCardForProfile:(NSDictionary *)profile
+                fromViewController:(UIViewController *)presenter;
+- (void)presentShareCardWithName:(NSString *)name author:(NSString *)author
+                     description:(NSString *)desc catalogID:(NSString *)cid
+                         iconURL:(NSString *)iconURL
+              fromViewController:(UIViewController *)presenter;
+- (void)applyIdleTimerState;
+- (void)resetStarDockPageState; // keepAwake/vibrate off (page exit/bg)
 - (void)presentProfileManager;
 - (void)presentSettings;
 - (void)presentTools;
@@ -3004,6 +3171,12 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     BOOL _updateCheckInProgress; // v3.6.1 shared update request
     NSMutableArray<NSDictionary *> *_updateCheckWaiters;
     NSTimeInterval _lastPackageDenyToast; // v3.7 deny-toast throttle
+    BOOL _sdKeepAwake;              // v3.12 window.StarDock.keepAwake
+    NSTimeInterval _sdLastHaptic;   // haptics/vibrate rate limits
+    NSTimeInterval _sdLastVibrate;
+    NSUInteger _sdVibrateGeneration; // cancels scheduled vibrate pulses
+    NSTimeInterval _sdLastOpenExternal;
+    NSTimeInterval _lastShareCardTime;
     NSString *_lastPackageDenyPermission;
 }
 
@@ -3841,8 +4014,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             withOptions:AVAudioSessionCategoryOptionMixWithOthers
                   error:nil];
     });
-    UIApplication.sharedApplication.idleTimerDisabled =
-        [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwake];
+    [self applyIdleTimerState];
     HSLog(NSLocalizedString(@"v3 启动，配置 %lu 个，当前 %@", nil), (unsigned long)self.profiles.count,
           self.currentProfile[@"name"]);
     // v3.6.1: delayed silent update check (never blocks launch;
@@ -3876,7 +4048,27 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
               blurActiveElement:NO completion:nil];
     [_dockTimer invalidate];
 }
+- (void)applyIdleTimerState {
+    // User setting OR page-requested keepAwake; either keeps the
+    // screen on, neither can force the other's choice off.
+    UIApplication.sharedApplication.idleTimerDisabled =
+        [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwake] ||
+        _sdKeepAwake;
+}
+- (void)replyStarDockID:(NSNumber *)sdID ok:(BOOL)ok {
+    if (![sdID isKindOfClass:NSNumber.class]) return;
+    NSString *js = [NSString stringWithFormat:
+        @"if(window.__sdDone)window.__sdDone(%lld,%@);",
+        sdID.longLongValue, ok ? @"true" : @"false"];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+- (void)resetStarDockPageState {
+    _sdKeepAwake = NO;
+    _sdVibrateGeneration++; // drop any scheduled vibrate pulses
+    [self applyIdleTimerState];
+}
 - (void)appDidEnterBackground {
+    [self resetStarDockPageState]; // v3.12: keepAwake never survives bg
     // DevPush listens in the foreground only: stop broadcasting and
     // cancel any pending confirm/transfer cleanly.
     [HSDevPushManager.sharedManager stopForBackground];
@@ -4125,7 +4317,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // Bridge polyfills + fullscreen/video/theme reporting + geolocation
     // gating. Defensive: every block is try/caught so a hostile or odd
     // page cannot break injection for the rest.
-    return @"(function(){"
+    NSString *script = @"(function(){"
     "if(window.__shellInjected)return;window.__shellInjected=true;"
     "function post(m){try{window.webkit.messageHandlers.shellBridge.postMessage(m);}catch(e){}}"
     // viewport: ensure viewport-fit=cover so env(safe-area-inset-*)
@@ -4324,12 +4516,81 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "reconnecting:!!lanState.reconnecting});"
     "lanEmit({kind:'peers',peers:(lanState.peers||[]).slice()});}};"
     "post({action:'lanStateRequest'});}catch(e){}"
+    // v3.12 capability API: window.StarDock (coexists with
+    // StarDockLAN). haptics/vibrate need no permission but are
+    // rate-limited native-side; share/openExternal go through
+    // system UI (share sheet / confirm-then-Safari); keepAwake is
+    // reset on background and page exit. device() is synchronous:
+    // model class + OS are injected, the rest read live.
+    "try{window.__sdPending={};window.__sdSeq=0;"
+    "window.__sdDone=function(id,ok){var p=window.__sdPending[id];"
+    "if(!p)return;delete window.__sdPending[id];p(!!ok);};"
+    "function sdCall(action,extra){return new Promise(function(res){"
+    "var id=++window.__sdSeq;window.__sdPending[id]=res;"
+    "var m={action:action,id:id};for(var k in extra)m[k]=extra[k];post(m);"
+    "setTimeout(function(){window.__sdDone(id,false);},3000);});}"
+    "window.StarDock={available:true,version:1,"
+    "appVersion:'__SD_VERSION__',platform:'ios',"
+    "capabilities:function(){return{haptics:true,vibrate:true,"
+    "keepAwake:true,share:true,openExternal:true,device:true};},"
+    "haptics:function(style){post({action:'sdHaptics',"
+    "style:String(style||'light')});return true;},"
+    "vibrate:function(p){var ok=typeof p==='number'&&isFinite(p)||"
+    "Array.isArray(p)&&p.every(function(x){return typeof x==='number'"
+    "&&isFinite(x);});if(!ok)return false;"
+    "post({action:'sdVibrate',pattern:p});return true;},"
+    "keepAwake:function(on){return sdCall('sdKeepAwake',{on:!!on});},"
+    "device:function(){var s=window.__stardockScreen||{};"
+    "function css(n){try{return parseFloat(getComputedStyle("
+    "document.documentElement).getPropertyValue(n))||0;}catch(e){return 0;}}"
+    "return{platform:'ios',model:'__SD_MODEL__',os:'__SD_OS__',"
+    "userAgent:navigator.userAgent||'',language:navigator.language||'',"
+    "touch:true,maxTouchPoints:navigator.maxTouchPoints||0,"
+    "screen:{width:window.screen?window.screen.width:0,"
+    "height:window.screen?window.screen.height:0,"
+    "scale:window.devicePixelRatio||1,"
+    "devicePixelRatio:window.devicePixelRatio||1},"
+    "safeArea:{top:s.safeTop!=null?s.safeTop:css('--stardock-safe-top'),"
+    "bottom:s.safeBottom!=null?s.safeBottom:css('--stardock-safe-bottom'),"
+    "left:s.safeLeft!=null?s.safeLeft:css('--stardock-safe-left'),"
+    "right:s.safeRight!=null?s.safeRight:css('--stardock-safe-right')},"
+    "locale:navigator.language||'',"
+    "dark:!!(window.matchMedia&&"
+    "window.matchMedia('(prefers-color-scheme: dark)').matches)};},"
+    "share:function(d){d=d||{};return sdCall('sdShare',"
+    "{title:d.title||document.title,text:d.text||'',"
+    "url:d.url||location.href});},"
+    "openExternal:function(u){u=String(u||'');"
+    "if(!/^https?:\/\//i.test(u))return Promise.resolve(false);"
+    "return sdCall('sdOpenExternal',{url:u});}};"
+    "window.addEventListener('pagehide',function(){"
+    "post({action:'sdKeepAwake',on:false});});}catch(e){}"
     // JS error reporting (throttled native-side)
     "try{window.addEventListener('error',function(e){"
     "post({action:'jsError',message:String(e.message||'').slice(0,300)});});}catch(e){}"
     "})();";
+    // Fill device()/version placeholders with sanitized literals
+    // (digits/dots/letters only, safe inside the JS string).
+    NSCharacterSet *keep = [NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789. "];
+    NSString *(^clean)(NSString *) = ^NSString *(NSString *v) {
+        return [[v componentsSeparatedByCharactersInSet:
+            keep.invertedSet] componentsJoinedByString:@""];
+    };
+    NSString *version = clean(NSBundle.mainBundle
+        .infoDictionary[@"CFBundleShortVersionString"] ?: @"");
+    NSString *model = clean(UIDevice.currentDevice.model ?: @"iPhone");
+    NSString *os = clean(UIDevice.currentDevice.systemVersion ?: @"");
+    script = [script stringByReplacingOccurrencesOfString:@"__SD_VERSION__"
+                                               withString:version];
+    script = [script stringByReplacingOccurrencesOfString:@"__SD_MODEL__"
+                                               withString:model];
+    script = [script stringByReplacingOccurrencesOfString:@"__SD_OS__"
+                                               withString:os];
+    return script;
 }
 - (void)rebuildWebViewAndLoad {
+    [self resetStarDockPageState]; // v3.12: page exit resets keepAwake
     if (self.webView) {
         [self saveInteractionState];
         @try {
@@ -4895,6 +5156,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         return;
     }
     _exitInProgress = YES;
+    [self resetStarDockPageState]; // v3.12: leaving the page
     HSLog(NSLocalizedString(@"退出到主页：先落盘再离开站点", nil));
     __weak typeof(self) weakSelf = self;
     [self flushPageDataWithReason:NSLocalizedString(@"退出到主页", nil)
@@ -8503,6 +8765,28 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         // import taps route into confirm-first deep-link import.
         if ([scheme isEqualToString:@"stardock"]) {
             decisionHandler(WKNavigationActionPolicyCancel);
+            if ([url.host.lowercaseString isEqualToString:@"share-card"]) {
+                // v3.12: catalog detail 分享卡. Params are untrusted
+                // page data: sanitized/capped in the presenter, the
+                // catalog sheet stays open under the share sheet.
+                NSMutableDictionary<NSString *, NSString *> *params =
+                    [NSMutableDictionary dictionary];
+                NSURLComponents *components = [NSURLComponents
+                    componentsWithURL:url resolvingAgainstBaseURL:NO];
+                for (NSURLQueryItem *item in components.queryItems) {
+                    if (item.name.length && item.value &&
+                        params.count < 8)
+                        params[item.name] = item.value;
+                }
+                [self presentShareCardWithName:params[@"name"]
+                                        author:params[@"author"]
+                                   description:params[@"desc"]
+                                     catalogID:params[@"id"]
+                                       iconURL:params[@"icon"]
+                            fromViewController:
+                                [self topmostViewController]];
+                return;
+            }
             [[self topmostViewController]
                 dismissViewControllerAnimated:YES completion:^{
                     [self handleDeepLinkURL:url];
@@ -9287,6 +9571,110 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                    presenter.view.bounds.size.height / 2, 1, 1);
     [presenter presentViewController:share animated:YES completion:nil];
 }
+// v3.12 share card: poster image + link text via the system sheet.
+// Existing share-packaging entry (exportProfile) is untouched.
+- (void)presentShareCardImage:(UIImage *)image text:(NSString *)text
+                   link:(NSString *)link
+       fromViewController:(UIViewController *)presenter {
+    if (!image) {
+        [self showToast:NSLocalizedString(@"分享卡生成失败", nil)];
+        return;
+    }
+    NSMutableArray *items = [NSMutableArray arrayWithObject:image];
+    if (text.length) [items addObject:text];
+    NSURL *url = [NSURL URLWithString:link];
+    if (url) [items addObject:url];
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:items applicationActivities:nil];
+    UIViewController *host = (presenter && presenter.view.window)
+        ? presenter : [self topmostViewController];
+    share.popoverPresentationController.sourceView = host.view;
+    share.popoverPresentationController.sourceRect =
+        CGRectMake(host.view.bounds.size.width / 2,
+                   host.view.bounds.size.height / 2, 1, 1);
+    [host presentViewController:share animated:YES completion:nil];
+}
+- (BOOL)shareCardThrottled {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - _lastShareCardTime < 1.0) return YES;
+    _lastShareCardTime = now;
+    return NO;
+}
+- (void)presentShareCardForProfile:(NSDictionary *)profile
+                fromViewController:(UIViewController *)presenter {
+    if (!profile || [self shareCardThrottled]) return;
+    NSString *name = HSSanitizedDisplayString(
+        profile[@"pkgName"], 80);
+    if (!name.length)
+        name = HSSanitizedDisplayString(profile[@"name"], 80);
+    NSString *author = HSSanitizedDisplayString(profile[@"pkgAuthor"], 80);
+    NSString *desc = HSSanitizedDisplayString(
+        profile[@"pkgDescription"], 200);
+    UIImage *icon = HSProfilePackageIcon(profile,
+        [self profileDirectoryForID:profile[@"id"]]);
+    // Local content: install-page link only, labelled as local.
+    NSString *link = kHSSharePageURL;
+    UIImage *poster = HSShareCardImage(name, author, desc, icon, link, NO);
+    NSString *text = [NSString stringWithFormat:
+        NSLocalizedString(@"「%@」在星坞里运行（本地内容，链接为星坞安装页）", nil),
+        name];
+    [self presentShareCardImage:poster text:text link:link
+             fromViewController:presenter];
+}
+- (void)presentShareCardWithName:(NSString *)name author:(NSString *)author
+                     description:(NSString *)desc catalogID:(NSString *)cid
+                         iconURL:(NSString *)iconURL
+              fromViewController:(UIViewController *)presenter {
+    if ([self shareCardThrottled]) return;
+    name = HSSanitizedDisplayString(name, 80);
+    author = HSSanitizedDisplayString(author, 80);
+    desc = HSSanitizedDisplayString(desc, 200);
+    // Catalog id: strict charset, else fall back to install page.
+    NSString *cleanID = @"";
+    if (cid.length && cid.length <= 80) {
+        NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"]
+            invertedSet];
+        if ([cid rangeOfCharacterFromSet:bad].location == NSNotFound)
+            cleanID = cid;
+    }
+    BOOL isCatalog = cleanID.length > 0;
+    NSString *link = isCatalog
+        ? [NSString stringWithFormat:@"%@?id=%@", kHSSharePageURL, cleanID]
+        : kHSSharePageURL;
+    NSString *text = isCatalog
+        ? [NSString stringWithFormat:
+            NSLocalizedString(@"「%@」· 星坞精选，扫码或点链接查看", nil), name]
+        : [NSString stringWithFormat:
+            NSLocalizedString(@"「%@」在星坞里运行（本地内容，链接为星坞安装页）", nil),
+            name];
+    void (^finish)(UIImage *) = ^(UIImage *icon) {
+        UIImage *poster = HSShareCardImage(name, author, desc, icon,
+                                           link, isCatalog);
+        [self presentShareCardImage:poster text:text link:link
+                 fromViewController:presenter];
+    };
+    NSURL *iconTarget = iconURL.length
+        ? [NSURL URLWithString:iconURL] : nil;
+    if (![iconTarget.scheme.lowercaseString isEqualToString:@"https"]) {
+        finish(nil);
+        return;
+    }
+    // Catalog icon: https only, 8s timeout, 2MB + pixel caps;
+    // any failure still produces the card with the star fallback.
+    NSURLSessionConfiguration *cfg =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    cfg.timeoutIntervalForRequest = 8;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    [[session dataTaskWithURL:iconTarget
+            completionHandler:^(NSData *data, NSURLResponse *resp,
+                                NSError *error) {
+        UIImage *icon = (!error && data.length <= 2 * 1024 * 1024)
+            ? HSSafeImageWithData(data, 512) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{ finish(icon); });
+    }] resume];
+    [session finishTasksAndInvalidate];
+}
 - (void)printCurrentPage {
     UIPrintInteractionController *printer =
         UIPrintInteractionController.sharedPrintController;
@@ -9381,8 +9769,16 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         lastTheme = now;
         [self applyThemeColor:HSStringValue(body[@"color"], 64)
                    background:HSStringValue(body[@"bg"], 64)];
-    } else if ([action isEqualToString:@"share"] && mainFrame) {
-        if (now - _lastShareTime < 1.0 || self.presentedViewController) return;
+    } else if (([action isEqualToString:@"share"] ||
+                [action isEqualToString:@"sdShare"]) && mainFrame) {
+        // navigator.share polyfill + StarDock.share: system sheet,
+        // 1s throttle, never stacked over a presented sheet.
+        NSNumber *sdID = [body[@"id"] isKindOfClass:NSNumber.class]
+            ? body[@"id"] : nil;
+        if (now - _lastShareTime < 1.0 || self.presentedViewController) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
         _lastShareTime = now;
         NSMutableArray *items = [NSMutableArray array];
         NSString *text = HSStringValue(body[@"text"], 100000);
@@ -9395,9 +9791,17 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                          [shareURL.scheme isEqualToString:@"https"])) {
             [items addObject:shareURL];
         }
-        if (items.count == 0) return;
+        if (items.count == 0) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
         UIActivityViewController *share = [[UIActivityViewController alloc]
             initWithActivityItems:items applicationActivities:nil];
+        share.completionWithItemsHandler =
+            ^(UIActivityType type, BOOL completed, NSArray *returned,
+              NSError *error) {
+                [self replyStarDockID:sdID ok:completed];
+            };
         share.popoverPresentationController.sourceView = self.view;
         share.popoverPresentationController.sourceRect =
             CGRectMake(self.view.bounds.size.width / 2,
@@ -9535,6 +9939,106 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         // the host/join UI are the gated, user-visible actions.
         if ([self packageAllowsPermission:@"lan"])
             [self pushLANStateToPage];
+    } else if ([action isEqualToString:@"sdHaptics"] && mainFrame) {
+        // No permission needed; 60ms floor stops buzz-spam loops.
+        if (now - _sdLastHaptic < 0.06) return;
+        _sdLastHaptic = now;
+        NSString *style = HSStringValue(body[@"style"], 24) ?: @"light";
+        if ([style isEqualToString:@"selection"]) HSFeedbackSelection();
+        else if ([style isEqualToString:@"success"])
+            HSFeedbackNotification(UINotificationFeedbackTypeSuccess);
+        else if ([style isEqualToString:@"warning"])
+            HSFeedbackNotification(UINotificationFeedbackTypeWarning);
+        else if ([style isEqualToString:@"error"])
+            HSFeedbackNotification(UINotificationFeedbackTypeError);
+        else if ([style isEqualToString:@"medium"])
+            HSFeedbackImpact(UIImpactFeedbackStyleMedium);
+        else if ([style isEqualToString:@"heavy"])
+            HSFeedbackImpact(UIImpactFeedbackStyleHeavy);
+        else if ([style isEqualToString:@"soft"])
+            HSFeedbackImpact(UIImpactFeedbackStyleSoft);
+        else if ([style isEqualToString:@"rigid"])
+            HSFeedbackImpact(UIImpactFeedbackStyleRigid);
+        else HSFeedbackImpact(UIImpactFeedbackStyleLight);
+    } else if ([action isEqualToString:@"sdVibrate"] && mainFrame) {
+        // Pattern: ms number or [on,off,on...]; capped segments /
+        // per-segment / total, one pattern per 400ms, cancellable
+        // via generation (new pattern, background, page exit).
+        if (now - _sdLastVibrate < 0.4) return;
+        id raw = body[@"pattern"];
+        NSArray *segments = [raw isKindOfClass:NSArray.class] ? raw
+            : ([raw isKindOfClass:NSNumber.class] ? @[raw] : nil);
+        if (!segments.count || segments.count > 21) return;
+        _sdLastVibrate = now;
+        NSUInteger generation = ++_sdVibrateGeneration;
+        NSTimeInterval offset = 0;
+        for (NSUInteger i = 0; i < segments.count; i++) {
+            double ms = HSDoubleValue(segments[i], 0);
+            ms = MIN(MAX(ms, 0), 1000);
+            if (offset > 3.0) break; // total cap 3s
+            if (i % 2 == 0 && ms > 0) {
+                UIImpactFeedbackStyle style = ms >= 300
+                    ? UIImpactFeedbackStyleHeavy
+                    : UIImpactFeedbackStyleMedium;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(offset * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    if (generation == _sdVibrateGeneration)
+                        HSFeedbackImpact(style);
+                });
+            }
+            offset += ms / 1000.0;
+        }
+    } else if ([action isEqualToString:@"sdKeepAwake"] && mainFrame) {
+        _sdKeepAwake = HSBoolValue(body[@"on"], NO);
+        [self applyIdleTimerState];
+        [self replyStarDockID:body[@"id"] ok:YES];
+    } else if ([action isEqualToString:@"sdOpenExternal"] && mainFrame) {
+        // http/https only, 1s throttle, system confirm shows the
+        // full target before Safari opens (no silent yank-out).
+        NSNumber *sdID = [body[@"id"] isKindOfClass:NSNumber.class]
+            ? body[@"id"] : nil;
+        if (now - _sdLastOpenExternal < 1.0) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        NSString *urlString = HSStringValue(body[@"url"], 4096);
+        NSURL *target = urlString.length
+            ? [NSURL URLWithString:urlString] : nil;
+        NSString *scheme = target.scheme.lowercaseString ?: @"";
+        if (!target.host.length ||
+            (![scheme isEqualToString:@"http"] &&
+             ![scheme isEqualToString:@"https"])) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        _sdLastOpenExternal = now;
+        NSString *shown = target.absoluteString;
+        if (shown.length > 160) shown = [[shown substringToIndex:160]
+            stringByAppendingString:@"…"];
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"在浏览器打开？", nil)
+                             message:[NSString stringWithFormat:
+                NSLocalizedString(@"网页想打开：\n%@", nil), shown]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"取消", nil)
+                      style:UIAlertActionStyleCancel
+                    handler:^(UIAlertAction *a) {
+            [self replyStarDockID:sdID ok:NO];
+        }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"打开", nil)
+                      style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+            [UIApplication.sharedApplication openURL:target options:@{}
+                completionHandler:^(BOOL success) {
+                [self replyStarDockID:sdID ok:success];
+                if (!success) [self showToast:
+                    NSLocalizedString(@"没有能打开这个链接的 App", nil)];
+            }];
+        }]];
+        [self presentAlertQueued:alert];
     } else if ([action isEqualToString:@"jsError"] && mainFrame) {
         static NSTimeInterval lastLog = 0;
         if (now - lastLog > 5) {
@@ -10288,6 +10792,13 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     }
     if ([host isEqualToString:@"join"]) {
         [self handleJoinDeepLinkURL:url];
+        return YES;
+    }
+    if ([host isEqualToString:@"share-card"]) {
+        // Share cards are generated in-app only (catalog/profile);
+        // an external link must not mint a poster with fake fields.
+        [self showAlertWithTitle:NSLocalizedString(@"这个深链不支持", nil)
+            message:NSLocalizedString(@"分享卡只能在星坞精选或配置菜单里生成。", nil)];
         return YES;
     }
     if (![host isEqualToString:@"import"]) {
@@ -11136,6 +11647,13 @@ static UILabel *HSSectionTitle(NSString *title) {
                 image:HSSymbol(@"square.and.arrow.up", 16, nil) identifier:nil
                 handler:^(__kindof UIAction *a) {
                     [self.shell exportProfile:p fromViewController:self];
+                }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"分享卡", nil)
+                image:HSSymbol(@"photo.on.rectangle.angled", 16, nil)
+                identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell presentShareCardForProfile:p
+                                        fromViewController:self];
                 }]];
             if ([self.shell profileHasBackup:p[@"id"]]) {
                 [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"恢复上一版站点", nil)
@@ -13072,7 +13590,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 }
 - (void)keepAwakeChanged:(UISwitch *)sw {
     [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kKeepAwake];
-    UIApplication.sharedApplication.idleTimerDisabled = sw.on;
+    [self.shell applyIdleTimerState]; // ORs page keepAwake (v3.12)
 }
 - (void)allowHTTPChanged:(UISwitch *)sw {
     [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kAllowHTTP];

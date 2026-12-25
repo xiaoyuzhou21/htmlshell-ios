@@ -87,3 +87,5 @@ localStorage；联网/相机/定位给失败与降级提示；交付前自检无
 `{"formatVersion":1,"name":"应用名","version":"1.0.0","entry":"index.html","permissions":["storage"],"lan":{"supported":false}}`
 权限按实际声明，未声明默认拒绝；联机用 window.StarDockLAN 并做
 存在性检测。交付时让我验收首屏、点按、遮挡三件事。现在等我提需求。
+
+宿主能力：`window.StarDock`（capabilities/haptics/vibrate/keepAwake/device/share/openExternal，三端同形，不支持返回 false，调用前判空）。

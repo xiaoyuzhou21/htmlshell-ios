@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.12.0 — 分享裂变与内容能力 API (iOS 3.12.0 + Android 1.10.0 + 桌面 1.5.0)
+
+- 分享卡 + HTTPS 落地页：精选/配置一键生成海报卡（图标/名称/作者/二维码）与分享链接，接收方在聊天软件里先看懂再决定；有星坞深链一键导入（仍弹权限确认），没星坞看预览装 App/PWA；本地内容链接只含预览、文件需另发 .stardock 包，如实标注不假装直达
+- 内容能力 API `window.StarDock` 三端同形：capabilities/haptics/vibrate/keepAwake/device/share/openExternal，不支持如实返回 false，限频防滥用，规范见 docs/capability-api.md
+- Android .stardock 打开方式/MIME 注册补齐，分享菜单能选到星坞；桌面补齐 stardock://import?url= 深链承接（来源明示+权限确认）
+- 专家研讨记录见 docs/capability-deepening.md；未验证：真机分享卡手感与扫码落地转化需实测
+
+## v3.11.2 — 三端加密互验 (iOS 3.11.2 + Android 1.9.2 + 桌面 1.4.2)
+
+- 三端 AES-GCM 标准测试向量互验与 LAN nonce 对齐（详见该版提交）
+
 ## v3.11.1 — 版权水印与官方源溯源 (iOS 3.11.1 + Android 1.9.1 + 桌面 1.4.1)
 
 - 全部历史 Release 说明补版权水印与官方源地址（包本体不重打，哈希不变）；精选旧包补 provenance 官方源说明。

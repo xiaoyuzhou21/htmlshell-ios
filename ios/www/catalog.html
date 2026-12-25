@@ -78,7 +78,11 @@ function detail(i){
  d.innerHTML=`<h2>${esc(a.name)}</h2><p class="meta">${esc(a.author)} · v${esc(a.version)}</p><p>${esc(a.description)}</p>
  <div class="tags">${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':''}${(a.permissions||[]).map(p=>`<span class="tag">权限 ${esc(p)}</span>`).join('')}</div>
  <p class="hash">SHA256 ${esc(a.sha256||'')}</p>
- <button class="btn" id="go">确认导入</button><button class="btn ghost" onclick="document.getElementById('dlg').close()">取消</button>`;
+ <button class="btn" id="go">确认导入</button><button class="btn ghost" id="card">${EN?'Share card':'分享卡'}</button><button class="btn ghost" onclick="document.getElementById('dlg').close()">取消</button>`;
+ $('card').onclick=()=>{
+  const q=new URLSearchParams({id:a.id||'',name:a.name||'',author:a.author||'',desc:a.description||'',icon:a.icon?mirrorURL(a.icon):''});
+  location.href='stardock://share-card?'+q.toString();
+ };
  d.showModal();
  $('go').onclick=async()=>{
   const b=$('go');b.disabled=true;b.textContent='下载校验中…';

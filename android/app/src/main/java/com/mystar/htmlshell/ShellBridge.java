@@ -85,6 +85,20 @@ final class ShellBridge {
         String bridgeLanState();
 
         String bridgeLanPeers();
+
+        // Content capability API (window.StarDock). Host gates
+        // these to the imported local site and rate-limits them.
+        boolean bridgeHaptics(String style);
+
+        boolean bridgeVibrate(String patternCsv);
+
+        boolean bridgeKeepAwake(boolean on);
+
+        String bridgeDeviceInfo();
+
+        String bridgeAppVersion();
+
+        boolean bridgeOpenExternal(String url);
     }
 
     private final Context appContext;
@@ -143,6 +157,137 @@ final class ShellBridge {
     }
 
     // --------------------------------- 1.5 LAN multiplayer bridge
+
+    // ----------------------- content capability API (StarDock)
+
+    @JavascriptInterface
+    public boolean haptics(String style) {
+        return host.bridgeHaptics(style);
+    }
+
+    /** patternCsv: comma-separated ms durations (JS-normalised). */
+    @JavascriptInterface
+    public boolean vibrate(String patternCsv) {
+        return host.bridgeVibrate(patternCsv);
+    }
+
+    @JavascriptInterface
+    public boolean keepAwake(boolean on) {
+        return host.bridgeKeepAwake(on);
+    }
+
+    @JavascriptInterface
+    public String deviceInfo() {
+        String json = host.bridgeDeviceInfo();
+        return json == null ? "{}" : json;
+    }
+
+    @JavascriptInterface
+    public String appVersion() {
+        String v = host.bridgeAppVersion();
+        return v == null ? "" : v;
+    }
+
+    @JavascriptInterface
+    public boolean openExternal(String url) {
+        return host.bridgeOpenExternal(url);
+    }
+
+    // Pure capability helpers (unit-tested on the desktop JVM).
+
+    /** Haptic style -> vibration waveform timings (ms, starting
+     *  with a 0 delay). Unknown styles fall back to light. */
+    static long[] hapticPattern(String style) {
+        String s = style == null ? "" : style.trim()
+                .toLowerCase(Locale.ROOT);
+        switch (s) {
+            case "selection": return new long[]{0, 8};
+            case "medium": return new long[]{0, 25};
+            case "heavy": return new long[]{0, 45};
+            case "success": return new long[]{0, 15, 60, 25};
+            case "warning": return new long[]{0, 30, 70, 30};
+            case "error": return new long[]{0, 40, 60, 40, 60, 40};
+            case "light":
+            default: return new long[]{0, 12};
+        }
+    }
+
+    static final int MAX_VIBRATE_ENTRIES = 16;
+    static final long MAX_VIBRATE_ENTRY_MS = 2000;
+    static final long MAX_VIBRATE_TOTAL_MS = 5000;
+
+    /**
+     * Parse a JS-supplied vibrate pattern ("200,100,200") into a
+     * clamped waveform, or null when nothing usable remains.
+     * Entries are capped in count/length/total so a page cannot
+     * pin the motor; a single value means vibrate that long.
+     */
+    static long[] parseVibratePattern(String csv) {
+        if (csv == null || csv.isEmpty() || csv.length() > 256) {
+            return null;
+        }
+        String[] parts = csv.split(",");
+        java.util.List<Long> out = new java.util.ArrayList<>();
+        long total = 0;
+        for (String part : parts) {
+            if (out.size() >= MAX_VIBRATE_ENTRIES) break;
+            long v;
+            try {
+                v = Math.round(Double.parseDouble(part.trim()));
+            } catch (Exception e) {
+                return null;
+            }
+            if (v < 0) v = 0;
+            if (v > MAX_VIBRATE_ENTRY_MS) v = MAX_VIBRATE_ENTRY_MS;
+            if (total + v > MAX_VIBRATE_TOTAL_MS) {
+                v = MAX_VIBRATE_TOTAL_MS - total;
+            }
+            out.add(v);
+            total += v;
+            if (total >= MAX_VIBRATE_TOTAL_MS) break;
+        }
+        while (out.size() > 1 && out.get(out.size() - 1) == 0) {
+            out.remove(out.size() - 1);
+        }
+        if (out.isEmpty()) return null;
+        long[] pattern = new long[out.size() + 1];
+        pattern[0] = 0;
+        for (int i = 0; i < out.size(); i++) pattern[i + 1] = out.get(i);
+        return pattern;
+    }
+
+    /** openExternal allow-list: absolute http/https with a host,
+     *  no whitespace/control characters, bounded length. */
+    static boolean isHttpUrl(String url) {
+        if (url == null || url.length() < 10 || url.length() > 8192) {
+            return false;
+        }
+        for (int i = 0; i < url.length(); i++) {
+            char c = url.charAt(i);
+            if (c <= 0x20 || c == 0x7F) return false;
+        }
+        String lower = url.toLowerCase(Locale.ROOT);
+        int schemeEnd;
+        if (lower.startsWith("https://")) schemeEnd = 8;
+        else if (lower.startsWith("http://")) schemeEnd = 7;
+        else return false;
+        String rest = url.substring(schemeEnd);
+        int hostEnd = rest.length();
+        for (char sep : new char[]{'/', '?', '#'}) {
+            int i = rest.indexOf(sep);
+            if (i >= 0 && i < hostEnd) hostEnd = i;
+        }
+        String host = rest.substring(0, hostEnd);
+        int at = host.lastIndexOf('@');
+        if (at >= 0) host = host.substring(at + 1);
+        if (host.startsWith("[")) {
+            return host.contains("]");
+        }
+        int colon = host.lastIndexOf(':');
+        if (colon > 0) host = host.substring(0, colon);
+        return (!host.isEmpty() && host.indexOf('.') >= 0)
+                || "localhost".equalsIgnoreCase(host);
+    }
 
     /**
      * StarDockLAN.send/broadcast: dataJson is the page's data

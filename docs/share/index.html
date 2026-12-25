@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星坞 StarDock — 分享</title>
+<meta name="description" content="朋友分享给你的星坞内容：已装星坞一键打开，没装先看预览再装 App 或用 PWA 轻量版。">
+<meta property="og:title" content="星坞 StarDock 分享">
+<meta property="og:description" content="在星坞里打开朋友分享的 HTML 小应用。">
+<link rel="icon" href="../icon.png">
+<style>
+:root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+background:radial-gradient(900px 600px at 15% -10%,#1d4e7e 0,transparent 60%),radial-gradient(800px 600px at 110% 10%,#0f5c4d 0,transparent 55%),linear-gradient(160deg,#071a30,#0b2a4a 55%,#081c33);min-height:100vh;padding:28px 18px 48px}
+.wrap{max-width:640px;margin:0 auto;text-align:center}
+img.icon{width:88px;height:88px;border-radius:24px;box-shadow:0 18px 44px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.5)}
+h1{font-size:28px;margin:14px 0 6px}.sub{color:var(--muted);margin:0 0 8px;line-height:1.6}
+.lang{background:none;border:1px solid rgba(255,255,255,.35);color:var(--ink);border-radius:999px;padding:6px 14px;cursor:pointer}
+.card{margin:18px 0;padding:20px;text-align:left;border-radius:24px;background:linear-gradient(135deg,rgba(255,255,255,.16),rgba(255,255,255,.05));
+border:1px solid rgba(255,255,255,.28);box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 16px 40px rgba(0,0,0,.35);backdrop-filter:blur(18px) saturate(185%);-webkit-backdrop-filter:blur(18px) saturate(185%)}
+.card h2{margin:0 0 8px;font-size:21px;word-break:break-word}.card p{color:var(--muted);line-height:1.65;margin:6px 0;word-break:break-word}
+.meta{font-size:13px;color:var(--muted)}
+.btn{display:block;width:100%;margin:12px 0;padding:15px;border:0;border-radius:18px;text-align:center;text-decoration:none;font-weight:600;font-size:16px;cursor:pointer;color:#0b2a4a;
+background:linear-gradient(135deg,var(--cream),var(--mint));box-shadow:inset 0 1px 0 rgba(255,255,255,.8),0 8px 22px rgba(0,0,0,.3)}
+.btn.ghost{background:rgba(255,255,255,.12);color:var(--ink);border:1px solid rgba(255,255,255,.35)}
+.btn[aria-disabled="true"]{opacity:.5;pointer-events:none}
+.tag{display:inline-block;font-size:12px;padding:4px 10px;margin:4px 6px 0 0;border-radius:999px;background:rgba(160,255,220,.18);border:1px solid rgba(160,255,220,.45)}
+.note{font-size:13px;color:var(--muted);line-height:1.65}a{color:var(--mint)}
+.pick{display:block;padding:14px 16px;margin:10px 0;border-radius:18px;text-decoration:none;color:var(--ink);
+background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.25)}
+.pick b{display:block;font-size:16px;margin-bottom:4px}.pick span{font-size:13px;color:var(--muted);line-height:1.55}
+</style>
+</head>
+<body><div class="wrap">
+<button class="lang" id="langBtn" type="button">English</button>
+<div><img class="icon" src="../icon.png" alt="星坞 StarDock 图标"></div>
+<h1 id="pageTitle">星坞 StarDock 分享</h1>
+<p class="sub" id="pageSub">朋友分享给你的 HTML 小应用，在星坞里打开。</p>
+
+<div class="card" id="mainCard">
+  <h2 id="itemName">正在读取分享内容…</h2>
+  <p class="meta" id="itemMeta"></p>
+  <p id="itemDesc"></p>
+  <div id="itemTags"></div>
+  <p class="note" id="itemNote"></p>
+  <a class="btn" id="openBtn" href="#" aria-disabled="true">在星坞打开</a>
+  <button class="btn ghost" id="copyBtn" type="button">复制这个分享链接</button>
+</div>
+
+<div class="card" id="picksCard" hidden>
+  <h2 id="picksTitle">星坞精选推荐</h2>
+  <p id="picksSub">官方精选内容包，点开预览、一键导入。</p>
+  <div id="picks"></div>
+</div>
+
+<div class="card">
+  <h2 id="installTitle">还没有星坞？</h2>
+  <p id="installBody">装好星坞后回到这个链接，点「在星坞打开」即可导入（导入前会确认来源与权限，不会静默安装）。不想装也可以先用 PWA 轻量版。</p>
+  <a class="btn" href="../" id="installBtn">去安装星坞（iPhone / Android / 电脑版）</a>
+  <a class="btn ghost" href="../pwa/" id="pwaBtn">打开 PWA 轻量版</a>
+</div>
+
+<p class="note"><a href="https://github.com/xiaoyuzhou21/htmlshell-ios">GitHub</a> · PolyForm Noncommercial · <span id="footNote">中文默认，中英双语</span></p>
+</div>
+<script>
+'use strict';
+/* 分享落地页：?id=<精选id> 或 ?name=&author=&desc=[&url=<https直链>]
+ * 安全：所有外部参数与目录字段一律 textContent / createElement 渲染，
+ * 绝不拼 innerHTML；深链只由校验过的 https 直链生成。 */
+var MIRROR = 'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json';
+var RAW = 'https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json';
+var qs = new URLSearchParams(location.search);
+var en = qs.get('lang') === 'en';
+var $ = function (id) { return document.getElementById(id); };
+
+var STR = {
+  zh: {
+    title: '星坞 StarDock 分享', sub: '朋友分享给你的 HTML 小应用，在星坞里打开。',
+    loading: '正在读取分享内容…', open: '在星坞打开', copy: '复制这个分享链接', copied: '已复制 ✓',
+    picksTitle: '星坞精选推荐', picksSub: '官方精选内容包，点开预览、一键导入。',
+    installTitle: '还没有星坞？',
+    installBody: '装好星坞后回到这个链接，点「在星坞打开」即可导入（导入前会确认来源与权限，不会静默安装）。不想装也可以先用 PWA 轻量版。',
+    installBtn: '去安装星坞（iPhone / Android / 电脑版）', pwaBtn: '打开 PWA 轻量版',
+    foot: '中文默认，中英双语', langBtn: 'English',
+    curated: '星坞精选', lan: '局域网联机', solo: '单机', perm: '权限 ',
+    curatedNote: '已装星坞点上面按钮直接导入；没装先看预览，装好后回到本页再点。',
+    localNote: '这是本地内容的预览卡：链接里只有名称/作者/简介，没有文件本身。请让发送者把 .stardock / .html 包发给你，装好星坞后在 App 内导入打开。',
+    hostedNote: '内容托管在外部直链，点上面按钮在星坞内确认来源后下载导入。来源域名：',
+    notFound: '没找到这个精选内容（可能已下架或链接有误），下面是精选推荐。',
+    loadFail: '精选目录暂时加载失败。可以先装星坞，在 App 内「星坞精选」里浏览导入；或稍后刷新本页。',
+    noParam: '把精选或本地内容的分享链接发给朋友，对方打开就是这一页。先看看精选推荐：',
+    unnamed: '未命名内容', by: '作者 ', version: '版本 '
+  },
+  en: {
+    title: 'StarDock Share', sub: 'An HTML mini-app a friend shared with you — open it in StarDock.',
+    loading: 'Loading shared content…', open: 'Open in StarDock', copy: 'Copy this share link', copied: 'Copied ✓',
+    picksTitle: 'StarDock Picks', picksSub: 'Official curated packages — tap to preview, one-tap import.',
+    installTitle: "Don't have StarDock yet?",
+    installBody: 'Install StarDock, come back to this link and tap "Open in StarDock" to import (source and permissions are confirmed first; nothing installs silently). Or try the PWA lite version.',
+    installBtn: 'Install StarDock (iPhone / Android / Desktop)', pwaBtn: 'Open the PWA lite version',
+    foot: 'Chinese by default, bilingual', langBtn: '中文',
+    curated: 'StarDock Pick', lan: 'LAN multiplayer', solo: 'Solo', perm: 'Permission ',
+    curatedNote: 'With StarDock installed, tap above to import. Without it, preview here, install, then return to this page.',
+    localNote: 'This is a preview card for local content: the link carries only name/author/description, not the file itself. Ask the sender for the .stardock / .html package, then import it in StarDock.',
+    hostedNote: 'Hosted at an external direct link; tap above to confirm the source in StarDock and import. Source host: ',
+    notFound: 'This pick was not found (removed or bad link). Recommendations below.',
+    loadFail: 'The catalog failed to load. Install StarDock and browse Picks in-app, or refresh later.',
+    noParam: 'Share a pick or local content and your friend lands on this page. Start with the picks:',
+    unnamed: 'Untitled', by: 'by ', version: 'v'
+  }
+};
+function t(k) { return (en ? STR.en : STR.zh)[k]; }
+function clip(s, n) { return String(s == null ? '' : s).slice(0, n); }
+
+function applyLang() {
+  document.documentElement.lang = en ? 'en' : 'zh-CN';
+  $('langBtn').textContent = t('langBtn');
+  $('pageTitle').textContent = t('title');
+  $('pageSub').textContent = t('sub');
+  $('openBtn').textContent = t('open');
+  $('copyBtn').textContent = t('copy');
+  $('picksTitle').textContent = t('picksTitle');
+  $('picksSub').textContent = t('picksSub');
+  $('installTitle').textContent = t('installTitle');
+  $('installBody').textContent = t('installBody');
+  $('installBtn').textContent = t('installBtn');
+  $('pwaBtn').textContent = t('pwaBtn');
+  $('footNote').textContent = t('foot');
+}
+$('langBtn').onclick = function () { en = !en; applyLang(); render(); };
+$('copyBtn').onclick = function () {
+  var done = function () { $('copyBtn').textContent = t('copied'); setTimeout(applyLang, 1800); };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(location.href).then(done).catch(function () { prompt(t('copy'), location.href); });
+  } else prompt(t('copy'), location.href);
+};
+
+function mirrorURL(u) {
+  return String(u || '').replace(
+    'https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/',
+    'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');
+}
+function setOpenLink(downloadUrl, name) {
+  /* 深链与三端现有实现同形：stardock://import?url=&name=，App 内确认后导入 */
+  $('openBtn').href = 'stardock://import?url=' + encodeURIComponent(downloadUrl) +
+    '&name=' + encodeURIComponent(clip(name, 80));
+  $('openBtn').removeAttribute('aria-disabled');
+}
+function hideOpen() { $('openBtn').style.display = 'none'; }
+function addTag(text) {
+  var el = document.createElement('span');
+  el.className = 'tag'; el.textContent = text;
+  $('itemTags').appendChild(el);
+}
+function showItem(name, meta, desc, note) {
+  $('itemName').textContent = clip(name, 120) || t('unnamed');
+  $('itemMeta').textContent = clip(meta, 200);
+  $('itemDesc').textContent = clip(desc, 600);
+  $('itemNote').textContent = note || '';
+  $('itemTags').replaceChildren();
+  document.title = clip(name, 60) + ' · ' + t('title');
+}
+
+var catalogCache = null;
+function fetchCatalog() {
+  if (catalogCache) return catalogCache;
+  catalogCache = (async function () {
+    for (var i = 0; i < 2; i++) {
+      try {
+        var r = await fetch(i === 0 ? MIRROR : RAW, { cache: 'no-store' });
+        if (!r.ok) continue;
+        var data = await r.json();
+        if (data && Array.isArray(data.apps)) return data.apps;
+      } catch (e) { /* 镜像失败换源站，再失败静默降级 */ }
+    }
+    return null;
+  })();
+  return catalogCache;
+}
+
+function renderPicks(apps) {
+  var box = $('picks');
+  box.replaceChildren();
+  apps.slice(0, 6).forEach(function (a) {
+    var link = document.createElement('a');
+    link.className = 'pick';
+    link.href = '?id=' + encodeURIComponent(clip(a.id, 80)) + (en ? '&lang=en' : '');
+    var b = document.createElement('b'); b.textContent = clip(a.name, 80);
+    var span = document.createElement('span');
+    span.textContent = clip(a.author, 40) + ' · ' + clip(a.description, 120);
+    link.appendChild(b); link.appendChild(span);
+    box.appendChild(link);
+  });
+  $('picksCard').hidden = apps.length === 0;
+}
+
+async function render() {
+  applyLang();
+  $('openBtn').style.display = '';
+  $('openBtn').setAttribute('aria-disabled', 'true');
+  var id = clip(qs.get('id'), 80);
+  var name = clip(qs.get('name'), 80);
+  var author = clip(qs.get('author'), 40);
+  var desc = clip(qs.get('desc'), 300);
+  var url = clip(qs.get('url'), 2048);
+
+  if (id) {
+    showItem(t('loading'), '', '', '');
+    var apps = await fetchCatalog();
+    if (!apps) { showItem(t('curated'), '', '', t('loadFail')); hideOpen(); return; }
+    var app = apps.find(function (a) { return String(a.id) === id; });
+    if (!app) {
+      showItem(t('curated'), '', '', t('notFound')); hideOpen(); renderPicks(apps); return;
+    }
+    showItem(app.name,
+      t('by') + clip(app.author, 40) + ' · ' + t('version') + clip(app.version, 20) +
+        ' · ' + Math.round((app.size || 0) / 1024) + ' KB',
+      app.description, t('curatedNote'));
+    addTag(t('curated'));
+    addTag(app.lan && app.lan.supported ? t('lan') : t('solo'));
+    (Array.isArray(app.permissions) ? app.permissions : []).slice(0, 8)
+      .forEach(function (p) { addTag(t('perm') + clip(p, 40)); });
+    setOpenLink(mirrorURL(app.downloadURL), app.name);
+    renderPicks(apps.filter(function (a) { return String(a.id) !== id; }));
+    return;
+  }
+
+  if (name || author || desc || url) {
+    var hosted = null;
+    try {
+      var parsed = new URL(url);
+      if (parsed.protocol === 'https:' && /\.(html?|zip|stardock)$/i.test(parsed.pathname)) hosted = parsed;
+    } catch (e) { hosted = null; }
+    if (hosted) {
+      showItem(name || t('unnamed'), author ? t('by') + author : '', desc,
+        t('hostedNote') + hosted.hostname);
+      setOpenLink(hosted.href, name);
+    } else {
+      showItem(name || t('unnamed'), author ? t('by') + author : '', desc, t('localNote'));
+      hideOpen();
+    }
+    var apps2 = await fetchCatalog();
+    if (apps2) renderPicks(apps2);
+    return;
+  }
+
+  showItem(t('picksTitle'), '', '', t('noParam'));
+  hideOpen();
+  var apps3 = await fetchCatalog();
+  if (apps3) renderPicks(apps3);
+  else $('itemNote').textContent = t('loadFail');
+}
+render();
+</script>
+</body></html>

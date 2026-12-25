@@ -16,7 +16,7 @@ const INVOKE_CHANNELS = new Set([
   'update:check', 'shell:open-github', 'shell:open-url',
   'lan:snapshot', 'lan:host', 'lan:discover', 'lan:join', 'lan:leave', 'lan:send',
   'devpush:pick', 'devpush:discover', 'devpush:send', 'devpush:qr', 'devpush:hot', 'devpush:state', 'devpush:export',
-  'catalog:import', 'skill:copy', 'skill:open-repo', 'skill:import-dialog', 'skill:import-path', 'skill:pending'
+  'catalog:import', 'capability:action', 'clipboard:write', 'skill:copy', 'skill:open-repo', 'skill:import-dialog', 'skill:import-path', 'skill:pending'
 ]);
 const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan', 'evt:devpush', 'evt:theme', 'quick-imported', 'quick-join', 'evt:skill-open', 'evt:skill-package']);
 

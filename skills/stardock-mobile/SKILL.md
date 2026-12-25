@@ -236,3 +236,5 @@ via `window.StarDockLAN`. Not yet shipped, never promise them:
 manual IP on iOS — use the share/URL/QR-to-download workarounds in
 `docs/quick-import.en.md` instead. Personal use free; commercial use
 requires the author's written authorization.
+
+Host capability API: `window.StarDock` (capabilities/haptics/vibrate/keepAwake/device/share/openExternal; same shape on iOS/Android/desktop, unsupported returns false — always feature-detect).

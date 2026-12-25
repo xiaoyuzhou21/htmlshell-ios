@@ -55,9 +55,9 @@ check('com.mystar.htmlshell.stardock-skill' in ut_ids,
       'Info.plist UTExportedType for .stardock-skill')
 check('HSSkillCenter.m' in build and 'HSSkillCenter.o' in build,
       'build.sh compiles + links HSSkillCenter')
-check(info.get('CFBundleShortVersionString') == '3.11.0'
-      and info.get('CFBundleVersion') == '3110',
-      'version 3.11.0 (3110)')
+check(info.get('CFBundleShortVersionString') == '3.12.0'
+      and info.get('CFBundleVersion') == '3120',
+      'version 3.12.0 (3120)')
 
 print('\nALL SKILL CENTER CHECKS OK' if not failures
       else f'\n{len(failures)} FAILURE(S)')
