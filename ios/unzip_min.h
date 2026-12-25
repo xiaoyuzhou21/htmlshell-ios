@@ -1,3 +1,4 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 // unzip_min — minimal ZIP extractor (stored + deflate), no dependencies
 // beyond zlib and iconv. Written for HTMLShell "全解析导入".
 // Supports: central-directory parsing, ZIP64 size/offset extras,

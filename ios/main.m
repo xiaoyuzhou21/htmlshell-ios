@@ -1,4 +1,11 @@
-// 星坞 StarDock v3.6.1 — HTML runner shell
+// 星坞 StarDock v3.7 — HTML runner shell
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
+// v3.7 .stardock 包格式：ZIP + 根目录 manifest.json（formatVersion=1，
+// name/version/author/description/icon/entry/permissions/lan/
+// minAppVersion/themeColor）；导入前弹窗确认（图标/名称/版本/作者/
+// 权限清单/联机标记），未声明权限默认拒绝并在运行时拦截（定位/
+// 相机麦克风/剪贴板桥/LAN 建房加入/下载/网络导航）；无 manifest 的
+// 普通 ZIP 照常导入不弹窗。配置/主页列表显示包图标与联机徽标。
 // v3.6.1 GitHub 链接 + 更新自检：设置「关于」区仓库/Release/Issue/
 // 安装源（复制）/安装页链接（系统浏览器打开）+「检查更新」；启动后
 // 延迟静默查 GitHub 最新 Release，优先按 StarDock-X.Y.Z-unsigned.ipa
@@ -1994,6 +2001,11 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)presentSettings;
 - (void)presentTools;
 - (void)presentLAN; // v3.6 experimental LAN panel
+// v3.7 .stardock package permissions: undeclared = denied.
+// Non-package profiles always pass. check* also tells the user.
+- (BOOL)packageAllowsPermission:(NSString *)permission;
+- (BOOL)checkPackagePermission:(NSString *)permission;
+- (BOOL)checkPackagePermissionWithAlert:(NSString *)permission;
 - (void)pushLANStateToPage;
 - (void)pushLANMessageToPage:(NSDictionary *)detail;
 - (void)updateLANPill;
@@ -2308,6 +2320,161 @@ static NSComparisonResult HSCompareVersions(NSString *a, NSString *b) {
     return NSOrderedSame;
 }
 
+#pragma mark - .stardock package format (v3.7)
+
+// A .stardock package is a ZIP whose root carries manifest.json with
+// formatVersion=1. Fields: name, version, author, description, icon
+// (in-package relative path), entry (default index.html), permissions
+// (subset of the enum below; undeclared = denied at runtime), lan
+// {supported, required, protocol}, minAppVersion, themeColor.
+// A plain ZIP/folder without such a manifest imports exactly as
+// before (no confirmation dialog); in particular a PWA manifest.json
+// (no formatVersion) is NOT treated as a package manifest.
+static NSArray<NSString *> *HSPackagePermissionNames(void) {
+    return @[@"network", @"lan", @"storage", @"camera", @"microphone",
+             @"location", @"clipboard", @"downloads", @"notifications"];
+}
+static NSString *HSPackagePermissionDisplayName(NSString *permission) {
+    if ([permission isEqualToString:@"network"])
+        return NSLocalizedString(@"网络", nil);
+    if ([permission isEqualToString:@"lan"])
+        return NSLocalizedString(@"局域网联机", nil);
+    if ([permission isEqualToString:@"storage"])
+        return NSLocalizedString(@"本地存储", nil);
+    if ([permission isEqualToString:@"camera"])
+        return NSLocalizedString(@"摄像头", nil);
+    if ([permission isEqualToString:@"microphone"])
+        return NSLocalizedString(@"麦克风", nil);
+    if ([permission isEqualToString:@"location"])
+        return NSLocalizedString(@"定位", nil);
+    if ([permission isEqualToString:@"clipboard"])
+        return NSLocalizedString(@"剪贴板", nil);
+    if ([permission isEqualToString:@"downloads"])
+        return NSLocalizedString(@"下载", nil);
+    if ([permission isEqualToString:@"notifications"])
+        return NSLocalizedString(@"通知", nil);
+    return permission ?: @"";
+}
+// Relative in-package path, or nil when unsafe (absolute, "..", "\").
+static NSString *HSPackageSafeRelativePath(id value) {
+    if (![value isKindOfClass:NSString.class]) return nil;
+    NSString *path = [(NSString *)value
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!path.length || [path hasPrefix:@"/"] ||
+        [path containsString:@"\\"] || [path isEqualToString:@"."])
+        return nil;
+    for (NSString *part in path.pathComponents) {
+        if ([part isEqualToString:@".."]) return nil;
+    }
+    return path;
+}
+static NSString *HSPackageString(id value, NSUInteger maxLength) {
+    if (![value isKindOfClass:NSString.class]) return @"";
+    NSString *text = [(NSString *)value
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (text.length > maxLength)
+        text = [text substringToIndex:maxLength];
+    return text;
+}
+// Normalized manifest from <staging>/manifest.json, or nil when the
+// staging tree is not a .stardock package. When required (.stardock
+// extension) a missing/invalid manifest sets *errorOut instead of
+// silently importing; an unsupported formatVersion always errors.
+static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
+                                                BOOL required,
+                                                NSError **errorOut) {
+    NSString *path = [staging
+        stringByAppendingPathComponent:@"manifest.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) {
+        if (required && errorOut) *errorOut = ShellError(
+            NSLocalizedString(@"这个 .stardock 包里没有 manifest.json，已取消导入，原内容未动。", nil));
+        return nil;
+    }
+    if (data.length > 1024 * 1024) {
+        if (required && errorOut) *errorOut = ShellError(
+            NSLocalizedString(@"这个 .stardock 包的 manifest.json 太大，已取消导入，原内容未动。", nil));
+        return nil;
+    }
+    id parsed = [NSJSONSerialization JSONObjectWithData:data
+                                                options:0 error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class]) {
+        if (required && errorOut) *errorOut = ShellError(
+            NSLocalizedString(@"这个 .stardock 包的 manifest.json 不是有效的 JSON，已取消导入，原内容未动。", nil));
+        return nil;
+    }
+    NSDictionary *raw = parsed;
+    id formatVersion = raw[@"formatVersion"];
+    if (!formatVersion) {
+        // e.g. a PWA manifest.json inside a plain site ZIP: not ours.
+        if (required && errorOut) *errorOut = ShellError(
+            NSLocalizedString(@"这个 .stardock 包的 manifest.json 缺少 formatVersion，已取消导入，原内容未动。", nil));
+        return nil;
+    }
+    NSInteger version = [formatVersion isKindOfClass:NSNumber.class]
+        ? [formatVersion integerValue]
+        : ([formatVersion isKindOfClass:NSString.class]
+               ? [formatVersion integerValue] : 0);
+    if (version != 1) {
+        if (errorOut) *errorOut = ShellError([NSString stringWithFormat:
+            NSLocalizedString(@"不支持的 .stardock 包格式版本（formatVersion=%ld），请升级星坞后重试。已取消导入，原内容未动。", nil),
+            (long)version]);
+        return nil;
+    }
+    NSMutableArray<NSString *> *permissions = [NSMutableArray array];
+    id rawPermissions = raw[@"permissions"];
+    if ([rawPermissions isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)rawPermissions) {
+            if (![item isKindOfClass:NSString.class]) continue;
+            NSString *perm = [(NSString *)item lowercaseString];
+            if ([HSPackagePermissionNames() containsObject:perm] &&
+                ![permissions containsObject:perm])
+                [permissions addObject:perm];
+        }
+    }
+    NSDictionary *rawLAN = [raw[@"lan"] isKindOfClass:NSDictionary.class]
+        ? raw[@"lan"] : @{};
+    NSDictionary *lan = @{
+        @"supported": @([rawLAN[@"supported"] boolValue]),
+        @"required": @([rawLAN[@"required"] boolValue]),
+        @"protocol": HSPackageString(rawLAN[@"protocol"], 64),
+    };
+    NSString *entry = HSPackageSafeRelativePath(raw[@"entry"]);
+    return @{
+        @"formatVersion": @1,
+        @"name": HSPackageString(raw[@"name"], 80),
+        @"version": HSPackageString(raw[@"version"], 40),
+        @"author": HSPackageString(raw[@"author"], 80),
+        @"description": HSPackageString(raw[@"description"], 500),
+        @"icon": HSPackageSafeRelativePath(raw[@"icon"]) ?: @"",
+        @"entry": entry.length ? entry : @"index.html",
+        @"permissions": permissions,
+        @"lan": lan,
+        @"minAppVersion": HSPackageString(raw[@"minAppVersion"], 40),
+        @"themeColor": HSPackageString(raw[@"themeColor"], 32),
+    };
+}
+static BOOL HSProfileIsPackage(NSDictionary *profile) {
+    return [profile[@"pkgPermissions"] isKindOfClass:NSArray.class] ||
+           [profile[@"pkgName"] isKindOfClass:NSString.class];
+}
+static BOOL HSProfileLANSupported(NSDictionary *profile) {
+    id lan = profile[@"pkgLan"];
+    return [lan isKindOfClass:NSDictionary.class] &&
+           [lan[@"supported"] boolValue];
+}
+// Package icon copied next to the profile (pkgIconPath is relative to
+// the profile directory, so it survives www swaps / backup restores).
+static UIImage *HSProfilePackageIcon(NSDictionary *profile,
+                                     NSString *profileDir) {
+    NSString *relative = HSPackageSafeRelativePath(profile[@"pkgIconPath"]);
+    if (!relative.length || !profileDir.length) return nil;
+    return [UIImage imageWithContentsOfFile:
+        [profileDir stringByAppendingPathComponent:relative]];
+}
+
 // iOS version from the Release assets: the X.Y.Z in
 // "StarDock-X.Y.Z-unsigned.ipa" (highest if several). This is the
 // primary comparison source so a desktop/Android-only Release with
@@ -2377,6 +2544,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     NSString *_lastScreenSignature; // dedupe CSS-var pushes to page
     BOOL _updateCheckInProgress; // v3.6.1 shared update request
     NSMutableArray<NSDictionary *> *_updateCheckWaiters;
+    NSTimeInterval _lastPackageDenyToast; // v3.7 deny-toast throttle
+    NSString *_lastPackageDenyPermission;
 }
 
 #pragma mark Status bar / orientation
@@ -2531,7 +2700,12 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         stringByAppendingPathComponent:@"profile.json"];
     NSMutableDictionary *meta = [NSMutableDictionary dictionary];
     for (NSString *key in @[@"id", @"name", @"created", @"importedAt",
-                            @"siteTitle", @"fileCount", @"siteBytes"]) {
+                            @"siteTitle", @"fileCount", @"siteBytes",
+                            @"pkgFormatVersion", @"pkgName", @"pkgVersion", @"pkgAuthor",
+                            @"pkgDescription", @"pkgEntry",
+                            @"pkgPermissions", @"pkgLan",
+                            @"pkgMinAppVersion", @"pkgThemeColor",
+                            @"pkgIconPath"]) {
         if (profile[key]) meta[key] = profile[key];
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:meta
@@ -2587,7 +2761,11 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             NSMutableDictionary *p = [@{@"id": dir,
                 @"name": [meta[@"name"] isKindOfClass:NSString.class] ? meta[@"name"] : NSLocalizedString(@"配置", nil),
                 @"created": meta[@"created"] ?: @0} mutableCopy];
-            for (NSString *key in @[@"importedAt", @"siteTitle", @"fileCount", @"siteBytes"]) {
+            for (NSString *key in @[@"importedAt", @"siteTitle", @"fileCount", @"siteBytes",
+                                     @"pkgFormatVersion", @"pkgName", @"pkgVersion",
+                                     @"pkgAuthor", @"pkgDescription", @"pkgEntry",
+                                     @"pkgPermissions", @"pkgLan", @"pkgMinAppVersion",
+                                     @"pkgThemeColor", @"pkgIconPath"]) {
                 if (meta[key]) p[key] = meta[key];
             }
             [self.profiles addObject:p];
@@ -2867,6 +3045,24 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         NSError *error = nil;
         [fm removeItemAtPath:dstWWW error:nil];
         BOOL ok = [fm copyItemAtPath:srcWWW toPath:dstWWW error:&error];
+        // v3.7: a duplicated package keeps its identity/permissions.
+        if (ok && HSProfileIsPackage(profile)) {
+            for (NSString *key in @[@"pkgFormatVersion", @"pkgName",
+                     @"pkgVersion", @"pkgAuthor", @"pkgDescription",
+                     @"pkgEntry", @"pkgPermissions", @"pkgLan",
+                     @"pkgMinAppVersion", @"pkgThemeColor", @"pkgIconPath"]) {
+                if (profile[key]) copy[key] = profile[key];
+            }
+            NSString *iconName = HSPackageSafeRelativePath(
+                profile[@"pkgIconPath"]);
+            if (iconName.length) {
+                [fm copyItemAtPath:[[self profileDirectoryForID:profile[@"id"]]
+                                        stringByAppendingPathComponent:iconName]
+                            toPath:[[self profileDirectoryForID:copy[@"id"]]
+                                        stringByAppendingPathComponent:iconName]
+                             error:nil];
+            }
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ok) {
                 copy[@"importedAt"] = @(NSDate.date.timeIntervalSince1970);
@@ -4358,9 +4554,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     for (NSDictionary *p in list) {
         NSString *path = [self suspendedPreviewPathForProfileID:p[@"id"]];
         BOOL hasThumb = [NSFileManager.defaultManager fileExistsAtPath:path];
-        [sig appendFormat:@"%@|%.0f|%@|%@|%d;", p[@"id"],
+        [sig appendFormat:@"%@|%.0f|%@|%@|%d|%@|%d;", p[@"id"],
          [p[@"suspendedAt"] doubleValue], p[@"suspendedTitle"] ?: @"",
-         p[@"name"] ?: @"", hasThumb];
+         p[@"name"] ?: @"", hasThumb, p[@"pkgIconPath"] ?: @"",
+         HSProfileLANSupported(p)];
     }
     [sig appendFormat:@"dark=%d",
      self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark];
@@ -4429,6 +4626,33 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         thumbView.image = thumb ?: HSStarImage();
         if (!thumb) thumbView.contentMode = UIViewContentModeScaleAspectFit;
         [card addSubview:thumbView];
+        UIImage *pkgIcon = HSProfilePackageIcon(
+            p, [self profileDirectoryForID:pid]);
+        if (pkgIcon) {
+            UIImageView *pkgIconView = [[UIImageView alloc]
+                initWithImage:pkgIcon];
+            pkgIconView.frame = CGRectMake(14, cardH - 42, 28, 28);
+            pkgIconView.contentMode = UIViewContentModeScaleAspectFill;
+            pkgIconView.clipsToBounds = YES;
+            pkgIconView.layer.cornerRadius = 8;
+            pkgIconView.layer.cornerCurve = kCACornerCurveContinuous;
+            pkgIconView.layer.borderWidth = 1;
+            pkgIconView.layer.borderColor =
+                [UIColor.whiteColor colorWithAlphaComponent:0.8].CGColor;
+            pkgIconView.isAccessibilityElement = NO;
+            [card addSubview:pkgIconView];
+        }
+        if (HSProfileLANSupported(p)) {
+            UILabel *lanPill = HSLabel(NSLocalizedString(@"联机", nil),
+                11, UIFontWeightBold, HSCreamInk());
+            lanPill.textAlignment = NSTextAlignmentCenter;
+            lanPill.backgroundColor = HSMint();
+            lanPill.layer.cornerRadius = 10;
+            lanPill.layer.cornerCurve = kCACornerCurveContinuous;
+            lanPill.layer.masksToBounds = YES;
+            lanPill.frame = CGRectMake(cardW - 56, 8, 44, 20);
+            [card addSubview:lanPill];
+        }
         CGFloat tx = 104, tw = cardW - tx - 12;
         UILabel *micro = HSLabel([NSString stringWithFormat:
             NSLocalizedString(@"已挂起 · %@", nil), when],
@@ -6282,6 +6506,184 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     return chosen;
 }
+static UIButton *HSPrimaryButton(NSString *title, NSString *symbol);
+static UIButton *HSGhostButton(NSString *title, NSString *symbol);
+// .stardock import confirmation (v3.7): icon, name, version, author,
+// declared permissions and the LAN badge, before anything is swapped
+// in. Blocks the import thread on a semaphore like askEntryCandidate;
+// returns YES only when the user taps 导入.
+- (BOOL)askPackageImportConfirmation:(NSDictionary *)manifest
+                             staging:(NSString *)staging
+                           presenter:(UIViewController *)presenter {
+    __block BOOL confirmed = NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *name = [manifest[@"name"] length]
+            ? manifest[@"name"]
+            : NSLocalizedString(@"未命名星坞包", nil);
+        NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        if ([manifest[@"description"] length])
+            [lines addObject:manifest[@"description"]];
+        NSArray<NSString *> *permissions = manifest[@"permissions"] ?: @[];
+        if (permissions.count) {
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (NSString *perm in permissions)
+                [names addObject:HSPackagePermissionDisplayName(perm)];
+            [lines addObject:[NSString stringWithFormat:
+                NSLocalizedString(@"申请权限：%@", nil),
+                [names componentsJoinedByString:
+                    NSLocalizedString(@"、", nil)]]];
+        } else {
+            [lines addObject:
+                NSLocalizedString(@"申请权限：无", nil)];
+        }
+        NSDictionary *lan = manifest[@"lan"] ?: @{};
+        if ([lan[@"supported"] boolValue]) {
+            NSString *lanLine = [lan[@"required"] boolValue]
+                ? NSLocalizedString(@"支持局域网联机（必需）", nil)
+                : NSLocalizedString(@"支持局域网联机", nil);
+            if ([lan[@"protocol"] length])
+                lanLine = [lanLine stringByAppendingFormat:
+                    NSLocalizedString(@" · 协议 %@", nil), lan[@"protocol"]];
+            [lines addObject:lanLine];
+        }
+        if ([manifest[@"minAppVersion"] length])
+            [lines addObject:[NSString stringWithFormat:
+                NSLocalizedString(@"需要星坞 %@ 或更高版本", nil),
+                manifest[@"minAppVersion"]]];
+        [lines addObject:NSLocalizedString(@"未声明的权限默认拒绝。导入会整包替换目标配置的站点（保留上一版可恢复）。", nil)];
+
+        UIViewController *dialog = [[UIViewController alloc] init];
+        dialog.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        dialog.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+        dialog.view.backgroundColor =
+            [UIColor.blackColor colorWithAlphaComponent:0.45];
+        UIView *card = [[UIView alloc] init];
+        card.backgroundColor = UIColor.systemBackgroundColor;
+        card.layer.cornerRadius = 24;
+        card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.translatesAutoresizingMaskIntoConstraints = NO;
+        [dialog.view addSubview:card];
+        UIImage *icon = nil;
+        NSString *iconRelative = manifest[@"icon"];
+        if (iconRelative.length)
+            icon = [UIImage imageWithContentsOfFile:
+                [staging stringByAppendingPathComponent:iconRelative]];
+        UIImageView *iconView = [[UIImageView alloc]
+            initWithImage:icon ?: HSStarImage()];
+        iconView.contentMode = UIViewContentModeScaleAspectFill;
+        iconView.clipsToBounds = YES;
+        iconView.layer.cornerRadius = 16;
+        iconView.layer.cornerCurve = kCACornerCurveContinuous;
+        iconView.isAccessibilityElement = NO;
+        iconView.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:iconView];
+        UILabel *title = HSLabel(name, 20, UIFontWeightBold,
+                                 HSTextPrimary());
+        title.textAlignment = NSTextAlignmentCenter;
+        title.numberOfLines = 2;
+        title.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:title];
+        NSMutableArray<NSString *> *subtitleParts =
+            [NSMutableArray array];
+        if ([manifest[@"version"] length])
+            [subtitleParts addObject:[NSString stringWithFormat:
+                NSLocalizedString(@"版本 %@", nil), manifest[@"version"]]];
+        if ([manifest[@"author"] length])
+            [subtitleParts addObject:[NSString stringWithFormat:
+                NSLocalizedString(@"作者：%@", nil), manifest[@"author"]]];
+        UILabel *subtitle = HSLabel(
+            [subtitleParts componentsJoinedByString:@" · "],
+            13, UIFontWeightRegular, HSTextSecondary());
+        subtitle.textAlignment = NSTextAlignmentCenter;
+        subtitle.numberOfLines = 2;
+        subtitle.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:subtitle];
+        UITextView *body = [[UITextView alloc] init];
+        body.text = [lines componentsJoinedByString:@"\n\n"];
+        body.font = [UIFont systemFontOfSize:14];
+        body.textColor = HSTextPrimary();
+        body.backgroundColor = UIColor.clearColor;
+        body.editable = NO;
+        body.selectable = NO;
+        body.translatesAutoresizingMaskIntoConstraints = NO;
+        [card addSubview:body];
+        UIButton *cancel = HSGhostButton(
+            NSLocalizedString(@"取消", nil), nil);
+        UIButton *confirm = HSPrimaryButton(
+            NSLocalizedString(@"导入", nil), @"square.and.arrow.down");
+        for (UIButton *button in @[cancel, confirm]) {
+            button.translatesAutoresizingMaskIntoConstraints = NO;
+            [card addSubview:button];
+        }
+        __weak UIViewController *weakDialog = dialog;
+        void (^finish)(BOOL) = ^(BOOL ok) {
+            confirmed = ok;
+            [weakDialog dismissViewControllerAnimated:YES completion:nil];
+            dispatch_semaphore_signal(sem);
+        };
+        [cancel addAction:[UIAction actionWithHandler:
+            ^(__kindof UIAction *action) { finish(NO); }]
+            forControlEvents:UIControlEventTouchUpInside];
+        [confirm addAction:[UIAction actionWithHandler:
+            ^(__kindof UIAction *action) { finish(YES); }]
+            forControlEvents:UIControlEventTouchUpInside];
+        UILayoutGuide *safe = dialog.view.safeAreaLayoutGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [card.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+            [card.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+            [card.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor
+                                                       constant:-40],
+            [card.widthAnchor constraintLessThanOrEqualToConstant:420],
+            [card.topAnchor constraintGreaterThanOrEqualToAnchor:safe.topAnchor
+                                                         constant:20],
+            [card.bottomAnchor constraintLessThanOrEqualToAnchor:safe.bottomAnchor
+                                                         constant:-20],
+            [iconView.topAnchor constraintEqualToAnchor:card.topAnchor
+                                               constant:20],
+            [iconView.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
+            [iconView.widthAnchor constraintEqualToConstant:64],
+            [iconView.heightAnchor constraintEqualToConstant:64],
+            [title.topAnchor constraintEqualToAnchor:iconView.bottomAnchor
+                                            constant:12],
+            [title.leadingAnchor constraintEqualToAnchor:card.leadingAnchor
+                                                constant:20],
+            [title.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
+                                                 constant:-20],
+            [subtitle.topAnchor constraintEqualToAnchor:title.bottomAnchor
+                                               constant:4],
+            [subtitle.leadingAnchor constraintEqualToAnchor:card.leadingAnchor
+                                                   constant:20],
+            [subtitle.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
+                                                    constant:-20],
+            [body.topAnchor constraintEqualToAnchor:subtitle.bottomAnchor
+                                           constant:12],
+            [body.leadingAnchor constraintEqualToAnchor:card.leadingAnchor
+                                               constant:16],
+            [body.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
+                                                constant:-16],
+            [body.heightAnchor constraintLessThanOrEqualToConstant:220],
+            [cancel.topAnchor constraintEqualToAnchor:body.bottomAnchor
+                                             constant:12],
+            [cancel.leadingAnchor constraintEqualToAnchor:card.leadingAnchor
+                                                 constant:20],
+            [cancel.heightAnchor constraintEqualToConstant:50],
+            [confirm.topAnchor constraintEqualToAnchor:cancel.topAnchor],
+            [confirm.leadingAnchor constraintEqualToAnchor:cancel.trailingAnchor
+                                                  constant:12],
+            [confirm.trailingAnchor constraintEqualToAnchor:card.trailingAnchor
+                                                   constant:-20],
+            [confirm.widthAnchor constraintEqualToAnchor:cancel.widthAnchor],
+            [confirm.heightAnchor constraintEqualToConstant:50],
+            [card.bottomAnchor constraintEqualToAnchor:confirm.bottomAnchor
+                                              constant:20],
+        ]];
+        UIViewController *top = presenter ?: [self topmostViewController];
+        [top presentViewController:dialog animated:YES completion:nil];
+    });
+    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    return confirmed;
+}
 // Core import. Runs on a background queue; progress/completion on main.
 // options: targetID (existing) or newProfileName; cleanAssets (single HTML);
 // sourceName for reporting.
@@ -6357,6 +6759,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         unsigned long long totalBytes = 0;
         long long skipped = 0;
         NSString *entryRel = @"index.html";
+        NSDictionary *pkgManifest = nil; // v3.7 .stardock manifest
+        NSString *pkgIconFileName = nil; // copied next to the profile
 
         if (inlineData) {
             // Clipboard single-page import.
@@ -6395,7 +6799,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
             totalBytes = [attrs[NSFileSize] unsignedLongLongValue];
         } else if (isDir || [ext isEqualToString:@"zip"] ||
-                   [ext isEqualToString:@"htmlshell"]) {
+                   [ext isEqualToString:@"htmlshell"] ||
+                   [ext isEqualToString:@"stardock"]) {
             [fm removeItemAtPath:staging error:nil];
             [fm createDirectoryAtPath:staging withIntermediateDirectories:YES
                            attributes:nil error:nil];
@@ -6451,8 +6856,66 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                     }
                 }
             }
-            NSString *siteRoot = nil;
+            // v3.7: a root manifest.json with formatVersion=1 makes
+            // this a .stardock package (any archive extension, folder
+            // included): confirm with the user before swapping, and
+            // clean staging on refusal. No manifest -> plain import,
+            // no dialog (existing ZIP behaviour unchanged).
             if (ok && !job.cancelled) {
+                NSError *pkgError = nil;
+                pkgManifest = HSPackageManifestAtStaging(
+                    staging, [ext isEqualToString:@"stardock"], &pkgError);
+                if (pkgError) {
+                    ok = NO;
+                    error = pkgError;
+                } else if (pkgManifest) {
+                    NSString *minVersion = pkgManifest[@"minAppVersion"];
+                    NSString *appVersion = NSBundle.mainBundle
+                        .infoDictionary[@"CFBundleShortVersionString"] ?: @"";
+                    if (minVersion.length &&
+                        HSCompareVersions(appVersion, minVersion) ==
+                            NSOrderedAscending) {
+                        ok = NO;
+                        error = ShellError([NSString stringWithFormat:
+                            NSLocalizedString(@"这个星坞包需要星坞 %@ 或更高版本（当前 %@），已取消导入，原内容未动。", nil),
+                            minVersion, appVersion]);
+                    } else if (![self askPackageImportConfirmation:pkgManifest
+                                                           staging:staging
+                                                         presenter:presenter]) {
+                        ok = NO;
+                        error = ShellError(
+                            NSLocalizedString(@"已取消导入", nil));
+                    }
+                }
+            }
+            NSString *siteRoot = nil;
+            if (ok && !job.cancelled && pkgManifest) {
+                NSString *entry = pkgManifest[@"entry"];
+                NSString *entryPath = [staging
+                    stringByAppendingPathComponent:entry];
+                BOOL entryIsDir = NO;
+                if (![fm fileExistsAtPath:entryPath
+                              isDirectory:&entryIsDir] || entryIsDir) {
+                    ok = NO;
+                    error = ShellError([NSString stringWithFormat:
+                        NSLocalizedString(@"这个星坞包的入口页 %@ 不存在，已取消导入，原内容未动。", nil),
+                        entry]);
+                } else {
+                    siteRoot = entry.stringByDeletingLastPathComponent.length
+                        ? [staging stringByAppendingPathComponent:
+                               entry.stringByDeletingLastPathComponent]
+                        : staging;
+                    if (![entry.lastPathComponent
+                            isEqualToString:@"index.html"]) {
+                        NSString *indexPath = [siteRoot
+                            stringByAppendingPathComponent:@"index.html"];
+                        [fm removeItemAtPath:indexPath error:nil];
+                        [fm copyItemAtPath:entryPath toPath:indexPath
+                                     error:nil];
+                    }
+                    entryRel = entry;
+                }
+            } else if (ok && !job.cancelled) {
                 NSArray<NSString *> *candidates = nil;
                 siteRoot = [self locateSiteRootInStaging:staging
                                               candidates:&candidates
@@ -6538,10 +7001,53 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                     });
                 }
             }
+            if (ok && createdNewProfile && pkgManifest &&
+                [pkgManifest[@"name"] length] &&
+                [options[@"newProfileName"] length] == 0) {
+                NSString *pkgName = pkgManifest[@"name"];
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    [self renameProfile:[self profileWithID:profileID]
+                                 toName:pkgName];
+                    profileName = pkgName;
+                    report[@"profileName"] = pkgName;
+                });
+            }
+            if (ok && pkgManifest) {
+                // Keep the package icon beside the profile (not in
+                // www) so list/home badges survive site swaps.
+                for (NSString *old in
+                     [fm contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
+                    if ([old hasPrefix:@"pkg-icon."])
+                        [fm removeItemAtPath:[profileDir
+                            stringByAppendingPathComponent:old] error:nil];
+                }
+                NSString *iconRelative = pkgManifest[@"icon"];
+                NSString *iconExt =
+                    iconRelative.pathExtension.lowercaseString;
+                NSSet<NSString *> *iconExts = [NSSet setWithArray:
+                    @[@"png", @"jpg", @"jpeg", @"gif", @"webp"]];
+                NSString *iconSource = iconRelative.length
+                    ? [staging stringByAppendingPathComponent:iconRelative]
+                    : nil;
+                NSDictionary *iconAttrs = iconSource
+                    ? [fm attributesOfItemAtPath:iconSource error:nil] : nil;
+                if ([iconExts containsObject:iconExt] &&
+                    [iconAttrs[NSFileSize] unsignedLongLongValue] > 0 &&
+                    [iconAttrs[NSFileSize] unsignedLongLongValue] <=
+                        5 * 1024 * 1024) {
+                    NSString *fileName = [@"pkg-icon."
+                        stringByAppendingString:iconExt];
+                    if ([fm copyItemAtPath:iconSource
+                                    toPath:[profileDir
+                                        stringByAppendingPathComponent:fileName]
+                                     error:nil])
+                        pkgIconFileName = fileName;
+                }
+            }
             [fm removeItemAtPath:staging error:nil];
         } else {
             error = ShellError([NSString stringWithFormat:
-                NSLocalizedString(@"不支持的文件类型（.%@）。请选择 .html、.zip 整站包、配置备份包，或整个文件夹。", nil),
+                NSLocalizedString(@"不支持的文件类型（.%@）。请选择 .html、.zip 整站包、.stardock 星坞包、配置备份包，或整个文件夹。", nil),
                 ext.length ? ext : @"?"]);
         }
 
@@ -6550,6 +7056,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         report[@"totalBytes"] = @(totalBytes);
         report[@"skipped"] = @(skipped);
         report[@"entry"] = entryRel;
+        if (ok && pkgManifest) {
+            report[@"pkgName"] = pkgManifest[@"name"] ?: @"";
+            report[@"pkgVersion"] = pkgManifest[@"version"] ?: @"";
+        }
         report[@"duration"] = @(-started.timeIntervalSinceNow);
         if (ok) {
             NSString *title = [self extractSiteTitle:
@@ -6563,6 +7073,36 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                         p[@"fileCount"] = @(fileCount);
                         p[@"siteBytes"] = @(totalBytes);
                         if (title) p[@"siteTitle"] = title;
+                        if (pkgManifest) {
+                            p[@"pkgFormatVersion"] = @1;
+                            p[@"pkgName"] = pkgManifest[@"name"] ?: @"";
+                            p[@"pkgVersion"] = pkgManifest[@"version"] ?: @"";
+                            p[@"pkgAuthor"] = pkgManifest[@"author"] ?: @"";
+                            p[@"pkgDescription"] =
+                                pkgManifest[@"description"] ?: @"";
+                            p[@"pkgEntry"] = pkgManifest[@"entry"] ?: @"index.html";
+                            p[@"pkgPermissions"] =
+                                pkgManifest[@"permissions"] ?: @[];
+                            p[@"pkgLan"] = pkgManifest[@"lan"] ?: @{};
+                            p[@"pkgMinAppVersion"] =
+                                pkgManifest[@"minAppVersion"] ?: @"";
+                            p[@"pkgThemeColor"] =
+                                pkgManifest[@"themeColor"] ?: @"";
+                            if (pkgIconFileName)
+                                p[@"pkgIconPath"] = pkgIconFileName;
+                            else
+                                [p removeObjectForKey:@"pkgIconPath"];
+                        } else if (inlineData || url) {
+                            // A plain (non-package) import replaces any
+                            // previous package identity/permissions.
+                            for (NSString *key in @[@"pkgFormatVersion",
+                                     @"pkgName", @"pkgVersion", @"pkgAuthor",
+                                     @"pkgDescription", @"pkgEntry",
+                                     @"pkgPermissions", @"pkgLan",
+                                     @"pkgMinAppVersion", @"pkgThemeColor",
+                                     @"pkgIconPath"])
+                                [p removeObjectForKey:key];
+                        }
                         [p removeObjectForKey:@"interactionState"];
                         [p removeObjectForKey:@"lastURL"];
                         [self clearSuspendedStateForProfileID:profileID];
@@ -6767,7 +7307,23 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     NSString *scheme = url.scheme.lowercaseString ?: @"";
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if (navigationAction.shouldPerformDownload) {
+        // v3.7: package must declare downloads.
+        if (![self checkPackagePermission:@"downloads"]) {
+            decisionHandler(WKNavigationActionPolicyCancel);
+            return;
+        }
         decisionHandler(WKNavigationActionPolicyDownload);
+        return;
+    }
+    // v3.7: package without network may not navigate to http/https
+    // (subresource fetch/XHR cannot be intercepted in WKWebView; this
+    // covers page-level navigation, the part native code controls).
+    if (([scheme isEqualToString:@"http"] ||
+         [scheme isEqualToString:@"https"]) &&
+        (!navigationAction.targetFrame ||
+         navigationAction.targetFrame.isMainFrame) &&
+        ![self checkPackagePermission:@"network"]) {
+        decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
     if ([scheme isEqualToString:@"http"] && ![defaults boolForKey:kAllowHTTP] &&
@@ -6819,6 +7375,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     BOOL attachment = disposition &&
         [disposition.lowercaseString containsString:@"attachment"];
     if (attachment || !navigationResponse.canShowMIMEType) {
+        if (![self checkPackagePermission:@"downloads"]) {
+            decisionHandler(WKNavigationResponsePolicyCancel);
+            return;
+        }
         decisionHandler(WKNavigationResponsePolicyDownload);
         return;
     }
@@ -7225,6 +7785,19 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                           initiatedByFrame:(WKFrameInfo *)frame
                                       type:(WKMediaCaptureType)type
                            decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
+    // v3.7: package must declare camera/microphone as requested.
+    if ((type == WKMediaCaptureTypeCamera ||
+         type == WKMediaCaptureTypeCameraAndMicrophone) &&
+        ![self checkPackagePermission:@"camera"]) {
+        decisionHandler(WKPermissionDecisionDeny);
+        return;
+    }
+    if ((type == WKMediaCaptureTypeMicrophone ||
+         type == WKMediaCaptureTypeCameraAndMicrophone) &&
+        ![self checkPackagePermission:@"microphone"]) {
+        decisionHandler(WKPermissionDecisionDeny);
+        return;
+    }
     NSString *what = type == WKMediaCaptureTypeCamera ? NSLocalizedString(@"摄像头", nil)
                    : type == WKMediaCaptureTypeMicrophone ? NSLocalizedString(@"麦克风", nil)
                    : NSLocalizedString(@"摄像头和麦克风", nil);
@@ -7253,6 +7826,16 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     }];
 }
 - (void)handleGeolocationRequest:(void (^)(WKPermissionDecision))decisionHandler {
+    // v3.7: package must declare location. Resume gated JS so the
+    // page gets the denial through its error callback, not a hang.
+    if (![self checkPackagePermission:@"location"]) {
+        decisionHandler(WKPermissionDecisionDeny);
+        [self.webView evaluateJavaScript:
+            @"(function(){var p=window.__shellGeoPending||[];"
+            "window.__shellGeoPending=[];p.forEach(function(cb){try{cb();}catch(e){}});})();"
+                       completionHandler:nil];
+        return;
+    }
     if (!_locationManager) {
         _locationManager = [[CLLocationManager alloc] init];
         _locationManager.delegate = self;
@@ -7332,6 +7915,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     decideDestinationUsingResponse:(NSURLResponse *)response
                  suggestedFilename:(NSString *)suggestedFilename
                  completionHandler:(void (^)(NSURL *))completionHandler {
+    if (![self checkPackagePermission:@"downloads"]) {
+        completionHandler(nil); // nil destination cancels the download
+        return;
+    }
     NSURL *dest = [self uniqueDownloadURLForFilename:suggestedFilename];
     NSString *key = [NSString stringWithFormat:@"%p", download];
     _downloads[key] = download;
@@ -7521,6 +8108,17 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         _lastPrintTime = now;
         [self printCurrentPage];
     } else if ([action isEqualToString:@"clipboardWrite"] && mainFrame) {
+        if (![self checkPackagePermission:@"clipboard"]) {
+            NSNumber *denyID = [body[@"id"] isKindOfClass:NSNumber.class]
+                ? body[@"id"] : nil;
+            if (denyID) {
+                NSString *js = [NSString stringWithFormat:
+                    @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'clipboard not declared');",
+                    denyID.longLongValue];
+                [self.webView evaluateJavaScript:js completionHandler:nil];
+            }
+            return;
+        }
         NSString *text = body[@"text"];
         NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
@@ -7540,6 +8138,15 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     } else if ([action isEqualToString:@"clipboardRead"] && mainFrame) {
         NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
+        if (![self checkPackagePermission:@"clipboard"]) {
+            if (clipID) {
+                NSString *js = [NSString stringWithFormat:
+                    @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'clipboard not declared');",
+                    clipID.longLongValue];
+                [self.webView evaluateJavaScript:js completionHandler:nil];
+            }
+            return;
+        }
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:NSLocalizedString(@"允许读取剪贴板？", nil)
                              message:[NSString stringWithFormat:
@@ -7580,6 +8187,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             }
         }];
     } else if ([action isEqualToString:@"downloadBlob"] && mainFrame) {
+        if (![self checkPackagePermission:@"downloads"]) return;
         NSString *base64 = body[@"data"];
         NSString *name = body[@"name"];
         if (![base64 isKindOfClass:NSString.class] || base64.length > 70 * 1024 * 1024) {
@@ -7591,6 +8199,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     } else if ([action isEqualToString:@"downloadTooBig"]) {
         [self showToast:NSLocalizedString(@"下载文件超过 50MB，暂不支持网页内保存", nil)];
     } else if ([action isEqualToString:@"lanSend"] && mainFrame) {
+        if (![self checkPackagePermission:@"lan"]) return;
         // v3.6: page -> LAN. Main frame only; size/JSON caps are
         // enforced again inside HSLANManager (256KB line cap).
         id data = body[@"data"];
@@ -7601,7 +8210,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             HSLog(NSLocalizedString(@"局域网消息未发送（未联机或消息过大）", nil));
         }
     } else if ([action isEqualToString:@"lanStateRequest"] && mainFrame) {
-        [self pushLANStateToPage];
+        // Silent for state probes (every page load asks); sending and
+        // the host/join UI are the gated, user-visible actions.
+        if ([self packageAllowsPermission:@"lan"])
+            [self pushLANStateToPage];
     } else if ([action isEqualToString:@"jsError"] && mainFrame) {
         static NSTimeInterval lastLog = 0;
         if (now - lastLog > 5) {
@@ -7710,7 +8322,44 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     tools.shell = self;
     [self presentSheet:tools];
 }
+#pragma mark .stardock package permissions (v3.7)
+
+// Undeclared permission = denied, but only for package profiles:
+// plain HTML/ZIP imports keep the pre-v3.7 behaviour untouched.
+- (BOOL)packageAllowsPermission:(NSString *)permission {
+    NSDictionary *profile = self.currentProfile;
+    if (!HSProfileIsPackage(profile)) return YES;
+    id declared = profile[@"pkgPermissions"];
+    return [declared isKindOfClass:NSArray.class] &&
+           [declared containsObject:permission];
+}
+- (NSString *)packagePermissionDeniedText:(NSString *)permission {
+    return [NSString stringWithFormat:
+        NSLocalizedString(@"该包未声明%@权限，已拦截", nil),
+        HSPackagePermissionDisplayName(permission)];
+}
+- (BOOL)checkPackagePermission:(NSString *)permission {
+    if ([self packageAllowsPermission:permission]) return YES;
+    HSLog(NSLocalizedString(@"星坞包权限拦截：%@ 未声明", nil), permission);
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - _lastPackageDenyToast >= 3 ||
+        ![_lastPackageDenyPermission isEqualToString:permission]) {
+        _lastPackageDenyToast = now;
+        _lastPackageDenyPermission = [permission copy];
+        [self showToast:[self packagePermissionDeniedText:permission]];
+    }
+    return NO;
+}
+- (BOOL)checkPackagePermissionWithAlert:(NSString *)permission {
+    if ([self packageAllowsPermission:permission]) return YES;
+    HSLog(NSLocalizedString(@"星坞包权限拦截：%@ 未声明", nil), permission);
+    [self showAlertWithTitle:NSLocalizedString(@"权限未声明", nil)
+                     message:[self packagePermissionDeniedText:permission]];
+    return NO;
+}
 - (void)presentLAN {
+    // LAN host/join entry (dock pill): package must declare lan.
+    if (![self checkPackagePermissionWithAlert:@"lan"]) return;
     HSLog(NSLocalizedString(@"打开局域网联机（试验性）", nil));
     HSLANViewController *lan = [[HSLANViewController alloc] init];
     lan.showsCloseButton = YES;
@@ -8055,6 +8704,9 @@ static UILabel *HSSectionTitle(NSString *title) {
 @property (nonatomic, strong) UILabel *detailLabel;
 @property (nonatomic, strong) UILabel *currentPill;
 @property (nonatomic, strong) UIImageView *chevron;
+@property (nonatomic, strong) UIImageView *pkgIconView; // v3.7
+@property (nonatomic, strong) UILabel *lanPill; // v3.7
+@property (nonatomic, assign) BOOL lanBadgeVisible;
 @end
 @implementation ProfileCell
 - (instancetype)initWithStyle:(UITableViewCellStyle)style
@@ -8072,6 +8724,12 @@ static UILabel *HSSectionTitle(NSString *title) {
         _avatarLabel = HSLabel(@"", 18, UIFontWeightBold, UIColor.whiteColor);
         _avatarLabel.textAlignment = NSTextAlignmentCenter;
         [_avatar addSubview:_avatarLabel];
+        _avatar.clipsToBounds = YES;
+        _pkgIconView = [[UIImageView alloc] init];
+        _pkgIconView.contentMode = UIViewContentModeScaleAspectFill;
+        _pkgIconView.hidden = YES;
+        _pkgIconView.isAccessibilityElement = NO;
+        [_avatar addSubview:_pkgIconView];
         _nameLabel = HSLabel(@"", 17, UIFontWeightSemibold, HSTextPrimary());
         _nameLabel.numberOfLines = 1;
         [_card addSubview:_nameLabel];
@@ -8092,6 +8750,15 @@ static UILabel *HSSectionTitle(NSString *title) {
             HSSymbol(@"chevron.right", 14, HSTextTertiary())];
         _chevron.contentMode = UIViewContentModeCenter;
         [_card addSubview:_chevron];
+        _lanPill = HSLabel(NSLocalizedString(@"联机", nil), 12,
+                           UIFontWeightBold, HSCreamInk());
+        _lanPill.textAlignment = NSTextAlignmentCenter;
+        _lanPill.backgroundColor = HSMint();
+        _lanPill.layer.cornerRadius = 11;
+        _lanPill.layer.cornerCurve = kCACornerCurveContinuous;
+        _lanPill.layer.masksToBounds = YES;
+        _lanPill.hidden = YES;
+        [_card addSubview:_lanPill];
     }
     return self;
 }
@@ -8103,8 +8770,10 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.card.frame = CGRectMake(x, 5, cardW, 72);
     self.avatar.frame = CGRectMake(14, 14, 44, 44);
     self.avatarLabel.frame = self.avatar.bounds;
+    self.pkgIconView.frame = self.avatar.bounds;
     CGFloat textX = 70;
-    CGFloat textW = cardW - textX - 76;
+    CGFloat textW = cardW - textX - 76 - (self.lanBadgeVisible ? 50 : 0);
+    self.lanPill.frame = CGRectMake(cardW - 116, 25, 44, 22);
     self.nameLabel.frame = CGRectMake(textX, 14, textW, 22);
     self.detailLabel.frame = CGRectMake(textX, 40, textW, 18);
     self.currentPill.frame = CGRectMake(cardW - 62, 25, 48, 22);
@@ -8358,12 +9027,24 @@ static UILabel *HSSectionTitle(NSString *title) {
     NSString *name = p[@"name"] ?: NSLocalizedString(@"配置", nil);
     cell.avatarLabel.text = name.length ? [name substringToIndex:1] : NSLocalizedString(@"配", nil);
     cell.avatarLabel.textColor = HSCreamInk();
+    UIImage *pkgIcon = HSProfilePackageIcon(
+        p, [self.shell profileDirectoryForID:p[@"id"]]);
+    cell.pkgIconView.image = pkgIcon;
+    cell.pkgIconView.hidden = !pkgIcon;
+    cell.avatarLabel.hidden = pkgIcon != nil;
+    if (pkgIcon) cell.avatar.backgroundColor = UIColor.clearColor;
+    cell.lanBadgeVisible = HSProfileLANSupported(p);
+    cell.lanPill.hidden = !cell.lanBadgeVisible;
+    [cell setNeedsLayout];
     cell.nameLabel.text = name;
     NSDictionary *stats = self.stats[p[@"id"]];
     BOOL hasSite = stats ? [stats[@"hasSite"] boolValue]
                          : [self.shell profileHasSite:p[@"id"]];
     if (hasSite) {
         NSMutableString *detail = [NSMutableString string];
+        if ([p[@"pkgVersion"] length])
+            [detail appendFormat:NSLocalizedString(@"包版本 %@ · ", nil),
+             p[@"pkgVersion"]];
         if ([p[@"siteTitle"] length]) [detail appendFormat:@"%@ · ", p[@"siteTitle"]];
         else [detail appendString:NSLocalizedString(@"已导入站点 · ", nil)];
         if (stats) {
@@ -8386,8 +9067,11 @@ static UILabel *HSSectionTitle(NSString *title) {
                                             : UIColor.clearColor.CGColor;
     cell.card.layer.borderWidth = isCurrent ? 1.5 : 0;
     cell.card.backgroundColor = UIColor.clearColor;
-    cell.accessibilityLabel = [NSString stringWithFormat:@"%@%@，%@",
-        name, isCurrent ? NSLocalizedString(@"，当前配置", nil) : @"", cell.detailLabel.text];
+    cell.accessibilityLabel = [NSString stringWithFormat:@"%@%@%@，%@",
+        name, isCurrent ? NSLocalizedString(@"，当前配置", nil) : @"",
+        cell.lanBadgeVisible
+            ? NSLocalizedString(@"，支持局域网联机", nil) : @"",
+        cell.detailLabel.text];
     return cell;
 }
 - (void)tableView:(UITableView *)tableView
@@ -8669,8 +9353,8 @@ static UILabel *HSSectionTitle(NSString *title) {
         y += 54 + 16;
     } else {
         NSArray<NSArray<NSString *> *> *options = @[
-            @[@"archivebox", NSLocalizedString(@"ZIP 整站包（推荐）", nil),
-              NSLocalizedString(@"原生解压全部文件，自动定位 index.html", nil), @"file"],
+            @[@"archivebox", NSLocalizedString(@"ZIP / 星坞包（推荐）", nil),
+              NSLocalizedString(@"原生解压全部文件，自动定位 index.html；.stardock 包会先显示权限确认", nil), @"file"],
             @[@"folder", NSLocalizedString(@"整个文件夹", nil), NSLocalizedString(@"只能选文件夹（文件在此不可选），整包复制", nil), @"folder"],
             @[@"doc", NSLocalizedString(@"单个 HTML", nil), NSLocalizedString(@"替换当前配置入口页，其他资源保留", nil), @"single"],
             @[@"link", NSLocalizedString(@"从链接导入", nil), NSLocalizedString(@"粘贴 .zip / .html 的下载链接", nil), @"url"],
@@ -8740,7 +9424,7 @@ static UILabel *HSSectionTitle(NSString *title) {
         y += 52 + 8;
     }
     UILabel *footnote = HSLabel(
-        NSLocalizedString(@"ZIP/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 分享 .html/.zip 进来（会先确认）。", nil),
+        NSLocalizedString(@"ZIP/.stardock/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 分享 .html/.zip/.stardock 进来（会先确认）。", nil),
         12, UIFontWeightRegular, HSTextSecondary());
     footnote.frame = CGRectMake(0, y, w, 54);
     [self.optionsView addSubview:footnote];
@@ -9005,7 +9689,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     }
     // Extension gate (picker is intentionally permissive).
     NSSet<NSString *> *htmlExts = [NSSet setWithArray:@[@"html", @"htm", @"xhtml"]];
-    NSSet<NSString *> *packExts = [NSSet setWithArray:@[@"zip", @"htmlshell"]];
+    NSSet<NSString *> *packExts = [NSSet setWithArray:@[@"zip", @"htmlshell", @"stardock"]];
     BOOL ok = NO;
     NSString *want = nil;
     if ([self.pendingKind isEqualToString:@"single"]) {
@@ -9013,17 +9697,17 @@ static UILabel *HSSectionTitle(NSString *title) {
         want = NSLocalizedString(@".html / .htm / .xhtml 单个文件", nil);
     } else if ([self.pendingKind isEqualToString:@"backup"]) {
         ok = [packExts containsObject:ext];
-        want = NSLocalizedString(@".htmlshell 配置备份包（或 .zip）", nil);
+        want = NSLocalizedString(@".htmlshell 配置备份包（或 .zip / .stardock）", nil);
     } else {
         ok = [htmlExts containsObject:ext] || [packExts containsObject:ext];
-        want = NSLocalizedString(@".html / .htm / .xhtml 文件，或 .zip 整站包 / .htmlshell 备份包", nil);
+        want = NSLocalizedString(@".html / .htm / .xhtml 文件，或 .zip 整站包 / .stardock 星坞包 / .htmlshell 备份包", nil);
     }
     if (!ok) {
         HSLog(NSLocalizedString(@"导入选错类型：.%@，已弹窗说明，原站点未动", nil), ext.length ? ext : NSLocalizedString(@"(无扩展名)", nil));
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:NSLocalizedString(@"这个文件不能导入", nil)
                              message:[NSString stringWithFormat:
-                NSLocalizedString(@"你选的是「%@」%@，这里需要 %@。\n\n如果你的页面是 .html，请确认文件名以 .html 结尾再选；整站请先打成 .zip。原站点没有被改动。", nil),
+                NSLocalizedString(@"你选的是「%@」%@，这里需要 %@。\n\n如果你的页面是 .html，请确认文件名以 .html 结尾再选；整站请先打成 .zip 或 .stardock。原站点没有被改动。", nil),
                 url.lastPathComponent,
                 ext.length ? [NSString stringWithFormat:@"（.%@）", ext] : @"",
                 want]
@@ -9072,7 +9756,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     BOOL clipIsURL = [clip hasPrefix:@"http://"] || [clip hasPrefix:@"https://"];
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:NSLocalizedString(@"从链接导入", nil)
-                         message:NSLocalizedString(@"粘贴 .zip 整站包或 .html 文件的下载链接", nil)
+                         message:NSLocalizedString(@"粘贴 .zip 整站包、.stardock 星坞包或 .html 文件的下载链接", nil)
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"https://example.com/site.zip";
@@ -9091,7 +9775,7 @@ static UILabel *HSSectionTitle(NSString *title) {
         NSURL *url = [NSURL URLWithString:text];
         if (!url || (![url.scheme isEqualToString:@"http"] &&
                      ![url.scheme isEqualToString:@"https"])) {
-            [self showResultError:NSLocalizedString(@"链接无效，请粘贴 http/https 开头的 .zip 或 .html 链接。", nil)];
+            [self showResultError:NSLocalizedString(@"链接无效，请粘贴 http/https 开头的 .zip、.stardock 或 .html 链接。", nil)];
             return;
         }
         [self confirmOverwriteIfNeeded:^{
@@ -9104,7 +9788,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     NSString *clip = UIPasteboard.generalPasteboard.string;
     HSLog(NSLocalizedString(@"剪贴板导入：%lu 字符", nil), (unsigned long)clip.length);
     if (!clip.length) {
-        [self showResultError:NSLocalizedString(@"剪贴板是空的。先复制一个 .zip/.html 链接，或一段 HTML 代码，再回来导入。", nil)];
+        [self showResultError:NSLocalizedString(@"剪贴板是空的。先复制一个 .zip/.stardock/.html 链接，或一段 HTML 代码，再回来导入。", nil)];
         return;
     }
     NSString *trimmed = [clip stringByTrimmingCharactersInSet:
@@ -9123,7 +9807,7 @@ static UILabel *HSSectionTitle(NSString *title) {
                      [lower containsString:@"<div"] || [lower containsString:@"<body"] ||
                      [lower containsString:@"<head"];
     if (!looksHTML) {
-        [self showResultError:NSLocalizedString(@"剪贴板里既不是链接，也不像 HTML 代码。请复制 .zip/.html 链接或完整的 HTML 代码再试。", nil)];
+        [self showResultError:NSLocalizedString(@"剪贴板里既不是链接，也不像 HTML 代码。请复制 .zip/.stardock/.html 链接或完整的 HTML 代码再试。", nil)];
         return;
     }
     [self confirmOverwriteIfNeeded:^{
@@ -9196,6 +9880,13 @@ static UILabel *HSSectionTitle(NSString *title) {
         [self.importProgress setProgress:1 animated:YES];
         NSMutableString *text = [NSMutableString stringWithFormat:
             NSLocalizedString(@"已导入到「%@」\n", nil), report[@"profileName"] ?: @""];
+        if ([report[@"pkgName"] length]) {
+            [text appendFormat:NSLocalizedString(@"星坞包：%@%@\n", nil),
+             report[@"pkgName"],
+             [report[@"pkgVersion"] length]
+                 ? [NSString stringWithFormat:@" %@", report[@"pkgVersion"]]
+                 : @""];
+        }
         if ([report[@"siteTitle"] length]) {
             [text appendFormat:NSLocalizedString(@"站点：%@\n", nil), report[@"siteTitle"]];
         }
@@ -9874,7 +10565,17 @@ static UILabel *HSSectionTitle(NSString *title) {
     CGSize aboutSize = [about sizeThatFits:CGSizeMake(w - 32, CGFLOAT_MAX)];
     about.frame = CGRectMake(16, 14, w - 32, aboutSize.height);
     [card5 addSubview:about];
-    cy = 14 + aboutSize.height + 14;
+    cy = 14 + aboutSize.height + 8;
+    // Copyright + license notice: always visible, no hide toggle.
+    UILabel *copyright = HSLabel([NSString stringWithFormat:@"%@\n%@",
+        NSLocalizedString(@"Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock", nil),
+        NSLocalizedString(@"个人自用免费（PolyForm Noncommercial）；商业使用需联系作者 xiaoyuzhou21 取得书面授权。", nil)],
+        12, UIFontWeightRegular, HSTextSecondary());
+    CGSize copyrightSize = [copyright sizeThatFits:
+        CGSizeMake(w - 32, CGFLOAT_MAX)];
+    copyright.frame = CGRectMake(16, cy, w - 32, copyrightSize.height);
+    [card5 addSubview:copyright];
+    cy += copyrightSize.height + 14;
     // v3.6.1: update check + GitHub links (native rows, real wiring;
     // links open in the system browser, install source is copied).
     self.updateCheckButton = HSPrimaryButton(
@@ -10303,6 +11004,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self refreshStorageLabel];
 }
 - (void)lanTapped {
+    if (![self.shell checkPackagePermissionWithAlert:@"lan"]) return;
     HSLANViewController *lan = [[HSLANViewController alloc] init];
     lan.showsCloseButton = NO;
     [self.navigationController pushViewController:lan animated:YES];

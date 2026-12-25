@@ -1,3 +1,4 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 // 星坞 StarDock v3.6 — experimental LAN multiplayer (protocol v1).
 // Discovery: Bonjour _stardock._tcp, TXT v=1/room/host,
 // instance name StarDock-<shortid>. Transport: TCP, newline-delimited

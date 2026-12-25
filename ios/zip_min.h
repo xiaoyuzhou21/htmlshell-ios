@@ -1,3 +1,4 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 // zip_min — minimal ZIP writer (stored entries, UTF-8 names) for
 // HTMLShell profile export / backup packages. No dependencies beyond zlib
 // (CRC32). Stored (uncompressed) entries keep the writer tiny and robust;

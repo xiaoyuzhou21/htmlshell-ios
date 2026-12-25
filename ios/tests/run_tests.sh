@@ -34,4 +34,5 @@ python3 tools/check_perf_suspended.py
 python3 tools/check_screen_fit.py
 python3 tools/check_lan.py
 python3 tools/check_update_links.py
+python3 tools/check_stardock_package.py
 echo "ALL TESTS OK"

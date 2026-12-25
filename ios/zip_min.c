@@ -1,3 +1,4 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 #include "zip_min.h"
 
 #include <stdio.h>
