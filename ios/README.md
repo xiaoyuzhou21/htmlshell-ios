@@ -1,4 +1,4 @@
-# 星坞 StarDock v3.6.1 — 源码
+# 星坞 StarDock v3.7 — 源码
 
 **星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
@@ -7,9 +7,18 @@
 iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.6.1（build 361），
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.7（build 370），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
+
+v3.7 更新：**.stardock 星坞包格式**（ZIP + 根目录 `manifest.json`，
+`formatVersion=1`，字段 name/version/author/description/icon/entry/
+permissions/lan/minAppVersion/themeColor）。导入前弹窗确认（图标/名称/
+版本/作者/权限清单/联机标记），未声明权限默认拒绝并在运行时拦截
+（定位/相机麦克风/剪贴板桥/LAN 建房加入/下载/网络导航）；无 manifest
+的普通 ZIP 照常导入不弹窗。配置/主页列表显示包图标与联机徽标。
+许可证改为 PolyForm Noncommercial（个人自用免费，商业使用需联系
+作者 xiaoyuzhou21 取得书面授权）。
 
 v3.6.1 更新：设置 →「关于」新增 GitHub 仓库 / 最新 Release / 反馈 Issue /
 安装源地址（复制）/ 安装页链接与「检查更新」；启动后延迟静默检查一次
@@ -206,12 +215,13 @@ UI 行为（选择器、星坞、玻璃材质、真机切语言）无法在 Linu
 - `tools/check_localizations.py` — 本地化完整性自检。
 - `make_icons.py` — 图标/启动图生成（自生成素材，见下）。
 - `Info.plist` / `PrivacyInfo.xcprivacy` — 权限声明与隐私清单。
-- `LICENSE` — MIT。`THIRD_PARTY_NOTICES.md` — 借鉴出处声明。
+- `LICENSE` — PolyForm Noncommercial 1.0.0（个人自用免费，商业需作者书面授权）。`THIRD_PARTY_NOTICES.md` — 借鉴出处声明。
 
 ## 开源与素材说明
 
-本项目以 MIT License 开源（见 `LICENSE`，版权行
-"my star contributors"）。图标/启动图/星星把手均为
+本项目以 PolyForm Noncommercial License 1.0.0 发布（见 `LICENSE`，
+Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock）：个人自用免费，
+商业使用需联系作者 xiaoyuzhou21 取得书面授权。图标/启动图/星星把手均为
 `make_icons.py` 与代码内绘制自生成，可随源码再分发；引导页星星
 为手写 SVG。未整仓 fork 任何项目，未复制 GPL/AGPL/无许可证
 项目代码；借鉴的思路与许可证兼容零件（WebSpace MIT 容器隔离
@@ -396,14 +406,16 @@ a real iPhone using the checklist in the bundled release notes.
 - `tools/check_localizations.py` — localization completeness check.
 - `make_icons.py` — icon/launch-image generation (self-generated art).
 - `Info.plist` / `PrivacyInfo.xcprivacy` — permissions & privacy.
-- `LICENSE` — MIT. `THIRD_PARTY_NOTICES.md` — credits (with English
+- `LICENSE` — PolyForm Noncommercial 1.0.0 (free for personal use; commercial use needs written permission). `THIRD_PARTY_NOTICES.md` — credits (with English
   summary).
 
 ## Open source & assets
 
-MIT licensed ("my star contributors"). Icons, launch image, StarDock
-handle and guide-page star are generated in-project and redistributable
-with the source. No project was forked wholesale; borrowing credits
+PolyForm Noncommercial License 1.0.0 (Copyright © 2026 xiaoyuzhou21 /
+星坞 StarDock): free for personal use; commercial use requires written
+permission from the author (contact xiaoyuzhou21). Icons, launch image,
+StarDock handle and guide-page star are generated in-project and
+redistributable with the source under the same terms. No project was forked wholesale; borrowing credits
 (WebSpace MIT, flutter_inappwebview fork Apache-2.0, etc.) are in
 `THIRD_PARTY_NOTICES.md`. "Liquid Glass" is Apple's design-language
 name; this project only uses public material APIs, no Apple assets.

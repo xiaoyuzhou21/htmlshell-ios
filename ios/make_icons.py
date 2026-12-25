@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 """Generate HTMLShell app icons + launch image from the master artwork.
 
 Design (v3.2.2): cream-yellow origami lucky star with a mint scarf,

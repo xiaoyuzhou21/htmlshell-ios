@@ -1,3 +1,4 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 // 星坞 StarDock v3.6 — experimental LAN multiplayer (protocol v1).
 // See HSLAN.h for the wire format. Implementation notes:
 //  * BSD sockets + NSNetService/NSNetServiceBrowser (Foundation only,
