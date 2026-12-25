@@ -7,7 +7,7 @@ labels: bug
 **Platform / 平台**: iOS / Android
 **OS version / 系统版本**:
 **Device / 机型**:
-**App version / App 版本**: (e.g. iOS 3.14.1 / Android 1.12.1 / Desktop 1.6.0)
+**App version / App 版本**: (e.g. iOS 3.14.2 / Android 1.12.2 / Desktop 1.6.1)
 
 **What happened / 发生了什么**:
 

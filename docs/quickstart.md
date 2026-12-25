@@ -4,7 +4,7 @@
 >
 > *English summary: Install StarDock, import an `.html` or a whole-site `.zip` inside the app, and it just runs — offline, no repackaging. iOS needs self-signing, Android is experimental, desktop builds are unsigned. Then try multi-profiles, suspend/resume, and experimental LAN rooms.*
 
-星坞默认是空的：装好之后，把你的 HTML 导入进来就能跑。下面按平台走，装好后三平台操作基本一致。当前版本：iOS 3.14.1 / Android 1.12.1 / 电脑版 1.6.0（Release `v3.14.1`）。
+星坞默认是空的：装好之后，把你的 HTML 导入进来就能跑。下面按平台走，装好后三平台操作基本一致。当前版本：iOS 3.14.2 / Android 1.12.2 / 电脑版 1.6.1（Release `v3.14.2`）。
 
 **先准备一个练手文件**（没有现成 HTML 也能试）：新建文本文件 `hello.html`，粘贴下面内容保存，传到手机/电脑上：
 

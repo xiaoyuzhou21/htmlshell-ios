@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.14.2 — 权限缺口与文档清漂移 (iOS 3.14.2 + Android 1.12.2 + 桌面 1.6.1)
+
+- 权限缺口修复：普通 ZIP/裸 HTML/文件夹/粘贴/分享/深链等未声明内容导入统一权限确认，明示默认限制与「不是完整沙箱」边界；未声明默认拒绝 lan/camera/microphone/location/clipboard/downloads/notifications，仅 network+隔离 storage 基线（确认时明示），无 manifest 不再比声明包权限更高
+- 文档版本漂移清零：子目录 README/docs 同步当前版本，历史报告标注历史快照；一致性检查扩展覆盖子目录与 docs，过期口径 CI 拦截
+- 仓库 Topics 去掉 open-source，改 source-available + noncommercial；全站口径：源码开放（source-available，非 OSI 开源），个人自用免费，商业使用需作者书面授权
+
 ## v3.14.1 — 微信与分享导入修复 (iOS 3.14.1 + Android 1.12.1 + 桌面 1.6.0)
 
 - 微信导入：微信里点开文件 →「用其他应用打开」→ 选星坞即可导入；微信转发常丢扩展名或带临时后缀（`file.html.1`、`mmexport` 时间戳、无扩展名、`.zip.1`/`.html.tmp`），双端按内容嗅探识别 HTML / ZIP / `.stardock`（ZIP 魔数与 HTML 特征优先于扩展名），识别不了明确报错且不改动原站点

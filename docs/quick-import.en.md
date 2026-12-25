@@ -34,7 +34,7 @@ downloads or the Files app → Share, or long-press → "Open in
 StarDock". StarDock imports and opens it; `.stardock` packages first
 show icon/name/version/permissions for confirmation.
 
-- **New profile by default (iOS 3.14.1 / Android 1.12.1+)**: files
+- **New profile by default (iOS 3.14.2 / Android 1.12.2+)**: files
   arriving from outside — share sheet, open-with, deep links — import
   into a **new profile** with the name prefilled and never overwrite
   the current profile unless you switch the target in the import

@@ -1,9 +1,9 @@
 {
-  "tag": "v3.14.1",
-  "ios": "3.14.1",
-  "android": "1.12.1",
-  "desktop": "1.6.0",
-  "releaseUrl": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.14.1",
+  "tag": "v3.14.2",
+  "ios": "3.14.2",
+  "android": "1.12.2",
+  "desktop": "1.6.1",
+  "releaseUrl": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.14.2",
   "mirrors": {
     "version": [
       "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",

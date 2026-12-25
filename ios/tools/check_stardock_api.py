@@ -29,8 +29,8 @@ def check(cond, msg):
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 catalog = (ROOT / 'www/catalog.html').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
-check(info['CFBundleShortVersionString'] == '3.14.1',
-      'version 3.14.1')
+check(info['CFBundleShortVersionString'] == '3.14.2',
+      'version 3.14.2')
 
 for needle, msg in [
     ('window.StarDock={available:true', 'StarDock injected'),
@@ -83,7 +83,7 @@ if node and segment:
     bridge_js = ''.join(
         lit.replace('\\"', '"').replace('\\n', '\n')
            .replace('\\\\', '\\') for lit in literals)
-    bridge_js = (bridge_js.replace('__SD_VERSION__', '3.14.1')
+    bridge_js = (bridge_js.replace('__SD_VERSION__', '3.14.2')
                           .replace('__SD_MODEL__', 'iPhone')
                           .replace('__SD_OS__', '18.0'))
     harness = """
@@ -111,7 +111,7 @@ function assert(cond, msg) {
 }
 var SD = window.StarDock;
 assert(SD && SD.available === true && SD.platform === 'ios' &&
-       SD.version === 1 && SD.appVersion === '3.14.1' &&
+       SD.version === 1 && SD.appVersion === '3.14.2' &&
        SD.capabilities().haptics === true &&
        SD.capabilities().device === true, 'available/platform/version/caps');
 assert(SD.haptics('heavy') === true &&
