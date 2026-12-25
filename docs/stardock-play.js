@@ -10,10 +10,24 @@
 
   function fail(code, msg) { var e = new Error(msg || code); e.code = code; return e; }
 
-  async function inflateRaw(bytes) {
+  async function inflateRaw(bytes, expected) {
     if (typeof DecompressionStream === 'undefined') throw fail('no-inflate', '浏览器不支持解压');
     var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
+    var reader = stream.getReader();
+    var chunks = [], total = 0;
+    for (;;) {
+      var part = await reader.read();
+      if (part.done) break;
+      total += part.value.byteLength;
+      if (total > MAX_TOTAL || (expected != null && total > expected)) {
+        try { await reader.cancel(); } catch (e) {}
+        throw fail('too-large', '解压超出限额');
+      }
+      chunks.push(part.value);
+    }
+    var out = new Uint8Array(total), off = 0;
+    chunks.forEach(function (c) { out.set(c, off); off += c.byteLength; });
+    return out;
   }
 
   function findEOCD(view) {
@@ -58,10 +72,11 @@
       var lNameLen = view.getUint16(localOffset + 26, true);
       var lExtraLen = view.getUint16(localOffset + 28, true);
       var dataStart = localOffset + 30 + lNameLen + lExtraLen;
+      if (dataStart < 0 || dataStart + compSize > buffer.byteLength) throw fail('bad-zip', '条目越界');
       var comp = new Uint8Array(buffer, dataStart, compSize);
       var raw;
       if (method === 0) raw = comp.slice();
-      else if (method === 8) raw = await inflateRaw(comp);
+      else if (method === 8) raw = await inflateRaw(comp, rawSize);
       else throw fail('bad-method', '不支持的压缩方式 ' + method);
       if (raw.byteLength !== rawSize) throw fail('bad-zip', '解包大小不符');
       files.set(norm, raw);
@@ -89,7 +104,7 @@
       try {
         var manifest = JSON.parse(dec.decode(files.get('manifest.json')));
         if (manifest.encrypted || manifest.encryption) throw fail('encrypted', '加密精选包需在星坞 App 内打开');
-        if (manifest.entry && files.has(manifest.entry)) entry = manifest.entry;
+        if (manifest.entry && !String(manifest.entry).split('/').includes('..') && files.has(manifest.entry)) entry = manifest.entry;
       } catch (e) { if (e.code) throw e; /* manifest 坏则按普通包找入口 */ }
     }
     if (!entry) {
@@ -123,7 +138,11 @@
       try {
         var r = await fetch(urls[i], { cache: 'no-store' });
         if (!r.ok) { lastErr = fail('http-' + r.status, '下载失败 ' + r.status); continue; }
-        return await r.arrayBuffer();
+        var len = Number(r.headers.get('content-length') || 0);
+        if (len > MAX_PACKAGE) throw fail('too-large', '包超过 20MB，浏览器试玩上限');
+        var buf = await r.arrayBuffer();
+        if (buf.byteLength > MAX_PACKAGE) throw fail('too-large', '包超过 20MB，浏览器试玩上限');
+        return buf;
       } catch (e) { lastErr = e; }
     }
     throw lastErr || fail('fetch-failed', '下载失败');
