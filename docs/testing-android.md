@@ -23,7 +23,7 @@
 
 Please tick off what you tried / 请逐项试并反馈结果：
 
-- [ ] Install the APK (debug-signed) / 安装 APK（debug 签名）
+- [ ] Install the APK (release-signed) / 安装 APK（正式签名）
 - [ ] First launch shows the guide page + experimental banner /
       首次打开显示引导页和实验版横幅
 - [ ] Language follows system (zh / en; others fall back to Chinese (default)) /

@@ -15,7 +15,7 @@
 
 Please tick off what you tried / 请逐项试并反馈结果：
 
-- [ ] Install the APK (debug-signed) / 安装 APK（debug 签名）
+- [ ] Install the APK (release-signed) / 安装 APK（正式签名）
 - [ ] 首次打开显示引导页和实验版横幅，横幅文案为「仅经模拟器轻度
       验证、可能存在潜在问题、邀请社区真机测试反馈」；设置 → 关于页
       同口径（中文系统中文、英文系统英文）/

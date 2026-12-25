@@ -2,7 +2,7 @@
 
 > 简体中文（默认）· [项目主页](https://github.com/xiaoyuzhou21/htmlshell-ios) · [快速上手](quickstart.md) · [自签指南](signing-guide.zh-CN.md) · [电脑版说明](desktop-guide.zh-CN.md)
 >
-> *English summary: StarDock is an empty HTML shell for iOS / Android / desktop. You import your own `.html` / `.zip` inside the app — no computer, no repackaging. iOS ships as an unsigned IPA (sign it yourself); Android is experimental; LAN multiplayer is experimental and plaintext on your local network. Personal, non-commercial use is free; commercial use needs the author's written permission (see the repo `LICENSE`).*
+> *English summary: StarDock is an empty HTML shell for iOS / Android / desktop. You import your own `.html` / `.zip` inside the app — no computer, no repackaging. iOS ships as an unsigned IPA (sign it yourself); Android is experimental; LAN multiplayer is experimental with LAN v2 tiered encryption (QR verified / manual-code unverified / old-peer labelled plaintext). Personal, non-commercial use is free; commercial use needs the author's written permission (see the repo `LICENSE`).*
 
 当前版本口径：iOS 3.6.1 / Android 1.5.1 / 电脑版 1.0（以 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 页最新版为准）。最省事的入口是[安装页](https://xiaoyuzhou21.github.io/htmlshell-ios/)：一键添加自签源、下载 Android / 电脑版、打开 PWA 轻量版。
 
@@ -58,7 +58,7 @@ https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json
 
 ### Android 怎么装？「实验版」是什么意思？
 
-到 Releases 下载 APK 直接安装（Android 9+）。**实验版 = 仅经模拟器轻度验证（及少量真机反馈），可能存在潜在问题。** 功能与 iOS 版对齐，但真机覆盖不足，诚邀社区按 [testing-android.md](testing-android.md) 清单测试并反馈机型 / Android 版本 / 出问题步骤。当前 APK 为 debug 签名；若未来切换正式签名，Release 说明会醒目提示（切换时可能需要卸载重装一次，请留意备份）。
+到 Releases 下载 APK 直接安装（Android 9+）。**实验版 = 仅经模拟器轻度验证（及少量真机反馈），可能存在潜在问题。** 功能与 iOS 版对齐，但真机覆盖不足，诚邀社区按 [testing-android.md](testing-android.md) 清单测试并反馈机型 / Android 版本 / 出问题步骤。当前 APK 为正式签名（自 Android 1.8.1 起）；旧 debug 签名版需卸载重装一次（数据不保留），此后覆盖升级保数据。
 
 ### 电脑版怎么装？为什么系统警告「无法验证开发者」？
 
@@ -163,7 +163,7 @@ Apple 限制同时最多 3 个。删掉不用的，或用 LiveContainer，或改
 
 ### 安全吗？能跨网联机吗？
 
-⚠️ **试验性功能，局域网明文传输**：v1 无加密，同一网络里具备抓包能力的设备理论上能看到内容。只在你信任的家庭/个人 Wi-Fi 上用，**不要在公共 Wi-Fi 传敏感数据**。不能跨网（不暴露公网、不经云服务器）；房主退出房间即解散，重新建房生成新配对码。配对码只证明「你能看到房主屏幕」，不要发给不在场的人。
+⚠️ **试验性功能，LAN v2 加密分级**：扫码加入加密已验证、手动 4 位码加密未验证（防被动窃听、防不了主动中间人）、旧端明文互通并标注；房主可开「仅加密」。只在你信任的家庭/个人 Wi-Fi 上用，**不要在公共 Wi-Fi 传敏感数据**。不能跨网（不暴露公网、不经云服务器）；房主退出房间即解散，重新建房生成新配对码。配对码只证明「你能看到房主屏幕」，不要发给不在场的人。
 
 ### 搜不到房间？
 

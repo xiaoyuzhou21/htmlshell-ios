@@ -128,7 +128,7 @@ sharedAt, packageSha256, parentSha256}`。`source` 枚举
 - 同一 Wi-Fi 建房/加入，4 位配对码（主机显示、加入者输入），电脑与手机互通。
 - 发现 mDNS `_stardock._tcp`，传输 TCP newline-JSON，星型主机中继，
   单行 ≤256KB。房主退出房间解散，重建生成新配对码。
-- ⚠️ 明文传输：只在可信家庭 Wi-Fi 用，不要在公共 Wi-Fi 传敏感数据；
+- ⚠️ LAN v2 加密分级（扫码已验证/手动码未验证/旧端明文标注）：只在可信家庭 Wi-Fi 用，不要在公共 Wi-Fi 传敏感数据；
   不经云服务器。配对码不要发给不在场的人。
 - 页面 JS API `window.StarDockLAN`：`send(data)` 广播、
   `send(data, peerId)` 定向、`onMessage(cb)` 接收（含 `from` 来源）、
@@ -139,7 +139,7 @@ sharedAt, packageSha256, parentSha256}`。`source` 枚举
 ## 6. 电脑开发 → 手机直接导入一条龙（试验性，DevPush 协议 v1）
 
 随 iOS 3.7 / Android 1.6 / 电脑版 1.1.0 提供。完整说明：
-仓库 `docs/dev-to-phone.md`。⚠️ 局域网明文传输，只在可信 Wi-Fi 用，
+仓库 `docs/dev-to-phone.md`。⚠️ DevPush 推送通道仍为局域网明文传输（LAN 联机已 v2 加密分级），只在可信 Wi-Fi 用，
 公共 Wi-Fi 不推敏感内容；不要声称已加密或可跨网推送。
 
 AI 帮用户走一条龙的标准步骤：
@@ -200,7 +200,7 @@ App 设置页含 GitHub 仓库/Releases/Issues 链接；启动自动+手动检�
 
 - 不索要用户的签名证书、p12、keystore、账号密码或验证码。
 - 不建议关闭 Gatekeeper/SmartScreen/防火墙等系统保护。
-- 试验性功能（局域网联机、一条龙推送/热同步）必须标注试验性与明文传输，不编造未实现能力（如跨网推送、加密、静默导入）。
+- 试验性功能（局域网联机、一条龙推送/热同步）必须标注试验性与加密分级（DevPush 仍明文），不编造未实现能力（如跨网推送、静默导入）。
 - 手机端导入确认与自动同步勾选永远由用户本人在手机上操作，不代点、不绕过。
 - 商业使用引导联系作者授权（仓库 Issue 模板），不公开私人联系方式。
 - provenance 如实填写：不编造作者身份与哈希，不把哈希说成身份
@@ -211,7 +211,7 @@ App 设置页含 GitHub 仓库/Releases/Issues 链接；启动自动+手动检�
 StarDock desktop (unsigned DMG/EXE from official Releases only) runs imported
 HTML/ZIP sites in isolated multi-profiles, simulates phone viewports for dev
 preview, offers experimental LAN multiplayer (protocol v1, mDNS + TCP
-newline-JSON + 4-digit pairing code, plaintext — trusted Wi-Fi only) via
+newline-JSON + QR/4-digit pairing, LAN v2 tiered encryption — trusted Wi-Fi only) via
 `window.StarDockLAN`, and an experimental dev-to-phone pipeline.
 `.stardock` is the official default format: AI deliverables and in-app
 sharing package as `.stardock` by default (icon/name/version, permission

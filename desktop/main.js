@@ -11,7 +11,7 @@
  *   profiles/<id>/site/      该配置的站点文件（独立目录）
  *   会话存储：session partition `persist:stardock-<id>`（独立存储）
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, globalShortcut, clipboard, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -1144,6 +1144,51 @@ handlers['catalog:import'] = async (arg) => {
   finally { try { fs.rmSync(tmp, { force: true }); } catch (e) {} }
 };
 
+/* 内容能力 API（window.StarDock，guest-preload 注入）：宿主渲染层转发，
+ * 此处做最终校验。keepAwake 按窗格 key 记账，关窗格时渲染层发 off 释放；
+ * share 桌面降级为复制文案；openExternal 只放行 http/https。 */
+const keepAwakeBlockers = new Map(); // key -> powerSaveBlocker id
+handlers['capability:action'] = (arg) => {
+  const a = asObj(arg);
+  const payload = asObj(a.payload);
+  if (a.action === 'keepAwake') {
+    const key = String(a.key || 'default').slice(0, 120);
+    if (payload.on) {
+      if (!keepAwakeBlockers.has(key)) {
+        keepAwakeBlockers.set(key, powerSaveBlocker.start('prevent-display-sleep'));
+      }
+      return { ok: powerSaveBlocker.isStarted(keepAwakeBlockers.get(key)) };
+    }
+    const id = keepAwakeBlockers.get(key);
+    if (id !== undefined) {
+      keepAwakeBlockers.delete(key);
+      if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id);
+    }
+    return { ok: true };
+  }
+  if (a.action === 'share') {
+    const parts = [payload.title, payload.text, payload.url]
+      .map((v) => String(v || '').trim()).filter(Boolean);
+    if (!parts.length) return { ok: false };
+    if (payload.url && !/^https?:\/\//i.test(String(payload.url))) return { ok: false };
+    clipboard.writeText(parts.join('\n').slice(0, 4000));
+    return { ok: true };
+  }
+  if (a.action === 'openExternal') {
+    const u = String(payload.url || '');
+    if (!/^https?:\/\//i.test(u) || u.length > 2048) return { ok: false };
+    safeOpenExternal(u);
+    return { ok: true };
+  }
+  return { ok: false };
+};
+handlers['clipboard:write'] = (text) => {
+  const t = String(text || '');
+  if (!t || t.length > 8192) throw new Error('复制内容为空或过长');
+  clipboard.writeText(t);
+  return true;
+};
+
 function registerIpc() {
   for (const [channel, fn] of Object.entries(handlers)) {
     ipcMain.handle(channel, async (event, arg) => {
@@ -1252,6 +1297,35 @@ async function handleDeepLink(raw) {
     if (u.protocol !== 'stardock:') return;
     const sk = skillCenter.parseSkillDeepLink(String(raw));
     if (sk) { emitSkillEvent('evt:skill-open', { id: sk.id }); return; }
+    const remote = u.searchParams.get('url');
+    if (u.hostname === 'import' && remote) {
+      /* 与移动同形：stardock://import?url=<http(s) 直链>&name=
+       * 只放行 http/https 的 .html/.zip/.stardock 直链，确认弹窗明示
+       * 来源，下载后仍走 profiles:import-path 的权限确认，不静默装。 */
+      let target = null;
+      try { target = new URL(remote); } catch (e) {}
+      const ext = target ? (target.pathname.match(/\.(html?|zip|stardock)$/i) || [])[1] : null;
+      if (!target || !/^https?:$/.test(target.protocol) || !ext) return;
+      const name = (u.searchParams.get('name') || '').slice(0, 80);
+      const r = await showConfirm({ type: 'question', buttons: ['下载并导入', '取消'],
+        defaultId: 0, cancelId: 1,
+        message: '从深链导入' + (name ? '「' + name + '」' : '') + '？',
+        detail: '来源：' + target.origin + '\n' + remote.slice(0, 300) +
+          '\n下载后仍会确认包权限，不会静默安装。' });
+      if (r.response !== 0) return;
+      const res = await fetch(remote);
+      if (!res.ok) throw new Error('下载失败 ' + res.status);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 64 * 1024 * 1024) throw new Error('文件过大（上限 64MB）');
+      const tmp = path.join(app.getPath('temp'),
+        'stardock-deeplink-' + Date.now() + '.' + ext.toLowerCase());
+      fs.writeFileSync(tmp, buf);
+      try {
+        const prof = await handlers['profiles:import-path'](tmp);
+        if (prof) sendToRenderer('quick-imported', prof);
+      } finally { try { fs.rmSync(tmp, { force: true }); } catch (e) {} }
+      return;
+    }
     const text = u.searchParams.get('text') || u.searchParams.get('html');
     if (u.hostname === 'import' && text) {
       const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'], defaultId: 0, cancelId: 1, message: '导入深链中的 HTML？' });

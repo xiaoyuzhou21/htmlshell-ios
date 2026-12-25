@@ -34,9 +34,9 @@ a dock where your star of a page can berth and shine.
 | 🧩 | **Full parsing** | Relative paths, `localStorage`, cookies, fetch, media playback, JS dialogs, file upload / download, camera / mic / location prompts — whole sites run as-is |
 | 🗂️ | **Multi-open profiles, separate storage** | Create / switch / rename / delete profiles inside one app; each profile keeps its own files and web data, fully isolated |
 | 🫧 | **Liquid-glass floating dock** | Native buttons (back / forward / reload / home / import / profiles / settings); exiting via back or home never loses data; auto-hide / always-show / fully-hidden modes, drag to either edge, position remembered, never blocks content |
-| 🌐 | **LAN multiplayer (experimental)** | Create/join a room on the same Wi-Fi (4-digit pairing code), sync state across devices, multiplayer mini-game message channel; pages can use the `window.StarDockLAN` API — see [examples/lan-party.html](examples/lan-party.html) and [docs/lan-protocol.en.md](docs/lan-protocol.en.md). ⚠️ Experimental: plaintext on the local network, do not send sensitive data on public Wi-Fi |
+| 🌐 | **LAN multiplayer (experimental)** | Create/join a room on the same Wi-Fi (4-digit pairing code), sync state across devices, multiplayer mini-game message channel; pages can use the `window.StarDockLAN` API — see [examples/lan-party.html](examples/lan-party.html) and [docs/lan-protocol.en.md](docs/lan-protocol.en.md). ⚠️ LAN v2 encrypted multiplayer (experimental): QR join is verified-encrypted, manual 4-digit code is unverified-encrypted, old peers fall back to labelled plaintext, host can require encryption-only; do not send sensitive data on public Wi-Fi |
 | 🌏 | **Bilingual UI** | Simplified Chinese (default) + English, follows system language; other system languages fall back to Chinese |
-| ✍️ | **Self-signing friendly** | iOS ships as an unsigned IPA you sign with your own certificate or free Apple ID (see below); Android is a debug-signed APK that installs directly |
+| ✍️ | **Self-signing friendly** | iOS ships as an unsigned IPA you sign with your own certificate or free Apple ID (see below); Android is a release-signed APK that installs directly (old debug-signed builds need one uninstall/reinstall) |
 
 ## Screenshots
 
@@ -62,7 +62,7 @@ Get the latest build from [Releases](https://github.com/xiaoyuzhou21/htmlshell-i
 | Platform | Requires | Package | Install |
 | --- | --- | --- | --- |
 | iOS | iOS 15+ | Unsigned IPA | Sign it yourself — see below and the [signing guide](docs/signing-guide.md) |
-| Android | Android 9+ (API 28+) | Debug-signed APK | Installs directly. **Experimental — only lightly verified on an emulator; community real-device testing invited** |
+| Android | Android 9+ (API 28+) | Release-signed APK | Installs directly. **Experimental — only lightly verified on an emulator; community real-device testing invited** |
 | macOS | macOS 11+ (Apple Silicon) | Unsigned, not notarized DMG | See [desktop guide](docs/desktop-guide.en.md); first open needs System Settings “Open Anyway” |
 | Windows | Windows 10+ 64-bit | Unsigned EXE (installer/portable) | SmartScreen: More info → Run anyway; see [desktop guide](docs/desktop-guide.en.md) |
 
@@ -100,7 +100,7 @@ report your device model, Android version and the failing step via
   See [ios/README.md](ios/README.md). CI builds the unsigned IPA on Ubuntu.
 - **Android** (no Android Studio / Gradle): JDK 17 + Android SDK 34,
   `aapt2 + javac + d8 + zipalign + apksigner`. See
-  [android/README.md](android/README.md). CI builds the debug APK.
+  [android/README.md](android/README.md). CI builds the release-signed APK (key injected via GitHub Secrets, never in the repo).
 
 ## Repository layout
 

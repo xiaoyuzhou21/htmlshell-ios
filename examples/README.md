@@ -1,6 +1,6 @@
 # 星坞联机派对示例 · lan-party.html 使用说明
 
-> ⚠️ **试验性功能**：局域网联机为星坞第四版试验性功能，仅同一 Wi-Fi 内可用，局域网明文传输，请勿发送敏感信息。协议见 [`../docs/lan-protocol.md`](../docs/lan-protocol.md)，选型调研见 [`../research/调研报告.md`](../research/调研报告.md)。
+> ⚠️ **试验性功能**：局域网联机为试验性功能，仅同一 Wi-Fi 内可用，LAN v2 加密分级（扫码已验证/手动码未验证/旧端明文标注），请勿发送敏感信息。协议见 [`../docs/lan-protocol.md`](../docs/lan-protocol.md)，选型调研见 [`../research/调研报告.md`](../research/调研报告.md)。
 >
 > English summary at the bottom.
 
@@ -64,7 +64,7 @@ if (window.StarDockLAN && window.StarDockLAN.available) {
 
 ## English Summary
 
-`lan-party.html` is a single-file 3-in-1 demo — **chat + shared canvas + 10-second click race** — Chinese by default with an EN toggle, liquid-glass styling, dark-mode aware. Import it into StarDock on two devices on the same Wi-Fi; the host creates a room in the native UI and shares the 4-digit pairing code, the joiner picks the room and types the code; then both open the page and play. Without `window.StarDockLAN` (e.g. opened in a plain browser) it shows a clear notice and runs in solo demo mode. Experimental, LAN-only, plaintext — see [`../docs/lan-protocol.en.md`](../docs/lan-protocol.en.md).
+`lan-party.html` is a single-file 3-in-1 demo — **chat + shared canvas + 10-second click race** — Chinese by default with an EN toggle, liquid-glass styling, dark-mode aware. Import it into StarDock on two devices on the same Wi-Fi; the host creates a room in the native UI and shares the 4-digit pairing code, the joiner picks the room and types the code; then both open the page and play. Without `window.StarDockLAN` (e.g. opened in a plain browser) it shows a clear notice and runs in solo demo mode. Experimental, LAN-only, LAN v2 tiered encryption (old peers plaintext) — see [`../docs/lan-protocol.en.md`](../docs/lan-protocol.en.md).
 
 ---
 
@@ -82,4 +82,4 @@ if (window.StarDockLAN && window.StarDockLAN.available) {
 | [同步节拍](sync-metronome/) | 时钟同步全员同拍 | ✅ 试验性 |
 | [联机派对](lan-party.html) | 聊天+画板+点击竞速 | ✅ 试验性 |
 
-联机示例需同一 Wi-Fi 建房/加入（4 位配对码），局域网明文传输，请勿发送敏感信息。许可随仓库 `LICENSE`（PolyForm Noncommercial，自用免费，商用需作者书面授权）。
+联机示例需同一 Wi-Fi 建房/加入（扫码或 4 位配对码），LAN v2 加密分级，请勿发送敏感信息。许可随仓库 `LICENSE`（PolyForm Noncommercial，自用免费，商用需作者书面授权）。

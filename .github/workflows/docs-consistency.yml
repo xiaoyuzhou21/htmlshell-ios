@@ -1,0 +1,27 @@
+name: Docs consistency
+
+# 版本/签名/加密口径与 version.json 不一致直接失败，防文档跟不上代码。
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check docs vs version.json / signing / encryption wording
+        run: python3 tools/check-doc-consistency.py
+      - name: Repo About must not carry a stale version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          desc=$(gh api "repos/${{ github.repository }}" --jq .description)
+          echo "About: $desc"
+          if echo "$desc" | grep -qE 'v[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::仓库 About 带版本号易过期，请去掉版本号（版本以 Releases/version.json 为准）"
+            exit 1
+          fi

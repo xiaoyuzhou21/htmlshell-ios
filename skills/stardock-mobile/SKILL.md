@@ -179,7 +179,7 @@ description: Help users on their phone quickly write, debug and package HTML for
 | 扫码 | ⚠️ 变通可用 | 星坞内扫码配对/导入**未落地**（联机二维码为协议 v2 预留）。变通：AI 把下载直链做成二维码，用户用系统相机扫码下载文件，再分享到星坞打开 |
 | 深链 `stardock://` | ✅ 已落地 | iOS 3.8/Android 1.6.1/桌面 1.1 已注册，导入/加入前弹确认 |
 | 快捷指令 / 快捷方式 | ⚠️ 变通可用 | 无官方 App 动作（未落地）。变通：iOS 快捷指令「打开文件/打开 URL」指向固定文件或直链，再分享到星坞；Android 同理用文件管理器的快捷方式。不要声称有官方一键动作 |
-| 局域网联机加入 | ✅ 试验性 | 同一 Wi-Fi：房主建房显示 4 位配对码，加入者搜房间（mDNS `_stardock._tcp`）输码加入；搜不到时 Android/电脑版可手动输 `IP:端口` + 配对码（iOS 手动 IP 未落地）。明文传输，只在可信 Wi-Fi 用 |
+| 局域网联机加入 | ✅ 试验性 | 同一 Wi-Fi：房主建房显示 4 位配对码，加入者搜房间（mDNS `_stardock._tcp`）输码加入；搜不到时 Android/电脑版可手动输 `IP:端口` + 配对码（iOS 手动 IP 未落地）。LAN v2 加密分级（扫码已验证/手动码未验证/旧端明文标注），只在可信 Wi-Fi 用 |
 | 热点直连 | ⚠️ 变通可用 | 无路由器时一台开热点、另一台连上，再按局域网联机走；热点可能拦组播，搜不到就手动 IP（Android/电脑版）。非星坞专属功能 |
 | USB 文件兜底 | ⚠️ 系统变通 | 电脑 USB 连手机拷文件到「文件/下载」目录，再 App 内导入。无网、无分享通道时的最后兜底 |
 
@@ -204,7 +204,7 @@ description: Help users on their phone quickly write, debug and package HTML for
   权限确认、签名或系统保护。
 - 未落地功能（`stardock://` 深链、星坞内扫码、官方快捷指令动作、
   iOS 手动 IP）必须标注，不得编造已支持。
-- 联机为试验性明文传输：只在可信家庭 Wi-Fi 用，配对码不要发给
+- 联机为试验性 LAN v2 加密分级：只在可信家庭 Wi-Fi 用，配对码不要发给
   不在场的人，不传敏感数据。
 - 商业使用引导联系作者书面授权（仓库 Issue 模板），不公开私人联系方式。
 - provenance 如实填写：不编造作者身份与哈希，不把哈希说成身份
@@ -230,7 +230,7 @@ identity — see `docs/stardock-package.en.md`; pack/check with
 `tools/pack-stardock --provenance source=ai-skill`). Import via
 share/open-with, in-app import, URL, clipboard or paste-code. LAN multiplayer is experimental: same Wi-Fi,
 mDNS `_stardock._tcp` discovery + 4-digit pairing code, manual
-`IP:port` fallback on Android/desktop, plaintext — trusted Wi-Fi only,
+`IP:port` fallback on Android/desktop, LAN v2 tiered encryption — trusted Wi-Fi only,
 via `window.StarDockLAN`. Not yet shipped, never promise them:
 `stardock://` deep links, in-app QR scanning, official Shortcuts actions,
 manual IP on iOS — use the share/URL/QR-to-download workarounds in

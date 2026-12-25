@@ -11,13 +11,13 @@ before a fix is available.
 
 ## Signing safety / 签名安全
 
-- This project ships an **unsigned** iOS IPA and a **debug-signed** Android
+- This project ships an **unsigned** iOS IPA and a **release-signed** Android
   APK. It never asks for your certificate, password, Apple ID or tokens.
 - Never send your `.p12` password to anyone, and be wary of shared
   certificates and "anti-revoke" DNS profiles from unknown sources.
 - Only download builds from this repository's Releases and signing tools
   from their official sources (see `docs/signing-guide.md`).
 
-本项目只发布未签名 IPA 与 debug 签名 APK，绝不会索要你的证书、密码、
+本项目只发布未签名 IPA 与正式签名 APK，绝不会索要你的证书、密码、
 Apple ID 或令牌。证书密码不要外发，警惕来路不明的共享证书与防掉签
 DNS 描述文件；只从本仓库 Releases 下载构建、从官方源下载签名工具。

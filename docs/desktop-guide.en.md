@@ -141,7 +141,7 @@ apps on the same local network, speaking
 and a message channel for multiplayer mini-games, exposed to pages
 as the `window.StarDockLAN` API.
 
-> ⚠️ **Experimental, plaintext**: protocol v1 sends plaintext on the
+> ⚠️ **Experimental, LAN v2 tiered encryption** (QR verified / manual-code unverified / old-peer labelled plaintext); protocol v1 peers remain plaintext on the
 > local network, so others on that network could in principle see the
 > traffic. Use it only on a home/personal Wi-Fi you trust, and
 > **never send sensitive data over public Wi-Fi** (cafés, hotels,

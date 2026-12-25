@@ -106,7 +106,7 @@ import it in-app. Pure OS capability, independent of StarDock version.
 
 ## Connection methods (LAN multiplayer, experimental)
 
-LAN multiplayer is **experimental**: same local network, plaintext
+LAN multiplayer is **experimental**: same local network, LAN v2 tiered encryption (QR verified / manual-code unverified / old-peer labelled plaintext)
 transport, no cloud server — trusted home Wi-Fi only, no sensitive
 data. Hosting/joining happens in the native UI; pages exchange
 messages via `window.StarDockLAN` (see
@@ -141,7 +141,7 @@ enter the host `IP:port` plus the 4-digit code — same handshake.
 No usable router: one phone hosts a personal hotspot, the other
 joins it, and both are on one local network — then host/join via
 methods 1/3. Some hotspots block multicast discovery (room not
-found); fall back to manual IP (Android/desktop). Same plaintext
+found); fall back to manual IP (Android/desktop). Same tiered-encryption labelling
 boundary: only give the pairing code to people present.
 
 ### 5. USB fallback ⚠️ (files only, not a LAN channel)
@@ -185,7 +185,7 @@ repeated failures cool down / refresh — do not hammer retries
 - `.stardock` permission confirmation cannot be bypassed by any entry
   point (deep link, QR, share); undeclared permissions are denied by
   default. Check the permission list before confirming unknown packages.
-- LAN transport is plaintext: do not play with sensitive content on
+- LAN v2 encryption is tiered (old peers plaintext): do not play with sensitive content on
   public Wi-Fi, and only share pairing codes with people present.
 - Get StarDock itself only from official Releases / the install page;
   never send anyone your certificate, passwords or verification codes.
