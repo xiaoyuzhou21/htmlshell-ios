@@ -29,45 +29,72 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
-import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 /**
- * Experimental LAN multiplayer engine (1.5), protocol v1 shared
- * with iOS:
+ * Experimental LAN multiplayer engine, protocol v1 (standardized
+ * dialect shared with iOS/desktop; parameters live in
+ * LanProtocol's standard table):
  *
  *  - Discovery: NSD/mDNS service "_stardock._tcp", instance name
- *    "StarDock-<shortid>", TXT v=1 / room / host.
+ *    "StarDock-<shortid>", TXT v=1 / room / host. Rooms whose TXT
+ *    version is incompatible are still listed, flagged
+ *    incompatible, so the UI can say "needs upgrade" instead of
+ *    silently hiding them.
  *  - Transport: TCP, newline-delimited JSON, UTF-8, at most
  *    256KB per line (LanProtocol.MAX_LINE_BYTES).
  *  - Client first packet:
- *      {"t":"hello","v":1,"code":"1234","name":"...","id":"uuid"}
+ *      {"t":"hello","v":1,"code":"1234","name":"...","id":"uuid",
+ *       "caps":["resume","sync-hook","bye-reason"],
+ *       "resumeToken":"..." (reconnect only)}
  *    Host replies {"t":"welcome","v":1,"id":..,"name":..,
- *    "room":..,"peers":[{"id":..,"name":..}, ...]} (full roster,
- *    host first, including the joining client) or
- *    {"t":"reject","reason":"bad_code"|"bad_hello"|"bad_version"|
- *    "room_full"} and closes.
+ *    "room":..,"peers":[{"id":..,"name":..,"host":bool,
+ *    "away":true?}, ...],"resumeToken":..,"caps":[...]} (full
+ *    roster, host first, including the joining client) or
+ *    {"t":"reject","reason":"bad_code"|"rate_limited"|
+ *    "bad_hello"|"bad_version"|"room_full"} and closes.
+ *    hello.id must be non-empty, at most 64 chars and never the
+ *    host's id; names are sanitised and capped at 32 chars; the
+ *    room holds 16 people including the host (held resume seats
+ *    count). The hello deadline is an absolute 5s — drip-feeding
+ *    bytes does not extend it.
  *  - Messages: {"t":"msg","data":<any JSON>,"to":<peer id,
  *    optional>}. The host relays, stamping "from" (and
  *    "fromName"); without "to" it broadcasts to everyone else
  *    (plus the host's own page), with "to" it delivers only to
  *    that peer ("to" == host id delivers to the host's page).
- *  - Roster updates: {"t":"peers","peers":[...]} from the host on
- *    every join/leave. Keepalive {"t":"ping","ts":..} /
- *    {"t":"pong","ts":..} both ways every 20s; a peer silent for
- *    70s is dropped. {"t":"bye"} before a clean close; the host
- *    sends it to all clients when the room closes.
+ *  - Roster updates: {"t":"peers","peers":[...]} from the host
+ *    on every join/leave/away/return. When a member joins or
+ *    resumes, the host's page also gets a {"t":"sync",...}
+ *    hook so it can push a state snapshot to the newcomer.
+ *  - Keepalive {"t":"ping","ts":..} / {"t":"pong","ts":..}
+ *    (ts echoed) both ways every 10s; a peer with no complete
+ *    inbound line for 30s is dropped.
+ *  - {"t":"bye","reason":"host_left"|"left"|...} before a clean
+ *    close. An unexpected drop is different: the host holds the
+ *    member's seat for 90s (roster shows away:true) and the
+ *    joining side auto-reconnects with backoff 1/2/4/8/15s for
+ *    up to 120s, presenting its resumeToken to reclaim the seat
+ *    without the pairing code. Page sends queue (at most 100)
+ *    while reconnecting.
  *
  * Safety: LAN-only (join targets must resolve to a private /
  * link-local address, see LanProtocol.isLanAddress), 4-digit
- * pairing code with per-address failure throttling, line-size
- * cap, client cap, full cleanup on disconnect. No server, no
- * account, nothing leaves the local network.
+ * pairing code with per-address throttling (5 failures, then a
+ * 30s cooldown answered rate_limited), line-size cap with
+ * consecutive-violation disconnects, application-message rate
+ * limit (300/s, burst 600), unauthenticated/total connection
+ * caps, and per-connection async write queues: a member whose
+ * queued writes exceed 4MB is disconnected instead of stalling
+ * the relay for everyone. No server, no account, nothing leaves
+ * the local network.
  *
  * All Listener callbacks are posted to the main thread. Socket
  * work runs on short-lived daemon threads.
@@ -76,21 +103,22 @@ final class LanManager {
 
     static final String SERVICE_TYPE = "_stardock._tcp.";
     static final int PROTOCOL_V = 1;
-    static final int MAX_CLIENTS = 16;
-    private static final int HELLO_TIMEOUT_MS = 10_000;
     private static final int CONNECT_TIMEOUT_MS = 8_000;
-    private static final int READ_TIMEOUT_MS = 70_000;
-    private static final int PING_SECONDS = 20;
+    private static final int WELCOME_TIMEOUT_MS = 8_000;
 
-    enum State { IDLE, HOSTING, JOINING, CONNECTED }
+    enum State { IDLE, HOSTING, JOINING, CONNECTED, RECONNECTING }
 
     static final class Peer {
         final String id;
         final String name;
+        final boolean host;
+        final boolean away;
 
-        Peer(String id, String name) {
+        Peer(String id, String name, boolean host, boolean away) {
             this.id = id;
             this.name = name;
+            this.host = host;
+            this.away = away;
         }
     }
 
@@ -100,14 +128,18 @@ final class LanManager {
         final String hostName;
         final String address;
         final int port;
+        /** TXT protocol version differs from ours: show the room
+         *  as needing an upgrade instead of hiding it. */
+        final boolean incompatible;
 
         Discovered(String serviceName, String room, String hostName,
-                   String address, int port) {
+                   String address, int port, boolean incompatible) {
             this.serviceName = serviceName;
             this.room = room;
             this.hostName = hostName;
             this.address = address;
             this.port = port;
+            this.incompatible = incompatible;
         }
     }
 
@@ -118,57 +150,144 @@ final class LanManager {
 
         void onLanDiscoveredChanged();
 
-        /** msg / peers envelope to forward to the page. */
+        /** Envelope to forward to the page: msg / peers / sync.
+         *  The injected JS normalises these into the standard
+         *  onMessage payload and stardock-lan event kinds. */
         void onLanMessage(JSONObject envelope);
 
-        /** bad_code / room_full / connect_failed / host_closed /
-         *  not_lan / discovery_failed / host_failed /
-         *  nsd_register_failed. */
+        /** bad_code / rate_limited / bad_version / room_full /
+         *  connect_failed / host_left / host_timeout / not_lan /
+         *  discovery_failed / host_failed / nsd_register_failed. */
         void onLanError(String code);
     }
 
-    /** One TCP connection (a client of ours, or our link to host). */
+    /**
+     * One TCP connection (a client of ours, or our link to the
+     * host) with an async write queue. Relay/UI threads only
+     * enqueue; a dedicated writer thread owns the socket writes,
+     * so one slow or dead member can never stall broadcasts to
+     * the rest of the room. Queued bytes past the backlog limit
+     * disconnect that member.
+     */
     private static final class Conn {
         final Socket socket;
         final BufferedInputStream in;
         final OutputStream out;
-        final Object writeLock = new Object();
+        final LanProtocol.RateLimiter msgRate =
+                new LanProtocol.RateLimiter();
+        private final ArrayDeque<byte[]> writeQueue =
+                new ArrayDeque<>();
+        private long queuedBytes = 0;
+        private boolean gracefulClose = false;
+        volatile boolean open = true;
         volatile String id;
         volatile String name;
-        volatile boolean open = true;
+        volatile String resumeToken;
+        volatile boolean authenticated = false;
+        volatile boolean cleanBye = false;
+        volatile String byeReason = "";
+        volatile boolean timedOut = false;
+        volatile long lastPongAtMs = 0;
 
         Conn(Socket socket) throws IOException {
             this.socket = socket;
             this.in = new BufferedInputStream(
                     socket.getInputStream(), 32 * 1024);
             this.out = socket.getOutputStream();
+            Thread writer = new Thread(this::writeLoop, "lan-write");
+            writer.setDaemon(true);
+            writer.start();
         }
 
         boolean sendLine(String line) {
-            if (!open) return false;
             byte[] bytes = (line + "\n").getBytes(
                     StandardCharsets.UTF_8);
             if (bytes.length - 1 > LanProtocol.MAX_LINE_BYTES) {
                 return false;
             }
-            synchronized (writeLock) {
-                try {
-                    out.write(bytes);
-                    out.flush();
+            synchronized (writeQueue) {
+                if (!open || gracefulClose) return false;
+                if (queuedBytes + bytes.length
+                        <= LanProtocol.WRITE_BACKLOG_LIMIT_BYTES) {
+                    writeQueue.add(bytes);
+                    queuedBytes += bytes.length;
+                    writeQueue.notifyAll();
                     return true;
-                } catch (IOException e) {
-                    close();
-                    return false;
                 }
             }
+            // Backpressure: this member is not reading. Drop it
+            // rather than letting its queue grow without bound.
+            closeNow();
+            return false;
         }
 
         boolean send(JSONObject obj) {
             return sendLine(obj.toString());
         }
 
-        void close() {
-            open = false;
+        private void writeLoop() {
+            while (true) {
+                byte[] next;
+                synchronized (writeQueue) {
+                    while (open && writeQueue.isEmpty()
+                            && !gracefulClose) {
+                        try {
+                            writeQueue.wait();
+                        } catch (InterruptedException e) {
+                            return;
+                        }
+                    }
+                    if (!open) return;
+                    if (writeQueue.isEmpty()) {
+                        // Graceful close with the queue drained.
+                        closeNow();
+                        return;
+                    }
+                    next = writeQueue.poll();
+                    queuedBytes -= next.length;
+                }
+                try {
+                    out.write(next);
+                    out.flush();
+                } catch (IOException e) {
+                    closeNow();
+                    return;
+                }
+            }
+        }
+
+        /** Drain queued writes (bye/reject), then close. A writer
+         *  blocked on a dead peer is force-closed after 1s. */
+        void closeGracefully() {
+            synchronized (writeQueue) {
+                if (!open) return;
+                gracefulClose = true;
+                writeQueue.notifyAll();
+            }
+            Thread force = new Thread(() -> {
+                try {
+                    Thread.sleep(1_000);
+                } catch (InterruptedException ignored) {
+                }
+                closeNow();
+            }, "lan-close");
+            force.setDaemon(true);
+            force.start();
+        }
+
+        boolean isGracefulClosing() {
+            synchronized (writeQueue) {
+                return gracefulClose;
+            }
+        }
+
+        void closeNow() {
+            synchronized (writeQueue) {
+                open = false;
+                writeQueue.clear();
+                queuedBytes = 0;
+                writeQueue.notifyAll();
+            }
             try {
                 socket.close();
             } catch (IOException ignored) {
@@ -189,16 +308,32 @@ final class LanManager {
     private volatile String hostId = "";
     private volatile int listenPort = 0;
     private volatile boolean discovering = false;
+    private volatile String lastSendError = "";
 
     // Host side.
     private ServerSocket serverSocket;
     private final Map<String, Conn> clients =
             new LinkedHashMap<>();
-    private final Map<String, long[]> helloFailures = new HashMap<>();
+    private final Set<Conn> hostConns = new HashSet<>();
+    private int unauthenticatedConns = 0;
+    private final LanProtocol.CodeRateLimiter codeLimiter =
+            new LanProtocol.CodeRateLimiter();
+    private final LanProtocol.ResumeSeats seats =
+            new LanProtocol.ResumeSeats();
     // Client side.
     private volatile Conn hostConn;
-    /** Bumped on every join/disconnect so a cancelled join attempt
-     *  can never hijack a later one when its socket finally lands. */
+    private volatile Conn pendingConn;
+    private volatile Thread clientThread;
+    private volatile String joinHost = "";
+    private volatile int joinPort = 0;
+    private volatile String joinCode = "";
+    private volatile String resumeToken = "";
+    private final LanProtocol.SendQueue sendQueue =
+            new LanProtocol.SendQueue();
+    private final LanProtocol.RateLimiter pageSendRate =
+            new LanProtocol.RateLimiter();
+    /** Bumped on every join/disconnect so a cancelled attempt
+     *  can never hijack a later one when its socket lands. */
     private volatile int joinGen = 0;
     // Roster incl. self (host first) while hosting/connected.
     private volatile List<Peer> roster = Collections.emptyList();
@@ -232,8 +367,7 @@ final class LanManager {
     }
 
     boolean isActive() {
-        return state == State.HOSTING || state == State.CONNECTED
-                || state == State.JOINING;
+        return state != State.IDLE;
     }
 
     boolean isDiscovering() {
@@ -254,6 +388,10 @@ final class LanManager {
 
     String selfName() {
         return selfName;
+    }
+
+    String lastSendError() {
+        return lastSendError;
     }
 
     void setSelfName(String name) {
@@ -316,6 +454,9 @@ final class LanManager {
         room = LanProtocol.sanitizeName(roomName, selfName);
         code = LanProtocol.generateCode(random);
         hostId = selfId;
+        clients.clear();
+        seats.clear();
+        codeLimiter.clear(); // fresh room, fresh pairing code
         try {
             serverSocket = new ServerSocket(0);
             serverSocket.setReuseAddress(true);
@@ -355,58 +496,104 @@ final class LanManager {
 
     private void handleClient(Socket socket) {
         Conn conn = null;
+        boolean counted = false;
         try {
             socket.setTcpNoDelay(true);
-            socket.setSoTimeout(HELLO_TIMEOUT_MS);
-            conn = new Conn(socket);
+            synchronized (this) {
+                if (state != State.HOSTING
+                        || hostConns.size()
+                        >= LanProtocol.MAX_TOTAL_CONNECTIONS
+                        || unauthenticatedConns
+                        >= LanProtocol.MAX_UNAUTHENTICATED) {
+                    socket.close();
+                    return;
+                }
+                conn = new Conn(socket);
+                hostConns.add(conn);
+                unauthenticatedConns++;
+                counted = true;
+            }
             String remoteIp = socket.getInetAddress() == null ? ""
                     : socket.getInetAddress().getHostAddress();
-            if (helloThrottled(remoteIp)) {
-                conn.close();
-                return;
-            }
-            String line = LanProtocol.readLineLimited(
-                    conn.in, LanProtocol.MAX_LINE_BYTES);
-            JSONObject hello = parseObject(line);
+            // Absolute hello deadline: the frame reader re-arms
+            // the socket timeout to the remaining time per byte,
+            // so drip-feeding cannot stretch the 5s window.
+            long deadline = System.currentTimeMillis()
+                    + LanProtocol.HELLO_TIMEOUT_MS;
+            LanProtocol.Frame frame = LanProtocol.readFrame(
+                    conn.in, LanProtocol.MAX_LINE_BYTES, deadline,
+                    ms -> socket.setSoTimeout(ms));
+            if (frame.kind == LanProtocol.FrameKind.EOF) return;
+            JSONObject hello = frame.kind
+                    == LanProtocol.FrameKind.LINE
+                    ? parseObject(frame.line) : null;
             if (hello == null || !"hello".equals(
                     hello.optString("t"))) {
                 reject(conn, "bad_hello");
-                noteHelloFailure(remoteIp);
                 return;
             }
             if (hello.optInt("v", 0) != PROTOCOL_V) {
                 reject(conn, "bad_version");
-                noteHelloFailure(remoteIp);
-                return;
-            }
-            if (!LanProtocol.codeEquals(code,
-                    hello.optString("code"))) {
-                reject(conn, "bad_code");
-                noteHelloFailure(remoteIp);
                 return;
             }
             String peerId = hello.optString("id").trim();
-            if (peerId.isEmpty() || peerId.length() > 64
-                    || peerId.equals(selfId)) {
+            if (!LanProtocol.isValidPeerId(peerId, selfId)) {
                 reject(conn, "bad_hello");
-                noteHelloFailure(remoteIp);
                 return;
             }
-            conn.id = peerId;
-            conn.name = LanProtocol.sanitizeName(
+            String peerName = LanProtocol.sanitizeName(
                     hello.optString("name"), "StarDock");
+            long now = System.currentTimeMillis();
+            // Resume first: a valid token reclaims the held seat
+            // without the pairing code and bypasses code
+            // throttling. An invalid/expired token falls through
+            // to the code path (the client also sends its code).
+            String offeredToken =
+                    hello.optString("resumeToken").trim();
+            LanProtocol.ResumeSeats.Seat claimed = offeredToken
+                    .isEmpty() ? null
+                    : seats.claim(peerId, offeredToken, now);
+            boolean resumed = claimed != null;
+            if (!resumed) {
+                if (codeLimiter.isCoolingDown(remoteIp, now)) {
+                    reject(conn, "rate_limited");
+                    return;
+                }
+                if (!LanProtocol.codeEquals(code,
+                        hello.optString("code"))) {
+                    boolean cooling = codeLimiter.recordFailure(
+                            remoteIp, now);
+                    reject(conn, cooling
+                            ? "rate_limited" : "bad_code");
+                    return;
+                }
+                codeLimiter.recordSuccess(remoteIp);
+                // A fresh code join supersedes any held seat.
+                seats.remove(peerId);
+            }
+            String newToken =
+                    LanProtocol.generateResumeToken(random);
             synchronized (this) {
                 if (state != State.HOSTING) {
-                    conn.close();
+                    conn.closeNow();
                     return;
                 }
                 Conn old = clients.get(peerId);
-                if (old == null && clients.size() >= MAX_CLIENTS) {
+                int people = 1 + clients.size()
+                        + seats.size(now);
+                if (old == null
+                        && people >= LanProtocol.MAX_ROOM_PEOPLE) {
+                    if (claimed != null) seats.reserve(claimed);
                     reject(conn, "room_full");
                     return;
                 }
-                if (old != null) old.close(); // same id reconnects
+                if (old != null) old.closeNow(); // same id returns
+                conn.id = peerId;
+                conn.name = peerName;
+                conn.resumeToken = newToken;
+                conn.authenticated = true;
                 clients.put(peerId, conn);
+                unauthenticatedConns--;
                 rebuildRosterLocked();
             }
             JSONObject welcome = new JSONObject();
@@ -416,30 +603,51 @@ final class LanManager {
             welcome.put("name", selfName);
             welcome.put("room", room);
             welcome.put("peers", rosterJson());
+            welcome.put("resumeToken", newToken);
+            welcome.put("caps", capsJson());
             if (!conn.send(welcome)) {
-                removeClient(conn);
+                conn.cleanBye = true; // never welcomed: no seat
                 return;
             }
             broadcastPeers(conn.id);
             postPeers();
             postMessage(peersEnvelope());
+            postMessage(syncEnvelope(conn, resumed));
 
-            socket.setSoTimeout(READ_TIMEOUT_MS);
             readLoop(conn, true);
         } catch (Exception ignored) {
-            // Timeout / oversize line / reset: drop the peer.
+            // Timeout / unbounded line / reset: drop the peer.
         } finally {
             if (conn != null) {
                 boolean wasMember;
                 synchronized (this) {
+                    if (counted) {
+                        hostConns.remove(conn);
+                        if (!conn.authenticated) {
+                            unauthenticatedConns--;
+                        }
+                    }
                     wasMember = conn.id != null
                             && clients.get(conn.id) == conn;
                     if (wasMember) {
                         clients.remove(conn.id);
+                        // Unexpected drop: hold the seat for
+                        // resume. A clean bye leaves for good.
+                        if (state == State.HOSTING
+                                && !conn.cleanBye
+                                && conn.resumeToken != null) {
+                            seats.reserve(
+                                    new LanProtocol.ResumeSeats.Seat(
+                                            conn.id, conn.name,
+                                            conn.resumeToken,
+                                            System.currentTimeMillis()
+                                                    + LanProtocol
+                                                    .RESUME_SEAT_MS));
+                        }
                         rebuildRosterLocked();
                     }
                 }
-                conn.close();
+                if (!conn.isGracefulClosing()) conn.closeNow();
                 if (wasMember && state == State.HOSTING) {
                     broadcastPeers(null);
                     postPeers();
@@ -454,16 +662,6 @@ final class LanManager {
         }
     }
 
-    private void removeClient(Conn conn) {
-        synchronized (this) {
-            if (conn.id != null && clients.get(conn.id) == conn) {
-                clients.remove(conn.id);
-                rebuildRosterLocked();
-            }
-        }
-        conn.close();
-    }
-
     private void reject(Conn conn, String reason) {
         try {
             JSONObject r = new JSONObject();
@@ -472,32 +670,33 @@ final class LanManager {
             conn.send(r);
         } catch (Exception ignored) {
         }
-        conn.close();
+        conn.closeGracefully();
     }
 
-    /** Per-address hello failure throttle: 10 failures / minute. */
-    private boolean helloThrottled(String ip) {
-        synchronized (helloFailures) {
-            long[] rec = helloFailures.get(ip);
-            if (rec == null) return false;
-            if (System.currentTimeMillis() - rec[1] > 60_000) {
-                helloFailures.remove(ip);
-                return false;
-            }
-            return rec[0] >= 10;
-        }
+    private static JSONArray capsJson() {
+        JSONArray caps = new JSONArray();
+        caps.put("resume");
+        caps.put("sync-hook");
+        caps.put("bye-reason");
+        return caps;
     }
 
-    private void noteHelloFailure(String ip) {
-        synchronized (helloFailures) {
-            long now = System.currentTimeMillis();
-            long[] rec = helloFailures.get(ip);
-            if (rec == null || now - rec[1] > 60_000) {
-                helloFailures.put(ip, new long[]{1, now});
-            } else {
-                rec[0]++;
-            }
+    /** Host-page hook: a member joined/resumed, push a snapshot. */
+    private JSONObject syncEnvelope(Conn member, boolean resumed) {
+        JSONObject env = new JSONObject();
+        try {
+            env.put("t", "sync");
+            JSONObject peer = new JSONObject();
+            peer.put("id", member.id);
+            peer.put("name", member.name);
+            peer.put("host", false);
+            peer.put("away", false);
+            env.put("peer", peer);
+            env.put("peers", rosterJson());
+            env.put("resumed", resumed);
+        } catch (Exception ignored) {
         }
+        return env;
     }
 
     // --------------------------------------------------------- client
@@ -512,114 +711,252 @@ final class LanManager {
         state = State.JOINING;
         room = roomHint == null ? "" : roomHint;
         code = "";
+        joinHost = host;
+        joinPort = port;
+        this.joinCode = joinCode;
+        resumeToken = "";
+        sendQueue.clear();
         final int gen = ++joinGen;
         postState();
-        Thread t = new Thread(
-                () -> joinLoop(host, port, joinCode, gen), "lan-join");
+        Thread t = new Thread(() -> clientLoop(gen), "lan-join");
         t.setDaemon(true);
+        clientThread = t;
         t.start();
         return true;
     }
 
-    private void joinLoop(String host, int port, String joinCode,
-                          int gen) {
+    private enum Attempt { TERMINAL, RETRY, SESSION_DROPPED }
+
+    private void clientLoop(int gen) {
+        Attempt result = attemptConnect(gen, false);
+        if (result != Attempt.SESSION_DROPPED) return;
+        // Unexpected drop after a live session: auto-reconnect
+        // with backoff for up to RECONNECT_WINDOW_MS. A session
+        // that reconnects and later drops again starts a fresh
+        // window.
+        long windowStart = System.currentTimeMillis();
+        int attempt = 0;
+        while (gen == joinGen && state == State.RECONNECTING) {
+            long delay = LanProtocol.reconnectDelayMs(attempt++);
+            long now = System.currentTimeMillis();
+            if (now + delay > windowStart
+                    + LanProtocol.RECONNECT_WINDOW_MS) {
+                break;
+            }
+            try {
+                Thread.sleep(delay);
+            } catch (InterruptedException e) {
+                return; // disconnect() bumped the generation
+            }
+            if (gen != joinGen || state != State.RECONNECTING) {
+                return;
+            }
+            result = attemptConnect(gen, true);
+            if (result == Attempt.TERMINAL) return;
+            if (result == Attempt.SESSION_DROPPED) {
+                windowStart = System.currentTimeMillis();
+                attempt = 0;
+            }
+        }
+        // Window exhausted.
+        synchronized (this) {
+            if (gen != joinGen || state != State.RECONNECTING) {
+                return;
+            }
+            state = State.IDLE;
+            roster = Collections.emptyList();
+            room = "";
+            hostId = "";
+            resumeToken = "";
+            sendQueue.clear();
+            stopPinger();
+        }
+        postState();
+        postPeers();
+        postError("host_timeout");
+    }
+
+    /**
+     * One connect + hello + (on welcome) session read loop.
+     * Initial attempts report failures immediately; reconnect
+     * attempts stay quiet and return RETRY for transient causes
+     * so the backoff loop can try again.
+     */
+    private Attempt attemptConnect(int gen, boolean reconnecting) {
         Conn conn = null;
         boolean welcomed = false;
         try {
-            InetAddress addr = InetAddress.getByName(host);
+            InetAddress addr = InetAddress.getByName(joinHost);
             String ip = addr.getHostAddress();
             if (!LanProtocol.isLanAddress(ip)) {
-                failJoin(gen, "not_lan");
-                return;
+                if (!reconnecting) failJoin(gen, "not_lan");
+                return Attempt.TERMINAL;
             }
             Socket socket = new Socket();
-            socket.connect(new java.net.InetSocketAddress(addr, port),
-                    CONNECT_TIMEOUT_MS);
+            socket.connect(new java.net.InetSocketAddress(
+                    addr, joinPort), CONNECT_TIMEOUT_MS);
             socket.setTcpNoDelay(true);
-            socket.setSoTimeout(CONNECT_TIMEOUT_MS);
             conn = new Conn(socket);
+            pendingConn = conn;
             JSONObject hello = new JSONObject();
             hello.put("t", "hello");
             hello.put("v", PROTOCOL_V);
             hello.put("code", joinCode);
             hello.put("name", selfName);
             hello.put("id", selfId);
-            if (!conn.send(hello)) {
-                failJoin(gen, "connect_failed");
-                return;
+            hello.put("caps", capsJson());
+            if (!resumeToken.isEmpty()) {
+                hello.put("resumeToken", resumeToken);
             }
-            String line = LanProtocol.readLineLimited(
-                    conn.in, LanProtocol.MAX_LINE_BYTES);
-            JSONObject reply = parseObject(line);
+            if (!conn.send(hello)) {
+                return attemptFailed(gen, reconnecting,
+                        "connect_failed");
+            }
+            long deadline = System.currentTimeMillis()
+                    + WELCOME_TIMEOUT_MS;
+            LanProtocol.Frame frame = LanProtocol.readFrame(
+                    conn.in, LanProtocol.MAX_LINE_BYTES, deadline,
+                    ms -> socket.setSoTimeout(ms));
+            JSONObject reply = frame.kind
+                    == LanProtocol.FrameKind.LINE
+                    ? parseObject(frame.line) : null;
             if (reply == null) {
-                failJoin(gen, "connect_failed");
-                return;
+                return attemptFailed(gen, reconnecting,
+                        "connect_failed");
             }
             if ("reject".equals(reply.optString("t"))) {
                 String reason = reply.optString("reason");
-                failJoin(gen, "room_full".equals(reason)
-                        ? "room_full" : "bad_code");
-                return;
+                if (reconnecting && ("rate_limited".equals(reason)
+                        || "room_full".equals(reason))) {
+                    return Attempt.RETRY;
+                }
+                return attemptFailed(gen, reconnecting,
+                        mapRejectReason(reason));
             }
-            if (!"welcome".equals(reply.optString("t"))
-                    || reply.optInt("v", 0) != PROTOCOL_V) {
-                failJoin(gen, "connect_failed");
-                return;
+            if (!"welcome".equals(reply.optString("t"))) {
+                return attemptFailed(gen, reconnecting,
+                        "connect_failed");
+            }
+            if (reply.optInt("v", 0) != PROTOCOL_V) {
+                return attemptFailed(gen, reconnecting,
+                        "bad_version");
             }
             synchronized (this) {
-                if (state != State.JOINING || gen != joinGen) {
-                    conn.close(); // cancelled / superseded attempt
-                    return;
+                if (gen != joinGen || (state != State.JOINING
+                        && state != State.RECONNECTING)) {
+                    conn.closeNow(); // cancelled / superseded
+                    return Attempt.TERMINAL;
                 }
                 hostConn = conn;
+                pendingConn = null;
                 hostId = reply.optString("id");
-                if (room.isEmpty()) room = reply.optString("room");
+                String welcomeRoom = reply.optString("room");
+                if (!welcomeRoom.isEmpty()) room = welcomeRoom;
                 roster = parseRoster(reply.optJSONArray("peers"));
+                resumeToken = reply.optString("resumeToken");
                 state = State.CONNECTED;
             }
             welcomed = true;
-            startPinger();
+            synchronized (this) {
+                if (gen == joinGen && state == State.CONNECTED) {
+                    startPinger();
+                }
+            }
             postState();
             postPeers();
             postMessage(peersEnvelope());
-            socket.setSoTimeout(READ_TIMEOUT_MS);
+            flushSendQueue(conn);
             readLoop(conn, false);
-            // EOF / bye / timeout after a good session.
-            finishClientSession(conn);
+            return sessionEnded(gen, conn);
         } catch (Exception e) {
             if (!welcomed) {
-                failJoin(gen, "connect_failed");
-            } else {
-                finishClientSession(conn);
+                return attemptFailed(gen, reconnecting,
+                        "connect_failed");
             }
+            return sessionEnded(gen, conn);
         } finally {
-            if (conn != null) conn.close();
+            if (pendingConn == conn) pendingConn = null;
+            if (conn != null && !conn.isGracefulClosing()) {
+                conn.closeNow();
+            }
         }
     }
 
+    private static String mapRejectReason(String reason) {
+        if ("bad_code".equals(reason)
+                || "rate_limited".equals(reason)
+                || "bad_version".equals(reason)
+                || "room_full".equals(reason)) {
+            return reason;
+        }
+        return "connect_failed";
+    }
+
+    private Attempt attemptFailed(int gen, boolean reconnecting,
+                                  String error) {
+        if (reconnecting) {
+            // Transient reconnect failures retry quietly; a
+            // definitive refusal (wrong code, version) ends it.
+            if ("connect_failed".equals(error)
+                    || "rate_limited".equals(error)
+                    || "room_full".equals(error)) {
+                return Attempt.RETRY;
+            }
+            failReconnect(gen, error);
+            return Attempt.TERMINAL;
+        }
+        failJoin(gen, error);
+        return Attempt.TERMINAL;
+    }
+
     /**
-     * Client session ended. Only reports host_closed when the
-     * session was still live — a user-initiated disconnect() has
-     * already cleared hostConn/state and must not toast.
+     * A welcomed session ended. Clean bye (host closed / kicked)
+     * is terminal; anything else enters RECONNECTING, keeping
+     * the roster and room so the page retains context.
      */
-    private void finishClientSession(Conn conn) {
-        boolean wasLive;
+    private Attempt sessionEnded(int gen, Conn conn) {
+        boolean live;
         synchronized (this) {
-            wasLive = hostConn == conn && state == State.CONNECTED;
-            if (hostConn == conn) {
-                hostConn = null;
+            live = gen == joinGen && hostConn == conn
+                    && state == State.CONNECTED;
+            if (hostConn == conn) hostConn = null;
+            if (live && conn.cleanBye) {
                 state = State.IDLE;
                 roster = Collections.emptyList();
                 room = "";
                 hostId = "";
+                resumeToken = "";
+                sendQueue.clear();
+            } else if (live) {
+                state = State.RECONNECTING;
             }
+            if (live) stopPinger();
         }
-        stopPinger();
-        if (wasLive) {
-            postState();
-            postPeers();
-            postError("host_closed");
+        if (!live) return Attempt.TERMINAL; // user disconnect()
+        postState();
+        postPeers();
+        if (conn.cleanBye) {
+            postError("kicked".equals(conn.byeReason)
+                    ? "kicked" : "host_left");
+            return Attempt.TERMINAL;
         }
+        return Attempt.SESSION_DROPPED;
+    }
+
+    private void failReconnect(int gen, String error) {
+        synchronized (this) {
+            if (gen != joinGen) return;
+            state = State.IDLE;
+            roster = Collections.emptyList();
+            room = "";
+            hostId = "";
+            resumeToken = "";
+            sendQueue.clear();
+            stopPinger();
+        }
+        postState();
+        postPeers();
+        postError(error);
     }
 
     private void failJoin(int gen, String error) {
@@ -634,28 +971,81 @@ final class LanManager {
         postError(error);
     }
 
+    private void flushSendQueue(Conn conn) {
+        String[] next;
+        while ((next = sendQueue.peek()) != null) {
+            if (!sendToHost(conn, next[0], next[1])) return;
+            sendQueue.poll();
+        }
+    }
+
     // ------------------------------------------------------ read loop
 
     /**
-     * Shared per-connection read loop. asHost=true: this conn is a
-     * client of our room (relay its messages); false: this conn is
-     * our link to the host (deliver to the page).
+     * Shared per-connection read loop. asHost=true: this conn is
+     * a client of our room (relay its messages); false: this
+     * conn is our link to the host (deliver to the page).
+     *
+     * The dead-peer deadline is absolute per frame: only a
+     * complete inbound line proves liveness, so a drip of
+     * partial bytes cannot keep a dead peer alive past
+     * DEAD_AFTER_MS. Consecutive invalid JSON (10) and
+     * consecutive oversize lines (3) disconnect the sender;
+     * application messages are rate-limited per connection.
      */
-    private void readLoop(Conn conn, boolean asHost)
-            throws IOException {
-        String line;
-        while (conn.open && (line = LanProtocol.readLineLimited(
-                conn.in, LanProtocol.MAX_LINE_BYTES)) != null) {
+    private void readLoop(Conn conn, boolean asHost) {
+        long deadline = System.currentTimeMillis()
+                + LanProtocol.DEAD_AFTER_MS;
+        int badJson = 0;
+        int oversize = 0;
+        while (conn.open) {
+            LanProtocol.Frame frame;
+            try {
+                final Socket socket = conn.socket;
+                frame = LanProtocol.readFrame(conn.in,
+                        LanProtocol.MAX_LINE_BYTES, deadline,
+                        ms -> socket.setSoTimeout(ms));
+            } catch (java.net.SocketTimeoutException e) {
+                conn.timedOut = true;
+                return;
+            } catch (IOException e) {
+                return; // reset / unbounded line / closed
+            }
+            if (frame.kind == LanProtocol.FrameKind.EOF) return;
+            deadline = System.currentTimeMillis()
+                    + LanProtocol.DEAD_AFTER_MS;
+            if (frame.kind == LanProtocol.FrameKind.OVERSIZE) {
+                if (++oversize
+                        >= LanProtocol.OVERSIZE_LINE_LIMIT) {
+                    return;
+                }
+                continue;
+            }
+            oversize = 0;
+            String line = frame.line;
             if (line.isEmpty()) continue;
             JSONObject obj = parseObject(line);
-            if (obj == null) continue;
+            if (obj == null) {
+                if (++badJson >= LanProtocol.BAD_JSON_LIMIT) {
+                    return;
+                }
+                continue;
+            }
+            badJson = 0;
             String t = obj.optString("t");
             switch (t) {
                 case "ping": {
+                    // Legit pings arrive every 10s; cap pong
+                    // replies so a ping flood cannot amplify.
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - conn.lastPongAtMs < 500) break;
+                    conn.lastPongAtMs = nowMs;
                     JSONObject pong = new JSONObject();
                     try {
                         pong.put("t", "pong");
-                        if (obj.has("ts")) pong.put("ts", obj.get("ts"));
+                        if (obj.has("ts")) {
+                            pong.put("ts", obj.get("ts"));
+                        }
                     } catch (Exception ignored) {
                     }
                     conn.send(pong);
@@ -664,8 +1054,14 @@ final class LanManager {
                 case "pong":
                     break;
                 case "bye":
+                    conn.cleanBye = true;
+                    conn.byeReason = obj.optString("reason");
                     return;
                 case "msg":
+                    if (!conn.msgRate.tryAcquire(
+                            System.currentTimeMillis())) {
+                        break; // over 300/s: drop, stay connected
+                    }
                     if (asHost) {
                         relayFromClient(conn, obj);
                     } else {
@@ -713,11 +1109,12 @@ final class LanManager {
             synchronized (this) {
                 target = clients.get(to);
             }
+            // Missing or away target: drop (no offline mailbox).
             if (target != null) target.send(env);
             return;
         }
         // Broadcast: host page (unless host is the sender, handled
-        // by caller) + every other client.
+        // by caller) + every other live client.
         if (!selfId.equals(excludeId)) postMessage(env);
         List<Conn> targets;
         synchronized (this) {
@@ -733,15 +1130,33 @@ final class LanManager {
     /**
      * Page-originated send. dataJson is any JSON value (already
      * stringified by the injected JS). toId empty = broadcast.
-     * Returns false when not in a room or over the size cap.
+     * Returns false (with lastSendError set for the page error
+     * event) when not in a room, over the size/rate cap, aimed
+     * at a missing/away peer, or when the reconnect queue is
+     * full. While RECONNECTING, sends queue up to
+     * SEND_QUEUE_LIMIT and flush on resume.
      */
     boolean sendData(String dataJson, String toId) {
-        if (state != State.HOSTING && state != State.CONNECTED) {
-            return false;
-        }
         if (dataJson == null) dataJson = "null";
         if (dataJson.getBytes(StandardCharsets.UTF_8).length
                 > LanProtocol.MAX_LINE_BYTES - 512) {
+            lastSendError = "message_too_large";
+            return false;
+        }
+        State now = state;
+        if (now != State.HOSTING && now != State.CONNECTED
+                && now != State.RECONNECTING) {
+            lastSendError = "not_connected";
+            return false;
+        }
+        if (!pageSendRate.tryAcquire(System.currentTimeMillis())) {
+            lastSendError = "rate_limited";
+            return false;
+        }
+        String to = toId == null ? "" : toId.trim();
+        if (now == State.RECONNECTING) {
+            if (sendQueue.offer(dataJson, to)) return true;
+            lastSendError = "queue_full";
             return false;
         }
         Object data;
@@ -750,9 +1165,16 @@ final class LanManager {
         } catch (Exception e) {
             data = dataJson;
         }
-        String to = toId == null ? "" : toId.trim();
         try {
-            if (state == State.HOSTING) {
+            if (now == State.HOSTING) {
+                if (!to.isEmpty() && !to.equals(selfId)) {
+                    synchronized (this) {
+                        if (!clients.containsKey(to)) {
+                            lastSendError = "peer_unavailable";
+                            return false;
+                        }
+                    }
+                }
                 JSONObject env = new JSONObject();
                 env.put("t", "msg");
                 env.put("data", data == null
@@ -768,11 +1190,32 @@ final class LanManager {
                 return true;
             }
             Conn conn = hostConn;
-            if (conn == null) return false;
+            if (conn == null) {
+                lastSendError = "not_connected";
+                return false;
+            }
+            if (sendToHost(conn, dataJson, to)) return true;
+            lastSendError = "send_failed";
+            return false;
+        } catch (Exception e) {
+            lastSendError = "send_failed";
+            return false;
+        }
+    }
+
+    private boolean sendToHost(Conn conn, String dataJson,
+                               String to) {
+        Object data;
+        try {
+            data = new JSONTokener(dataJson).nextValue();
+        } catch (Exception e) {
+            data = dataJson;
+        }
+        try {
             JSONObject env = new JSONObject();
             env.put("t", "msg");
             env.put("data", data == null ? JSONObject.NULL : data);
-            if (!to.isEmpty()) env.put("to", to);
+            if (to != null && !to.isEmpty()) env.put("to", to);
             return conn.send(env);
         } catch (Exception e) {
             return false;
@@ -783,18 +1226,26 @@ final class LanManager {
 
     /** Leave/close the room. Discovery keeps its own on/off. */
     synchronized void disconnect() {
-        joinGen++; // cancel any in-flight join attempt
+        joinGen++; // cancel any join/reconnect attempt
+        Thread t = clientThread;
+        if (t != null) t.interrupt();
         if (state == State.HOSTING) {
             JSONObject bye = new JSONObject();
             try {
                 bye.put("t", "bye");
+                bye.put("reason", "host_left");
             } catch (Exception ignored) {
             }
-            List<Conn> targets = new ArrayList<>(clients.values());
+            List<Conn> targets = new ArrayList<>(hostConns);
             clients.clear();
+            seats.clear();
             for (Conn c : targets) {
-                c.send(bye);
-                c.close();
+                if (c.authenticated) {
+                    c.send(bye);
+                    c.closeGracefully();
+                } else {
+                    c.closeNow();
+                }
             }
             unregisterNsd();
             if (serverSocket != null) {
@@ -805,15 +1256,22 @@ final class LanManager {
                 serverSocket = null;
             }
             listenPort = 0;
-        } else if (hostConn != null) {
-            JSONObject bye = new JSONObject();
-            try {
-                bye.put("t", "bye");
-            } catch (Exception ignored) {
+        } else {
+            if (hostConn != null) {
+                JSONObject bye = new JSONObject();
+                try {
+                    bye.put("t", "bye");
+                    bye.put("reason", "left");
+                } catch (Exception ignored) {
+                }
+                hostConn.send(bye);
+                hostConn.closeGracefully();
+                hostConn = null;
             }
-            hostConn.send(bye);
-            hostConn.close();
-            hostConn = null;
+            if (pendingConn != null) {
+                pendingConn.closeNow();
+                pendingConn = null;
+            }
         }
         boolean wasActive = state != State.IDLE;
         state = State.IDLE;
@@ -821,6 +1279,8 @@ final class LanManager {
         room = "";
         code = "";
         hostId = "";
+        resumeToken = "";
+        sendQueue.clear();
         stopPinger();
         releaseMulticastLockIfIdle();
         if (wasActive) {
@@ -835,19 +1295,28 @@ final class LanManager {
         releaseMulticastLockIfIdle();
     }
 
-    private void startPinger() {
+    private synchronized void startPinger() {
         stopPinger();
         pinger = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "lan-ping");
             t.setDaemon(true);
             return t;
         });
+        long intervalSec = LanProtocol.PING_INTERVAL_MS / 1000;
         pinger.scheduleWithFixedDelay(() -> {
             try {
-                JSONObject ping = new JSONObject();
-                ping.put("t", "ping");
-                ping.put("ts", System.currentTimeMillis());
                 if (state == State.HOSTING) {
+                    // Expired resume seats leave the roster.
+                    if (seats.purgeExpired(
+                            System.currentTimeMillis())) {
+                        synchronized (LanManager.this) {
+                            rebuildRosterLocked();
+                        }
+                        broadcastPeers(null);
+                        postPeers();
+                        postMessage(peersEnvelope());
+                    }
+                    JSONObject ping = pingJson();
                     List<Conn> targets;
                     synchronized (LanManager.this) {
                         targets = new ArrayList<>(clients.values());
@@ -855,14 +1324,21 @@ final class LanManager {
                     for (Conn c : targets) c.send(ping);
                 } else if (state == State.CONNECTED
                         && hostConn != null) {
-                    hostConn.send(ping);
+                    hostConn.send(pingJson());
                 }
             } catch (Exception ignored) {
             }
-        }, PING_SECONDS, PING_SECONDS, TimeUnit.SECONDS);
+        }, intervalSec, intervalSec, TimeUnit.SECONDS);
     }
 
-    private void stopPinger() {
+    private static JSONObject pingJson() throws Exception {
+        JSONObject ping = new JSONObject();
+        ping.put("t", "ping");
+        ping.put("ts", System.currentTimeMillis());
+        return ping;
+    }
+
+    private synchronized void stopPinger() {
         if (pinger != null) {
             pinger.shutdownNow();
             pinger = null;
@@ -1089,9 +1565,11 @@ final class LanManager {
         if (address == null) return;
         Map<String, byte[]> attrs = info.getAttributes();
         String v = attr(attrs, "v");
-        if (v != null && !v.equals(Integer.toString(PROTOCOL_V))) {
-            return; // incompatible protocol version
-        }
+        // Incompatible rooms stay visible, flagged, so the user
+        // learns an upgrade is needed instead of seeing an
+        // empty list and blaming the network.
+        boolean incompatible = v != null
+                && !v.equals(Integer.toString(PROTOCOL_V));
         String roomName = attr(attrs, "room");
         String hostName = attr(attrs, "host");
         String serviceName = info.getServiceName() == null
@@ -1102,7 +1580,7 @@ final class LanManager {
                 LanProtocol.sanitizeName(roomName,
                         hostName == null ? serviceName : hostName),
                 LanProtocol.sanitizeName(hostName, ""),
-                address, info.getPort());
+                address, info.getPort(), incompatible);
         synchronized (discovered) {
             discovered.put(serviceName, d);
         }
@@ -1145,16 +1623,25 @@ final class LanManager {
 
     // ---------------------------------------------------------- roster
 
-    /** Caller holds this (host side). Host first, then join order. */
+    /** Caller holds this (host side). Host first, then live
+     *  members in join order, then away seats. */
     private void rebuildRosterLocked() {
         List<Peer> list = new ArrayList<>();
-        list.add(new Peer(selfId, selfName));
+        list.add(new Peer(selfId, selfName, true, false));
         for (Conn c : clients.values()) {
-            list.add(new Peer(c.id, c.name));
+            list.add(new Peer(c.id, c.name, false, false));
+        }
+        List<LanProtocol.ResumeSeats.Seat> away =
+                seats.seats(System.currentTimeMillis());
+        away.sort((a, b) -> a.id.compareTo(b.id));
+        for (LanProtocol.ResumeSeats.Seat s : away) {
+            list.add(new Peer(s.id, s.name, false, true));
         }
         roster = list;
     }
 
+    /** Wire roster: every entry carries id/name/host, plus
+     *  away:true for held resume seats. */
     private JSONArray rosterJson() {
         JSONArray arr = new JSONArray();
         for (Peer p : roster) {
@@ -1162,6 +1649,8 @@ final class LanManager {
             try {
                 o.put("id", p.id);
                 o.put("name", p.name);
+                o.put("host", p.host || isHostPeer(p.id));
+                if (p.away) o.put("away", true);
             } catch (Exception ignored) {
             }
             arr.put(o);
@@ -1195,30 +1684,58 @@ final class LanManager {
     private List<Peer> parseRoster(JSONArray arr) {
         List<Peer> list = new ArrayList<>();
         if (arr == null) return list;
-        for (int i = 0; i < arr.length() && i < MAX_CLIENTS + 1; i++) {
+        Set<String> seen = new HashSet<>();
+        boolean anyHost = false;
+        for (int i = 0; i < arr.length()
+                && list.size() < LanProtocol.MAX_ROOM_PEOPLE; i++) {
             JSONObject o = arr.optJSONObject(i);
             if (o == null) continue;
             String id = o.optString("id").trim();
-            if (id.isEmpty() || id.length() > 64) continue;
+            if (id.isEmpty() || id.length() > 64
+                    || !seen.add(id)) {
+                continue;
+            }
+            boolean host = o.optBoolean("host", false);
+            anyHost |= host;
             list.add(new Peer(id, LanProtocol.sanitizeName(
-                    o.optString("name"), "StarDock")));
+                    o.optString("name"), "StarDock"),
+                    host, o.optBoolean("away", false)));
+        }
+        // Older hosts omitted the wire host flag; the roster is
+        // host-first by convention, so infer it.
+        if (!anyHost && !list.isEmpty()) {
+            Peer first = list.get(0);
+            list.set(0, new Peer(first.id, first.name,
+                    true, first.away));
         }
         return list;
     }
 
     // ------------------------------------------------------- JS-facing
 
+    /**
+     * Standard state() shape {connected, role:'host'|'peer'|
+     * 'none', room, selfId, peerCount}, with the legacy Android
+     * fields kept for one compatibility cycle: state, id, name,
+     * peers (headcount), code (host only), v. isHost mirrors
+     * the iOS dialect.
+     */
     String stateJson() {
         JSONObject o = new JSONObject();
         try {
+            boolean connected = state == State.HOSTING
+                    || state == State.CONNECTED;
+            o.put("connected", connected);
+            o.put("role", state == State.HOSTING ? "host"
+                    : state == State.IDLE ? "none" : "peer");
+            o.put("room", room);
+            o.put("selfId", selfId);
+            o.put("peerCount", roster.size());
             o.put("state", state.name().toLowerCase(
                     java.util.Locale.ROOT));
-            o.put("role", state == State.HOSTING ? "host"
-                    : state == State.CONNECTED
-                    || state == State.JOINING ? "client" : "none");
             o.put("id", selfId);
             o.put("name", selfName);
-            o.put("room", room);
+            o.put("isHost", state == State.HOSTING);
             if (state == State.HOSTING) o.put("code", code);
             o.put("peers", roster.size());
             o.put("v", PROTOCOL_V);
@@ -1227,6 +1744,7 @@ final class LanManager {
         return o.toString();
     }
 
+    /** peers(): [{id, name, host, self, away}]. */
     String peersJson() {
         JSONArray arr = new JSONArray();
         for (Peer p : roster) {
@@ -1234,8 +1752,9 @@ final class LanManager {
             try {
                 o.put("id", p.id);
                 o.put("name", p.name);
+                o.put("host", p.host || isHostPeer(p.id));
                 o.put("self", p.id.equals(selfId));
-                o.put("host", isHostPeer(p.id));
+                o.put("away", p.away);
             } catch (Exception ignored) {
             }
             arr.put(o);

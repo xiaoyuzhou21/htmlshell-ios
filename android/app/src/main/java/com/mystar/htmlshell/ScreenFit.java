@@ -430,4 +430,36 @@ public final class ScreenFit {
     public static int clamp(int v, int min, int max) {
         return Math.max(min, Math.min(max, v));
     }
+
+    // Edge-reveal strip (hidden dock / immersive exit): narrow
+    // band centred on the handle, so it eats as little edge
+    // scrolling as possible while staying swipeable.
+    public static final int EDGE_STRIP_WIDTH_DP = 12;
+    /** Strip spans handle centre Y ± this many dp. */
+    public static final int EDGE_STRIP_HALF_HEIGHT_DP = 90;
+    /** Inward travel (dp) that counts as a reveal swipe. */
+    public static final int EDGE_REVEAL_TRAVEL_DP = 18;
+    /** Inward must dominate vertical drift by this ratio. */
+    public static final float EDGE_REVEAL_RATIO = 1.3f;
+
+    /**
+     * Inward swipe distance from the edge strip, signed by the
+     * side the dock is parked on: on the left edge inward is
+     * rightward, on the right edge inward is leftward. (The old
+     * code always assumed the right edge, so a left-parked dock
+     * could never be swiped awake.)
+     */
+    public static float edgeInwardPx(boolean dockLeft, float downX,
+                                     float x) {
+        return dockLeft ? (x - downX) : (downX - x);
+    }
+
+    /** True when a strip swipe should reveal the dock. */
+    public static boolean edgeReveal(boolean dockLeft, float downX,
+                                     float x, float dyPx,
+                                     float travelPx) {
+        float inward = edgeInwardPx(dockLeft, downX, x);
+        return inward > travelPx
+                && inward > Math.abs(dyPx) * EDGE_REVEAL_RATIO;
+    }
 }

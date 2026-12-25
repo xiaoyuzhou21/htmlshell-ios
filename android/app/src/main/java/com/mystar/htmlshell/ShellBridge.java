@@ -71,6 +71,11 @@ final class ShellBridge {
         // Host enforces local-top-page-only for sending.
         boolean bridgeLanSend(String dataJson, String toId);
 
+        /** Error code for the last refused bridgeLanSend, so the
+         *  injected JS can dispatch its kind:'error' event in the
+         *  same turn send() returns false. */
+        String bridgeLanSendError();
+
         String bridgeLanState();
 
         String bridgeLanPeers();
@@ -142,6 +147,11 @@ final class ShellBridge {
     @JavascriptInterface
     public boolean lanSend(String dataJson, String toId) {
         return host.bridgeLanSend(dataJson, toId);
+    }
+
+    @JavascriptInterface
+    public String lanSendError() {
+        return host.bridgeLanSendError();
     }
 
     @JavascriptInterface

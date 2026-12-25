@@ -10,6 +10,7 @@
     <string name="profiles">多开配置</string>
     <string name="current_profile">当前配置：%1$s</string>
     <string name="dock_handle_desc">星坞悬窗，轻点展开</string>
+    <string name="dock_expand_desc">展开星坞按键</string>
     <string name="dock_back">返回</string>
     <string name="dock_home">主页</string>
     <string name="dock_forward">前进</string>
@@ -194,6 +195,7 @@
     <string name="lan_status_hosting">已创建房间，等待同伴加入</string>
     <string name="lan_status_joining">正在连接房间…</string>
     <string name="lan_status_connected">已加入房间</string>
+    <string name="lan_status_reconnecting">连接断开，正在自动重连…</string>
     <string name="lan_status_discovering">正在搜索附近房间…</string>
     <string name="lan_code_label">配对码（告诉同伴）</string>
     <string name="lan_address">手动加入地址：%1$s</string>
@@ -201,6 +203,8 @@
     <string name="lan_peers_title">成员（%1$d）</string>
     <string name="lan_peer_host">房主</string>
     <string name="lan_peer_me">我</string>
+    <string name="lan_peer_away">离线重连中</string>
+    <string name="lan_room_needs_upgrade">需升级星坞后加入</string>
     <string name="lan_name_label">我的名字</string>
     <string name="lan_name_hint">例如：小明的手机</string>
     <string name="lan_create">创建房间</string>
@@ -225,9 +229,14 @@
     <string name="lan_err_not_lan">只允许连接局域网地址。</string>
     <string name="lan_err_invalid">请填写正确的 IP:端口和 4 位配对码。</string>
     <string name="lan_err_room_full">房间已满。</string>
+    <string name="lan_err_rate_limited">配对码尝试太多次，请等半分钟再试。</string>
+    <string name="lan_err_bad_version">对方星坞版本与当前不兼容，请升级后再加入。</string>
+    <string name="lan_err_host_timeout">与房主连接已断开，自动重连未成功。</string>
+    <string name="lan_err_kicked">你已被房主移出房间。</string>
     <string name="lan_err_nsd">房间已创建，但局域网广播失败：同伴可能搜不到，请让同伴用下方地址手动加入。</string>
     <string name="lan_toast_hosting">房间已创建，把配对码告诉同伴。</string>
     <string name="lan_toast_connected">已加入房间。</string>
+    <string name="lan_toast_reconnected">已重新连接房间。</string>
     <!-- 1.5.1 GitHub links + update self-check -->
     <string name="about_links_title">链接与更新</string>
     <string name="update_check">检查更新</string>

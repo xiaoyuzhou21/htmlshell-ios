@@ -33,7 +33,7 @@ try {
 const APP_NAME = '星坞 StarDock';
 let mainWindow = null;
 let lan = null;
-let lanState = { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 };
+let lanState = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: '', selfId: '', peerCount: 0 };
 let lanPeers = [];
 let lanCode = '';
 
@@ -193,7 +193,7 @@ function lanAvailable() { return !!createLan; }
 function ensureLan() {
   if (!createLan) return null;
   if (lan) return lan;
-  lan = createLan({ deviceName: settings.deviceName, deviceId: settings.deviceId });
+  lan = createLan({ deviceName: settings.deviceName, deviceId: settings.deviceId, appVersion: app.getVersion(), platform: 'desktop' });
   const forward = (kind) => (payload) => {
     if (kind === 'peers') lanPeers = Array.isArray(payload) ? payload : (payload && payload.peers) || [];
     if (kind === 'state') {
@@ -209,6 +209,7 @@ function ensureLan() {
     lan.on('peers', forward('peers'));
     lan.on('state', forward('state'));
     lan.on('error', forward('error'));
+    lan.on('sync', forward('sync'));
   }
   syncLanSnapshot();
   return lan;
@@ -218,6 +219,8 @@ function normalizeLanState(s) {
   return {
     connected: !!s.connected,
     role: s.role || (s.connected ? 'peer' : 'none'),
+    state: s.state || (s.reconnecting ? 'reconnecting' : s.connected ? (s.role === 'host' ? 'hosting' : 'connected') : 'idle'),
+    reconnecting: !!s.reconnecting,
     room: s.room || '',
     selfId: s.selfId || settings.deviceId,
     peerCount: typeof s.peerCount === 'number' ? s.peerCount : lanPeers.length
@@ -425,7 +428,7 @@ const handlers = {
   'lan:host': async ({ roomName }) => {
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
-    const result = await inst.host({ roomName: String(roomName || settings.deviceName + ' 的星坞') });
+    const result = await inst.host(String(roomName || settings.deviceName + ' 的星坞'));
     if (result && result.code) lanCode = String(result.code);
     else if (result && result.pairingCode) lanCode = String(result.pairingCode);
     syncLanSnapshot();
@@ -440,23 +443,30 @@ const handlers = {
   'lan:join': async ({ room, host, port, code }) => {
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
-    await inst.join({ room, host, port, code: String(code || '') });
+    // 发现列表传 room 对象、手动加入传 host/port，统一解析（此前 room 对象未拆导致加入失败）
+    const targetHost = host || (room && (room.address || room.host));
+    const targetPort = port || (room && room.port);
+    if (room && room.needsUpgrade) {
+      const err = new Error('join rejected: bad_version');
+      err.reason = 'bad_version';
+      throw err;
+    }
+    await inst.join({ host: targetHost, port: targetPort, code: String(code || '') });
     syncLanSnapshot();
     return lanSnapshot();
   },
   'lan:leave': async () => {
     if (lan && typeof lan.leave === 'function') await lan.leave();
-    lanState = { connected: false, role: 'none', room: '', selfId: settings.deviceId, peerCount: 0 };
+    lanState = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: '', selfId: settings.deviceId, peerCount: 0 };
     lanPeers = []; lanCode = '';
     return lanSnapshot();
   },
   'lan:send': ({ data, to }) => {
     const inst = ensureLan();
     if (!inst) return false;
-    if (to && typeof inst.send === 'function') inst.send(data, to);
-    else if (typeof inst.broadcast === 'function') inst.broadcast(data);
-    else if (typeof inst.send === 'function') inst.send(data);
-    return true;
+    if (typeof inst.send === 'function') return inst.send(data, to || undefined);
+    if (typeof inst.broadcast === 'function') return inst.broadcast(data);
+    return false;
   },
   /* ---- DevPush 一条龙 ---- */
   'devpush:state': () => ({ projectPath: dpProjectPath || settings.lastProjectPath || '',

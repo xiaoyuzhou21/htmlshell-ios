@@ -156,8 +156,11 @@ async function main() {
   const raw = rawClient(port);
   raw.send({ t: 'hello', v: 1, code, name: '原始客户端', id: 'raw-3333' });
   const welcome = await raw.waitLine((l) => l.t === 'welcome', 'raw welcome');
-  check('raw hello 收到 welcome（含 peers）',
-    welcome.room === '测试房间' && Array.isArray(welcome.peers) && welcome.peers.length === 4);
+  check('raw hello 收到 welcome（v=1/id/room/peers/host，P0-1）',
+    welcome.v === 1 && welcome.id === 'raw-3333' && welcome.room === '测试房间' &&
+    Array.isArray(welcome.peers) && welcome.peers.length === 4 &&
+    welcome.peers.every((x) => x.id && x.name && typeof x.host === 'boolean') &&
+    welcome.host && welcome.host.id === host.deviceId);
 
   raw.send({ t: 'msg', data: { tag: 'spoof' }, from: 'peer-2222' }); // 伪造 from
   await waitFor(() => findMsg(box1, 'spoof'), 'spoof relay');
@@ -380,7 +383,7 @@ async function main() {
   try {
     await peerC.join({ host: '127.0.0.1', port: h2.port, code: h2.code });
   } catch (e) { coolErr = e; }
-  check('限流冷却期内正确码也被拒（30s 冷却）', !!coolErr && coolErr.reason === 'bad_code');
+  check('限流冷却期内正确码也被拒 rate_limited（30s 冷却）', !!coolErr && coolErr.reason === 'rate_limited');
   await host2.leave();
 
   /* ---------- 第三房间：hello 超时 / 无换行超限断开 ---------- */

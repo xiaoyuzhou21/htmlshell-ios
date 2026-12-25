@@ -7,8 +7,15 @@ package com.mystar.htmlshell;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Pure-logic helpers for the 1.5 experimental LAN multiplayer
@@ -23,6 +30,47 @@ final class LanProtocol {
 
     /** Hard cap for one protocol line, in bytes (256KB). */
     static final int MAX_LINE_BYTES = 256 * 1024;
+
+    // ---- Standard parameter table (lan-protocol standardization).
+    // Every endpoint must use exactly these values; they are the
+    // single source of truth the unit tests pin down.
+    /** Absolute hello deadline; dripping bytes never extends it. */
+    static final int HELLO_TIMEOUT_MS = 5_000;
+    /** Keepalive ping interval, both directions. */
+    static final int PING_INTERVAL_MS = 10_000;
+    /** No complete inbound line for this long = peer is dead. */
+    static final int DEAD_AFTER_MS = 30_000;
+    /** Room capacity including the host. */
+    static final int MAX_ROOM_PEOPLE = 16;
+    /** Display-name cap in chars (sanitizeName). */
+    static final int MAX_NAME_CHARS = 32;
+    /** Pairing-code failures before cooldown, per source address. */
+    static final int CODE_FAIL_LIMIT = 5;
+    /** Pairing-code cooldown after CODE_FAIL_LIMIT failures. */
+    static final int CODE_COOLDOWN_MS = 30_000;
+    /** Application messages per second per connection. */
+    static final int MSG_RATE_PER_SEC = 300;
+    /** Token-bucket burst allowance for application messages. */
+    static final int MSG_BURST = 600;
+    /** Consecutive invalid-JSON lines before disconnect. */
+    static final int BAD_JSON_LIMIT = 10;
+    /** Consecutive oversize lines before disconnect. */
+    static final int OVERSIZE_LINE_LIMIT = 3;
+    /** A line with no newline past this many bytes is fatal. */
+    static final int MAX_DISCARD_BYTES = 512 * 1024;
+    /** Per-connection queued write bytes before the slow member
+     *  is disconnected instead of stalling the relay. */
+    static final int WRITE_BACKLOG_LIMIT_BYTES = 4 * 1024 * 1024;
+    /** Unauthenticated (pre-hello) connections the host holds. */
+    static final int MAX_UNAUTHENTICATED = 16;
+    /** Total simultaneous host-side connections. */
+    static final int MAX_TOTAL_CONNECTIONS = 32;
+    /** How long a dropped member's seat is held for resume. */
+    static final int RESUME_SEAT_MS = 90_000;
+    /** Total auto-reconnect window after an unexpected drop. */
+    static final int RECONNECT_WINDOW_MS = 120_000;
+    /** Page sends queued while reconnecting. */
+    static final int SEND_QUEUE_LIMIT = 100;
 
     /** Thrown when a peer sends a line longer than the cap. */
     static final class LineTooLongException extends IOException {
@@ -59,6 +107,292 @@ final class LanProtocol {
         int len = bytes.length;
         if (len > 0 && bytes[len - 1] == '\r') len--;
         return new String(bytes, 0, len, StandardCharsets.UTF_8);
+    }
+
+    /** Lets the frame reader arm the socket timeout per byte. */
+    interface TimeoutSetter {
+        void setTimeoutMs(int ms) throws IOException;
+    }
+
+    enum FrameKind { LINE, OVERSIZE, EOF }
+
+    static final class Frame {
+        final FrameKind kind;
+        final String line; // only for LINE
+
+        Frame(FrameKind kind, String line) {
+            this.kind = kind;
+            this.line = line;
+        }
+    }
+
+    /**
+     * Read one NDJSON frame with an absolute deadline.
+     *
+     * Unlike readLineLimited this never throws for a merely
+     * oversize line: the line is discarded up to its newline and
+     * reported as OVERSIZE so the caller can count consecutive
+     * violations (disconnect at OVERSIZE_LINE_LIMIT). A peer that
+     * never sends a newline is cut off after MAX_DISCARD_BYTES
+     * (LineTooLongException) so buffering stays bounded.
+     *
+     * deadlineMs is an absolute epoch-ms instant (0 = none). The
+     * socket timeout is re-armed to the *remaining* time before
+     * every byte, so drip-feeding bytes cannot extend the hello
+     * deadline or the dead-peer window. A partial line at EOF is
+     * discarded and reported as EOF, never delivered.
+     */
+    static Frame readFrame(InputStream in, int maxBytes,
+                           long deadlineMs, TimeoutSetter setter)
+            throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(256);
+        boolean oversize = false;
+        long discarded = 0;
+        while (true) {
+            if (deadlineMs > 0) {
+                long remaining = deadlineMs
+                        - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    throw new SocketTimeoutException("deadline");
+                }
+                if (setter != null) {
+                    setter.setTimeoutMs((int) Math.min(
+                            remaining, Integer.MAX_VALUE));
+                }
+            }
+            int b = in.read();
+            if (b == -1) return new Frame(FrameKind.EOF, null);
+            if (b == '\n') {
+                if (oversize) {
+                    return new Frame(FrameKind.OVERSIZE, null);
+                }
+                byte[] bytes = buf.toByteArray();
+                int len = bytes.length;
+                if (len > 0 && bytes[len - 1] == '\r') len--;
+                return new Frame(FrameKind.LINE, new String(
+                        bytes, 0, len, StandardCharsets.UTF_8));
+            }
+            if (oversize) {
+                if (++discarded > MAX_DISCARD_BYTES) {
+                    throw new LineTooLongException();
+                }
+                continue;
+            }
+            buf.write(b);
+            if (buf.size() > maxBytes) {
+                oversize = true;
+                discarded = buf.size();
+                buf.reset();
+            }
+        }
+    }
+
+    /** hello.id rule: non-empty, at most 64 chars, never the
+     *  host's own id (that would impersonate the host in the
+     *  roster and break directed routing). */
+    static boolean isValidPeerId(String id, String hostId) {
+        if (id == null) return false;
+        String s = id.trim();
+        return !s.isEmpty() && s.length() <= 64
+                && !s.equals(hostId);
+    }
+
+    /** Token bucket: MSG_RATE_PER_SEC sustained, MSG_BURST burst. */
+    static final class RateLimiter {
+        private double tokens = MSG_BURST;
+        private long lastMs = -1;
+
+        synchronized boolean tryAcquire(long nowMs) {
+            if (lastMs < 0) lastMs = nowMs;
+            double refill = (nowMs - lastMs)
+                    * (MSG_RATE_PER_SEC / 1000.0);
+            if (refill > 0) {
+                tokens = Math.min(MSG_BURST, tokens + refill);
+                lastMs = nowMs;
+            }
+            if (tokens >= 1.0) {
+                tokens -= 1.0;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    /**
+     * Pairing-code throttle, unified across endpoints: after
+     * CODE_FAIL_LIMIT consecutive wrong codes from one source
+     * address, that address is cooled down for CODE_COOLDOWN_MS
+     * and even a correct code is refused (rate_limited) until the
+     * cooldown expires. Attempts during cooldown neither extend
+     * it nor count; a success clears the record.
+     */
+    static final class CodeRateLimiter {
+        // ip -> {consecutiveFailures, cooldownUntilMs}
+        private final Map<String, long[]> byIp = new HashMap<>();
+
+        synchronized boolean isCoolingDown(String ip, long nowMs) {
+            long[] rec = byIp.get(ip);
+            if (rec == null) return false;
+            if (rec[1] > nowMs) return true;
+            if (rec[1] > 0) byIp.remove(ip); // cooldown served
+            return false;
+        }
+
+        /** Record one wrong code. True when this failure starts
+         *  (or is inside) a cooldown. */
+        synchronized boolean recordFailure(String ip, long nowMs) {
+            if (isCoolingDown(ip, nowMs)) return true;
+            long[] rec = byIp.get(ip);
+            if (rec == null) {
+                rec = new long[]{0, 0};
+                byIp.put(ip, rec);
+            }
+            rec[0]++;
+            if (rec[0] >= CODE_FAIL_LIMIT) {
+                rec[1] = nowMs + CODE_COOLDOWN_MS;
+                return true;
+            }
+            return false;
+        }
+
+        synchronized void recordSuccess(String ip) {
+            byIp.remove(ip);
+        }
+
+        synchronized void clear() {
+            byIp.clear();
+        }
+    }
+
+    /** 128-bit resume token as 32 lowercase hex chars. */
+    static String generateResumeToken(SecureRandom random) {
+        byte[] raw = new byte[16];
+        random.nextBytes(raw);
+        StringBuilder sb = new StringBuilder(32);
+        for (byte b : raw) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Seats held for dropped members (resume). A seat keeps the
+     * member in the roster as away:true for RESUME_SEAT_MS; the
+     * member reclaims it by presenting the resume token issued
+     * in its welcome, without the pairing code. Claiming consumes
+     * the seat (the host issues a fresh token in the new
+     * welcome, so tokens rotate on every resume).
+     */
+    static final class ResumeSeats {
+        static final class Seat {
+            final String id;
+            final String name;
+            final String token;
+            final long expiresAtMs;
+
+            Seat(String id, String name, String token,
+                 long expiresAtMs) {
+                this.id = id;
+                this.name = name;
+                this.token = token;
+                this.expiresAtMs = expiresAtMs;
+            }
+        }
+
+        private final Map<String, Seat> byId = new HashMap<>();
+
+        synchronized void reserve(Seat seat) {
+            byId.put(seat.id, seat);
+        }
+
+        /** Claim by id + token; null when unknown/expired/wrong. */
+        synchronized Seat claim(String id, String token,
+                                long nowMs) {
+            Seat seat = live(id, nowMs);
+            if (seat == null || token == null
+                    || !codeEquals(seat.token, token)) {
+                return null;
+            }
+            byId.remove(id);
+            return seat;
+        }
+
+        synchronized Seat live(String id, long nowMs) {
+            Seat seat = byId.get(id);
+            if (seat != null && seat.expiresAtMs <= nowMs) {
+                byId.remove(id);
+                return null;
+            }
+            return seat;
+        }
+
+        synchronized void remove(String id) {
+            byId.remove(id);
+        }
+
+        synchronized void clear() {
+            byId.clear();
+        }
+
+        /** Live seats, expired ones purged. True when purging
+         *  changed the set (caller rebroadcasts the roster). */
+        synchronized boolean purgeExpired(long nowMs) {
+            boolean changed = false;
+            Iterator<Seat> it = byId.values().iterator();
+            while (it.hasNext()) {
+                if (it.next().expiresAtMs <= nowMs) {
+                    it.remove();
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+
+        synchronized List<Seat> seats(long nowMs) {
+            purgeExpired(nowMs);
+            return new ArrayList<>(byId.values());
+        }
+
+        synchronized int size(long nowMs) {
+            purgeExpired(nowMs);
+            return byId.size();
+        }
+    }
+
+    /** Auto-reconnect backoff: 1/2/4/8/15s, then 15s steps. */
+    static long reconnectDelayMs(int attempt) {
+        long[] steps = {1_000, 2_000, 4_000, 8_000, 15_000};
+        if (attempt < 0) attempt = 0;
+        return steps[Math.min(attempt, steps.length - 1)];
+    }
+
+    /** Bounded FIFO of page sends held while reconnecting. */
+    static final class SendQueue {
+        private final ArrayDeque<String[]> queue =
+                new ArrayDeque<>();
+
+        synchronized boolean offer(String dataJson, String toId) {
+            if (queue.size() >= SEND_QUEUE_LIMIT) return false;
+            queue.add(new String[]{dataJson, toId});
+            return true;
+        }
+
+        synchronized String[] peek() {
+            return queue.peek();
+        }
+
+        synchronized String[] poll() {
+            return queue.poll();
+        }
+
+        synchronized int size() {
+            return queue.size();
+        }
+
+        synchronized void clear() {
+            queue.clear();
+        }
     }
 
     /** 4-digit pairing code, zero-padded ("0000".."9999"). */
@@ -179,7 +513,8 @@ final class LanProtocol {
         String s = name == null ? "" : name;
         StringBuilder sb = new StringBuilder();
         boolean lastSpace = true; // also trims leading space
-        for (int i = 0; i < s.length() && sb.length() < 32; i++) {
+        for (int i = 0; i < s.length()
+                && sb.length() < MAX_NAME_CHARS; i++) {
             char c = s.charAt(i);
             if (c < 0x20 || c == 0x7F) continue;
             if (Character.isWhitespace(c)) {

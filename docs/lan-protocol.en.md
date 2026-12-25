@@ -1,205 +1,301 @@
-# StarDock LAN Multiplayer Protocol v1
+# StarDock LAN Protocol v1 (with v1.1 backward-compatible additions)
 
-> ⚠️ **Experimental**: This is the fixed protocol v1 for StarDock v4 experimental LAN multiplayer. Local network only (same Wi-Fi); never exposed to the public internet and never relayed through a cloud server. v1 traffic is **plaintext** — do not send sensitive data. Shared by iOS, Android, and the future desktop builds (DMG/EXE).
+> ⚠️ **Experimental**: same LAN (same Wi-Fi) only; never exposed to the internet, no cloud server involved. v1 transport is **plaintext** — do not send sensitive data. iOS, Android and desktop share this protocol.
 >
-> 中文版：[lan-protocol.md](lan-protocol.md)
+> 中文版：[lan-protocol.md](lan-protocol.md) (the parameter tables in both files MUST stay identical; edit both together)
+>
+> This file is the **single normative specification** for the LAN protocol. The research/design drafts under `docs/lan/` are **non-normative**; on conflict this file wins.
+> Machine-readable test vectors: [lan-test-vectors.json](lan-test-vectors.json).
+
+## 0. Normative language and versioning
+
+- **MUST**: parameters and fields affecting interop or security; no platform may deviate.
+- **SHOULD**: follow by default; record reasons for deviations. **MAY**: optional.
+- Three version numbers, three jobs:
+  - Protocol major `v` (integer; TXT `v` + `hello.v` + `welcome.v`): bump only for breaking changes; reply `bad_version` on mismatch, never silently corrupt.
+  - Capability set `caps` (new in v1.1; `hello.caps[]` / `welcome.caps[]`): optional features, append-only, intersected by both sides, unknown caps ignored. Current caps: `resume`, `clock`, `sync-hook`, `bye-reason`.
+  - App version `app` (new in v1.1; `hello.app{platform,version}`): diagnostics only, never part of negotiation.
+- Fields are only added, never removed or redefined; removing/redefining a field means bumping `v`. Features ship via caps, never via quietly changed fields.
+- Unknown `t` values and unknown fields are ignored: no error reply, no disconnect (forward compatibility).
 
 ## 1. Overview
 
-- **Discovery**: mDNS / DNS-SD (Bonjour on iOS, NSD on Android, system mDNS on desktop), service type `_stardock._tcp`.
-- **Transport**: one TCP connection, UTF-8, newline-delimited JSON (one complete JSON object per line, terminated by `\n`), max 256KB per line.
-- **Topology**: star. The room creator is the **host**; everyone else is a **peer**. All messages are relayed by the host (broadcast or directed); peers never connect to each other directly.
-- **Trust**: a 4-digit pairing code shown by the host and typed by the joiner. Connections that fail the code check never enter the room.
-- **App layer**: HTML pages send/receive arbitrary JSON via the JS API `window.StarDockLAN`; native code owns discovery, connection, handshake, heartbeat, and relay. Pages never touch sockets.
+- **Discovery**: mDNS / DNS-SD (iOS Bonjour, Android NSD, desktop mDNS), service type `_stardock._tcp`.
+- **Transport**: long-lived TCP, UTF-8, newline-delimited JSON (one complete JSON object per line, `\n`-terminated).
+- **Topology**: star. The room creator is the **host**; everyone else is a **peer**. All messages relay through the host; peers never connect directly. Host leaving ends the room (no host migration).
+- **Trust**: 4-digit pairing code shown by the host and typed by joiners. Unverified connections never enter the room.
+- **App layer**: HTML pages send/receive arbitrary JSON via the JS API `window.StarDockLAN` (§6); native code owns discovery, connection, handshake, heartbeat, reconnect and relay. Pages never touch sockets.
 
-## 2. Service Discovery
+## 2. Parameter table (MUST, single source of truth)
 
-The host advertises an mDNS service when creating a room:
+All platform constants MUST match this table; vector certification is judged against it.
+
+| Parameter | Standard value |
+|---|---|
+| Max line size | 256KB = 262144 bytes (excluding newline, counted in bytes) |
+| Max no-newline buffer | 512KB, then disconnect |
+| Hello deadline | 5s absolute (from connect; dripped bytes do not reset it) |
+| Ping interval / dead-peer | 10s / 30s with no inbound data |
+| Room capacity | 16 people (including host and away reserved seats) |
+| Pairing-code rate limit | 5 consecutive failures per source → 30s cooldown (`rate_limited` during cooldown) |
+| App-message rate limit | 300 msgs/s/connection, token bucket burst 600, excess dropped, no disconnect |
+| Invalid JSON lines | 10 consecutive → disconnect |
+| Oversize lines | 3 consecutive → disconnect (single oversize line dropped and counted) |
+| Write backpressure | >4MB queued per connection → disconnect that member |
+| Connection caps | 32 total host connections, 16 unauthenticated (pre-hello) |
+| Name / room-name truncation | 32 / 48 characters (control characters stripped) |
+| hello.id | non-empty, ≤64 characters, must not equal the host id |
+| Resume seat retention | 90s (`peers` marked `away:true`) |
+| Auto-reconnect | backoff 1/2/4/8/15s (last value repeats), 120s total window |
+| Reconnect send queue | ≤100 messages, overflow raises `send_queue_full` error event |
+| Single join-attempt timeout | 5s |
+
+## 3. Discovery and manual join
+
+The host advertises an mDNS service:
 
 | Item | Value |
 |---|---|
 | Service type | `_stardock._tcp` (domain `local.`) |
-| Instance name | `StarDock-<short-id>` (short form of the host device id, e.g. first 6 hex chars; name collisions follow normal mDNS renaming) |
-| Port | Host TCP listen port (system-assigned or fixed; the SRV record is authoritative) |
-| TXT records | `v=1` (protocol version), `room=<room name>`, `host=<host device name>` |
+| Instance name | `StarDock-<shortid>` (renamed per mDNS rules on conflict) |
+| Port | Host TCP listen port (per SRV record) |
+| TXT records | `v=1`, `room=<room name>`, `host=<host device name>`, `caps=resume,clock,sync-hook,bye-reason` (optional, v1.1) |
 
-Rules:
+Rules (MUST):
 
-- TXT carries display/version info only — **never the pairing code, the full device id, or any secret**. Discovery is not trust: seeing a room does not grant entry.
-- Joiners browse `_stardock._tcp`, render the room list from TXT `room`/`host`, and on selection resolve SRV/A/AAAA to the host address/port, then open TCP.
-- When the host leaves the room, is reclaimed in the background, or disables multiplayer, it must unregister the mDNS service; joiners remove vanished rooms from the list (for an established connection, TCP disconnect is authoritative).
-- Platform notes: iOS uses `NWListener` (advertise + listen) / `NWBrowser` (browse); Info.plist must contain `NSLocalNetworkUsageDescription` and `NSBonjourServices` including `_stardock._tcp`. Android uses `NsdManager.registerService` / `discoverServices` / `resolveService`; mind the Wi-Fi `MulticastLock` on older releases. Desktop uses system mDNS (Bonjour/Avahi/Windows mDNS) with the same service type.
-- If multicast is blocked (AP isolation / guest network), discovery fails; the UI must show troubleshooting hints. Manual IP:port entry is a reserved v1.x fallback and does not change the handshake.
+- TXT carries display/version info only, **never the pairing code, resumeToken, full device id, or any secret**. Discovery is not trust.
+- Rooms with incompatible TXT `v` are **shown but marked "upgrade needed"** (`compatible:false`, `needsUpgrade:true`), never silently filtered, and cannot be joined.
+- The host unregisters mDNS (goodbye) on leaving/closing; connected peers rely on TCP disconnect.
+- Platform notes: iOS Info.plist needs `NSLocalNetworkUsageDescription` and `NSBonjourServices` (including `_stardock._tcp`); Android should mind `MulticastLock` on old versions; desktop must mind firewalls and the Windows network profile.
+- When multicast is blocked (AP isolation / guest networks), discovery fails: the UI must show troubleshooting guidance and offer **manual IP:port join** as fallback (same handshake).
+- Manual join MUST validate private addresses: only loopback, private (10/8, 172.16/12, 192.168/16), link-local (169.254/16, fe80::/10), unique-local IPv6 (fc00::/7) and `.local` names are allowed; public addresses and ordinary hostnames are rejected locally with `not_lan` and no connection is attempted.
 
-## 3. Transport
+## 4. Transport and handshake
 
-- TCP, UTF-8, **one JSON object per line**, separated by `\n` (0x0A); newlines inside JSON strings must be escaped (standard JSON serialization guarantees this).
-- **Max 256KB per line** (bytes before the newline). Oversized lines are dropped and counted; a connection whose buffer keeps growing past the limit without a newline, or that repeatedly sends oversized lines, is closed.
-- Senders must not split one JSON object across lines; receivers must buffer by line and tolerate arbitrary TCP segmentation/coalescing.
-- After connecting, the joiner must send the first packet `hello` within **5 seconds**, or the host disconnects it.
-- `TCP_NODELAY` is recommended for small messages. Heartbeat: see §5.
+### 4.1 Transport
 
-## 4. Handshake and Pairing
+- TCP, UTF-8, one JSON object per line separated by `\n` (0x0A); tolerate arbitrary fragmentation/coalescing and CRLF; ignore empty lines.
+- Line-size and invalid-line handling per the parameter table. Senders must not split one JSON object across lines.
+- SHOULD enable `TCP_NODELAY`.
 
-### 4.1 Pairing code
+### 4.2 Pairing code
 
-- On room creation the host generates a **4-digit** code (`0000`–`9999`, leading zeros kept) and shows it prominently; the joiner types it on their own device.
-- The code only proves "the joiner can see the host's screen" (physical presence). With only 10,000 combinations, the host must:
-  - rate-limit failures per source: after a threshold (e.g. 5 failures), cool down (e.g. 30s) or rotate the code;
-  - never put the code in TXT records, logs, or any broadcast message;
-  - generate a fresh code whenever the room closes or is recreated.
-- QR pairing is reserved for v2: the QR code may encode the room identifier + pairing code (and, in later versions, a certificate fingerprint); handshake semantics stay unchanged.
+- The host generates a 4-digit code (`0000`–`9999`, leading zeros kept), shown prominently; joiners type it on their own device.
+- The host MUST: rate-limit failures per source (parameter table), compare in constant time, keep the code out of TXT/logs/broadcasts, invalidate it when the room closes, and generate a new one per room.
+- QR pairing is reserved for v2 with unchanged handshake semantics.
 
-### 4.2 First packet and reply
+### 4.3 First packet and reply (schema)
 
-The joiner's first packet (and only the first) is:
+The joiner's first packet (and only the first; non-`hello` before handshake disconnects):
 
 ```json
-{"t":"hello","v":1,"code":"1234","name":"Device name","id":"uuid"}
+{"t":"hello","v":1,"code":"1234","name":"device name","id":"uuid",
+ "caps":["resume","clock","sync-hook","bye-reason"],
+ "app":{"platform":"desktop","version":"1.0.1"},
+ "resumeToken":"<optional, v1.1 reconnect>"}
 ```
 
-| Field | Meaning |
-|---|---|
-| `t` | Always `"hello"` |
-| `v` | Protocol version; `1` for v1 |
-| `code` | The 4-digit pairing code as typed (string, leading zeros kept) |
-| `name` | Joiner device name (display only; host truncates and sanitizes) |
-| `id` | Joiner device id (UUID string; stable across reconnects of the same device) |
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `t` | string | MUST | fixed `"hello"` |
+| `v` | int | MUST | protocol version, `1` for v1; mismatch → `bad_version` |
+| `code` | string | MUST* | 4-digit pairing code; *may be empty with a valid resumeToken |
+| `name` | string | SHOULD | device name; host strips/truncates to 32 chars |
+| `id` | string | MUST | device id, stable across reconnects; empty/>64/equal to host id → `bad_hello` |
+| `caps` | string[] | MAY | v1.1 capability set |
+| `app` | object | MAY | `{platform,version}`, diagnostics only |
+| `resumeToken` | string | MAY | v1.1 code-free resume credential (memory only; never persisted or logged) |
 
-After checking version and code, the host replies with one of:
+The host replies with one of:
 
 ```json
-{"t":"welcome","room":"Room name","peers":[{"id":"...","name":"...","host":true}]}
+{"t":"welcome","v":1,"id":"<joiner id>","room":"room name",
+ "peers":[{"id":"...","name":"...","host":true,"away":false}],
+ "host":{"id":"...","name":"..."},
+ "caps":["resume","clock","sync-hook","bye-reason"],
+ "resumeToken":"<issued when resume negotiated>","resumed":true}
 {"t":"reject","reason":"bad_code"}
 ```
 
-- `welcome.peers` lists all current members (including the host and the new joiner); element shape is defined in §5 `peers`.
-- `reject.reason` values in v1: `bad_code` (wrong pairing code), `bad_version` (unsupported protocol version), `room_full` (member cap reached, if the implementation sets one), `bad_hello` (malformed first packet). The host closes the connection after `reject`; the joiner UI must translate the reason into a human hint (e.g. "Wrong code — check the host's screen and try again").
-- A repeated connection with the same `id` (reconnect) replaces the old connection; the member list does not duplicate, and the host broadcasts one `peers` update.
+| Field | Required | Notes |
+|---|---|---|
+| `welcome.v` | MUST | fixed `1` (omitting it breaks some joiners; that is a defect) |
+| `welcome.id` | MUST | the joiner's own id |
+| `welcome.room` | MUST | room name (truncated to 48) |
+| `welcome.peers` | MUST | everyone including host and self; each item MUST carry `id/name/host`, SHOULD carry `away`; exactly one `host:true` |
+| `welcome.host` | SHOULD | `{id,name}` host info |
+| `welcome.caps` | MAY | negotiated intersection (v1.1) |
+| `welcome.resumeToken` | MAY | issued when `resume` negotiated; rotated on every welcome |
+| `welcome.resumed` | MAY | `true` when this join resumed a seat |
+| `reject.reason` | MUST | error-code table (§8); host closes the connection after reject |
+
+- Same `id` reconnecting: the host replaces the old connection (the old one receives `bye` with reason `replaced` and closes, so it does not auto-reconnect and fight), membership is not duplicated, and one `peers` update is broadcast.
+- A full room (including away seats) replies `room_full`; reconnecting/resuming an existing seat takes no new slot.
+
+### 4.4 Caps and resume (v1.1, backward compatible)
+
+- Old peers (no caps) interoperate with new ones: old peers ignore new fields (`caps/resumeToken/away/fromName/ts/reason`); a new host issues no resumeToken to an old joiner, whose seat is released immediately on disconnect.
+- When a new joiner drops unexpectedly, the host keeps the seat for 90s marked `away:true` in `peers`; directed messages to away members are dropped. A hello with a valid `resumeToken` within 90s resumes code-free (`resumed:true`); expired seats are released with a `peers` broadcast.
+- Joiner auto-reconnect: backoff/window per the parameter table; JS state is `reconnecting` meanwhile (§6) and `send` queues with bounds. Explicit rejects (`bad_code/bad_version/room_full/bad_hello/not_lan`) stop retrying; `rate_limited` and network errors keep backing off; a host `bye` never triggers reconnect.
+- The resumeToken is an in-room credential: memory only, never in TXT/logs/broadcasts, invalid once the room closes.
 
 ## 5. Messages
-
-After a successful handshake, either side may send (one JSON object per line):
 
 ### 5.1 App message `msg`
 
 ```json
 {"t":"msg","data":<any JSON>}
 {"t":"msg","data":<any JSON>,"to":"<peerId>"}
+{"t":"msg","data":{...},"from":"<senderId>","fromName":"<senderName>","to":"<peerId>"}
 ```
 
-- `data` is any JSON value (object/array/string/number/boolean/null) whose semantics are defined by the HTML page; native code neither parses nor rewrites it.
-- Without `to`: broadcast. The host forwards to **everyone except the sender**; when the host itself sends, it goes to all joiners.
-- With `to`: directed. The host forwards only to the member whose id equals `to`; if no such member exists, the message is dropped (an error reply is optional in v1).
-- When relaying, the host **adds `from`** (the sender's peer id) so receivers can tell who sent it:
-
-```json
-{"t":"msg","data":{...},"from":"<senderPeerId>"}
-{"t":"msg","data":{...},"to":"<peerId>","from":"<senderPeerId>"}
-```
-
-- Joiners cannot forge `from`: the host always overwrites it with the id bound to that connection. The host's own messages carry the host id as `from`.
-- No local echo: pages render their own sent messages themselves if needed (the example does this).
+- No `to` = broadcast: the host relays to all online members except the sender; host-originated broadcasts go to all online joiners. No local echo for the sender.
+- With `to` = directed: only that member; missing or away targets are dropped silently without disconnecting anyone.
+- Directed to oneself (`to` = sender id): **local loopback** of one copy (with `to/from/fromName`); nobody else receives it. JS `send(data, selfId)` likewise loops back locally and returns `true`.
+- The host MUST overwrite `from` and `fromName` with the connection's real identity; joiners cannot forge them. Host-originated messages carry the host id as `from`.
+- App-message rate limiting per the parameter table (token bucket, excess dropped).
 
 ### 5.2 Member list `peers`
 
 ```json
-{"t":"peers","peers":[{"id":"...","name":"Device name","host":true},{"id":"...","name":"...","host":false}]}
+{"t":"peers","peers":[{"id":"...","name":"device name","host":true,"away":false}]}
 ```
 
-- The host broadcasts the full, latest list to all members whenever someone joins, leaves, drops, or reconnect-replaces (full list, not deltas, to avoid state drift).
-- Exactly one member has `host:true` (the host). Order is not guaranteed; UIs sort as they like (host first recommended).
+The host broadcasts the **full** list to all online members on join, leave, drop (away), resume, seat expiry and reconnect replacement. Order is unspecified; UIs sort (host first and away marked "temporarily away" recommended).
 
 ### 5.3 Heartbeat `ping` / `pong`
 
 ```json
-{"t":"ping"}
-{"t":"pong"}
+{"t":"ping","ts":1730000000000}
+{"t":"pong","ts":1730000000000}
 ```
 
-- Either side may send `ping`; the other must reply `pong`. Recommended: the host pings each joiner every 10s; 2 missed `pong`s (or 25s with no inbound data) means the peer is dropped, removed, and a `peers` update is broadcast.
-- Joiners may likewise probe the host; if the host stops responding, the UI shows "connection to host lost" and returns to the unconnected state.
+- Either side may send `ping`; the other MUST reply `pong`. `ping` SHOULD carry a millisecond `ts`; `pong` MUST echo the same `ts` (for RTT/clock-offset estimation).
+- Interval and dead-peer timeout per the parameter table (10s / 30s without inbound data). A host marks dead members away/removed; a joiner that declares the host dead enters auto-reconnect and emits a `host_timeout` error event.
 
 ### 5.4 Leaving `bye`
 
 ```json
-{"t":"bye"}
+{"t":"bye","reason":"host_left"}
 ```
 
-- Send `bye` before closing when leaving/closing the room if possible; the receiver cleans up that member immediately (host broadcasts `peers`). A disconnect without `bye` is handled as a drop — same semantics, one heartbeat slower.
-- `bye` from the host means the room is dissolved; joiner UIs must say so clearly and return to the room list.
+- Send `bye` before closing when leaving/closing a room. `reason` values: `host_left` (host dissolved the room), `left` (member left voluntarily), `replaced` (same-id new connection), `kicked` (removed by host, reserved).
+- Member `bye`: the host releases the seat immediately (no resume retention) and broadcasts `peers`. Host `bye`: the room is dissolved; joiners show a clear notice, return to not-connected, and **do not auto-reconnect**.
+- Disconnects without `bye` follow the drop path (away/reconnect).
 
-### 5.5 Unknown and malformed messages
+### 5.5 Unknown and invalid messages
 
-- Unknown `t` values are ignored (room for version evolution); no error, no disconnect.
-- Malformed JSON lines are dropped and counted; a flood of malformed lines may close the connection (abuse prevention).
-- Any non-`hello` message before the handshake closes the connection immediately.
+Unknown `t` is ignored; invalid JSON / oversize lines follow the parameter table; non-`hello` before handshake disconnects immediately.
 
-## 6. JS API (HTML page side)
-
-Native code injects into every opened HTML page:
+## 6. JS API contract (`window.StarDockLAN`, normative)
 
 ```js
 window.StarDockLAN = {
-  available: true,            // boolean: does this app build provide LAN multiplayer?
-  send(data, to),             // directed send (to = peerId; omit to = broadcast, see below)
-  broadcast(data),            // broadcast to other room members
-  onMessage(cb),              // subscribe cb({data, from, to?}); returns an unsubscribe function
-  peers(),                    // current members [{id, name, host}] incl. self; [] when unconnected
-  state()                     // state object (see below)
+  available: true,       // boolean: does this app provide LAN multiplayer
+  send(data, to),        // returns bool; omitted to = broadcast; to=peerId directed; to=selfId local loopback
+  broadcast(data),       // returns bool
+  onMessage(cb),         // cb({data, from, fromName, to?}), app messages only; returns unsubscribe function
+  peers(),               // [{id, name, host, away}] (including self; empty when not connected)
+  state()                // state object (below)
 };
-```
-
-Contract:
-
-- When `available === false` or `window.StarDockLAN` is absent, the page must show a clear hint (e.g. "Open this in the StarDock app and create/join a room first") and never fail silently. `examples/lan-party.html` demonstrates this.
-- `send(data)` without `to` equals `broadcast(data)`; `send(data, peerId)` is directed. `data` must be JSON-serializable and fit the 256KB line limit after serialization; oversized sends are refused and reported via the error event below.
-- `state()` example: `{"connected":true,"role":"host"|"peer"|"none","room":"Room name","selfId":"...","peerCount":3}`. When unconnected: `connected:false, role:"none"`.
-- Native code also dispatches a DOM event; pages may use either or both:
-
-```js
 window.addEventListener('stardock-lan', (e) => {
-  // e.detail: {kind:'message', data, from, to?}
+  // e.detail: {kind:'message', data, from, fromName, to?}
   //           {kind:'peers', peers:[...]}
   //           {kind:'state', state:{...}}
   //           {kind:'error', reason:'...'}
+  //           {kind:'sync', syncKind:'peer-joined'|'peer-resumed'|'peer-away'|'peer-left'|'reconnected', peer?, peers, reason?}
 });
 ```
 
-- `onMessage` and `kind:'message'` deliver the same app messages (the `data`/`from` of §5.1), excluding protocol-internal `ping/pong/peers`; member/state changes are pulled via `peers()/state()` or pushed via `kind:'peers'/'state'` events.
-- Creating/joining rooms and entering the pairing code happen in the **native app UI**, not the JS API: pages only decide "what to play once connected". No page needs to implement discovery/pairing, and no page can impersonate a host.
+Normative `state()` shape (MUST; any bridge deviating is defective):
 
-## 7. Security Design
+```json
+{"connected":true,"role":"host","state":"hosting","reconnecting":false,
+ "room":"room name","selfId":"...","peerCount":3}
+```
 
-1. **LAN only**: listening and discovery stay on local interfaces; no port mapping, no public-internet connection, no server relay. Docs and UI must not imply cross-network use.
-2. **Plaintext boundary (labelled experimental)**: v1 has no encryption; a device on the same LAN with packet-capture ability can read message contents. UI must prominently label "Experimental · plaintext on your LAN — do not send sensitive information". Never describe v1 as encrypted/secure transport.
-3. **Pairing code**: see §4.1 — rate limiting, cooldown, never in TXT/logs, invalidated when the room closes.
-4. **Unforgeable in-room identity**: `from` is overwritten by the host per connection; `name` is display-only, sanitized/truncated, and must never be treated as a credential.
-5. **Resource caps**: 256KB max per line; hosts should cap room size and per-connection message rate/queue, dropping or disconnecting abusers so one bad client cannot take down the room.
-6. **Page isolation**: the JS API exposes only message send/receive and member/state — no sockets, IP lists, pairing code, or filesystem. Treat all peer data as untrusted JSON (escape on render to prevent XSS via multiplayer messages; the example renders chat with `textContent`).
-7. **Minimal permissions**: local-network permission only (plus multicast-related permission on older Android); no location, no camera (v2 QR scanning will request it separately with an explanation), nothing unrelated.
-
-## 8. Error Handling
-
-| Scenario | Behavior |
+| Field | Notes |
 |---|---|
-| No rooms found | UI hints: same Wi-Fi, avoid guest networks/AP isolation, check iOS local-network permission; offer "Search again" |
-| Wrong pairing code | Host replies `reject/bad_code` and rate-limits; joiner is asked to retype, no automatic retry storm |
-| Unsupported version | Host replies `reject/bad_version`; UI suggests updating the app |
-| Host drops/dissolves | Joiner gets `bye` or heartbeat timeout → clear notice, state back to `none`, page receives a `state` event |
-| Joiner drops | Host removes the member and broadcasts `peers`; directed messages to them are dropped |
-| Oversized/malformed message | Dropped and counted; oversized sends are reported to the page via the `error` event |
-| Reconnect | Same `id` replaces the old connection; page state syncs via events; the app layer decides whether to resync state (e.g. full canvas snapshot) |
+| `connected` | boolean; `true` while in a room session (including reconnecting, seat kept, send queued) |
+| `role` | `'host' \| 'peer' \| 'none'` |
+| `state` | `'idle' \| 'joining' \| 'hosting' \| 'connected' \| 'reconnecting'` |
+| `reconnecting` | boolean, auto-reconnect in progress |
+| `room` | room name or `null` |
+| `selfId` | this device's id |
+| `peerCount` | member count (including away seats) |
 
-## 9. Version Evolution
+State machine: `idle → joining → connected ⇄ reconnecting → idle`; `idle → hosting → idle`. Host `bye`, explicit rejects, and an exhausted reconnect window return to `idle` with the matching `error` event.
 
-- Version is marked twice — TXT `v` and `hello.v`: discovery can pre-filter incompatible rooms; the handshake checks strictly.
-- Compatibility rule: old peers ignore unknown message types/fields (§5.5); breaking changes must bump `v`, and a new host answers old joiners with `bad_version` instead of silent corruption.
-- Reserved directions: v1.x manual-IP fallback and QR pairing; v2 TLS encryption + fingerprint confirmation, a WebSocket gateway (browser/desktop join), and an optional cross-network mode (separate research and security review before any spec).
+Rules (MUST):
 
-## 10. Desktop Reservation (DMG/EXE)
+- When `available === false` or the API is absent, pages must show a clear notice, never fail silently (the example demonstrates this).
+- `send` data must be JSON-serializable with a single line ≤256KB in bytes; not-connected / oversize / non-serializable / full-queue sends return `false` and dispatch `kind:'error'`, never drop silently.
+- `onMessage` and `kind:'message'` carry the same app messages, excluding protocol-internal ones; membership/state come via `peers()/state()` or `kind:'peers'/'state'` events.
+- `kind:'sync'` is the state-sync hook: on `peer-joined/peer-resumed` the host page should send that member a directed snapshot; on `reconnected` a joiner may request a resend.
+- Creating/joining rooms and entering codes happen in native app UI, not the JS API; pages never see sockets, IPs, pairing codes or resumeTokens.
 
-- Desktop builds implement the same discovery (`_stardock._tcp` + same TXT), the same TCP NDJSON, and the same handshake/message/JS API semantics; phones and computers can host and join each other.
-- Desktop firewalls prompt on first listen; install/first-host copy must explain this in advance. On Windows, mind the network profile (Private/Public) effects on mDNS and inbound connections.
-- A computer can act as the "big-screen host": open the same HTML example on desktop as the room screen while phones join to play — zero protocol changes.
-- If browsers join via a future WebSocket gateway, the gateway only converts transport; `hello/welcome/msg/peers/ping/pong/bye` semantics remain unchanged.
+## 7. State-sync patterns (official app-layer conventions)
+
+The native protocol only guarantees host relay; game-state consistency uses these patterns (examples are reference implementations):
+
+1. **Host-authoritative**: judging/scoring/turns are decided only by the host page and broadcast as results; members send intents only.
+2. **Snapshot sync**: after a member joins or resumes (triggered by the `sync` hook), full state is requested from / directed-sent by the host; over 256KB, send directed chunks with app-layer `part/total`.
+3. **Incremental events + sequence**: high-frequency increments (strokes, positions) are batched (≤40ms per packet) with an app-layer `seq`; receivers tolerate reordering and drop stale updates.
+4. **Clock sync**: estimate offset from `ping/pong` `ts` (minimum-RTT sample); schedule synchronized starts as a future instant on the host clock, converted locally per device — never "start on receipt".
+
+## 8. Error-code table
+
+Shared by `reject.reason`, `bye.reason` and JS `error` events; new codes are append-only.
+
+| Code | Scenario | User-facing direction | Next step |
+|---|---|---|---|
+| `bad_code` | Wrong pairing code | Wrong code — check the host screen again | Retype |
+| `rate_limited` | Failure cooldown | Too many attempts, wait 30 seconds | Wait |
+| `bad_version` | Protocol mismatch | Incompatible version — please upgrade StarDock | Upgrade |
+| `room_full` | Room at capacity | Room is full (16 people) | Wait for a slot |
+| `bad_hello` | Invalid handshake | Connection problem, please retry | Reconnect |
+| `host_left` | Host dissolved room | The host closed the room | Back to list |
+| `host_timeout` | Host heartbeat dead | Connection to host lost, reconnecting | Auto-reconnect |
+| `reconnecting` | Entering auto-reconnect | Connection lost, reconnecting | Wait / leave |
+| `disconnected` | Reconnect window exhausted | Connection closed | Reconnect manually |
+| `replaced` | Same-id new connection | Joined from another window/device | Back to list |
+| `not_lan` | Target not on LAN | Only rooms on the same LAN can be joined | Check Wi-Fi |
+| `message_too_large` | Send too large | Content too large, not sent | Chunk at app layer |
+| `not_serializable` | Data not serializable | Content cannot be sent | Check the data |
+| `not_connected` | Send before joining | Not in a room yet | Create / join |
+| `send_queue_full` | Reconnect queue overflow | Too much sent while reconnecting | Resend after recovery |
+| `kicked` | Removed by host (reserved) | You were removed by the host | Back to list |
+
+## 9. Security design
+
+1. **LAN only**: no port mapping, no internet, no servers; manual join validates private addresses (§3). Docs and UI must not imply cross-network use.
+2. **Plaintext boundary**: v1 has no encryption; anyone capturing on the LAN can read content. UI must prominently label "Experimental · plaintext on your LAN, do not send sensitive information" and never describe v1 as encrypted/secure transport.
+3. **Pairing code and resumeToken**: see §4.2/§4.4; rate limiting, constant-time comparison, never in TXT/logs, invalid when the room closes.
+4. **Unforgeable in-room identity**: the host overwrites `from/fromName` per connection; `name` is display-only, stripped/truncated, never an identity credential; `hello.id` validation prevents host impersonation.
+5. **Resource caps**: every cap in the parameter table (line size, capacity, connections, rate limits, backpressure) MUST be implemented so a bad client cannot drag down the host or room; disconnecting a slow member must not block the host UI or relay to others.
+6. **Page isolation**: the JS API exposes only messages and membership/state; page data is untrusted JSON (escape on render; no XSS via LAN messages).
+7. **Least privilege**: only local-network permission (plus multicast permission on old Android).
+
+## 10. Compatibility matrix
+
+Goal: all 9 host×joiner cells interoperable, each backed by automated evidence (vectors + cross-device smoke), updated with each release and the CHANGELOG. Versions without cross-device testing must say so explicitly and must not claim interop by default.
+
+| Host ＼ Joiner | iOS | Android | Desktop |
+|---|---|---|---|
+| **iOS** | vectors+smoke pending | vectors+smoke pending | vectors+smoke pending |
+| **Android** | vectors+smoke pending | vectors+smoke pending | vectors+smoke pending |
+| **Desktop** | vectors ✓ (desktop side) | vectors ✓ (desktop side, welcome.v fixed) | vectors ✓ |
+
+Protocol-version axis: v1 host × v1.1 joiner and v1.1 host × v1 joiner MUST interoperate (caps intersection, old peers ignore new fields); a future v2 host replies `bad_version` to v1 joiners and discovery marks the room upgrade-needed.
+
+`.stardock` package link: `lan.protocol` is uniformly the string `"stardock-lan/1"`; LAN package authors should omit the single-value `minAppVersion` (it cannot express three platform version schemes) and declare only `lan.protocol`, until the package spec supports a per-platform object.
+
+## 11. Evolution and changelog
+
+- Reserved for v2: TLS/PAKE encryption with fingerprint confirmation, QR pairing, host-migration evaluation; until then keep the honest "experimental plaintext" label.
+
+| Date | Change | Compatibility impact |
+|---|---|---|
+| 2026-12-25 | v1 finalized: mDNS discovery + TCP NDJSON star relay + 4-digit pairing code + JS API | — |
+| 2026-12-25 | v1 convergence: parameter table made MUST; `welcome` gained `v/id/host`, `peers[]` gained `host/away`, `msg` gained `fromName`; `hello.id` validation; directed-to-self local loopback; heartbeat unified at 10s/30s with `ping ts/pong` echo; pairing-code cooldown replies `rate_limited`; app-message limit unified at 300/s token bucket, burst 600; manual-join private-address check `not_lan`; incompatible discovery rooms marked upgrade-needed | No version bump; old peers ignore new fields |
+| 2026-12-25 | v1.1 additions: `caps/app` negotiation, resumeToken + 90s away seats, joiner auto-reconnect (backoff 1/2/4/8/15s, 120s window, send queue ≤100), `state:'reconnecting'`, sync hook events, `bye reason`, error-code table, four state-sync patterns, test vectors in repo | Backward compatible with v1 (caps intersection) |

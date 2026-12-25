@@ -1,205 +1,301 @@
-# 星坞 StarDock 局域网联机协议 v1
+# 星坞 StarDock 局域网联机协议 v1（含 v1.1 向后兼容增补）
 
-> ⚠️ **试验性功能（Experimental）**：本协议为第四版试验性局域网组网联机的既定协议 v1。仅限同一局域网（同一 Wi-Fi）内使用，不暴露公网、不经任何云服务器。v1 传输为**明文**，请勿传输敏感数据。iOS、Android 与未来电脑版（DMG/EXE）共用本协议。
+> ⚠️ **试验性功能（Experimental）**：仅限同一局域网（同一 Wi-Fi）内使用，不暴露公网、不经任何云服务器。v1 传输为**明文**，请勿传输敏感数据。iOS、Android 与电脑版共用本协议。
 >
-> English version: [lan-protocol.en.md](lan-protocol.en.md)
+> English version: [lan-protocol.en.md](lan-protocol.en.md)（两文件参数表必须一致，改一处改两处）
+>
+> 本文件是 LAN 协议的**唯一规范**。`docs/lan/` 下的调研/研讨/设计稿为**非规范**探索稿，与本文件冲突时以本文件为准。
+> 机器可读测试向量：[lan-test-vectors.json](lan-test-vectors.json)。
+
+## 0. 规范性语言与版本化
+
+- **MUST（必须）**：影响互通或安全的参数与字段，三端实现不得偏离。
+- **SHOULD（应）**：默认照做，偏离须记录理由。**MAY（可）**：可选。
+- 三个版本号各管一件事：
+  - 协议大版本 `v`（整数，TXT `v` + `hello.v` + `welcome.v`）：破坏性变更才升；不兼容时回 `bad_version`，不静默错乱。
+  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`。
+  - 应用版本 `app`（v1.1 新增，`hello.app{platform,version}`）：仅排障，不参与协商判定。
+- 字段只增不删不改义；删字段/改义 = 升 `v`。功能增补走 caps，永不靠偷偷改字段。
+- 未知 `t`、未知字段：忽略，不回错误、不断线（向前兼容）。
 
 ## 1. 总览
 
 - **发现**：mDNS / DNS-SD（iOS Bonjour、Android NSD、桌面 mDNS），服务类型 `_stardock._tcp`。
-- **传输**：TCP 长连接，UTF-8，newline-delimited JSON（每行一个完整 JSON 对象，以 `\n` 结尾），单行 ≤ 256KB。
-- **拓扑**：星型。建房者为**主机（host）**，其余为**加入者（peer）**；所有消息经主机中继广播或定向转发，加入者之间不直连。
-- **信任**：4 位数字配对码，主机显示、加入者输入确认。未经配对码验证的连接不进入房间。
-- **应用层**：HTML 页面通过 JS API `window.StarDockLAN` 收发任意 JSON 数据；原生层负责发现、连接、握手、心跳与中继，页面不接触 socket。
+- **传输**：TCP 长连接，UTF-8，newline-delimited JSON（每行一个完整 JSON 对象，以 `\n` 结尾）。
+- **拓扑**：星型。建房者为**主机（host）**，其余为**加入者（peer）**；所有消息经主机中继，加入者之间不直连。房主离开 = 房间解散（无房主迁移）。
+- **信任**：4 位数字配对码，主机显示、加入者输入确认。未经验证的连接不进入房间。
+- **应用层**：HTML 页面通过 JS API `window.StarDockLAN`（§6）收发任意 JSON；原生层负责发现、连接、握手、心跳、重连与中继，页面不接触 socket。
 
-## 2. 服务发现
+## 2. 参数总表（MUST，单一事实源）
 
-主机建房后在局域网宣告 mDNS 服务：
+三端常量必须与本表一致；向量认证以本表为准。
+
+| 参数 | 标准值 |
+|---|---|
+| 单行上限 | 256KB = 262144 字节（不含换行，字节计） |
+| 无换行缓冲上限 | 512KB，超过断开连接 |
+| hello 时限 | 5s 绝对时限（连接建立起算，滴漏字节不重置） |
+| ping 间隔 / 判死 | 10s / 30s 无任何入站数据 |
+| 房间上限 | 16 人（含房主，含 away 保留席位） |
+| 配对码限流 | 同来源连续失败 5 次 → 冷却 30s（冷却期内 `rate_limited`） |
+| 应用消息限流 | 300 条/s/连接，令牌桶突发 600，超限丢弃不断线 |
+| 非法 JSON 行 | 连续 10 行 → 断开 |
+| 超限行 | 连续 3 行 → 断开（单行超限先丢弃计数） |
+| 写背压 | 单连接写积压 >4MB → 断开该成员 |
+| 连接上限 | 主机总连接 32，未认证（hello 前）连接 16 |
+| 名字 / 房间名截断 | 32 / 48 字符（清洗控制字符） |
+| hello.id | 非空、≤64 字符、不得等于房主 id |
+| resume 席位保留 | 90s（`peers` 标注 `away:true`） |
+| 自动重连 | 退避 1/2/4/8/15s（末值重复），总窗口 120s |
+| 重连 send 排队 | ≤100 条，溢出 `send_queue_full` error 事件 |
+| 单次加入尝试时限 | 5s |
+
+## 3. 服务发现与手动加入
+
+主机建房后宣告 mDNS 服务：
 
 | 项 | 值 |
 |---|---|
 | 服务类型 | `_stardock._tcp`（域 `local.`） |
-| 实例名 | `StarDock-<短id>`（短id 为主机设备 id 的短形式，如前 6 位十六进制；冲突时按 mDNS 规则自动改名） |
-| 端口 | 主机 TCP 监听端口（系统分配或固定端口均可，以 SRV 记录为准） |
-| TXT 记录 | `v=1`（协议版本）、`room=<房间名>`、`host=<主机设备名>` |
+| 实例名 | `StarDock-<短id>`（冲突时按 mDNS 规则自动改名） |
+| 端口 | 主机 TCP 监听端口（以 SRV 记录为准） |
+| TXT 记录 | `v=1`、`room=<房间名>`、`host=<主机设备名>`、`caps=resume,clock,sync-hook,bye-reason`（v1.1 可选） |
 
-规则：
+规则（MUST）：
 
-- TXT 只放展示与版本信息，**绝不放配对码、设备 id 全量或任何秘密**。发现 ≠ 信任，看到房间不等于能加入。
-- 加入者浏览 `_stardock._tcp`，用 TXT 的 `room`/`host` 渲染房间列表；用户点选后解析 SRV/A/AAAA 得到主机地址与端口，再发起 TCP 连接。
-- 主机退出房间、切后台被系统回收或关闭联机时，必须注销 mDNS 服务；加入者收到服务消失时应把该房间从列表移除（已连接的以 TCP 断开为准）。
-- 平台要点：iOS 用 `NWListener`（宣告+监听）/`NWBrowser`（浏览），Info.plist 须含 `NSLocalNetworkUsageDescription` 与 `NSBonjourServices`（含 `_stardock._tcp`）；Android 用 `NsdManager.registerService` / `discoverServices` / `resolveService`，旧系统注意 Wi-Fi `MulticastLock`；桌面版用系统 mDNS（Bonjour/Avahi/Windows mDNS）实现同一服务类型。
-- 组播被路由器拦截（AP 隔离/访客网络）时发现会失败；UI 须给出排障提示。手动输 IP:端口为 v1.x 兜底预留，不改变本协议握手。
+- TXT 只放展示与版本信息，**绝不放配对码、resumeToken、设备 id 全量或任何秘密**。发现 ≠ 信任。
+- TXT `v` 不兼容的房间**显示但标注「需升级」**（`compatible:false`、`needsUpgrade:true`），不得静默过滤；不可点选加入。
+- 主机退出/关闭联机时注销 mDNS（goodbye）；已连接的以 TCP 断开为准。
+- 平台要点：iOS Info.plist 须含 `NSLocalNetworkUsageDescription` 与 `NSBonjourServices`（含 `_stardock._tcp`）；Android 注意旧系统 `MulticastLock`；桌面注意防火墙与 Windows 网络类型。
+- 组播被拦截（AP 隔离/访客网络）时发现会失败，UI 须给出排障提示，并提供**手动 IP:端口加入**兜底（握手语义不变）。
+- 手动加入 MUST 做私网校验：只允许回环、私网（10/8、172.16/12、192.168/16）、链路本地（169.254/16、fe80::/10）、唯一本地 IPv6（fc00::/7）与 `.local` 名字；公网地址与普通域名本地拒绝，错误码 `not_lan`，不发起连接。
 
-## 3. 传输层
+## 4. 传输层与握手
 
-- TCP，UTF-8 编码，**每行一个 JSON 对象**，以 `\n`（0x0A）分隔；JSON 字符串内的换行必须转义（标准 JSON 序列化天然满足）。
-- **单行上限 256KB**（含换行前的内容字节数）。超限的行：接收方丢弃该行并计数，连续超限或缓冲无换行持续增长超过上限时断开连接。
-- 发送方不得把一个 JSON 拆到多行；接收方必须按行缓冲，容忍任意 TCP 分片/粘包。
-- 连接建立后，加入者必须在 **5 秒内**发送首包 `hello`，否则主机断开。
-- 建议开启 `TCP_NODELAY` 降低小消息延迟；心跳见 §5。
+### 4.1 传输层
 
-## 4. 握手与配对
+- TCP，UTF-8，每行一个 JSON 对象，以 `\n`（0x0A）分隔；容忍任意分片/粘包与 CRLF；空行忽略。
+- 单行上限与超限/非法行处理见参数总表。发送方不得把一个 JSON 拆到多行。
+- SHOULD 开启 `TCP_NODELAY`。
 
-### 4.1 配对码
+### 4.2 配对码
 
-- 主机建房时生成 **4 位数字**配对码（`0000`–`9999`，保留前导零），在主机 UI 醒目显示；加入者在自己设备上输入。
-- 配对码只证明「加入者能看到主机屏幕」（人在场确认），强度有限（1 万种组合），因此主机必须：
-  - 对同一来源的失败尝试限流：连续失败达到阈值（如 5 次）后冷却（如 30 秒）或刷新配对码；
-  - 配对码不写入 TXT、不写入日志、不出现在任何广播消息中；
-  - 房间关闭或主机重新建房时生成新码。
-- 二维码配对为 v2 预留：届时二维码可编码房间标识 + 配对码（及后续版本的证书指纹），握手语义不变。
+- 主机生成 4 位数字配对码（`0000`–`9999`，保留前导零），UI 醒目显示；加入者在自己设备上输入。
+- 主机 MUST：同来源失败限流（参数总表）、常量时间比较、配对码不进 TXT/日志/广播、关房即失效、重新建房生成新码。
+- 二维码配对为 v2 预留，握手语义不变。
 
-### 4.2 首包与回应
+### 4.3 首包与回应（schema）
 
-加入者连接后首包（且只能是首包）：
+加入者首包（且只能是首包，握手前非 `hello` 直接断开）：
 
 ```json
-{"t":"hello","v":1,"code":"1234","name":"设备名","id":"uuid"}
+{"t":"hello","v":1,"code":"1234","name":"设备名","id":"uuid",
+ "caps":["resume","clock","sync-hook","bye-reason"],
+ "app":{"platform":"desktop","version":"1.0.1"},
+ "resumeToken":"<可选，v1.1 重连时携带>"}
 ```
 
-| 字段 | 说明 |
-|---|---|
-| `t` | 固定 `"hello"` |
-| `v` | 协议版本，v1 为 `1` |
-| `code` | 用户输入的 4 位配对码（字符串，保留前导零） |
-| `name` | 加入者设备名（展示用，主机须做长度截断与字符清洗） |
-| `id` | 加入者设备 id（UUID 字符串，同一设备重连保持不变） |
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `t` | string | MUST | 固定 `"hello"` |
+| `v` | int | MUST | 协议版本，v1 为 `1`；不兼容回 `bad_version` |
+| `code` | string | MUST* | 4 位配对码；*有效 resumeToken 恢复时可为空 |
+| `name` | string | SHOULD | 设备名，主机清洗截断 32 字符 |
+| `id` | string | MUST | 设备 id，同一设备重连不变；拒空/>64/等于房主 id（`bad_hello`） |
+| `caps` | string[] | MAY | v1.1 能力集 |
+| `app` | object | MAY | `{platform,version}`，仅排障 |
+| `resumeToken` | string | MAY | v1.1 免码恢复凭据（仅内存保存，不落盘、不进日志） |
 
-主机校验版本与配对码后回应其一：
+主机回应其一：
 
 ```json
-{"t":"welcome","room":"房间名","peers":[{"id":"...","name":"...","host":true}]}
+{"t":"welcome","v":1,"id":"<加入者id>","room":"房间名",
+ "peers":[{"id":"...","name":"...","host":true,"away":false}],
+ "host":{"id":"...","name":"..."},
+ "caps":["resume","clock","sync-hook","bye-reason"],
+ "resumeToken":"<协商到 resume 时下发>","resumed":true}
 {"t":"reject","reason":"bad_code"}
 ```
 
-- `welcome.peers` 为当前房间全部成员（含主机与新加入者本人），元素结构见 §5 `peers`。
-- `reject.reason` v1 取值：`bad_code`（配对码错误）、`bad_version`（协议版本不支持）、`room_full`（房间人数已满，如实现设上限）、`bad_hello`（首包格式非法）。收到 `reject` 后主机关闭连接；加入者 UI 须把原因翻译成用户可懂的提示（如「配对码不对，再看一眼主机屏幕」）。
-- 同一 `id` 重复连接（重连）：主机以新连接替换旧连接，成员列表不重复，广播一次 `peers` 更新。
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `welcome.v` | MUST | 固定 `1`（缺失会被部分加入端拒绝，属断裂缺陷） |
+| `welcome.id` | MUST | 加入者本人 id |
+| `welcome.room` | MUST | 房间名（截断 48） |
+| `welcome.peers` | MUST | 全部成员含房主与本人；每项 MUST 含 `id/name/host`，SHOULD 含 `away`；恰一个 `host:true` |
+| `welcome.host` | SHOULD | `{id,name}` 房主信息 |
+| `welcome.caps` | MAY | 协商交集（v1.1） |
+| `welcome.resumeToken` | MAY | 协商到 `resume` 时下发，每次 welcome 轮换 |
+| `welcome.resumed` | MAY | 本次为 resume 恢复时为 `true` |
+| `reject.reason` | MUST | 错误码表（§8）；收到后主机关闭连接 |
+
+- 同一 `id` 重复连接：主机以新连接替换旧连接（旧连接收到 `bye` reason `replaced` 后关闭，避免旧端自动重连互踢），成员不重复，广播一次 `peers`。
+- 人数已满（含 away 席位）回 `room_full`；已有席位重连/恢复不占新名额。
+
+### 4.4 caps 与 resume（v1.1，向后兼容）
+
+- 旧端（无 caps）与新端互通：旧端忽略 `caps/resumeToken/away/fromName/ts/reason` 等新字段；新房主对旧加入者不下发 resumeToken，旧加入者断线席位立即释放。
+- 新加入者意外断线：房主保留席位 90s，`peers` 标注 `away:true`，定向给 away 成员的消息丢弃；90s 内带有效 `resumeToken` 的 hello 免码恢复（`resumed:true`），过期席位释放并广播 `peers`。
+- 加入端自动重连：退避与总窗口见参数总表；期间 JS 状态 `reconnecting`（§6），`send` 有界排队；明确拒绝（`bad_code/bad_version/room_full/bad_hello/not_lan`）停止重试，`rate_limited` 与网络错误继续退避；收到房主 `bye` 不重连。
+- resumeToken 是房间内恢复凭据：只存内存、不进 TXT/日志/广播，关房即失效。
 
 ## 5. 消息
-
-握手成功后，双方可发送以下消息（每行一个 JSON）：
 
 ### 5.1 应用消息 `msg`
 
 ```json
 {"t":"msg","data":<任意JSON>}
 {"t":"msg","data":<任意JSON>,"to":"<peerId>"}
+{"t":"msg","data":{...},"from":"<senderId>","fromName":"<senderName>","to":"<peerId>"}
 ```
 
-- `data` 为任意 JSON 值（对象/数组/字符串/数字/布尔/null），由 HTML 页面定义语义，原生层不解析、不改写。
-- 无 `to`：广播。主机收到后转发给**除发送者外**的全部成员；主机自己发出时发给全部加入者。
-- 有 `to`：定向。主机只转发给 id 等于 `to` 的成员；目标不存在时丢弃（可选回送错误，v1 不强制）。
-- 主机转发时**补 `from` 字段**（发送者 peer id），接收方据此区分来源：
-
-```json
-{"t":"msg","data":{...},"from":"<senderPeerId>"}
-{"t":"msg","data":{...},"to":"<peerId>","from":"<senderPeerId>"}
-```
-
-- 加入者不得伪造 `from`：主机转发时一律以连接对应的真实 id 覆盖。主机自身的消息 `from` 为主机 id。
-- 发送者本地不回显：页面如需显示自己的消息，自行渲染（示例即如此）。
+- 无 `to` 广播：主机转发给除发送者外全部在线成员；主机发出时发给全部在线加入者。发送者本地不回显。
+- 有 `to` 定向：只给该成员；目标不存在或 away 时丢弃，不报错不断线。
+- 定向给自己（`to` = 发送者 id）：**本地回送**一份（带 `to/from/fromName`），其他成员不收；JS API `send(data, selfId)` 同样本地回送并返回 `true`。
+- 主机转发 MUST 以连接真实身份覆盖 `from` 与 `fromName`，加入者不得伪造；主机自身消息 `from` 为主机 id。
+- 应用消息限流见参数总表（令牌桶，超限丢弃）。
 
 ### 5.2 成员列表 `peers`
 
 ```json
-{"t":"peers","peers":[{"id":"...","name":"设备名","host":true},{"id":"...","name":"...","host":false}]}
+{"t":"peers","peers":[{"id":"...","name":"设备名","host":true,"away":false}]}
 ```
 
-- 主机在成员加入、离开、掉线、重连替换时，向全部成员广播最新完整列表（全量而非增量，避免状态漂移）。
-- `host:true` 恰有一个（主机本人）。列表顺序不保证，UI 自行排序（建议主机置顶）。
+主机在加入、离开、掉线（away）、恢复、席位过期、重连替换时向全部在线成员广播**全量**列表。顺序不保证，UI 自行排序（建议房主置顶、away 标注「暂时离开」）。
 
 ### 5.3 心跳 `ping` / `pong`
 
 ```json
-{"t":"ping"}
-{"t":"pong"}
+{"t":"ping","ts":1730000000000}
+{"t":"pong","ts":1730000000000}
 ```
 
-- 任一端可发 `ping`，对方必须回 `pong`。建议主机每 10 秒向各加入者发 `ping`，连续 2 次无 `pong`（或 25 秒无任何入站数据）判定掉线并移除成员、广播 `peers`。
-- 加入者同样可用 `ping` 探活主机；主机无响应时 UI 提示「与主机的连接已断开」并回到未连接状态。
+- 任一端可发 `ping`，对方 MUST 回 `pong`；`ping` SHOULD 带毫秒时间戳 `ts`，`pong` MUST 回显同一 `ts`（供 RTT/时钟同步估算）。
+- 间隔与判死见参数总表（10s / 30s 无入站）。房主判死成员转 away/移除；加入端判死房主进入自动重连并派发 `host_timeout` error 事件。
 
 ### 5.4 离开 `bye`
 
 ```json
-{"t":"bye"}
+{"t":"bye","reason":"host_left"}
 ```
 
-- 主动离开/关房前尽量发送 `bye` 再关闭连接；对方收到后立即清理该成员（主机侧广播 `peers`）。未收到 `bye` 的断开按掉线处理，语义相同、只是慢一个心跳周期。
-- 主机发送 `bye` 表示房间解散，加入者 UI 须明确提示并回到房间列表。
+- 主动离开/关房前尽量发 `bye` 再关闭。`reason` 取值：`host_left`（房主解散）、`left`（成员主动离开）、`replaced`（同 id 新连接替换）、`kicked`（被房主移除，预留）。
+- 成员 `bye`：房主立即释放席位（不保留 resume）并广播 `peers`。房主 `bye`：房间解散，加入端明确提示、状态回未连接、**不自动重连**。
+- 未收到 `bye` 的断开按掉线处理（away/重连流程）。
 
 ### 5.5 未知与非法消息
 
-- 未知 `t` 值：忽略（为版本演进留兼容空间），不回错误、不掉线。
-- 非法 JSON 行：丢弃并计数；短时间大量非法行可断开连接（防滥用）。
-- 握手前收到非 `hello` 消息：直接断开。
+未知 `t` 忽略；非法 JSON/超限行按参数总表计数断开；握手前非 `hello` 直接断开。
 
-## 6. JS API（HTML 页面侧）
-
-原生层在每个打开的 HTML 页面注入：
+## 6. JS API 契约（`window.StarDockLAN`，规范）
 
 ```js
 window.StarDockLAN = {
-  available: true,            // 布尔：当前 App 是否提供局域网联机能力
-  send(data, to),             // 定向发送（to 为 peerId；省略 to 等同广播，见下）
-  broadcast(data),            // 广播给房间内其他成员
-  onMessage(cb),              // 注册消息回调 cb({data, from, to?})；返回取消订阅函数
-  peers(),                    // 返回当前成员数组 [{id, name, host}]（含自己；未连接时为空数组）
-  state()                     // 返回状态对象（见下）
+  available: true,       // 布尔：当前 App 是否提供局域网联机能力
+  send(data, to),        // 返回 bool；省略 to = 广播；to=peerId 定向；to=selfId 本地回送
+  broadcast(data),       // 返回 bool
+  onMessage(cb),         // cb({data, from, fromName, to?})，仅应用消息；返回取消订阅函数
+  peers(),               // [{id, name, host, away}]（含自己；未连接为空数组）
+  state()                // 状态对象（见下）
 };
-```
-
-约定：
-
-- `available === false` 或 `window.StarDockLAN` 不存在时，页面必须给出明确提示（如「请在星坞 App 内打开并先建房/加入房间」），不得静默失败。示例 `examples/lan-party.html` 已示范。
-- `send(data)` 省略 `to` 时等同 `broadcast(data)`；`send(data, peerId)` 为定向。`data` 必须是可 JSON 序列化的值，序列化后单行不得超过 256KB，超限时原生层拒绝发送并通过事件报错（见下）。
-- `state()` 返回示例：`{"connected":true,"role":"host"|"peer"|"none","room":"房间名","selfId":"...","peerCount":3}`。未连接时 `connected:false, role:"none"`。
-- 原生层同时向页面派发 DOM 事件，页面可二选一或并用：
-
-```js
 window.addEventListener('stardock-lan', (e) => {
-  // e.detail: {kind:'message', data, from, to?}
+  // e.detail: {kind:'message', data, from, fromName, to?}
   //           {kind:'peers', peers:[...]}
   //           {kind:'state', state:{...}}
   //           {kind:'error', reason:'...'}
+  //           {kind:'sync', syncKind:'peer-joined'|'peer-resumed'|'peer-away'|'peer-left'|'reconnected', peer?, peers, reason?}
 });
 ```
 
-- `onMessage` 回调与 `kind:'message'` 事件收到的是同一批应用消息（即 §5.1 的 `data` 与 `from`），不包含 `ping/pong/peers` 等协议内部消息；成员与状态变化经 `peers()/state()` 拉取或 `kind:'peers'/'state'` 事件推送。
-- 建房/加入/输配对码由 **App 原生 UI** 完成，不在 JS API 内：页面只负责「连上之后玩什么」。这样任何 HTML 都无需自己实现发现与配对，也避免页面冒充主机。
+`state()` 规范形状（MUST，任何桥实现偏离即缺陷）：
 
-## 7. 安全设计
+```json
+{"connected":true,"role":"host","state":"hosting","reconnecting":false,
+ "room":"房间名","selfId":"...","peerCount":3}
+```
 
-1. **仅局域网**：监听与发现只在局域网接口上进行；不做端口映射、不连公网、不经服务器。文档与 UI 不得暗示可跨网使用。
-2. **明文边界（试验性明示）**：v1 无加密，同局域网内具备抓包能力的设备可看到消息内容。UI 须醒目标注「试验性 · 局域网明文传输，请勿发送敏感信息」。禁止把 v1 描述为「加密/安全传输」。
-3. **配对码**：见 §4.1。限流、冷却、不进 TXT/日志、关房即失效。
-4. **身份不可伪造（房间内）**：`from` 由主机按连接覆盖填写；`name` 仅展示、须清洗截断，UI 不得把 `name` 当身份凭据。
-5. **资源上限**：单行 ≤256KB；主机应设房间人数上限、单连接消息频率/队列上限，超限丢弃或断开，防止坏客户端拖垮主机与房间。
-6. **页面隔离**：JS API 只暴露消息收发与成员/状态，不暴露 socket、IP 列表、配对码或文件系统能力；页面数据一律按不可信 JSON 处理（渲染时转义，防 XSS 借联机消息注入——示例已用 `textContent` 渲染聊天）。
-7. **权限最小化**：只申请本地网络权限（及 Android 旧系统组播所需权限）；不申请定位、相机（v2 扫码时再单独申请并说明）等无关权限。
-
-## 8. 错误处理
-
-| 场景 | 行为 |
+| 字段 | 说明 |
 |---|---|
-| 搜不到房间 | UI 提示：确认同一 Wi-Fi、避开访客网络/AP 隔离、iOS 检查本地网络权限；提供「重新搜索」 |
-| 配对码错误 | 主机回 `reject/bad_code` 并限流；加入者提示重输，不自动重试轰炸 |
-| 版本不支持 | 主机回 `reject/bad_version`；UI 提示升级 App |
-| 主机掉线/解散 | 加入者收到 `bye` 或心跳超时 → 明确提示、状态回 `none`、页面收到 `state` 事件 |
-| 加入者掉线 | 主机移除成员并广播 `peers`；其定向消息丢弃 |
-| 消息超限/非法 | 丢弃并计数；发送侧超限经 `error` 事件告知页面 |
-| 重连 | 同 `id` 新连接替换旧连接；页面状态经事件同步，应用层自行决定是否补发状态（如画板全量同步） |
+| `connected` | boolean；在房间会话中为 `true`（含 reconnecting，席位保留、send 排队） |
+| `role` | `'host' \| 'peer' \| 'none'` |
+| `state` | `'idle' \| 'joining' \| 'hosting' \| 'connected' \| 'reconnecting'` |
+| `reconnecting` | boolean，自动重连中 |
+| `room` | 房间名或 `null` |
+| `selfId` | 本机设备 id |
+| `peerCount` | 成员数（含 away 席位） |
 
-## 9. 版本演进
+状态机：`idle → joining → connected ⇄ reconnecting → idle`；`idle → hosting → idle`。房主 `bye`/明确拒绝/重连窗口耗尽回 `idle` 并派发对应 `error` 事件。
 
-- TXT `v` 与 `hello.v` 双处标版本：发现阶段可先过滤不兼容房间，握手阶段再严格校验。
-- 向后兼容原则：新增消息类型/字段时旧端忽略未知内容（§5.5）；破坏性变更必须升 `v`，且新主机对旧加入者回 `bad_version` 而非静默错乱。
-- 已预留方向：v1.x 手动 IP 兜底、二维码配对；v2 TLS 加密 + 指纹确认、WebSocket 网关（浏览器/电脑版加入）、可选跨网方案（单独调研与安全评审后另行定版）。
+约定（MUST）：
 
-## 10. 电脑版预留（DMG/EXE）
+- `available === false` 或 API 不存在时页面必须明确提示，不得静默失败（示例已示范）。
+- `send` 数据须可 JSON 序列化且单行 ≤256KB（字节计）；未连接/超限/不可序列化/队列满时返回 `false` 并派发 `kind:'error'`，不静默丢弃。
+- `onMessage` 与 `kind:'message'` 是同一批应用消息，不含协议内部消息；成员/状态经 `peers()/state()` 或 `kind:'peers'/'state'` 事件。
+- `kind:'sync'` 是状态同步钩子：房主页面收到 `peer-joined/peer-resumed` 应向该成员定向发 snapshot；加入端收到 `reconnected` 可向房主请求补发。
+- 建房/加入/输码由 App 原生 UI 完成，不在 JS API 内；页面不接触 socket、IP、配对码、resumeToken。
 
-- 电脑版实现同一发现（`_stardock._tcp` + 相同 TXT）、同一 TCP NDJSON、同一握手/消息/JS API 语义，手机与电脑可互建房、互加入。
-- 桌面防火墙首次监听会弹系统提示，安装/首次建房文案须提前说明；Windows 须注意网络类型（专用/公用）对 mDNS 与入站连接的影响。
-- 电脑版可作为「大屏主机」：同一 HTML 示例在电脑上打开即是房间大屏，手机加入游玩——协议层无需任何改动。
-- 未来浏览器加入走 WebSocket 网关时，网关只做传输转换，`hello/welcome/msg/peers/ping/pong/bye` 语义保持不变。
+## 7. 状态同步四模式（应用层官方约定）
+
+原生协议只保证消息经房主中继；对局一致性用以下模式（示例为参考实现）：
+
+1. **房主权威**：判定/计分/轮次只由房主页面裁定并广播结果，成员只发意图。
+2. **Snapshot 同步**：新成员加入或重连恢复后（`sync` 钩子触发）向房主请求/由房主定向发全量状态；超 256KB 分片定向发送（带应用层 `part/total`）。
+3. **增量事件 + 序号**：高频增量（笔迹、位置）批量打包（≤40ms 一包）、带应用层 `seq`，接收端容忍乱序、丢弃过期。
+4. **时钟同步**：用 `ping/pong` 的 `ts` 估算偏移（取最小 RTT 样本）；同步开始等调度用「房主时钟的未来时刻」下发，各端本地换算执行，不用「收到即开始」。
+
+## 8. 错误码表
+
+`reject.reason`、`bye.reason`、JS `error` 事件共用；新增只增不改义。
+
+| 错误码 | 场景 | 用户文案方向 | 下一步 |
+|---|---|---|---|
+| `bad_code` | 配对码错 | 配对码不对，再看一眼房主屏幕 | 重输 |
+| `rate_limited` | 失败冷却中 | 尝试太多次，稍等半分钟 | 等待 |
+| `bad_version` | 协议不兼容 | 对方版本较新/旧，请升级星坞 | 升级 |
+| `room_full` | 人数已满 | 房间已满（16 人） | 等人离开 |
+| `bad_hello` | 握手非法 | 连接异常，请重试 | 重连 |
+| `host_left` | 房主解散 | 房主已关闭房间 | 回列表 |
+| `host_timeout` | 心跳判死房主 | 与房主连接已断开，正在重连 | 自动重连 |
+| `reconnecting` | 进入自动重连 | 连接中断，正在自动重连 | 等待/离开 |
+| `disconnected` | 重连窗口耗尽 | 连接已断开 | 手动重连 |
+| `replaced` | 同 id 新连接替换 | 已在其他窗口/设备加入 | 回列表 |
+| `not_lan` | 目标非局域网 | 只能加入同一局域网的房间 | 检查 Wi-Fi |
+| `message_too_large` | 发送超限 | 内容太大，未能发送 | 应用层分片 |
+| `not_serializable` | 数据不可序列化 | 内容无法发送 | 检查数据 |
+| `not_connected` | 未进房发送 | 还没加入房间 | 建房/加入 |
+| `send_queue_full` | 重连排队溢出 | 重连中发送过多 | 等恢复后重发 |
+| `kicked` | 被房主移除（预留） | 你已被房主移出房间 | 回列表 |
+
+## 9. 安全设计
+
+1. **仅局域网**：不做端口映射、不连公网、不经服务器；手动加入私网校验（§3）。文档与 UI 不得暗示可跨网使用。
+2. **明文边界**：v1 无加密，同网抓包可见内容；UI 醒目标注「试验性 · 局域网明文传输，请勿发送敏感信息」，禁止描述为加密/安全传输。
+3. **配对码与 resumeToken**：见 §4.2/§4.4；限流、常量时间比较、不进 TXT/日志、关房失效。
+4. **身份不可伪造（房间内）**：`from/fromName` 由房主按连接覆盖；`name` 仅展示、清洗截断，不得当身份凭据；`hello.id` 校验防冒充房主。
+5. **资源上限**：参数总表全部上限（行长、人数、连接数、限流、背压）MUST 实现，防坏客户端拖垮房主与房间；慢成员背压断开不得阻塞房主 UI/中继其他成员。
+6. **页面隔离**：JS API 只暴露消息与成员/状态；页面数据按不可信 JSON 处理（渲染转义，防 XSS 借联机注入）。
+7. **权限最小化**：只申请本地网络权限（及 Android 旧系统组播所需权限）。
+
+## 10. 兼容矩阵
+
+目标：三端 9 格全互通，且每格有自动化证据（向量 + 跨端冒烟）；发版时更新本表与 CHANGELOG。未做跨端实测的版本必须明示，不得默认宣称互通。
+
+| 房主＼加入者 | iOS | Android | 桌面 |
+|---|---|---|---|
+| **iOS** | 向量+冒烟待齐 | 向量+冒烟待齐 | 向量+冒烟待齐 |
+| **Android** | 向量+冒烟待齐 | 向量+冒烟待齐 | 向量+冒烟待齐 |
+| **桌面** | 向量 ✓（桌面侧） | 向量 ✓（桌面侧，welcome.v 已补） | 向量 ✓ |
+
+协议版本轴：v1 房主 × v1.1 加入者、v1.1 房主 × v1 加入者 MUST 互通（caps 交集，旧端忽略新字段）；未来 v2 房主对 v1 加入者回 `bad_version`，发现列表标注需升级。
+
+`.stardock` 包衔接：`lan.protocol` 统一为字符串 `"stardock-lan/1"`；联机包作者应省略单值 `minAppVersion`（无法表达三端不同版本号）、只声明 `lan.protocol`，直至包规范支持按平台对象。
+
+## 11. 版本演进与变更日志
+
+- v2 预留：TLS/PAKE 加密 + 指纹确认、二维码配对、房主迁移评估；在此之前保持「试验性明文」诚实标注。
+
+| 日期 | 变更 | 兼容影响 |
+|---|---|---|
+| 2026-12-25 | v1 定版：mDNS 发现 + TCP NDJSON 星型中继 + 4 位配对码 + JS API | — |
+| 2026-12-25 | v1 收敛：参数总表 MUST 化；`welcome` 补 `v/id/host`、`peers[]` 补 `host/away`、`msg` 补 `fromName`；`hello.id` 校验；定向给自己本地回送；心跳统一 10s/30s 且 `ping ts/pong` 回显；配对码冷却回 `rate_limited`；应用消息限流统一 300/s 令牌桶突发 600；手动加入私网校验 `not_lan`；发现不兼容版本标注需升级 | 不升版，旧端忽略新字段 |
+| 2026-12-25 | v1.1 增补：`caps/app` 协商、resumeToken + 90s away 席位、加入端自动重连（退避 1/2/4/8/15s、窗口 120s、send 排队 ≤100）、`state:'reconnecting'`、sync 钩子事件、`bye reason`、错误码表、状态同步四模式、测试向量入仓 | 向后兼容 v1（caps 交集） |

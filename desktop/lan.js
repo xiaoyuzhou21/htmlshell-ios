@@ -2,7 +2,7 @@
 // PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
 /**
- * 星坞 StarDock 局域网联机协议 v1 —— Node (CommonJS) 实现，零依赖。
+ * 星坞 StarDock 局域网联机协议 v1（含 v1.1 caps/resume 向后兼容）—— Node 实现，零依赖。
  * 协议来源：htmlshell-repo/docs/lan-protocol.md
  *
  * - 发现：手写 mDNS/DNS-SD（224.0.0.251:5353，服务 _stardock._tcp，TXT v/room/host，
@@ -17,6 +17,7 @@
  *   lan.on('peers', (peers) => {});
  *   lan.on('state', (state) => {});
  *   lan.on('error', ({ reason }) => {});
+ *   lan.on('sync', ({ kind, peer }) => {}); // peer-joined/peer-resumed/peer-away/peer-left/reconnected
  *   const { code, port } = await lan.host('房间名');        // 主机
  *   const rooms = await lan.discover(3000);                  // 浏览房间
  *   await lan.join({ host: '192.168.1.5', port, code });     // 加入（手动 IP 兜底）
@@ -37,25 +38,94 @@ const SERVICE_TYPE = '_stardock._tcp.local';
 const MDNS_GROUP = '224.0.0.251';
 const MDNS_PORT = 5353;
 
+// 参数总表（docs/lan-protocol.md §2，MUST）：三端常量必须与此一致。
+const CAPS = ['resume', 'clock', 'sync-hook', 'bye-reason']; // v1.1 能力集（向后兼容）
 const DEFAULTS = {
-  maxPeers: 16, // 房间成员上限（含主机）
-  helloTimeoutMs: 5000, // 连接后首包 hello 时限
+  maxPeers: 16, // 房间成员上限（含主机，含 away 保留席位）
+  helloTimeoutMs: 5000, // 连接后首包 hello 绝对时限（滴漏不重置）
   heartbeatMs: 10000, // ping 间隔
-  heartbeatTimeoutMs: 25000, // 无任何入站数据判定掉线
-  rateLimitFails: 5, // 配对码连续失败阈值
-  rateLimitCooldownMs: 30000, // 冷却时长
+  heartbeatTimeoutMs: 30000, // 无任何入站数据判定掉线
+  rateLimitFails: 5, // 配对码同来源连续失败阈值
+  rateLimitCooldownMs: 30000, // 冷却时长（冷却期内 reject rate_limited）
   maxOversizeLines: 3, // 连续超限行断开阈值
   maxBadJsonLines: 10, // 连续非法 JSON 行断开阈值
-  maxMsgsPerSecond: 500, // 单连接 msg 频率上限（超限丢弃）
+  maxMsgsPerSecond: 300, // 单连接应用消息令牌桶速率（条/s，超限丢弃）
+  msgBurst: 600, // 令牌桶突发容量
+  backpressureBytes: 4 * 1024 * 1024, // 单连接写积压上限，超限断开该成员
+  maxConnections: 32, // 主机总连接上限（含未认证）
+  maxPendingConnections: 16, // 主机未认证（hello 前）连接上限
+  resumeSeatMs: 90000, // resume 席位保留时长（away:true）
+  reconnectWindowMs: 120000, // 加入端自动重连总窗口
+  reconnectDelaysMs: [1000, 2000, 4000, 8000, 15000], // 退避序列（末值重复）
+  sendQueueMax: 100, // 重连期间 send 有界排队上限
+  joinTimeoutMs: 5000, // 单次加入/重连尝试时限
 };
 
 /* ---------------- 小工具 ---------------- */
 
-function sanitizeName(name, fallback) {
+function sanitizeName(name, fallback, maxChars) {
   let s = typeof name === 'string' ? name : '';
-  // 去掉控制字符与首尾空白，截断到 32 个字符（展示用，不作身份凭据）
-  s = s.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 32);
+  // 去掉控制字符与首尾空白；设备名截断 32、房间名截断 48（展示用，不作身份凭据）
+  s = s.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxChars || 32);
   return s || fallback || '未知设备';
+}
+
+/** 常量时间字符串比较（配对码 / resumeToken），长度不同也走完一遍。 */
+function timingSafeEqualStr(a, b) {
+  const ba = Buffer.from(String(a == null ? '' : a), 'utf8');
+  const bb = Buffer.from(String(b == null ? '' : b), 'utf8');
+  const len = Math.max(ba.length, bb.length, 1);
+  let diff = ba.length ^ bb.length;
+  for (let i = 0; i < len; i++) diff |= (ba[i] || 0) ^ (bb[i] || 0);
+  return diff === 0;
+}
+
+/**
+ * 手动加入私网校验（§2/§8 not_lan）：只允许回环、私网、链路本地与 .local 名字，
+ * 拒绝公网地址与普通域名，避免被诱导连公网（与「仅局域网」定位一致）。
+ */
+function isPrivateLanAddress(host) {
+  if (typeof host !== 'string') return false;
+  let h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.local')) return true;
+  if (h.startsWith('::ffff:')) h = h.slice(7); // IPv4-mapped IPv6
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const o = v4.slice(1).map(Number);
+    if (o.some((n) => n > 255)) return false;
+    if (o[0] === 127 || o[0] === 10) return true; // 回环 / 10/8
+    if (o[0] === 172 && o[1] >= 16 && o[1] <= 31) return true; // 172.16/12
+    if (o[0] === 192 && o[1] === 168) return true; // 192.168/16
+    if (o[0] === 169 && o[1] === 254) return true; // 链路本地
+    return false;
+  }
+  if (h.includes(':')) { // IPv6：回环 / 唯一本地 fc00::/7 / 链路本地 fe80::/10
+    if (h === '::1') return true;
+    const head = h.split(':')[0];
+    const first = parseInt(head || '0', 16);
+    if (Number.isNaN(first)) return false;
+    if ((first & 0xfe00) === 0xfc00) return true;
+    if ((first & 0xffc0) === 0xfe80) return true;
+    return false;
+  }
+  return false; // 普通域名一律拒绝
+}
+
+/** 应用消息令牌桶：速率 rate/s、突发 burst；take() 成功才放行。 */
+function makeTokenBucket(rate, burst) {
+  let tokens = burst;
+  let last = Date.now();
+  return {
+    take() {
+      const now = Date.now();
+      tokens = Math.min(burst, tokens + ((now - last) / 1000) * rate);
+      last = now;
+      if (tokens < 1) return false;
+      tokens -= 1;
+      return true;
+    },
+  };
 }
 
 function shortId(id) {
@@ -346,7 +416,7 @@ function attachLineReader(socket, opts, onLine, onOversize) {
   });
 }
 
-function writeLine(socket, obj) {
+function writeLine(socket, obj, backpressureBytes) {
   if (!socket || socket.destroyed || !socket.writable) return false;
   let line;
   try {
@@ -355,12 +425,14 @@ function writeLine(socket, obj) {
     return false;
   }
   if (Buffer.byteLength(line, 'utf8') > MAX_LINE_BYTES) return false;
-  // 慢客户端保护：积压过大直接断开，避免拖垮房间
-  if (socket.writableLength > 4 * 1024 * 1024) {
+  // 慢客户端保护：写积压 >4MB 直接断开该成员，避免拖垮房间（§2 MUST）
+  const limit = backpressureBytes || DEFAULTS.backpressureBytes;
+  if (socket.writableLength > limit) {
     socket.destroy();
     return false;
   }
   socket.write(line + '\n');
+  if (socket.writableLength > limit) socket.destroy();
   return true;
 }
 
@@ -371,23 +443,41 @@ class Lan extends EventEmitter {
     super();
     this.deviceName = sanitizeName(options.deviceName || os.hostname(), '电脑');
     this.deviceId = String(options.deviceId || crypto.randomUUID());
+    this.appVersion = String(options.appVersion || '1.0.1');
+    this.platform = String(options.platform || 'desktop');
     this.opts = { ...DEFAULTS };
     for (const k of Object.keys(DEFAULTS)) {
       if (options[k] != null) this.opts[k] = options[k];
     }
-    this.role = 'none'; // 'host' | 'peer' | 'none'
+    this.role = 'none'; // 'host' | 'peer' | 'none'（reconnecting 时仍为 'peer'）
     this.room = null;
     this._server = null;
     this._port = null;
     this._code = null; // 仅主机持有，绝不进 TXT/日志/广播
-    this._members = new Map(); // host 侧：id -> member（不含主机本人）
+    this._members = new Map(); // host 侧：id -> member 席位（不含主机本人，含 away）
     this._failures = new Map(); // host 侧：来源 IP -> {fails, cooldownUntil}
+    this._connectionCount = 0; // host 侧：总连接数（含未认证）
+    this._pendingCount = 0; // host 侧：hello 前连接数
     this._socket = null; // peer 侧：到主机的连接
     this._peers = []; // peer 侧：主机广播的成员表
     this._lastInboundAt = 0;
     this._heartbeatTimer = null;
     this._mdns = null; // 宣告器 {socket, instance, hostname, timer}
     this._leaving = false;
+    this._joining = false;
+    this._reconnecting = false;
+    this._joinTarget = null; // peer 侧：{host, port, code}（仅内存，用于重连）
+    this._resumeToken = null; // peer 侧：welcome 下发（仅内存）
+    this._sendQueue = []; // peer 侧：重连期间排队 [{data, to}]
+    this._reconnectTimer = null;
+    this._reconnectDeadline = 0;
+    this._reconnectAttempt = 0;
+    this._attemptSocket = null; // peer 侧：正在尝试的重连 socket
+    this._hostByeReason = null;
+  }
+
+  _write(socket, obj) {
+    return writeLine(socket, obj, this.opts.backpressureBytes);
   }
 
   _emitError(reason, extra) {
@@ -397,11 +487,21 @@ class Lan extends EventEmitter {
     }
   }
 
+  /**
+   * JS API 规范形状（§6 契约）：{connected, role, room, selfId, peerCount}
+   * 另补 state（idle|joining|hosting|connected|reconnecting）与 reconnecting 布尔。
+   * reconnecting 期间 connected 保持 true（会话/席位保留，send 排队），role 仍 peer。
+   */
   state() {
     const connected = this.role !== 'none';
     const s = {
       connected,
       role: this.role,
+      state: this._reconnecting ? 'reconnecting'
+        : this._joining ? 'joining'
+        : this.role === 'host' ? 'hosting'
+        : this.role === 'peer' ? 'connected' : 'idle',
+      reconnecting: !!this._reconnecting,
       room: connected ? this.room : null,
       selfId: this.deviceId,
       peerCount: connected ? this.peers().length : 0,
@@ -412,12 +512,24 @@ class Lan extends EventEmitter {
 
   peers() {
     if (this.role === 'host') {
-      const list = [{ id: this.deviceId, name: this.deviceName, host: true }];
-      for (const m of this._members.values()) list.push({ id: m.id, name: m.name, host: false });
+      const list = [{ id: this.deviceId, name: this.deviceName, host: true, away: false }];
+      for (const m of this._members.values()) {
+        list.push({ id: m.id, name: m.name, host: false, away: !!m.away });
+      }
       return list;
     }
-    if (this.role === 'peer') return this._peers.map((p) => ({ ...p }));
+    if (this.role === 'peer') {
+      return this._peers.map((p) => ({
+        id: p.id, name: p.name, host: !!p.host, away: !!p.away,
+      }));
+    }
     return [];
+  }
+
+  _peerName(id) {
+    if (id === this.deviceId) return this.deviceName;
+    const p = this.peers().find((x) => x.id === id);
+    return p ? p.name : undefined;
   }
 
   _emitStateAndPeers() {
@@ -432,8 +544,12 @@ class Lan extends EventEmitter {
    * opts: { port=0（系统分配）, bind='0.0.0.0', announce=true }
    */
   async host(roomName, opts = {}) {
-    if (this.role !== 'none') throw new Error('already connected; call leave() first');
-    this.room = sanitizeName(roomName, '星坞房间').slice(0, 64) || '星坞房间';
+    if (this.role !== 'none' || this._joining) throw new Error('already connected; call leave() first');
+    if (roomName && typeof roomName === 'object') { // 容忍 host({roomName})
+      opts = { ...roomName, ...opts };
+      roomName = roomName.roomName || roomName.room;
+    }
+    this.room = sanitizeName(roomName, '星坞房间', 48) || '星坞房间';
     this._code = String(crypto.randomInt(0, 10000)).padStart(4, '0');
     this._members.clear();
     this._failures.clear();
@@ -472,20 +588,33 @@ class Lan extends EventEmitter {
   }
 
   _onHostConnection(socket) {
+    // 连接上限（§2 MUST）：总连接 / 未认证连接超限直接断开，防洪水占坑
+    if (this._connectionCount >= this.opts.maxConnections ||
+        this._pendingCount >= this.opts.maxPendingConnections) {
+      socket.destroy();
+      return;
+    }
+    this._connectionCount += 1;
+    this._pendingCount += 1;
+    let pending = true;
+    const settlePending = () => {
+      if (pending) { pending = false; this._pendingCount -= 1; }
+    };
     socket.setNoDelay(true);
     const remoteIp = socket.remoteAddress || 'unknown';
     let member = null; // 握手成功后赋值
     let badJson = 0;
-    let msgWindowStart = Date.now();
-    let msgWindowCount = 0;
+    const bucket = makeTokenBucket(this.opts.maxMsgsPerSecond, this.opts.msgBurst);
 
+    // hello 5s 绝对时限：连接建立即起算，滴漏字节不重置（§2 MUST）
     const helloTimer = setTimeout(() => {
-      if (!member) socket.destroy(); // 5 秒内未发 hello
+      if (!member) socket.destroy();
     }, this.opts.helloTimeoutMs);
     if (helloTimer.unref) helloTimer.unref();
 
     const reject = (reason) => {
       clearTimeout(helloTimer);
+      settlePending();
       try { socket.end(JSON.stringify({ t: 'reject', reason }) + '\n'); } catch (_) { socket.destroy(); }
     };
 
@@ -495,7 +624,7 @@ class Lan extends EventEmitter {
         try {
           msg = JSON.parse(text);
         } catch (_) {
-          if (++badJson >= this.opts.maxBadJsonLines) socket.destroy();
+          if (++badJson >= this.opts.maxBadJsonLines) socket.destroy(); // 连续 10 行断开
           return;
         }
         badJson = 0;
@@ -508,37 +637,44 @@ class Lan extends EventEmitter {
           // 握手前只能是 hello（§5.5）
           if (msg.t !== 'hello') { socket.destroy(); return; }
           member = this._handleHello(socket, remoteIp, msg, reject);
-          if (member) clearTimeout(helloTimer);
+          if (member) { clearTimeout(helloTimer); settlePending(); }
           return;
         }
+        if (member.socket !== socket) return; // 已被同 id 新连接替换的旧连接
 
         member.lastSeenAt = Date.now();
         switch (msg.t) {
-          case 'msg': {
-            const now = Date.now();
-            if (now - msgWindowStart >= 1000) { msgWindowStart = now; msgWindowCount = 0; }
-            if (++msgWindowCount > this.opts.maxMsgsPerSecond) return; // 超限丢弃
+          case 'msg':
+            if (!bucket.take()) return; // 300/s 令牌桶（突发 600），超限丢弃不断线
             this._relayFromPeer(member, msg);
             break;
-          }
-          case 'ping':
-            writeLine(socket, { t: 'pong' });
+          case 'ping': {
+            const pong = { t: 'pong' };
+            if (typeof msg.ts === 'number') pong.ts = msg.ts; // ts 回显（时钟/RTT）
+            this._write(socket, pong);
             break;
+          }
           case 'pong':
             break; // lastSeenAt 已更新
           case 'bye':
-            this._removeMember(member, true);
+            member.explicitBye = true; // 主动离开：立即释放席位，不保留 resume
+            this._removeMember(member, true, 'left');
             socket.end();
             break;
           default:
             break; // 未知 t 忽略（§5.5）
         }
       },
-      () => { /* 超限行已丢弃/断开由 line reader 处理 */ });
+      () => { /* 超限行已丢弃/断开由 line reader 处理（连续 3 行断开） */ });
 
     socket.on('close', () => {
       clearTimeout(helloTimer);
-      if (member && !member.replaced) this._removeMember(member, true);
+      settlePending();
+      this._connectionCount -= 1;
+      if (member && !member.replaced && member.socket === socket) {
+        if (member.explicitBye) this._removeMember(member, true, 'left');
+        else this._memberAway(member); // 意外断开：保留席位 90s（resume-capable 时）
+      }
     });
     socket.on('error', () => { /* close 随后触发，统一清理 */ });
   }
@@ -546,128 +682,264 @@ class Lan extends EventEmitter {
   /** 校验 hello；成功返回 member 并发 welcome+广播 peers，失败发 reject 返回 null。 */
   _handleHello(socket, remoteIp, msg, reject) {
     if (msg.v !== undefined && msg.v !== PROTOCOL_VERSION) { reject('bad_version'); return null; }
-    if (msg.v === undefined || typeof msg.code !== 'string' ||
-        typeof msg.id !== 'string' || !msg.id || msg.id.length > 128) {
+    // hello.id 校验：拒空 / >64 / 等于房主 id / 控制字符（防冒充房主与路由歧义）
+    if (msg.v === undefined || typeof msg.id !== 'string' || !msg.id.trim() ||
+        msg.id.length > 64 || msg.id === this.deviceId ||
+        /[\u0000-\u001f\u007f]/.test(msg.id)) {
       reject('bad_hello');
       return null;
     }
-    // 配对码限流：同来源连续失败达阈值后冷却（§4.1）
-    const now = Date.now();
-    let rec = this._failures.get(remoteIp);
-    if (rec && rec.cooldownUntil > now) { reject('bad_code'); return null; }
-    if (rec && rec.cooldownUntil && rec.cooldownUntil <= now) {
-      this._failures.delete(remoteIp);
-      rec = null;
-    }
-    if (msg.code !== this._code) {
-      rec = rec || { fails: 0, cooldownUntil: 0 };
-      rec.fails += 1;
-      if (rec.fails >= this.opts.rateLimitFails) {
-        rec.cooldownUntil = now + this.opts.rateLimitCooldownMs;
-        rec.fails = 0;
-      }
-      this._failures.set(remoteIp, rec);
-      reject('bad_code');
-      return null;
-    }
-    this._failures.delete(remoteIp);
-
+    const caps = Array.isArray(msg.caps)
+      ? CAPS.filter((c) => msg.caps.includes(c)) : [];
     const existing = this._members.get(msg.id);
+    const now = Date.now();
+
+    // resume 免码恢复：token 与席位匹配且未过期（v1.1，旧端无 token 走配对码）
+    let resumed = false;
+    if (existing && typeof msg.resumeToken === 'string' && msg.resumeToken &&
+        existing.resumeToken &&
+        timingSafeEqualStr(msg.resumeToken, existing.resumeToken) &&
+        (!existing.away || now - (existing.awaySince || 0) <= this.opts.resumeSeatMs)) {
+      resumed = true;
+    }
+
+    if (!resumed) {
+      if (typeof msg.code !== 'string') { reject('bad_hello'); return null; }
+      // 配对码限流：同来源连续失败 5 次 → 冷却 30s，冷却期内 rate_limited（§2 MUST）
+      let rec = this._failures.get(remoteIp);
+      if (rec && rec.cooldownUntil > now) { reject('rate_limited'); return null; }
+      if (rec && rec.cooldownUntil && rec.cooldownUntil <= now) {
+        this._failures.delete(remoteIp);
+        rec = null;
+      }
+      if (!timingSafeEqualStr(msg.code, this._code)) {
+        rec = rec || { fails: 0, cooldownUntil: 0 };
+        rec.fails += 1;
+        if (rec.fails >= this.opts.rateLimitFails) {
+          rec.cooldownUntil = now + this.opts.rateLimitCooldownMs;
+          rec.fails = 0;
+        }
+        this._failures.set(remoteIp, rec);
+        reject('bad_code');
+        return null;
+      }
+      this._failures.delete(remoteIp);
+    }
+
+    // 人数上限含房主与 away 席位；已有席位（重连/恢复）不占新名额
     if (!existing && this._members.size + 1 >= this.opts.maxPeers) {
       reject('room_full');
       return null;
     }
-    // 同 id 重连替换旧连接（§4.2）
-    if (existing) {
-      existing.replaced = true;
-      this._members.delete(msg.id);
-      try { existing.socket.destroy(); } catch (_) {}
+    // 同 id 重连替换旧连接 / away 席位恢复（§4.2）
+    let member = existing;
+    if (member) {
+      if (member.awayTimer) { clearTimeout(member.awayTimer); member.awayTimer = null; }
+      if (member.socket && member.socket !== socket && !member.socket.destroyed) {
+        // 通知旧连接已被同 id 新连接替换，避免旧端自动重连互相踢下线
+        const old = member.socket;
+        this._write(old, { t: 'bye', reason: 'replaced' });
+        try { old.end(); } catch (_) {}
+        setTimeout(() => { try { old.destroy(); } catch (_) {} }, 200).unref();
+      }
+      member.socket = socket;
+      member.name = sanitizeName(msg.name, member.name || '未知设备');
+      member.away = false;
+      member.awaySince = 0;
+      member.explicitBye = false;
+      member.replaced = false;
+      member.lastSeenAt = now;
+      member.caps = caps;
+    } else {
+      member = {
+        id: msg.id,
+        name: sanitizeName(msg.name, '未知设备'), // 名字截断 32
+        socket,
+        lastSeenAt: now,
+        replaced: false,
+        away: false,
+        awaySince: 0,
+        awayTimer: null,
+        explicitBye: false,
+        caps,
+        resumeToken: null,
+      };
+      this._members.set(member.id, member);
     }
-    const member = {
-      id: msg.id,
-      name: sanitizeName(msg.name, '未知设备'),
-      socket,
-      lastSeenAt: Date.now(),
-      replaced: false,
+    // resumeToken 仅在协商到 resume cap 时下发；每次 welcome 轮换新 token
+    member.resumeToken = caps.includes('resume')
+      ? crypto.randomBytes(24).toString('base64url') : null;
+    const welcome = {
+      t: 'welcome',
+      v: PROTOCOL_VERSION, // P0-1：Android 加入端要求 welcome.v==1
+      id: member.id,
+      room: this.room,
+      peers: this.peers(), // 每项含 id/name/host/away，恰一个 host:true
+      host: { id: this.deviceId, name: this.deviceName },
+      caps,
     };
-    this._members.set(member.id, member);
-    writeLine(socket, { t: 'welcome', room: this.room, peers: this.peers() });
+    if (member.resumeToken) welcome.resumeToken = member.resumeToken;
+    if (resumed) welcome.resumed = true;
+    this._write(socket, welcome);
     this._broadcastPeers();
+    // sync 钩子：房主页面据此向新成员/恢复成员定向发 snapshot（§7 模式二）
+    this.emit('sync', {
+      kind: resumed ? 'peer-resumed' : 'peer-joined',
+      peer: { id: member.id, name: member.name, host: false, away: false },
+      peers: this.peers(),
+    });
     return member;
   }
 
   _relayFromPeer(sender, msg) {
     const data = msg.data === undefined ? null : msg.data;
     const to = typeof msg.to === 'string' ? msg.to : undefined;
-    // from 一律以连接真实 id 覆盖，防伪造（§5.1）
+    // from/fromName 一律以连接真实身份覆盖，防伪造（§5.1）
+    const base = { t: 'msg', data, from: sender.id, fromName: sender.name };
     if (to === undefined) {
-      this.emit('message', { data, from: sender.id });
+      this.emit('message', { data, from: sender.id, fromName: sender.name });
       for (const m of this._members.values()) {
-        if (m.id !== sender.id) writeLine(m.socket, { t: 'msg', data, from: sender.id });
+        if (m.id !== sender.id && m.socket && !m.away) this._write(m.socket, base);
       }
     } else if (to === this.deviceId) {
-      this.emit('message', { data, from: sender.id, to });
-    } else if (to !== sender.id) {
+      this.emit('message', { data, from: sender.id, fromName: sender.name, to });
+    } else if (to === sender.id) {
+      // 定向给自己：本地回送（经原连接回送一份，带 to/from/fromName）
+      this._write(sender.socket, { ...base, to });
+    } else {
       const target = this._members.get(to);
-      if (target) writeLine(target.socket, { t: 'msg', data, to, from: sender.id });
-      // 目标不存在：丢弃（§5.1）
+      if (target && target.socket && !target.away) {
+        this._write(target.socket, { ...base, to });
+      }
+      // 目标不存在/away：丢弃，不报错不断线（§5.1）
     }
-    // to === 发送者本人：不回显，丢弃
   }
 
   _broadcastPeers() {
     const list = this.peers();
-    for (const m of this._members.values()) writeLine(m.socket, { t: 'peers', peers: list });
+    for (const m of this._members.values()) {
+      if (m.socket && !m.away) this._write(m.socket, { t: 'peers', peers: list });
+    }
     this._emitStateAndPeers();
   }
 
-  _removeMember(member, broadcast) {
+  /** 意外断开：resume-capable 成员保留席位 90s 并标注 away:true；旧端直接移除。 */
+  _memberAway(member) {
+    if (this._members.get(member.id) !== member) return;
+    if (!member.caps || !member.caps.includes('resume') || this.role !== 'host') {
+      this._removeMember(member, true, 'disconnected');
+      return;
+    }
+    member.socket = null;
+    member.away = true;
+    member.awaySince = Date.now();
+    if (member.awayTimer) clearTimeout(member.awayTimer);
+    member.awayTimer = setTimeout(() => {
+      this._removeMember(member, true, 'resume_expired');
+    }, this.opts.resumeSeatMs);
+    if (member.awayTimer.unref) member.awayTimer.unref();
+    this._broadcastPeers();
+    this.emit('sync', {
+      kind: 'peer-away',
+      peer: { id: member.id, name: member.name, host: false, away: true },
+      peers: this.peers(),
+    });
+  }
+
+  _removeMember(member, broadcast, reason) {
     if (this._members.get(member.id) !== member) return; // 已被替换/移除
+    if (member.awayTimer) { clearTimeout(member.awayTimer); member.awayTimer = null; }
     this._members.delete(member.id);
-    if (broadcast && this.role === 'host') this._broadcastPeers();
+    if (broadcast && this.role === 'host') {
+      this._broadcastPeers();
+      this.emit('sync', {
+        kind: 'peer-left',
+        peer: { id: member.id, name: member.name, host: false, away: false },
+        reason: reason || 'left',
+        peers: this.peers(),
+      });
+    }
   }
 
   /* ---------- 加入者 ---------- */
 
   /**
    * 加入房间（手动 IP:端口兜底，不依赖 mDNS）。
-   * join({ host, port, code, timeoutMs=5000 })
-   * 成功 resolve state()；被拒 throw Error 且 err.reason 为
-   * bad_code / bad_version / room_full / bad_hello。
+   * join({ host, port, code, timeoutMs })；host 必须是私网/回环/.local，
+   * 否则 throw 且 err.reason='not_lan'。被拒 err.reason 为
+   * bad_code / rate_limited / bad_version / room_full / bad_hello。
+   * 加入成功后意外断线自动重连（退避 1/2/4/8/15s，总窗口 120s，resume 免码恢复）。
    */
-  async join({ host, port, code, timeoutMs = 5000 } = {}) {
-    if (this.role !== 'none') throw new Error('already connected; call leave() first');
+  async join({ host, port, code, timeoutMs } = {}) {
+    if (this.role !== 'none' || this._joining) throw new Error('already connected; call leave() first');
     if (!host || !port) throw new Error('join requires {host, port, code}');
+    if (!isPrivateLanAddress(host)) {
+      const err = new Error('join rejected: not_lan');
+      err.reason = 'not_lan';
+      this._emitError('not_lan', { host: String(host) });
+      throw err;
+    }
     this._leaving = false;
+    this._hostByeReason = null;
+    this._joinTarget = { host, port, code: String(code == null ? '' : code) };
+    this._resumeToken = null;
+    this._sendQueue = [];
+    this._joining = true;
+    this._emitStateAndPeers();
+    try {
+      const st = await this._connectOnce(timeoutMs || this.opts.joinTimeoutMs);
+      this._joining = false;
+      this._emitStateAndPeers();
+      return st;
+    } catch (e) {
+      this._joining = false;
+      this.role = 'none';
+      this.room = null;
+      this._peers = [];
+      this._joinTarget = null;
+      this._emitError(e.reason || 'connect_error', { message: e.message });
+      this._emitStateAndPeers();
+      throw e;
+    }
+  }
 
-    const socket = net.createConnection({ host, port });
-    socket.setNoDelay(true);
-    this._socket = socket;
-    let welcomed = false;
-    let badJson = 0;
-
-    const result = new Promise((resolve, rejectPromise) => {
-      const timer = setTimeout(() => {
-        const err = new Error('join timeout');
-        err.reason = 'timeout';
-        socket.destroy();
-        rejectPromise(err);
-      }, timeoutMs);
-      if (timer.unref) timer.unref();
+  /** 单次连接尝试（首次加入与每次重连共用）；welcome 后 resolve state()。 */
+  _connectOnce(timeoutMs) {
+    const { host, port, code } = this._joinTarget;
+    return new Promise((resolve, rejectPromise) => {
+      const socket = net.createConnection({ host, port });
+      socket.setNoDelay(true);
+      this._attemptSocket = socket;
+      let welcomed = false;
+      let settled = false;
+      let badJson = 0;
+      const bucket = makeTokenBucket(this.opts.maxMsgsPerSecond, this.opts.msgBurst);
       const fail = (reason, message) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
         const err = new Error(message || ('join rejected: ' + reason));
         err.reason = reason;
         rejectPromise(err);
       };
+      const timer = setTimeout(() => {
+        socket.destroy();
+        fail('timeout', 'join timeout');
+      }, timeoutMs);
+      if (timer.unref) timer.unref();
+
       socket.once('error', (e) => {
         if (!welcomed) fail('connect_error', e.message);
       });
       socket.once('connect', () => {
-        writeLine(socket, {
-          t: 'hello', v: PROTOCOL_VERSION, code: String(code == null ? '' : code),
+        const hello = {
+          t: 'hello', v: PROTOCOL_VERSION, code,
           name: this.deviceName, id: this.deviceId,
-        });
+          caps: CAPS.slice(),
+          app: { platform: this.platform, version: this.appVersion },
+        };
+        if (this._resumeToken) hello.resumeToken = this._resumeToken;
+        this._write(socket, hello);
       });
 
       attachLineReader(socket, this.opts,
@@ -683,13 +955,31 @@ class Lan extends EventEmitter {
 
           if (!welcomed) {
             if (msg.t === 'welcome') {
+              if (this._leaving) { fail('closed', 'left during join'); socket.destroy(); return; }
+              if (msg.v !== undefined && msg.v !== PROTOCOL_VERSION) {
+                fail('bad_version');
+                socket.destroy();
+                return;
+              }
               welcomed = true;
+              settled = true;
               clearTimeout(timer);
+              this._socket = socket;
+              this._attemptSocket = null;
+              const wasReconnecting = this._reconnecting;
+              this._reconnecting = false;
               this.role = 'peer';
-              this.room = typeof msg.room === 'string' ? msg.room : null;
+              this.room = typeof msg.room === 'string' ? msg.room : this.room;
               this._peers = Array.isArray(msg.peers) ? msg.peers : [];
+              if (typeof msg.resumeToken === 'string' && msg.resumeToken) {
+                this._resumeToken = msg.resumeToken;
+              }
               this._startHeartbeat();
               this._emitStateAndPeers();
+              if (wasReconnecting) {
+                this.emit('sync', { kind: 'reconnected', peers: this.peers() });
+              }
+              this._flushSendQueue();
               resolve(this.state());
             } else if (msg.t === 'reject') {
               fail(typeof msg.reason === 'string' ? msg.reason : 'bad_hello');
@@ -697,10 +987,17 @@ class Lan extends EventEmitter {
             }
             return;
           }
+          if (this._socket !== socket) return;
 
           switch (msg.t) {
             case 'msg': {
-              const payload = { data: msg.data === undefined ? null : msg.data, from: msg.from };
+              if (!bucket.take()) return; // 入站应用消息同样 300/s 令牌桶
+              const payload = {
+                data: msg.data === undefined ? null : msg.data,
+                from: msg.from,
+                fromName: typeof msg.fromName === 'string'
+                  ? msg.fromName : this._peerName(msg.from),
+              };
               if (typeof msg.to === 'string') payload.to = msg.to;
               this.emit('message', payload);
               break;
@@ -711,14 +1008,18 @@ class Lan extends EventEmitter {
                 this._emitStateAndPeers();
               }
               break;
-            case 'ping':
-              writeLine(socket, { t: 'pong' });
+            case 'ping': {
+              const pong = { t: 'pong' };
+              if (typeof msg.ts === 'number') pong.ts = msg.ts;
+              this._write(socket, pong);
               break;
+            }
             case 'pong':
-              this.emit('pong');
+              this.emit('pong', typeof msg.ts === 'number'
+                ? { ts: msg.ts, rttMs: Math.max(0, Date.now() - msg.ts) } : {});
               break;
-            case 'bye': // 主机解散房间
-              this._emitError('host_left');
+            case 'bye': // 主机解散/被移除：不自动重连
+              this._hostByeReason = typeof msg.reason === 'string' ? msg.reason : 'host_left';
               socket.end();
               break;
             default:
@@ -729,40 +1030,104 @@ class Lan extends EventEmitter {
 
       socket.on('close', () => {
         clearTimeout(timer);
+        if (this._attemptSocket === socket) this._attemptSocket = null;
         if (!welcomed) {
-          if (this._socket === socket) this._socket = null;
           fail('closed', 'connection closed before welcome');
           return;
         }
         if (this._socket === socket) {
           this._socket = null;
-          this.role = 'none';
-          this.room = null;
-          this._peers = [];
           this._stopHeartbeat();
-          if (!this._leaving) this._emitError('disconnected');
-          this._emitStateAndPeers();
+          this._onPeerDisconnected();
         }
       });
     });
+  }
 
-    try {
-      return await result;
-    } catch (e) {
-      if (this._socket === socket) this._socket = null;
-      this.role = 'none';
-      this.room = null;
-      this._peers = [];
-      throw e;
+  /** peer 意外断开：进入 reconnecting 并退避重连；bye/主动离开/窗口耗尽则回 idle。 */
+  _onPeerDisconnected() {
+    if (this._leaving) return; // leave() 已处理状态
+    if (this._hostByeReason) {
+      const reason = this._hostByeReason;
+      this._hostByeReason = null;
+      this._finishPeerSession(reason);
+      return;
     }
+    if (!this._joinTarget) {
+      this._finishPeerSession('disconnected');
+      return;
+    }
+    this._reconnecting = true;
+    this._reconnectAttempt = 0;
+    this._reconnectDeadline = Date.now() + this.opts.reconnectWindowMs;
+    this._emitError('reconnecting');
+    this._emitStateAndPeers();
+    this._scheduleReconnect();
+  }
+
+  _scheduleReconnect() {
+    if (!this._reconnecting || this._leaving) return;
+    const delays = this.opts.reconnectDelaysMs && this.opts.reconnectDelaysMs.length
+      ? this.opts.reconnectDelaysMs : DEFAULTS.reconnectDelaysMs;
+    const delay = delays[Math.min(this._reconnectAttempt, delays.length - 1)];
+    if (Date.now() + delay > this._reconnectDeadline) {
+      this._finishPeerSession('disconnected');
+      return;
+    }
+    this._reconnectTimer = setTimeout(async () => {
+      this._reconnectTimer = null;
+      if (!this._reconnecting || this._leaving) return;
+      this._reconnectAttempt += 1;
+      try {
+        await this._connectOnce(this.opts.joinTimeoutMs);
+        // welcome 处理里已清 reconnecting 并 flush 队列
+      } catch (e) {
+        if (this._leaving) return;
+        // 明确拒绝（码错/版本/房满）不再重试；限流与网络错误继续退避
+        if (['bad_code', 'bad_version', 'room_full', 'bad_hello', 'not_lan']
+          .includes(e.reason)) {
+          this._finishPeerSession(e.reason);
+          return;
+        }
+        if (Date.now() >= this._reconnectDeadline) {
+          this._finishPeerSession('disconnected');
+          return;
+        }
+        this._scheduleReconnect();
+      }
+    }, delay);
+    if (this._reconnectTimer.unref) this._reconnectTimer.unref();
+  }
+
+  _finishPeerSession(reason) {
+    this._reconnecting = false;
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    this._sendQueue = [];
+    this._joinTarget = null;
+    this._resumeToken = null;
+    this.role = 'none';
+    this.room = null;
+    this._peers = [];
+    this._stopHeartbeat();
+    if (reason) this._emitError(reason);
+    this._emitStateAndPeers();
+  }
+
+  _flushSendQueue() {
+    const queued = this._sendQueue;
+    this._sendQueue = [];
+    for (const item of queued) this.send(item.data, item.to);
   }
 
   /* ---------- 发送 ---------- */
 
   /**
    * send(data, to?)：省略 to 等同广播；to 为 peerId 时定向。
-   * 返回是否已发出；未连接/超限/不可序列化时派发 error 事件并返回 false。
-   * 发送者本地不回显（§5.1）。
+   * - 定向给自己：本地回送（emit message，from/to 均为自己），返回 true。
+   * - reconnecting 期间：有界排队（≤100），恢复后按序发出，返回 true；
+   *   队列满返回 false 并派发 error/send_queue_full。
+   * - 未连接/超限/不可序列化：返回 false 并派发 error 事件，不静默丢弃。
+   * 广播发送者本地不回显（§5.1）。
    */
   send(data, to) {
     if (this.role === 'none') {
@@ -770,11 +1135,17 @@ class Lan extends EventEmitter {
       return false;
     }
     const payload = data === undefined ? null : data;
-    // 先序列化校验单行上限（含协议字段余量按最终报文算）
     let probe;
     try {
-      probe = JSON.stringify({ t: 'msg', data: payload, to: to || undefined, from: this.deviceId });
+      probe = JSON.stringify({
+        t: 'msg', data: payload, to: to || undefined,
+        from: this.deviceId, fromName: this.deviceName,
+      });
     } catch (_) {
+      this._emitError('not_serializable');
+      return false;
+    }
+    if (probe === undefined) {
       this._emitError('not_serializable');
       return false;
     }
@@ -783,54 +1154,79 @@ class Lan extends EventEmitter {
       return false;
     }
 
+    if (to !== undefined && to === this.deviceId) {
+      this.emit('message', {
+        data: payload, from: this.deviceId, fromName: this.deviceName, to,
+      });
+      return true;
+    }
+
     if (this.role === 'host') {
+      const base = { t: 'msg', data: payload, from: this.deviceId, fromName: this.deviceName };
       if (to === undefined) {
         let ok = true;
         for (const m of this._members.values()) {
-          ok = writeLine(m.socket, { t: 'msg', data: payload, from: this.deviceId }) && ok;
+          if (m.socket && !m.away) ok = this._write(m.socket, base) && ok;
         }
         return ok;
       }
-      if (to === this.deviceId) return false; // 不回显
       const target = this._members.get(to);
-      if (!target) return false;
-      return writeLine(target.socket, { t: 'msg', data: payload, to, from: this.deviceId });
+      if (!target || !target.socket || target.away) return false;
+      return this._write(target.socket, { ...base, to });
     }
 
-    // peer：交给主机中继，from 由主机覆盖补全
-    if (to === this.deviceId) return false;
+    // peer：交给主机中继，from/fromName 由主机覆盖补全
+    if (this._reconnecting || !this._socket) {
+      if (this._sendQueue.length >= this.opts.sendQueueMax) {
+        this._emitError('send_queue_full');
+        return false;
+      }
+      this._sendQueue.push({ data: payload, to });
+      return true;
+    }
     const msg = { t: 'msg', data: payload };
     if (to !== undefined) msg.to = to;
-    return writeLine(this._socket, msg);
+    return this._write(this._socket, msg);
   }
 
   broadcast(data) {
     return this.send(data);
   }
 
-  /** 主动探活：peer 向主机、host 向全部成员发 ping；收到 pong 派发 'pong'（仅 peer 侧）。 */
+  /** 主动探活：ping 带 ts，对方 pong 回显 ts；peer 侧收到 pong 派发 'pong' {ts,rttMs}。 */
   ping() {
+    const msg = { t: 'ping', ts: Date.now() };
     if (this.role === 'host') {
-      for (const m of this._members.values()) writeLine(m.socket, { t: 'ping' });
+      for (const m of this._members.values()) {
+        if (m.socket && !m.away) this._write(m.socket, msg);
+      }
       return true;
     }
-    if (this.role === 'peer') return writeLine(this._socket, { t: 'ping' });
+    if (this.role === 'peer' && this._socket) return this._write(this._socket, msg);
     return false;
   }
 
   /* ---------- 离开 ---------- */
 
   async leave() {
-    if (this.role === 'none') return;
+    if (this.role === 'none' && !this._joining && !this._reconnecting) return;
     this._leaving = true;
     this._stopHeartbeat();
+    if (this._reconnectTimer) { clearTimeout(this._reconnectTimer); this._reconnectTimer = null; }
+    this._reconnecting = false;
+    this._joining = false;
+    this._sendQueue = [];
 
     if (this.role === 'host') {
       for (const m of this._members.values()) {
-        writeLine(m.socket, { t: 'bye' });
-        m.socket.end();
+        if (m.awayTimer) clearTimeout(m.awayTimer);
+        if (m.socket && !m.away) {
+          this._write(m.socket, { t: 'bye', reason: 'host_left' });
+          m.socket.end();
+        }
       }
       this._members.clear();
+      this._failures.clear();
       await this._stopAnnounce();
       const server = this._server;
       this._server = null;
@@ -845,13 +1241,16 @@ class Lan extends EventEmitter {
         ]);
       }
     } else {
-      const socket = this._socket;
+      const socket = this._socket || this._attemptSocket;
       this._socket = null;
+      this._attemptSocket = null;
       this.role = 'none';
       this.room = null;
       this._peers = [];
+      this._joinTarget = null;
+      this._resumeToken = null;
       if (socket && !socket.destroyed) {
-        writeLine(socket, { t: 'bye' });
+        this._write(socket, { t: 'bye', reason: 'left' });
         socket.end();
         setTimeout(() => { try { socket.destroy(); } catch (_) {} }, 200).unref();
       }
@@ -868,19 +1267,19 @@ class Lan extends EventEmitter {
       const now = Date.now();
       if (this.role === 'host') {
         for (const m of [...this._members.values()]) {
+          if (m.away || !m.socket) continue;
           if (now - m.lastSeenAt > this.opts.heartbeatTimeoutMs) {
-            this._removeMember(m, true); // 判定掉线，广播 peers
-            m.socket.destroy();
+            m.socket.destroy(); // close 处理里转 away 保留席位 / 移除
           } else {
-            writeLine(m.socket, { t: 'ping' });
+            this._write(m.socket, { t: 'ping', ts: now });
           }
         }
-      } else if (this.role === 'peer' && this._socket) {
+      } else if (this.role === 'peer' && this._socket && !this._reconnecting) {
         if (now - this._lastInboundAt > this.opts.heartbeatTimeoutMs) {
           this._emitError('host_timeout');
-          this._socket.destroy(); // close 处理里回到未连接状态
+          this._socket.destroy(); // close 处理里进入 reconnecting
         } else {
-          writeLine(this._socket, { t: 'ping' });
+          this._write(this._socket, { t: 'ping', ts: now });
         }
       }
     }, this.opts.heartbeatMs);
@@ -916,6 +1315,7 @@ class Lan extends EventEmitter {
           'v=' + PROTOCOL_VERSION,
           'room=' + truncateUtf8(this.room || '', 180),
           'host=' + truncateUtf8(this.deviceName, 180),
+          'caps=' + CAPS.join(','),
         ]),
       },
     ];
@@ -1030,7 +1430,9 @@ class Lan extends EventEmitter {
   /* ---------- mDNS 浏览 ---------- */
 
   /**
-   * discover(timeoutMs=3000) -> [{ room, host, address, addresses, port, instance, v, txt, self }]
+   * discover(timeoutMs=3000) -> [{ room, host, address, addresses, port, instance, v,
+   *   compatible, needsUpgrade, caps, txt, self }]
+   * 版本不兼容房间不静默过滤：compatible=false / needsUpgrade=true，UI 显示「需升级」。
    * 浏览 _stardock._tcp 并解析 PTR/SRV/TXT/A；组播被拦截时返回空数组，
    * 调用方应提示排障并提供手动 IP:端口加入。
    */
@@ -1131,10 +1533,13 @@ class Lan extends EventEmitter {
       }
       if (!addrs.size && e.source) addrs.add(e.source);
       const addresses = [...addrs];
+      const v = e.txt && e.txt.v ? Number(e.txt.v) : null;
       rooms.push({
         room: (e.txt && e.txt.room) || e.instance.split('.')[0],
         host: (e.txt && e.txt.host) || '',
-        v: e.txt && e.txt.v ? Number(e.txt.v) : null,
+        v,
+        ...roomCompatibility(v),
+        caps: e.txt && e.txt.caps ? String(e.txt.caps).split(',').filter(Boolean) : [],
         address: addresses.find((a) => a !== '127.0.0.1') || addresses[0] || null,
         addresses,
         port: e.port,
@@ -1148,6 +1553,12 @@ class Lan extends EventEmitter {
   }
 }
 
+/** 发现兼容标记：v 不兼容不静默过滤，UI 显示「需升级」（§2）。 */
+function roomCompatibility(v) {
+  const compatible = v === PROTOCOL_VERSION;
+  return { compatible, needsUpgrade: !compatible };
+}
+
 function createLan(options) {
   return new Lan(options);
 }
@@ -1157,6 +1568,11 @@ module.exports = {
   PROTOCOL_VERSION,
   MAX_LINE_BYTES,
   SERVICE_TYPE,
+  CAPS,
+  DEFAULTS,
+  isPrivateLanAddress,
+  // 供向量认证测试的内部函数（非协议 API）
+  _internals: { writeLine, makeTokenBucket, sanitizeName, timingSafeEqualStr, roomCompatibility },
   // 供测试/调试的内部编解码（非协议 API）
   _dns: { buildPacket, parsePacket, encodeName, decodeName, encodeTxt, DNS_TYPE },
 };

@@ -151,7 +151,7 @@ var I18N = {
     footer:"星坞 StarDock 局域网联机示例 · 协议 v1（试验性）· 建房/加入在 App 原生界面完成，本页只负责玩。",
     noApi:"⚠️ 未检测到星坞局域网联机能力（window.StarDockLAN）。请在星坞 App 内打开本页，并先在 App 里建房或加入房间。现在是单机演示模式：聊天、画板、竞速只能自己玩，不会发给任何人。",
     notConnected:"⚠️ 已在星坞 App 内，但还没有连接房间。请先在 App 的联机界面建房（把 4 位配对码告诉朋友）或加入朋友的房间，再回来玩。现在的操作只在本机显示。",
-    connectedHost:"已连接 · 你是主机",connectedPeer:"已连接 · 已加入房间",offline:"未连接",
+    connectedHost:"已连接 · 你是主机",connectedPeer:"已连接 · 已加入房间",offline:"未连接",reconnecting:"连接中断，正在自动重连…（消息会排队补发）",awayTag:"暂时离开",
     me:"我",hostTag:"主机",joined:"成员已更新",sysClear:"画板已清空",
     raceCount:function(n){return "准备… "+n;},raceGo:"点点点！",raceLeft:function(s){return "剩余 "+s+" 秒";},
     raceDone:function(n){return "比赛结束！你点了 "+n+" 次";},raceAgain:"再来一局",
@@ -164,7 +164,7 @@ var I18N = {
     footer:"StarDock LAN example · Protocol v1 (experimental) · Create/join rooms in the native app UI; this page is just for playing.",
     noApi:"⚠️ StarDock LAN capability not detected (window.StarDockLAN). Open this page inside the StarDock app and create or join a room first. You are in solo demo mode: chat, canvas and race stay on this device only.",
     notConnected:"⚠️ Inside the StarDock app, but not in a room yet. Create a room (share the 4-digit code) or join a friend's room in the app's LAN screen, then come back. Actions currently stay on this device.",
-    connectedHost:"Connected · You are host",connectedPeer:"Connected · In a room",offline:"Offline",
+    connectedHost:"Connected · You are host",connectedPeer:"Connected · In a room",offline:"Offline",reconnecting:"Connection lost, reconnecting… (messages will be queued)",awayTag:"away",
     me:"Me",hostTag:"host",joined:"Members updated",sysClear:"Canvas cleared",
     raceCount:function(n){return "Get ready… "+n;},raceGo:"CLICK!",raceLeft:function(s){return s+"s left";},
     raceDone:function(n){return "Race over! You clicked "+n+" times";},raceAgain:"Race again",
@@ -196,23 +196,40 @@ document.getElementById("langBtn").addEventListener("click",function(){
 /* ---------- StarDockLAN 接入 ---------- */
 var LAN = window.StarDockLAN || null;
 var hasApi = !!(LAN && LAN.available);
+/* 规范 state 形状（docs/lan-protocol.md §6）：{connected,role:'host'|'peer'|'none',
+   state, reconnecting, room, selfId, peerCount}。下方垫片仅兼容尚未收敛的旧桥形状。 */
+function lanState(){
+  if(!hasApi) return null;
+  try{ return LAN.state()||null; }catch(e){ return null; }
+}
+function isReconnecting(){
+  var s=lanState(); return !!(s&&(s.reconnecting||s.state==="reconnecting"));
+}
 function isConnected(){
-  if(!hasApi) return false;
-  try{ var s=LAN.state(); return !!(s && s.connected); }catch(e){ return false; }
+  var s=lanState(); if(!s) return false;
+  if(typeof s.connected==="boolean") return s.connected; /* 规范形状（含 reconnecting 时 true） */
+  return s.state==="connected"||s.state==="hosting"||s.state==="reconnecting"||
+    s.role==="host"||s.role==="peer"||s.role==="client"||s.isHost===true;
+}
+function isHost(){
+  var s=lanState(); return !!(s&&(s.role==="host"||s.isHost===true||s.state==="hosting"));
 }
 function broadcast(data){
-  if(!isConnected()) return false;
-  try{ LAN.broadcast(data); return true; }catch(e){ return false; }
+  if(!isConnected()) return false; /* reconnecting 时原生层排队补发 */
+  try{ return LAN.broadcast(data)!==false; }catch(e){ return false; }
 }
-function peerName(id){
-  if(hasApi){ try{
-    var ps=LAN.peers()||[];
-    for(var i=0;i<ps.length;i++) if(ps[i].id===id) return ps[i].name||id;
-  }catch(e){} }
+function peerList(){
+  if(!hasApi) return [];
+  try{ var ps=LAN.peers(); return Array.isArray(ps)?ps:[]; }catch(e){ return []; }
+}
+function peerName(id,fromName){
+  if(fromName) return fromName;
+  var ps=peerList();
+  for(var i=0;i<ps.length;i++) if(ps[i].id===id) return ps[i].name||id;
   return String(id||"?").slice(0,8);
 }
 function selfId(){
-  if(hasApi){ try{ var s=LAN.state(); if(s&&s.selfId) return s.selfId; }catch(e){} }
+  var s=lanState(); if(s&&(s.selfId||s.id)) return s.selfId||s.id;
   return "local";
 }
 
@@ -223,9 +240,12 @@ function refreshStatus(){
     pill.textContent=t("offline"); pill.className="pill off";
     banner.textContent=t("noApi"); banner.className="glass show"; return;
   }
-  var s={}; try{ s=LAN.state()||{}; }catch(e){}
-  if(s.connected){
-    pill.textContent=(s.role==="host"?t("connectedHost"):t("connectedPeer"))+(s.room?" · "+s.room:"");
+  var s=lanState()||{};
+  if(isReconnecting()){
+    pill.textContent=t("reconnecting"); pill.className="pill warn";
+    banner.textContent=t("reconnecting"); banner.className="glass show";
+  }else if(isConnected()){
+    pill.textContent=(isHost()?t("connectedHost"):t("connectedPeer"))+(s.room?" · "+s.room:"");
     pill.className="pill ok"; banner.className="glass"; banner.textContent="";
   }else{
     pill.textContent=t("offline"); pill.className="pill warn";
@@ -234,8 +254,7 @@ function refreshStatus(){
 }
 function renderPeers(){
   var box=document.getElementById("peers"); box.textContent="";
-  var ps=[];
-  if(hasApi){ try{ ps=LAN.peers()||[]; }catch(e){} }
+  var ps=peerList();
   if(!ps.length){
     var sp=document.createElement("span"); sp.className="peer"; sp.textContent=t("noMembers");
     box.appendChild(sp); return;
@@ -244,7 +263,7 @@ function renderPeers(){
     var sp=document.createElement("span");
     sp.className="peer"+(p.host?" host":"");
     sp.textContent=(p.host?"⭐ ":"")+ (p.name||p.id) + (p.host?" · "+t("hostTag"):"")
-      + (p.id===selfId()?t("you"):"");
+      + (p.away?" · "+t("awayTag"):"") + (p.id===selfId()?t("you"):"");
     box.appendChild(sp);
   });
 }
@@ -307,7 +326,17 @@ function drawSeg(x0,y0,x1,y1,color,w){          /* 坐标为 0~1 归一化，各
   ctx.lineTo(x1*canvas.width,y1*canvas.height);
   ctx.stroke();
 }
-var drawing=false,last=null;
+var drawing=false,last=null,drawQueue=[],drawTimer=null;
+function queueDraw(seg){ /* 笔迹 40ms 批量打包，避免 pointermove 逐条打满 300/s 限流 */
+  drawQueue.push(seg);
+  if(drawTimer) return;
+  drawTimer=setTimeout(function(){
+    drawTimer=null;
+    if(drawQueue.length===1) broadcast(drawQueue[0]);
+    else if(drawQueue.length) broadcast({kind:"draw-batch",segs:drawQueue.slice(0,200)});
+    drawQueue=[];
+  },40);
+}
 function posOf(e){
   var r=canvas.getBoundingClientRect();
   return {x:(e.clientX-r.left)/r.width, y:(e.clientY-r.top)/r.height};
@@ -315,13 +344,13 @@ function posOf(e){
 canvas.addEventListener("pointerdown",function(e){
   drawing=true; last=posOf(e); canvas.setPointerCapture(e.pointerId);
   drawSeg(last.x,last.y,last.x+0.0001,last.y+0.0001,myColor,4);
-  broadcast({kind:"draw",x0:last.x,y0:last.y,x1:last.x,y1:last.y,color:myColor,w:4});
+  queueDraw({kind:"draw",x0:last.x,y0:last.y,x1:last.x,y1:last.y,color:myColor,w:4});
 });
 canvas.addEventListener("pointermove",function(e){
   if(!drawing) return;
   var p=posOf(e);
   drawSeg(last.x,last.y,p.x,p.y,myColor,4);
-  broadcast({kind:"draw",x0:last.x,y0:last.y,x1:p.x,y1:p.y,color:myColor,w:4});
+  queueDraw({kind:"draw",x0:last.x,y0:last.y,x1:p.x,y1:p.y,color:myColor,w:4});
   last=p;
 });
 ["pointerup","pointercancel"].forEach(function(ev){
@@ -393,13 +422,18 @@ raceBtn.addEventListener("click",function(){
 });
 
 /* ---------- 收消息：onMessage 优先，否则 CustomEvent，避免重复 ---------- */
-function handleMessage(data,from){
+function handleMessage(data,from,fromName){
   if(!data||typeof data!=="object") return;
   if(data.kind==="chat"&&typeof data.text==="string"){
-    addChat(peerName(from),data.text.slice(0,500),false);
+    addChat(peerName(from,fromName),data.text.slice(0,500),false);
   }else if(data.kind==="draw"){
     drawSeg(+data.x0||0,+data.y0||0,+data.x1||0,+data.y1||0,
       typeof data.color==="string"?data.color:"#111827",+data.w||4);
+  }else if(data.kind==="draw-batch"&&Array.isArray(data.segs)){
+    data.segs.slice(0,200).forEach(function(seg){
+      if(seg) drawSeg(+seg.x0||0,+seg.y0||0,+seg.x1||0,+seg.y1||0,
+        typeof seg.color==="string"?seg.color:"#111827",+seg.w||4);
+    });
   }else if(data.kind==="clear"){
     ctx.clearRect(0,0,canvas.width,canvas.height); addSys(t("sysClear"));
   }else if(data.kind==="race-start"){
@@ -409,16 +443,16 @@ function handleMessage(data,from){
   }
 }
 if(hasApi&&typeof LAN.onMessage==="function"){
-  LAN.onMessage(function(m){ handleMessage(m&&m.data,m&&m.from); });
+  LAN.onMessage(function(m){ handleMessage(m&&m.data,m&&m.from,m&&m.fromName); });
 }else{
   window.addEventListener("stardock-lan",function(e){
     var d=e.detail||{};
-    if(d.kind==="message") handleMessage(d.data,d.from);
+    if(d.kind==="message") handleMessage(d.data,d.from,d.fromName);
   });
 }
 window.addEventListener("stardock-lan",function(e){
   var d=e.detail||{};
-  if(d.kind==="peers"||d.kind==="state"){ refreshStatus(); renderPeers(); }
+  if(d.kind==="peers"||d.kind==="state"||d.kind==="sync"){ refreshStatus(); renderPeers(); }
   if(d.kind==="error") addSys("⚠️ "+String(d.reason||"error"));
 });
 

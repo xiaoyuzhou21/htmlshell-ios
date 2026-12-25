@@ -11,6 +11,31 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased] - Desktop 1.0.1 (LAN convergence)
+
+Desktop app version 1.0.0 → 1.0.1 (patch). iOS / Android versions unchanged
+(coordinated separately). Not yet released; cross-device smoke pending.
+
+- **Desktop LAN protocol convergence (v1 + v1.1 backward-compatible)**:
+  `welcome` now carries `v/id/host/caps/resumeToken` (fixes desktop-host +
+  Android-joiner), `peers[]` carries `host/away`, relayed `msg` carries
+  `fromName`, directed-to-self loops back locally, `hello.id` validated,
+  heartbeat unified 10s/30s with `ping ts`/`pong` echo, pairing-code
+  cooldown replies `rate_limited`, app-message limit unified at 300/s
+  (token bucket, burst 600), manual join validates private LAN addresses
+  (`not_lan`), incompatible discovery rooms are marked upgrade-needed.
+- **Auto-reconnect + resume**: resumeToken code-free seat recovery (90s
+  `away:true` seats), joiner backoff 1/2/4/8/15s over a 120s window,
+  `state:'reconnecting'`, bounded send queue (≤100), sync hook events,
+  `bye` reasons, full error-code table.
+- **Spec + vectors**: `docs/lan-protocol.md` / `.en.md` upgraded to the
+  single normative spec (MUST parameter table, schemas, JS API contract,
+  state-sync patterns, compatibility matrix, changelog); `docs/lan/`
+  drafts marked non-normative; `docs/lan-test-vectors.json` in repo with
+  desktop vector certification (`desktop/test/lan-vectors-test.js`).
+- **Example**: `examples/lan-party.html` uses the canonical state shape
+  (with a legacy-shape shim), shows reconnecting/away, batches drawing.
+
 ## [v3.7.0] - 2026-12-25
 
 Desktop release (fifth version). Desktop app version 1.0,

@@ -255,6 +255,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // 1.5 experimental LAN multiplayer panel/engine state.
     private LanManager lan;
     private LanManager.State lanPrevState = LanManager.State.IDLE;
+    private volatile String lanBridgeSendError = "";
     private AlertDialog lanDialog;
     private TextView lanStatusText, lanCodeLabel, lanCodeText;
     private TextView lanAddressText, lanPeersTitle;
@@ -2115,19 +2116,36 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         + dp(Math.max(0, screenFit.padBottomDp)));
     }
 
-    /** Edge-reveal strip follows the dock side and avoids cutout /
+    /** Edge-reveal strip follows the dock side, centred on the
+     *  handle (handle Y +/- 90dp, 12dp wide) so it eats as little
+     *  edge scrolling as possible, and stays clear of cutout /
      *  navigation / gesture areas. */
     private void positionEdgeStrip() {
         if (edgeStrip == null || root == null) return;
         boolean left = dockLeftPref();
         FrameLayout.LayoutParams ep =
                 (FrameLayout.LayoutParams) edgeStrip.getLayoutParams();
+        ep.width = dp(ScreenFit.EDGE_STRIP_WIDTH_DP);
+        ep.height = dp(ScreenFit.EDGE_STRIP_HALF_HEIGHT_DP * 2);
         ep.gravity = (left ? Gravity.START : Gravity.END)
-                | Gravity.CENTER_VERTICAL;
+                | Gravity.TOP;
         ep.leftMargin = left ? insetLeft : 0;
         ep.rightMargin = left ? 0 : insetRight;
-        ep.topMargin = insetTop;
-        ep.bottomMargin = insetBottom;
+        ep.bottomMargin = 0;
+        int centreY;
+        if (dockHandle != null && root.getHeight() > 0) {
+            FrameLayout.LayoutParams hp = (FrameLayout.LayoutParams)
+                    dockHandle.getLayoutParams();
+            int handleH = dockHandle.getHeight() > 0
+                    ? dockHandle.getHeight() : dp(56);
+            centreY = hp.topMargin + handleH / 2;
+        } else {
+            centreY = (int) (root.getHeight() * dockYPref());
+        }
+        int top = centreY - dp(ScreenFit.EDGE_STRIP_HALF_HEIGHT_DP);
+        int maxTop = root.getHeight() - insetBottom - ep.height;
+        ep.topMargin = Math.max(insetTop,
+                Math.min(top, Math.max(insetTop, maxTop)));
         edgeStrip.setLayoutParams(ep);
     }
 
@@ -2321,18 +2339,30 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void buildDock() {
-        // Edge strip to reveal a fully hidden dock. 1.3: a mid-height
-        // band instead of a full-height 18dp wall — the old strip ate
+        // Edge strip to reveal a fully hidden dock: a 12dp-wide
+        // band at handle Y +/- 90dp instead of a full-height wall
+        // — the old strip ate
         // edge taps/scroll starts and fought the system back gesture
         // along the whole right edge. Reveal by tapping the band or
         // swiping inward from it; vertical scrolls pass through
         // (movement mostly vertical = not a reveal).
         edgeStrip = new View(this);
         edgeStrip.setBackgroundColor(Color.TRANSPARENT);
-        edgeStrip.setContentDescription(getString(R.string.dock_handle_desc));
-        FrameLayout.LayoutParams ep = new FrameLayout.LayoutParams(dp(16),
-                dp(260));
-        ep.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
+        edgeStrip.setContentDescription(
+                getString(R.string.dock_expand_desc));
+        // TalkBack / keyboard path: the strip is a real clickable,
+        // focusable control, not only a touch band.
+        edgeStrip.setClickable(true);
+        edgeStrip.setFocusable(true);
+        edgeStrip.setOnClickListener(v -> {
+            if (dockHandle != null) dockHandle.setAlpha(1f);
+            haptic(v, HapticFeedbackConstants.CLOCK_TICK);
+            setDockExpanded(true);
+        });
+        FrameLayout.LayoutParams ep = new FrameLayout.LayoutParams(
+                dp(ScreenFit.EDGE_STRIP_WIDTH_DP),
+                dp(ScreenFit.EDGE_STRIP_HALF_HEIGHT_DP * 2));
+        ep.gravity = Gravity.END | Gravity.TOP;
         root.addView(edgeStrip, ep);
         edgeStrip.setOnTouchListener(new View.OnTouchListener() {
             private float downX, downY;
@@ -2349,9 +2379,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         revealed = false;
                         return true;
                     case MotionEvent.ACTION_MOVE: {
-                        float dx = downX - e.getRawX(); // inward = leftwards
-                        float dy = Math.abs(e.getRawY() - downY);
-                        if (!revealed && dx > dp(18) && dx > dy * 1.4f) {
+                        // Inward depends on the parked side: a
+                        // left-parked dock reveals rightward.
+                        float dy = e.getRawY() - downY;
+                        if (!revealed && ScreenFit.edgeReveal(
+                                dockLeftPref(), downX, e.getRawX(),
+                                dy, dp(ScreenFit
+                                        .EDGE_REVEAL_TRAVEL_DP))) {
                             revealed = true;
                             dockHandle.setAlpha(1f);
                             haptic(v, HapticFeedbackConstants.CLOCK_TICK);
@@ -2364,9 +2398,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 + Math.abs(e.getRawY() - downY);
                         if (!revealed && moved < dp(10)
                                 && e.getEventTime() - downAt < 350) {
-                            dockHandle.setAlpha(1f);
-                            haptic(v, HapticFeedbackConstants.CLOCK_TICK);
-                            setDockExpanded(true);
+                            // Route taps through performClick so
+                            // touch and TalkBack share one path.
+                            v.performClick();
                         }
                         return true;
                     }
@@ -2885,6 +2919,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 captureDockBackdrop(false);
             }
         }
+        positionEdgeStrip();
         log("dock snapped " + (left ? "left" : "right"));
     }
 
@@ -7915,7 +7950,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (destroyed) return;
                 LanManager.State now = lan.state();
                 if (now == LanManager.State.HOSTING
-                        || now == LanManager.State.CONNECTED) {
+                        || now == LanManager.State.CONNECTED
+                        || now == LanManager.State.RECONNECTING) {
                     lan.stopDiscovery();
                     lanSuggestedMethod = null;
                 }
@@ -7926,6 +7962,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             Toast.LENGTH_SHORT).show();
                 }
                 if (now == LanManager.State.CONNECTED
+                        && lanPrevState
+                        == LanManager.State.RECONNECTING) {
+                    Toast.makeText(MainActivity.this,
+                            R.string.lan_toast_reconnected,
+                            Toast.LENGTH_SHORT).show();
+                } else if (now == LanManager.State.CONNECTED
                         && lanPrevState != LanManager.State.CONNECTED) {
                     Toast.makeText(MainActivity.this,
                             R.string.lan_toast_connected,
@@ -7964,6 +8006,19 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     case "room_full":
                         msg = R.string.lan_err_room_full;
                         break;
+                    case "rate_limited":
+                        msg = R.string.lan_err_rate_limited;
+                        break;
+                    case "bad_version":
+                        msg = R.string.lan_err_bad_version;
+                        break;
+                    case "host_timeout":
+                        msg = R.string.lan_err_host_timeout;
+                        break;
+                    case "kicked":
+                        msg = R.string.lan_err_kicked;
+                        break;
+                    case "host_left":
                     case "host_closed":
                         msg = R.string.lan_err_host_closed;
                         break;
@@ -8014,6 +8069,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
                 Toast.makeText(MainActivity.this, toastText,
                         Toast.LENGTH_LONG).show();
+                dispatchLanErrorToPage(error);
                 refreshLanPanel();
             }
         }, id, name);
@@ -8026,15 +8082,35 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     public boolean bridgeLanSend(String dataJson, String toId) {
         if (!pkgAllows(PackageManifest.PERM_LAN)) {
             denyPkgPermission(PackageManifest.PERM_LAN);
+            lanBridgeSendError = "permission_denied";
             return false;
         }
-        if (!isLocalTopPage() || lan == null) return false;
-        return lan.sendData(dataJson, toId);
+        if (!isLocalTopPage() || lan == null) {
+            lanBridgeSendError = "not_connected";
+            return false;
+        }
+        boolean ok = lan.sendData(dataJson, toId);
+        if (!ok) {
+            String err = lan.lastSendError();
+            lanBridgeSendError = err.isEmpty()
+                    ? "send_failed" : err;
+        }
+        return ok;
+    }
+
+    @Override
+    public String bridgeLanSendError() {
+        return lanBridgeSendError;
     }
 
     @Override
     public String bridgeLanState() {
-        return lan == null ? "{\"state\":\"idle\"}" : lan.stateJson();
+        return lan == null
+                ? "{\"connected\":false,\"role\":\"none\","
+                + "\"room\":\"\",\"selfId\":\"\","
+                + "\"peerCount\":0,\"state\":\"idle\","
+                + "\"id\":\"\",\"peers\":0}"
+                : lan.stateJson();
     }
 
     @Override
@@ -8043,16 +8119,34 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         return lan == null ? "[]" : lan.peersJson();
     }
 
-    /** Forward one envelope to the page (onMessage + CustomEvent). */
+    /** Forward one envelope to the page; the injected JS turns
+     *  it into the standard onMessage payload / event kind. */
     private void dispatchLanToPage(org.json.JSONObject envelope) {
         if (!pkgAllows(PackageManifest.PERM_LAN)) return;
         if (web == null || destroyed || envelope == null) return;
+        String js = "window.__sdLanDispatch&&window.__sdLanDispatch("
+                + org.json.JSONObject.quote(envelope.toString())
+                + ");";
+        // Bridge sends arrive on the JS thread; WebView calls
+        // belong on the main thread.
+        handler.post(() -> {
+            if (web == null || destroyed) return;
+            try {
+                web.evaluateJavascript(js, null);
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    /** kind:'error' event for the page (send failures, terminal
+     *  connection errors). Toasts remain the user-facing path. */
+    private void dispatchLanErrorToPage(String code) {
         try {
-            web.evaluateJavascript(
-                    "window.__sdLanDispatch&&window.__sdLanDispatch("
-                            + org.json.JSONObject.quote(
-                            envelope.toString()) + ");", null);
-        } catch (Throwable ignored) {
+            org.json.JSONObject env = new org.json.JSONObject();
+            env.put("t", "error");
+            env.put("code", code);
+            dispatchLanToPage(env);
+        } catch (Exception ignored) {
         }
     }
 
@@ -8423,6 +8517,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             case CONNECTED:
                 status = getString(R.string.lan_status_connected);
                 break;
+            case RECONNECTING:
+                status = getString(
+                        R.string.lan_status_reconnecting);
+                break;
             default:
                 status = lan.isDiscovering()
                         ? getString(R.string.lan_status_discovering)
@@ -8472,6 +8570,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             if (peer.id.equals(lan.selfId())) {
                 label += " · " + getString(R.string.lan_peer_me);
             }
+            if (peer.away) {
+                label += " · " + getString(R.string.lan_peer_away);
+            }
             TextView row = text("●  " + label, 14, ink());
             row.setBackground(Glass.surface(glassSpec(14, false)));
             row.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -8512,12 +8613,27 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 name.setTypeface(Typeface.create(
                         "sans-serif-medium", Typeface.NORMAL));
                 row.addView(name, matchWrap(0, 0, 0, dp(2)));
-                TextView sub = text(roomInfo.address + ":"
-                        + roomInfo.port, 13, ink2());
+                String subText = roomInfo.address + ":"
+                        + roomInfo.port;
+                if (roomInfo.incompatible) {
+                    subText += " · " + getString(
+                            R.string.lan_room_needs_upgrade);
+                }
+                TextView sub = text(subText,
+                        13, roomInfo.incompatible
+                                ? amberText() : ink2());
                 row.addView(sub, matchWrap(0, 0, 0, 0));
                 row.setContentDescription(roomInfo.room + "，"
-                        + roomInfo.address + ":" + roomInfo.port);
-                row.setOnClickListener(v -> promptLanCode(roomInfo));
+                        + subText);
+                row.setOnClickListener(v -> {
+                    if (roomInfo.incompatible) {
+                        Toast.makeText(this,
+                                R.string.lan_err_bad_version,
+                                Toast.LENGTH_LONG).show();
+                    } else {
+                        promptLanCode(roomInfo);
+                    }
+                });
                 installPressScale(row);
                 lanDiscoveredBox.addView(row, matchWrap(0, 0, 0,
                         dp(8)));
@@ -8865,24 +8981,70 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "requestPermission:function(){return Promise.resolve('denied');}};}}catch(e){}"
             + "try{if(navigator.vibrate){var vibrate=navigator.vibrate.bind(navigator);"
             + "navigator.vibrate=function(p){try{return vibrate(p);}catch(e){return false;}};}}catch(e){}"
-            // 1.5 experimental LAN multiplayer: window.StarDockLAN
-            // {available, send(data[,to]), broadcast(data),
-            //  onMessage(cb), peers(), state()}; incoming envelopes
-            // ({t:'msg',data,from,fromName[,to]}, {t:'peers',peers},
-            // {t:'state',...}) go to callbacks and a
-            // CustomEvent('stardock-lan') on window.
+            // Experimental LAN multiplayer: window.StarDockLAN,
+            // standard dialect (same shape on every platform):
+            //   state() -> {connected, role:'host'|'peer'|'none',
+            //     room, selfId, peerCount, ...legacy fields}
+            //   peers() -> [{id, name, host, self, away}]
+            //   send(data[, to]) / broadcast(data) -> boolean;
+            //     refusal also fires a kind:'error' event
+            //   onMessage(cb) -> unsubscribe fn; cb receives only
+            //     application messages {data, from, fromName?, to?}
+            //   onSync(cb) -> unsubscribe fn; host page is asked
+            //     to push a snapshot when a member joins/resumes
+            //   window 'stardock-lan' CustomEvent, detail.kind in
+            //     message/peers/state/error/sync (detail.t kept
+            //     for compatibility with older pages).
             + "try{var lanCbs=window.__sdLanCbs||(window.__sdLanCbs=[]);"
-            + "window.__sdLanDispatch=function(s){try{var m=JSON.parse(s);"
-            + "for(var i=0;i<lanCbs.length;i++){try{lanCbs[i](m);}catch(e){}}"
-            + "window.dispatchEvent(new CustomEvent('stardock-lan',{detail:m}));}catch(e){}};"
+            + "var lanSyncCbs=window.__sdLanSyncCbs||(window.__sdLanSyncCbs=[]);"
+            + "function lanFire(d){window.dispatchEvent(new CustomEvent('stardock-lan',{detail:d}));}"
+            + "function lanErr(code){lanFire({kind:'error',t:'error',code:code,error:code});}"
+            + "window.__sdLanDispatch=function(s){try{var m=JSON.parse(s);var d=null;"
+            + "if(m.t==='msg'){var p={data:m.data,from:m.from};"
+            + "if(m.fromName!==undefined)p.fromName=m.fromName;"
+            + "if(m.to!==undefined)p.to=m.to;"
+            + "d={kind:'message',t:'msg',data:p.data,from:p.from};"
+            + "if(p.fromName!==undefined)d.fromName=p.fromName;"
+            + "if(p.to!==undefined)d.to=p.to;"
+            + "var cbs=lanCbs.slice();"
+            + "for(var i=0;i<cbs.length;i++){try{cbs[i](p);}catch(e){}}}"
+            + "else if(m.t==='peers'){d={kind:'peers',t:'peers',peers:m.peers||[]};}"
+            + "else if(m.t==='state'){d={kind:'state',t:'state'};"
+            + "for(var k in m){if(k!=='t')d[k]=m[k];}}"
+            + "else if(m.t==='error'){var c=m.code||'error';"
+            + "d={kind:'error',t:'error',code:c,error:c};}"
+            + "else if(m.t==='sync'){d={kind:'sync',t:'sync',peer:m.peer,"
+            + "peers:m.peers||[],resumed:!!m.resumed};"
+            + "var scbs=lanSyncCbs.slice();"
+            + "for(var j=0;j<scbs.length;j++){try{scbs[j](d);}catch(e){}}}"
+            + "else{return;}"
+            + "lanFire(d);}catch(e){}};"
             + "if(!window.StarDockLAN){window.StarDockLAN={available:true,"
-            + "send:function(data,to){try{return !!bridge().lanSend("
-            + "JSON.stringify(data===undefined?null:data),"
-            + "to?String(to):'');}catch(e){return false;}},"
+            + "send:function(data,to){var s;"
+            + "try{s=JSON.stringify(data===undefined?null:data);}"
+            + "catch(e){lanErr('not_serializable');return false;}"
+            + "if(s===undefined){lanErr('not_serializable');return false;}"
+            + "var bytes;try{bytes=new TextEncoder().encode(s).length;}"
+            + "catch(e){bytes=unescape(encodeURIComponent(s)).length;}"
+            + "if(bytes>261632){lanErr('message_too_large');return false;}"
+            + "try{var ok=!!bridge().lanSend(s,to?String(to):'');"
+            + "if(!ok){var code='send_failed';"
+            + "try{code=bridge().lanSendError()||code;}catch(e){}"
+            + "lanErr(code);}return ok;}"
+            + "catch(e){lanErr('send_failed');return false;}},"
             + "broadcast:function(data){return window.StarDockLAN.send(data);},"
-            + "onMessage:function(cb){if(typeof cb==='function')lanCbs.push(cb);},"
+            + "onMessage:function(cb){if(typeof cb!=='function')"
+            + "return function(){};lanCbs.push(cb);"
+            + "return function(){var i=lanCbs.indexOf(cb);"
+            + "if(i>=0)lanCbs.splice(i,1);};},"
+            + "onSync:function(cb){if(typeof cb!=='function')"
+            + "return function(){};lanSyncCbs.push(cb);"
+            + "return function(){var i=lanSyncCbs.indexOf(cb);"
+            + "if(i>=0)lanSyncCbs.splice(i,1);};},"
             + "peers:function(){try{return JSON.parse(bridge().lanPeers());}catch(e){return[];}},"
-            + "state:function(){try{return JSON.parse(bridge().lanState());}catch(e){return{state:'idle'};}}"
+            + "state:function(){try{return JSON.parse(bridge().lanState());}"
+            + "catch(e){return{connected:false,role:'none',room:'',"
+            + "selfId:'',peerCount:0,state:'idle',id:'',peers:0};}}"
             + "};}}catch(e){}"
             + "})();";
 

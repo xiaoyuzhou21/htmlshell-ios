@@ -2035,6 +2035,7 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (BOOL)checkPackagePermissionWithAlert:(NSString *)permission;
 - (void)pushLANStateToPage;
 - (void)pushLANMessageToPage:(NSDictionary *)detail;
+- (void)pushLANEventToPage:(NSDictionary *)event;
 - (void)updateLANPill;
 - (void)showToast:(NSString *)text;
 - (void)showToast:(NSString *)text success:(BOOL)success;
@@ -3254,6 +3255,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                 [weakSelf pushLANStateToPage];
                 [weakSelf updateLANPill];
             };
+        HSLANManager.sharedManager.onEvent =
+            ^(NSDictionary *event) {
+                [weakSelf pushLANEventToPage:event];
+            };
         [self updateLANPill];
     }
     // v3.7 DevPush receiver: foreground Bonjour + TCP push import.
@@ -3653,22 +3658,80 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     "data:s.substring(s.indexOf(',')+1)});};"
     "reader.readAsDataURL(b);}).catch(function(){});"
     "}},true);}catch(e){}"
-    // v3.6 experimental LAN bridge: window.StarDockLAN.
-    // send(data[,to]) / broadcast(data) go through shellBridge;
-    // incoming packets dispatch CustomEvent('stardock-lan') and
-    // call onMessage callbacks with {data, from, fromName, to?}.
-    "try{var lanCbs=[];var lanState={state:'idle',isHost:false,peers:[]};"
+    // LAN bridge: window.StarDockLAN (protocol section 6 shape).
+    // state() -> {connected, role:'host'|'peer'|'none', room,
+    // selfId, peerCount, reconnecting, ...legacy fields};
+    // peers() -> [{id,name,host,away?}]; onMessage(cb) receives
+    // application messages only {data,from,fromName?,to?} and
+    // returns an unsubscribe function. send/broadcast return a
+    // boolean synchronously: oversize, unserializable or
+    // not-connected sends return false and dispatch a
+    // stardock-lan {kind:'error',code} event instead of vanishing.
+    // All stardock-lan events carry detail.kind:
+    // 'message' | 'peers' | 'state' | 'error' | 'sync' (sync =
+    // new member joined; host page should push a snapshot to
+    // detail.peerJoined.id). Legacy: message detail still has
+    // data/from/fromName/to, and 'stardock-lan-state' still fires.
+    "try{var lanCbs=[];"
+    "var lanState={connected:false,role:'none',room:'',selfId:'',"
+    "peerCount:0,reconnecting:false,state:'idle',isHost:false,peers:[]};"
+    "var lanQueued=0;"
+    "function lanEmit(d){try{window.dispatchEvent("
+    "new CustomEvent('stardock-lan',{detail:d}));}catch(e){}}"
+    "function lanError(code,msg){lanEmit({kind:'error',code:code,"
+    "error:code,message:msg||code});}"
+    "function lanSend(data,to){"
+    "if(data===undefined||typeof data==='function'||"
+    "typeof data==='symbol'){"
+    "lanError('invalid_data','data is not JSON-serializable');return false;}"
+    "if(to!=null&&typeof to!=='string'){"
+    "lanError('invalid_data','to must be a peer id string');return false;}"
+    "var packet={t:'msg',data:data};if(to)packet.to=to;"
+    "var text;try{text=JSON.stringify(packet);}catch(e){"
+    "lanError('invalid_data','data is not JSON-serializable');return false;}"
+    "if(text===undefined){"
+    "lanError('invalid_data','data is not JSON-serializable');return false;}"
+    "var bytes=window.TextEncoder?"
+    "new TextEncoder().encode(text).length:text.length;"
+    "if(bytes>256*1024){"
+    "lanError('message_too_large','message exceeds the 256KB line cap');"
+    "return false;}"
+    "if(lanState.reconnecting){"
+    "if(lanQueued>=100){lanError('queue_full',"
+    "'reconnect send queue is full');return false;}"
+    "lanQueued++;}"
+    "else if(!lanState.connected){"
+    "lanError('not_connected','not in a LAN room');return false;}"
+    "post({action:'lanSend',data:data,to:to||null});return true;}"
     "window.StarDockLAN={available:true,"
-    "send:function(data,to){post({action:'lanSend',data:data,to:to||null});},"
-    "broadcast:function(data){post({action:'lanSend',data:data,to:null});},"
+    "send:function(data,to){return lanSend(data,to||null);},"
+    "broadcast:function(data){return lanSend(data,null);},"
     "onMessage:function(cb){if(typeof cb==='function')lanCbs.push(cb);"
-    "return function(){var i=lanCbs.indexOf(cb);if(i>=0)lanCbs.splice(i,1);};},"
-    "peers:function(){return (lanState.peers||[]).slice();},"
+    "return function(){var i=lanCbs.indexOf(cb);"
+    "if(i>=0)lanCbs.splice(i,1);};},"
+    "peers:function(){return (lanState.peers||[]).map("
+    "function(p){return Object.assign({},p);});},"
     "state:function(){return JSON.parse(JSON.stringify(lanState));},"
-    "_recv:function(d){try{window.dispatchEvent(new CustomEvent('stardock-lan',{detail:d}));}catch(e){}"
-    "lanCbs.slice().forEach(function(cb){try{cb(d);}catch(e){}});},"
+    "_recv:function(d){d=d||{};"
+    "var msg={data:d.data,from:d.from};"
+    "if(d.fromName!=null)msg.fromName=d.fromName;"
+    "if(d.to!=null)msg.to=d.to;"
+    "var detail={kind:'message',data:msg.data,from:msg.from};"
+    "if(msg.fromName!=null)detail.fromName=msg.fromName;"
+    "if(msg.to!=null)detail.to=msg.to;"
+    "lanEmit(detail);"
+    "lanCbs.slice().forEach(function(cb){try{cb(msg);}catch(e){}});},"
+    "_event:function(d){if(d&&d.kind)lanEmit(d);},"
     "_setState:function(s){lanState=s||lanState;"
-    "try{window.dispatchEvent(new CustomEvent('stardock-lan-state',{detail:lanState}));}catch(e){}}};"
+    "if(!lanState.reconnecting)lanQueued=0;"
+    "try{window.dispatchEvent(new CustomEvent("
+    "'stardock-lan-state',{detail:lanState}));}catch(e){}"
+    "lanEmit({kind:'state',state:lanState,"
+    "connected:!!lanState.connected,role:lanState.role||'none',"
+    "room:lanState.room||'',selfId:lanState.selfId||'',"
+    "peerCount:lanState.peerCount||0,"
+    "reconnecting:!!lanState.reconnecting});"
+    "lanEmit({kind:'peers',peers:(lanState.peers||[]).slice()});}};"
     "post({action:'lanStateRequest'});}catch(e){}"
     // JS error reporting (throttled native-side)
     "try{window.addEventListener('error',function(e){"
@@ -8241,14 +8304,21 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     } else if ([action isEqualToString:@"downloadTooBig"]) {
         [self showToast:NSLocalizedString(@"下载文件超过 50MB，暂不支持网页内保存", nil)];
     } else if ([action isEqualToString:@"lanSend"] && mainFrame) {
-        if (![self checkPackagePermission:@"lan"]) return;
-        // v3.6: page -> LAN. Main frame only; size/JSON caps are
-        // enforced again inside HSLANManager (256KB line cap).
+        if (![self checkPackagePermission:@"lan"]) {
+            [self pushLANEventToPage:@{
+                @"kind": @"error", @"code": @"not_connected",
+                @"error": @"not_connected",
+                @"message": @"LAN permission is not declared"}];
+            return;
+        }
+        // Page -> LAN. Main frame only; size/JSON caps are
+        // enforced again inside HSLANManager (256KB line cap),
+        // which fires a kind:'error' event on failure.
         id data = body[@"data"];
         NSString *to = [body[@"to"] isKindOfClass:NSString.class]
             ? body[@"to"] : nil;
-        if (data != nil &&
-            ![HSLANManager.sharedManager sendData:data to:to]) {
+        if (data == nil) data = NSNull.null;
+        if (![HSLANManager.sharedManager sendData:data to:to]) {
             HSLog(NSLocalizedString(@"局域网消息未发送（未联机或消息过大）", nil));
         }
     } else if ([action isEqualToString:@"lanStateRequest"] && mainFrame) {
@@ -8805,6 +8875,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 - (void)pushLANMessageToPage:(NSDictionary *)detail {
     [self pushLANJSON:detail toFunction:@"_recv"];
 }
+- (void)pushLANEventToPage:(NSDictionary *)event {
+    [self pushLANJSON:event toFunction:@"_event"];
+}
 - (void)updateLANPill {
     if (!self.lanPill) return;
     HSLANManager *manager = HSLANManager.sharedManager;
@@ -8819,6 +8892,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             (unsigned long)manager.peers.count];
     } else if ([manager.state isEqualToString:@"joining"]) {
         title = NSLocalizedString(@"联机 · 加入中…", nil);
+    } else if (manager.reconnecting) {
+        title = NSLocalizedString(@"联机 · 重连中…", nil);
     } else {
         title = [NSString stringWithFormat:
             NSLocalizedString(@"联机 · %lu 人", nil),
@@ -11145,6 +11220,10 @@ static UILabel *HSSectionTitle(NSString *title) {
                 (unsigned long)lan.peers.count];
         } else if ([lan.state isEqualToString:@"joining"]) {
             lanStatus = NSLocalizedString(@"正在加入房间…", nil);
+        } else if (lan.reconnecting) {
+            lanStatus = [NSString stringWithFormat:
+                NSLocalizedString(@"与「%@」的连接已断开，正在自动重连…", nil),
+                lan.roomName ?: @""];
         } else {
             lanStatus = NSLocalizedString(@"同一 Wi-Fi 多设备互联，网页可用 window.StarDockLAN 收发消息。", nil);
         }

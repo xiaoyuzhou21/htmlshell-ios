@@ -10,6 +10,7 @@
     <string name="profiles">Profiles (multi-open)</string>
     <string name="current_profile">Current profile: %1$s</string>
     <string name="dock_handle_desc">StarDock dock. Tap to expand.</string>
+    <string name="dock_expand_desc">Expand StarDock keys</string>
     <string name="dock_back">Back</string>
     <string name="dock_home">Home</string>
     <string name="dock_forward">Forward</string>
@@ -194,6 +195,7 @@
     <string name="lan_status_hosting">Room created — waiting for players</string>
     <string name="lan_status_joining">Connecting to room…</string>
     <string name="lan_status_connected">Joined the room</string>
+    <string name="lan_status_reconnecting">Connection lost — reconnecting automatically…</string>
     <string name="lan_status_discovering">Searching for nearby rooms…</string>
     <string name="lan_code_label">Pairing code (share it)</string>
     <string name="lan_address">Manual join address: %1$s</string>
@@ -201,6 +203,8 @@
     <string name="lan_peers_title">Members (%1$d)</string>
     <string name="lan_peer_host">Host</string>
     <string name="lan_peer_me">Me</string>
+    <string name="lan_peer_away">Away, reconnecting</string>
+    <string name="lan_room_needs_upgrade">Update StarDock to join</string>
     <string name="lan_name_label">My name</string>
     <string name="lan_name_hint">e.g. Alex\'s phone</string>
     <string name="lan_create">Create Room</string>
@@ -225,9 +229,14 @@
     <string name="lan_err_not_lan">Only local-network addresses are allowed.</string>
     <string name="lan_err_invalid">Enter a valid IP:port and the 4-digit pairing code.</string>
     <string name="lan_err_room_full">The room is full.</string>
+    <string name="lan_err_rate_limited">Too many pairing-code attempts — wait half a minute and try again.</string>
+    <string name="lan_err_bad_version">The other StarDock version is incompatible — update before joining.</string>
+    <string name="lan_err_host_timeout">Lost the host and automatic reconnect did not succeed.</string>
+    <string name="lan_err_kicked">You were removed from the room by the host.</string>
     <string name="lan_err_nsd">Room created, but LAN broadcast failed: others may not find it in search — ask them to join manually with the address below.</string>
     <string name="lan_toast_hosting">Room created — share the pairing code.</string>
     <string name="lan_toast_connected">Joined the room.</string>
+    <string name="lan_toast_reconnected">Reconnected to the room.</string>
     <!-- 1.5.1 GitHub links + update self-check -->
     <string name="about_links_title">Links &amp; updates</string>
     <string name="update_check">Check for updates</string>

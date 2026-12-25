@@ -465,7 +465,8 @@
     $('lan-unavailable').hidden = lan.available;
     if (!lan.available) $('lan-unavailable').textContent = t('lanUnavailable');
     $('lan-status').textContent = !lan.available ? '' :
-      connected
+      lan.state.reconnecting ? t('lanReconnecting')
+      : connected
         ? (lan.state.role === 'host' ? t('lanConnectedHost') : t('lanConnectedPeer')) +
           (lan.state.room ? ' · ' + lan.state.room : '')
         : t('lanNotConnected');
@@ -481,6 +482,7 @@
     $('lan-members').innerHTML = lan.peers.map((peer) =>
       '<li>' + esc(peer.name || peer.id) +
       (peer.host ? ' · ' + t('lanHostTag') : '') +
+      (peer.away ? ' · ' + t('lanAwayTag') : '') +
       (peer.id === lan.state.selfId ? ' · ' + t('lanSelfTag') : '') + '</li>').join('');
     renderRooms();
   }
@@ -490,11 +492,15 @@
       box.innerHTML = '<p class="hint">' + t('lanNoRooms') + '</p>';
       return;
     }
-    box.innerHTML = state.rooms.map((room, i) =>
-      '<div class="lan-room glass-soft"><div><div>' + esc(room.room || room.name || room.host || ('Room ' + (i + 1))) + '</div>' +
+    box.innerHTML = state.rooms.map((room, i) => {
+      const upgrade = room.needsUpgrade || room.compatible === false;
+      return '<div class="lan-room glass-soft"><div><div>' + esc(room.room || room.name || room.host || ('Room ' + (i + 1))) +
+      (upgrade ? ' · ' + esc(t('lanNeedsUpgrade')) : '') + '</div>' +
       '<div class="r-meta">' + esc(room.host || '') + (room.port ? ' :' + room.port : '') + '</div></div>' +
-      '<input class="input input-code" maxlength="4" inputmode="numeric" placeholder="0000" data-room-code="' + i + '">' +
-      '<button class="btn btn-primary btn-sm" data-room-join="' + i + '">' + t('lanJoin') + '</button></div>').join('');
+      '<input class="input input-code" maxlength="4" inputmode="numeric" placeholder="0000" data-room-code="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
+      '<button class="btn btn-primary btn-sm" data-room-join="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
+      esc(upgrade ? t('lanNeedsUpgrade') : t('lanJoin')) + '</button></div>';
+    }).join('');
     box.querySelectorAll('[data-room-join]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const i = Number(btn.dataset.roomJoin);
@@ -503,12 +509,21 @@
       });
     });
   }
+  function lanErrorText(err) {
+    const m = String((err && err.message) || err || '');
+    if (m.includes('not_lan')) return t('lanNotLan');
+    if (m.includes('rate_limited')) return t('lanRateLimited');
+    if (m.includes('room_full')) return t('lanRoomFull');
+    if (m.includes('bad_version')) return t('lanBadVersion');
+    if (m.includes('host_left')) return t('lanHostLeft');
+    return t('lanBadCode');
+  }
   async function lanJoin(payload) {
     try {
       state.lan = await api.invoke('lan:join', payload);
       renderLan();
       if (!state.lan.state.connected) toast(t('lanBadCode'));
-    } catch (err) { toast(t('lanBadCode') + '（' + (err.message || err) + '）'); }
+    } catch (err) { toast(lanErrorText(err)); }
   }
 
   /* ---------------- 导入 ---------------- */
@@ -697,16 +712,19 @@
       if (code !== undefined) state.lan.code = code;
       if (kind === 'message') {
         const msg = payload || {};
-        broadcastLanDetail({ kind: 'message', data: msg.data, from: msg.from, to: msg.to });
+        broadcastLanDetail({ kind: 'message', data: msg.data, from: msg.from, fromName: msg.fromName, to: msg.to });
       } else if (kind === 'peers') {
         broadcastLanDetail({ kind: 'peers', peers: state.lan.peers });
       } else if (kind === 'state') {
         broadcastLanDetail({ kind: 'state', state: state.lan.state });
         broadcastLanDetail({ kind: 'peers', peers: state.lan.peers });
+      } else if (kind === 'sync') {
+        const sync = payload || {};
+        broadcastLanDetail({ kind: 'sync', syncKind: sync.kind, peer: sync.peer, peers: sync.peers, reason: sync.reason });
       } else if (kind === 'error') {
         const reason = (payload && (payload.reason || payload.message)) || String(payload || 'error');
         broadcastLanDetail({ kind: 'error', reason });
-        toast('LAN: ' + reason);
+        toast(reason === 'reconnecting' ? t('lanReconnecting') : 'LAN: ' + reason);
       }
       renderLan();
     });

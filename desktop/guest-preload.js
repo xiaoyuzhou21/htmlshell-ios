@@ -5,7 +5,7 @@
  * guest-preload.js — 注入每个打开的 HTML 页面（webview guest）
  * 按 docs/lan-protocol.md §6 注入 window.StarDockLAN：
  *   available / send(data,to) / broadcast(data) / onMessage(cb) / peers() / state()
- * 并派发 DOM 事件 'stardock-lan'（detail.kind: message|peers|state|error）。
+ * 并派发 DOM 事件 'stardock-lan'（detail.kind: message|peers|state|error|sync）。
  * 页面不接触 socket / IP / 配对码 / 文件系统。
  * 通道：sendToHost('stardock-lan-send') → 宿主渲染层 → 主进程 lan.js；
  *       宿主 webview.send('stardock-lan', detail) → 本脚本转发给页面。
@@ -13,7 +13,7 @@
 const { ipcRenderer } = require('electron');
 
 let peersCache = [];
-let stateCache = { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 };
+let stateCache = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: null, selfId: '', peerCount: 0 };
 const messageCallbacks = new Set();
 
 function dispatch(detail) {
@@ -26,7 +26,8 @@ function checkSerializable(data) {
   let json;
   try { json = JSON.stringify(data); } catch (e) { return 'not_serializable'; }
   if (json === undefined) return 'not_serializable';
-  if (json.length > 256 * 1024) return 'too_large'; // 协议单行 ≤256KB
+  const bytes = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(json).length : json.length;
+  if (bytes > 256 * 1024) return 'message_too_large'; // 协议单行 ≤256KB（字节计）
   return null;
 }
 
@@ -64,7 +65,7 @@ try {
 ipcRenderer.on('stardock-lan', (_event, detail) => {
   if (!detail || typeof detail !== 'object') return;
   if (detail.kind === 'message') {
-    const msg = { data: detail.data, from: detail.from };
+    const msg = { data: detail.data, from: detail.from, fromName: detail.fromName };
     if (detail.to) msg.to = detail.to;
     messageCallbacks.forEach((cb) => { try { cb(msg); } catch (e) {} });
     dispatch(Object.assign({ kind: 'message' }, msg));
@@ -76,6 +77,9 @@ ipcRenderer.on('stardock-lan', (_event, detail) => {
     dispatch({ kind: 'state', state: api.state() });
   } else if (detail.kind === 'error') {
     dispatch({ kind: 'error', reason: detail.reason || 'unknown' });
+  } else if (detail.kind === 'sync') {
+    // sync 钩子：peer-joined/peer-resumed 时房主页面应定向发 snapshot；reconnected 时可请求补发
+    dispatch({ kind: 'sync', syncKind: detail.syncKind, peer: detail.peer, peers: detail.peers, reason: detail.reason });
   }
 });
 

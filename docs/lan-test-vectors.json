@@ -1,0 +1,426 @@
+{
+  "groups": {
+    "framing": [
+      {
+        "clause": "§3",
+        "expectLines": [
+          "{\"t\":\"ping\"}",
+          "{\"t\":\"pong\"}"
+        ],
+        "id": "framing.two-lines-one-chunk",
+        "inputBytes": "{\"t\":\"ping\"}\n{\"t\":\"pong\"}\n"
+      },
+      {
+        "clause": "§3",
+        "expectLines": [
+          "{\"t\":\"ping\"}",
+          "{\"t\":\"pong\"}"
+        ],
+        "id": "framing.split-across-chunks",
+        "inputChunks": [
+          "{\"t\":\"pi",
+          "ng\"}\n{\"t\":",
+          "\"pong\"}\n"
+        ]
+      },
+      {
+        "clause": "§3",
+        "expectLines": [
+          "{\"t\":\"ping\"}"
+        ],
+        "id": "framing.crlf-stripped",
+        "inputBytes": "{\"t\":\"ping\"}\r\n"
+      },
+      {
+        "clause": "§3",
+        "expectLines": [
+          "{\"t\":\"ping\"}"
+        ],
+        "id": "framing.empty-line-ignored",
+        "inputBytes": "\n{\"t\":\"ping\"}\n\n"
+      },
+      {
+        "clause": "§3",
+        "expect": "正常交付该行",
+        "id": "framing.exactly-256kb-passes",
+        "inputDesc": "单行恰好 262144 字节 + \\n"
+      },
+      {
+        "clause": "§3",
+        "expect": "前两行丢弃计数，第三行后断开连接",
+        "id": "framing.one-byte-over",
+        "inputDesc": "单行 262145 字节 + \\n，连续 3 行"
+      },
+      {
+        "clause": "§3",
+        "expect": "断开连接，不无限缓冲",
+        "id": "framing.unbounded-no-newline",
+        "inputDesc": "无换行持续发送超过 512KB"
+      },
+      {
+        "clause": "§3",
+        "expect": "字节数超限即按超限处理",
+        "id": "framing.utf8-byte-count",
+        "inputDesc": "含多字节 UTF-8 的行，上限按字节而非字符计"
+      },
+      {
+        "clause": "§3",
+        "expect": "残行不作为完整消息交付，连接按断开处理",
+        "id": "framing.partial-line-at-eof",
+        "inputDesc": "EOF 前有未以 \\n 结尾的残行"
+      }
+    ],
+    "handshake": [
+      {
+        "clause": "§4.2",
+        "expect": {
+          "reply.peers": "含房主(host:true)与加入者本人",
+          "reply.t": "welcome",
+          "reply.v": 1
+        },
+        "id": "handshake.ok",
+        "input": {
+          "code": "1234",
+          "id": "11111111-1111-1111-1111-111111111111",
+          "name": "测试机",
+          "t": "hello",
+          "v": 1
+        },
+        "precondition": "房主配对码为 1234"
+      },
+      {
+        "clause": "§4.2/审计P0-1回归",
+        "expect": "welcome 必须含 v=1 与 room、peers；peers[] 每项必须含 id/name/host",
+        "id": "handshake.welcome-must-carry-v"
+      },
+      {
+        "clause": "§4.2",
+        "expect": {
+          "reply": {
+            "reason": "bad_code",
+            "t": "reject"
+          },
+          "then": "房主关闭连接"
+        },
+        "id": "handshake.bad-code",
+        "input": {
+          "code": "9999",
+          "id": "u1",
+          "name": "x",
+          "t": "hello",
+          "v": 1
+        },
+        "precondition": "房主配对码为 1234"
+      },
+      {
+        "clause": "§4.1/审计P0-3回归",
+        "expect": "冷却期内拒绝（reason=bad_code 或 rate_limited），30s 后恢复",
+        "id": "handshake.code-rate-limit",
+        "inputDesc": "同来源连续 5 次码错后第 6 次即使码对"
+      },
+      {
+        "clause": "§4.2",
+        "expect": {
+          "reply": {
+            "reason": "bad_version",
+            "t": "reject"
+          }
+        },
+        "id": "handshake.bad-version",
+        "input": {
+          "code": "1234",
+          "id": "u1",
+          "name": "x",
+          "t": "hello",
+          "v": 99
+        }
+      },
+      {
+        "clause": "§5.5",
+        "expect": "房主断开连接，不进入房间",
+        "id": "handshake.bad-hello-nonhello-first",
+        "input": {
+          "data": 1,
+          "t": "msg"
+        }
+      },
+      {
+        "clause": "§3",
+        "expect": "5s 绝对时限到达即断开，滴漏不重置计时",
+        "id": "handshake.hello-timeout-absolute",
+        "inputDesc": "连接后滴漏发送字节拖过 5s 仍未发完整 hello"
+      },
+      {
+        "clause": "§4.2",
+        "expect": {
+          "reply": {
+            "reason": "room_full",
+            "t": "reject"
+          }
+        },
+        "id": "handshake.room-full",
+        "input": {
+          "code": "1234",
+          "id": "u17",
+          "name": "x",
+          "t": "hello",
+          "v": 1
+        },
+        "precondition": "房间已有 16 人（含房主）"
+      },
+      {
+        "clause": "§4.2",
+        "expect": "旧连接被关闭，成员表不重复，广播一次 peers",
+        "id": "handshake.same-id-reconnect-replaces",
+        "inputDesc": "同一 id 第二次 hello 成功"
+      },
+      {
+        "clause": "§4.2/审计P1",
+        "expect": {
+          "reply": {
+            "reason": "bad_hello",
+            "t": "reject"
+          }
+        },
+        "id": "handshake.id-equals-host-rejected",
+        "inputDesc": "hello.id 等于房主 id"
+      },
+      {
+        "clause": "§4.2",
+        "expect": "peers 中名字已清洗并截断到 32 字符",
+        "id": "handshake.name-sanitized",
+        "inputDesc": "hello.name 含控制字符且超 32 字符"
+      },
+      {
+        "id": "handshake.welcome-caps-resume",
+        "clause": "§4.3",
+        "inputDesc": "hello 带 caps:[resume,clock,sync-hook,bye-reason]",
+        "expect": "welcome.caps 为交集且含 resumeToken、id=加入者 id、host{id,name}"
+      },
+      {
+        "id": "handshake.resume-token-no-code",
+        "clause": "§4.3",
+        "inputDesc": "断线后 90s 内 hello 带有效 resumeToken 且 code 为空",
+        "expect": "免码 welcome 且 resumed:true，席位不重复"
+      },
+      {
+        "id": "handshake.id-empty-or-long",
+        "clause": "§4.2",
+        "inputDesc": "hello.id 为空或长度 >64",
+        "expect": {
+          "reply": {
+            "t": "reject",
+            "reason": "bad_hello"
+          }
+        }
+      },
+      {
+        "id": "handshake.rate-limited-reason",
+        "clause": "§2/§8",
+        "inputDesc": "同来源连续 5 次码错后冷却期内再试（即使码对）",
+        "expect": {
+          "reply": {
+            "t": "reject",
+            "reason": "rate_limited"
+          }
+        }
+      },
+      {
+        "id": "handshake.not-lan",
+        "clause": "§8",
+        "inputDesc": "手动加入公网 IP 或普通域名",
+        "expect": "本地拒绝 reason=not_lan，不发起连接"
+      }
+    ],
+    "jsapi": [
+      {
+        "clause": "§6/审计P0-2回归",
+        "expect": "state() 含 connected:boolean、role:'host'|'peer'|'none'、room、selfId、peerCount",
+        "id": "jsapi.state-shape"
+      },
+      {
+        "clause": "§6",
+        "expect": "peers() 每项含 id/name/host，未连接时为空数组",
+        "id": "jsapi.peers-shape"
+      },
+      {
+        "clause": "§6",
+        "expect": "onMessage 只收到应用消息 {data,from,to?}，不收到 peers/state 信封",
+        "id": "jsapi.onmessage-only-app-messages"
+      },
+      {
+        "clause": "§6",
+        "expect": "onMessage 返回取消订阅函数，调用后不再收到消息",
+        "id": "jsapi.onmessage-unsubscribe"
+      },
+      {
+        "clause": "§6",
+        "expect": "stardock-lan 事件 detail.kind ∈ message/peers/state/error",
+        "id": "jsapi.event-kind"
+      },
+      {
+        "clause": "§6",
+        "expect": "返回 false 且派发 kind:'error' 事件，不静默丢弃",
+        "id": "jsapi.send-returns-bool-and-error-event",
+        "inputDesc": "send 超 256KB 或不可序列化数据"
+      },
+      {
+        "clause": "§6",
+        "expect": "send(data) 等同 broadcast(data)；send(data, peerId) 定向",
+        "id": "jsapi.send-to-omitted-is-broadcast"
+      },
+      {
+        "clause": "§6",
+        "expect": "无联机能力时 available 为 false 或 API 不存在，页面须明确提示（示例已示范）",
+        "id": "jsapi.available-false-guidance"
+      },
+      {
+        "id": "jsapi.state-reconnecting",
+        "clause": "§6",
+        "inputDesc": "加入端意外断线进入自动重连",
+        "expect": "state() connected:true、role:'peer'、state:'reconnecting'、reconnecting:true；send 排队 ≤100"
+      },
+      {
+        "id": "jsapi.sync-hook",
+        "clause": "§6/§7",
+        "inputDesc": "新成员加入/恢复/离开",
+        "expect": "sync 事件 kind 为 peer-joined/peer-resumed/peer-away/peer-left，房主页面据此发 snapshot"
+      },
+      {
+        "id": "jsapi.discover-needs-upgrade",
+        "clause": "§2",
+        "inputDesc": "发现 TXT v 不兼容房间",
+        "expect": "房间仍展示且 compatible:false、needsUpgrade:true，UI 显示需升级"
+      }
+    ],
+    "relay": [
+      {
+        "clause": "§5.1",
+        "expect": "房主页面与除 A 外成员收到，A 不回显，from=A 的真实 id",
+        "id": "relay.broadcast-excludes-sender",
+        "inputDesc": "成员 A 广播 msg"
+      },
+      {
+        "clause": "§5.1",
+        "expect": "仅 B 收到，含 to 与 from=A",
+        "id": "relay.directed",
+        "inputDesc": "成员 A 定向 msg to=B"
+      },
+      {
+        "clause": "§5.1",
+        "expect": "房主页面收到，不转发给其他成员",
+        "id": "relay.directed-to-host",
+        "inputDesc": "成员定向 to=房主 id"
+      },
+      {
+        "clause": "§5.1",
+        "expect": "丢弃，不报错不断线",
+        "id": "relay.directed-missing-target",
+        "inputDesc": "定向 to=不存在的 id"
+      },
+      {
+        "clause": "§5.1",
+        "expect": "转发时 from 被覆盖为发送连接的真实 id",
+        "id": "relay.forged-from-overwritten",
+        "input": {
+          "data": 1,
+          "from": "房主id",
+          "t": "msg"
+        }
+      },
+      {
+        "clause": "§5.5",
+        "expect": "忽略，不断线，不回错误",
+        "id": "relay.unknown-type-ignored",
+        "input": {
+          "t": "future-thing",
+          "x": 1
+        }
+      },
+      {
+        "clause": "§5.5",
+        "expect": "第 10 行后断开该连接",
+        "id": "relay.bad-json-counted",
+        "inputDesc": "连续 10 行非法 JSON"
+      },
+      {
+        "clause": "§5.3",
+        "expect": {
+          "reply.t": "pong"
+        },
+        "id": "relay.ping-pong",
+        "input": {
+          "t": "ping"
+        }
+      },
+      {
+        "clause": "§5.4",
+        "expect": "房主移除该成员并向其余成员广播全量 peers",
+        "id": "relay.bye-updates-peers",
+        "input": {
+          "t": "bye"
+        }
+      },
+      {
+        "clause": "§5.4",
+        "expect": "成员收到 bye 后状态回未连接并有明确提示",
+        "id": "relay.host-bye-dissolves",
+        "inputDesc": "房主关闭房间"
+      },
+      {
+        "clause": "§7.5",
+        "expect": "超限部分丢弃，连接与房间不受影响",
+        "id": "relay.msg-rate-limit",
+        "inputDesc": "单连接 1 秒内发送超过 300 条 msg"
+      },
+      {
+        "clause": "§7.5/审计P0-4回归",
+        "expect": "该成员积压超 4MB 被断开，房主 UI 与其他成员不受影响",
+        "id": "relay.slow-client-backpressure",
+        "inputDesc": "某成员停止读取，房主持续广播"
+      },
+      {
+        "id": "relay.from-name",
+        "clause": "§5.1",
+        "inputDesc": "成员广播/定向 msg",
+        "expect": "转发含 from 与 fromName（真实身份覆盖）"
+      },
+      {
+        "id": "relay.directed-to-self",
+        "clause": "§5.1",
+        "inputDesc": "定向 to=发送者本人",
+        "expect": "本地回送一份（带 to/from/fromName），其他成员不收"
+      },
+      {
+        "id": "relay.ping-ts-echo",
+        "clause": "§5.3",
+        "input": {
+          "t": "ping",
+          "ts": 12345
+        },
+        "expect": {
+          "reply": {
+            "t": "pong",
+            "ts": 12345
+          }
+        }
+      },
+      {
+        "id": "relay.bye-reason",
+        "clause": "§5.4",
+        "inputDesc": "房主关房 / 成员离开",
+        "expect": "bye 带 reason（host_left / left），加入端不自动重连"
+      },
+      {
+        "id": "relay.away-seat",
+        "clause": "§4.3",
+        "inputDesc": "resume 成员意外断开",
+        "expect": "peers 标注 away:true 并保留席位 90s，定向消息丢弃"
+      }
+    ]
+  },
+  "name": "stardock-lan-test-vectors",
+  "note": "期望输出只断言规范字段，允许附加字段。id 稳定不变，新增只追加。对应条款见 docs/lan-protocol.md 参数总表与各节。桌面认证：desktop/test/lan-vectors-test.js。",
+  "protocol": "stardock-lan/1",
+  "version": "1.1.0"
+}

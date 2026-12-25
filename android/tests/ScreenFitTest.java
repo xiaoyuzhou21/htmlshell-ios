@@ -198,6 +198,29 @@ public class ScreenFitTest {
         r = ScreenFit.compute(null, null, null, null, null, 0, 0f);
         check(r.webPadPx.top == 0 && r.cssTopDp == 0, "null inputs safe");
 
+        // Edge-reveal strip (L1/L2): direction follows parked
+        // side, ratio 1.3, narrow handle-centred band.
+        check(ScreenFit.EDGE_STRIP_WIDTH_DP == 12,
+                "edge strip 12dp wide");
+        check(ScreenFit.EDGE_STRIP_HALF_HEIGHT_DP == 90,
+                "edge strip handle Y +/-90dp");
+        check(ScreenFit.edgeReveal(false, 100f, 70f, 0f, 18f),
+                "right edge inward (leftward) reveals");
+        check(!ScreenFit.edgeReveal(false, 100f, 130f, 0f, 18f),
+                "right edge outward does not reveal");
+        check(ScreenFit.edgeReveal(true, 100f, 130f, 0f, 18f),
+                "left edge inward (rightward) reveals");
+        check(!ScreenFit.edgeReveal(true, 100f, 70f, 0f, 18f),
+                "left edge outward does not reveal");
+        check(!ScreenFit.edgeReveal(true, 100f, 115f, 0f, 18f),
+                "travel under threshold does not reveal");
+        check(!ScreenFit.edgeReveal(false, 100f, 60f, 40f, 18f),
+                "vertical-dominant swipe does not reveal");
+        check(ScreenFit.edgeReveal(false, 100f, 60f, 30f, 18f),
+                "inward dominates dy by 1.3x reveals");
+        check(!ScreenFit.edgeReveal(false, 100f, 61f, 30f, 18f),
+                "inward exactly at 1.3x boundary held");
+
         System.out.println("ScreenFitTest: " + passed + " passed");
     }
 }

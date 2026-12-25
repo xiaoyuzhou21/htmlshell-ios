@@ -502,6 +502,22 @@
 "（本机）" = " (this device)";
 "同一 Wi-Fi 多设备互联，网页可用 window.StarDockLAN 收发消息。" = "Devices on the same Wi-Fi connect; pages can send and receive via window.StarDockLAN.";
 
+/* LAN dialect convergence: reconnect, manual join, rate limit */
+"与「%@」的连接已断开，正在自动重连…" = "Connection to \"%@\" was lost, reconnecting automatically…";
+"只能加入同一局域网的房间" = "Only rooms on the same local network can be joined";
+"地址格式不对，请填写房主 IP:端口" = "Address looks wrong; enter the host IP:port";
+"对方版本不兼容，请升级星坞" = "The other device uses an incompatible version; please update StarDock";
+"尝试次数太多，请稍等半分钟再加入" = "Too many attempts; wait half a minute before joining";
+"房主 IP:端口，如 192.168.1.10:12345" = "Host IP:port, e.g. 192.168.1.10:12345";
+"房间已满（最多 16 人）" = "Room is full (16 people max)";
+"手动加入" = "Join Manually";
+"手动加入（搜不到房间时）" = "Join manually (when no room is found)";
+"搜不到房间时，让对方手动输入上面的地址和配对码。" = "If the room is not found, have them enter the address and code above manually.";
+"暂无（请确认已连接 Wi-Fi）" = "none yet (check Wi-Fi is connected)";
+"本机地址：%@" = "This device: %@";
+"（暂时离开）" = " (away)";
+"联机 · 重连中…" = "LAN · reconnecting…";
+
 /* v3.6.1 GitHub links + update self-check */
 "GitHub 仓库" = "GitHub Repository";
 "最新 Release（下载）" = "Latest Release (Download)";
