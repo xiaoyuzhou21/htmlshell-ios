@@ -14,6 +14,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Bridge identity boundary tests (desktop JVM)
+        working-directory: android
+        run: |
+          mkdir -p "$RUNNER_TEMP/bridge-test"
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/bridge-test" \
+            app/src/main/java/com/mystar/htmlshell/BridgeGuard.java \
+            app/src/main/java/com/mystar/htmlshell/PermissionCore.java \
+            app/src/main/java/com/mystar/htmlshell/PackageManifest.java \
+            app/src/main/java/com/mystar/htmlshell/UpdateCheck.java \
+            app/src/main/java/com/mystar/htmlshell/PackageCrypto.java \
+            tests/BridgeGuardTest.java
+          java -cp "$RUNNER_TEMP/bridge-test" \
+            com.mystar.htmlshell.BridgeGuardTest
       - name: Install Android SDK packages
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \

@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.17.1 — 安全审计第一批：身份边界 (iOS 3.17.1 + Android 1.15.1 + 桌面 1.9.1)
+
+- 身份边界（四端+PWA）：内容能力桥只属于本配置自己的源与主框架——iOS 绑 profile+app:// 源+主 WebView+主框架+导航代次，弹窗/精选页为独立身份无桥；Android 每导航铸 256 位令牌只进本地源主框架闭包，远程页/子框架拿不到，异步回执绑 profile+源+代次；桌面桥绑 profile+sdock 源+partition，远程页不暴露 StarDock/StarDockLAN，跨配置 sdock 读取与导航拒绝；PWA 权限记录改以内容 SHA-256 为键（manifest.id/标题自报不再继承授权），postMessage 绑随机 token+iframe 来源，新增敏感权限默认不授予
+- tier 下沉原生/主进程：once/session/always 在能力真正执行处裁决（直调 sdCall、剪贴板、定位、下载、LAN、媒体/传感器等），JS authorize() 仅为预问，绕过它不改变结果；剪贴板读取统一确认门，无静默读取路径；session 批准键含 profile+源+权限，不跨配置串用
+- CORS/跨站收紧：本地站点文件只对本源回 Access-Control，远程页跨源 fetch、跨站子资源/iframe 嵌入本地站一律拦截
+- 公开上传与投稿审核通道关闭展示的口径不变，精选内容仅通过官方渠道发布；普通自用/分享包照常不限制
+- 未验证：真机远程 iframe/弹窗/切配置场景手感待实测回传；本批为审计第一批，后续批次继续
+
 ## v3.17.0 — 完整备份 + 小组件四端 + 联邦签名 (iOS 3.17.0 + Android 1.15.0 + 桌面 1.9.0)
 
 - 完整备份（`stardock-full-backup` v1，规范 docs/full-backup.md）：站点文件 + localStorage + IndexedDB + Cookie + 配置元数据一包可移植，三端+PWA 导出/导入恢复，共享核心 api/backup-core.js 四端同份；包内含登录数据，导出/恢复前明示确认。诚实边界：Android 须当前配置已打开站点、Cookie 按站点源采集（completeness 如实标注）；PWA 读不到 HttpOnly Cookie；iOS 16 及以下非当前配置须先切换。往返测试：桌面 Node、Android JVM、tools CLI 全过；真机互导待实测
