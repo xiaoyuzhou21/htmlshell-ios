@@ -61,6 +61,11 @@ function ensureSiteProtocol(partition) {
         const prof = findProfile(id);
         if (!prof) return new Response('unknown profile', { status: 404 });
         const headers = {}; request.headers.forEach((v, k) => { headers[k] = v; });
+        if (u.pathname === '/__stardock__/backup.html') {
+          // 完整备份采集/恢复专用空白页：同源但不运行站点代码
+          return new Response('<!doctype html><title>StarDock backup</title>',
+            { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+        }
         const r = siteProtocol.serveSiteFile(siteDir(id), prof.entry, u.pathname, headers);
         const body = r.body !== undefined ? r.body : fs.createReadStream(r.file, { start: r.start, end: r.end });
         return new Response(body, { status: r.status, headers: r.headers });
@@ -75,6 +80,7 @@ const shared = require('./shared.js');
 const guards = require('./guards.js');
 const cryptoPkg = require('./crypto-package.js');
 const profileSnapshots = require('./profile-snapshots.js');
+const fullBackup = require('./full-backup.js');
 const bgSync = require('./background-sync.js');
 /* 非核心模块懒加载：启动只解析 shared/guards/crypto-package，
  * lan/devpush/skill/provenance/updates 首次用到才 require（冷启动
@@ -916,6 +922,82 @@ function dpSetHot(enabled) {
 }
 
 
+
+/* ---- 完整备份（docs/full-backup.md）：隐藏窗口同 partition 同源
+ * 空白页里跑 backup-core 采集/恢复 localStorage+IndexedDB；
+ * Cookie（含 HttpOnly）走 session 原生接口。 ---- */
+let backupCoreSource = null;
+function runInProfileOrigin(profile, script) {
+  if (!backupCoreSource) {
+    backupCoreSource = fs.readFileSync(path.join(__dirname, 'backup-core.js'), 'utf8');
+  }
+  ensureSiteProtocol('persist:stardock-' + profile.id);
+  return new Promise((resolve, reject) => {
+    const win = new BrowserWindow({
+      show: false, width: 400, height: 300,
+      webPreferences: {
+        partition: 'persist:stardock-' + profile.id,
+        sandbox: true, contextIsolation: true, nodeIntegration: false
+      }
+    });
+    const timer = setTimeout(() => {
+      try { win.destroy(); } catch (e) {}
+      reject(new Error('完整备份存储采集超时'));
+    }, 120000);
+    win.webContents.once('did-finish-load', async () => {
+      try {
+        const out = await win.webContents.executeJavaScript(
+          backupCoreSource + '\n;' + script, true);
+        clearTimeout(timer);
+        try { win.destroy(); } catch (e) {}
+        resolve(out);
+      } catch (e) {
+        clearTimeout(timer);
+        try { win.destroy(); } catch (_) {}
+        reject(e);
+      }
+    });
+    win.webContents.once('did-fail-load', (_e, code, desc) => {
+      clearTimeout(timer);
+      try { win.destroy(); } catch (_) {}
+      reject(new Error('完整备份空白页加载失败 ' + code + ' ' + desc));
+    });
+    win.loadURL('sdock://p-' + profile.id + '/__stardock__/backup.html');
+  });
+}
+async function dumpProfileStorage(profile) {
+  return runInProfileOrigin(profile,
+    'window.StarDockBackup.dumpStorage({localStorage: window.localStorage,' +
+    ' indexedDB: window.indexedDB, document: document, origin: location.origin})');
+}
+async function restoreProfileStorage(profile, storage, cookies) {
+  const report = await runInProfileOrigin(profile,
+    'window.StarDockBackup.restoreStorage(' +
+    JSON.stringify(storage || {}) +
+    ', {localStorage: window.localStorage, indexedDB: window.indexedDB,' +
+    ' document: document, origin: location.origin})');
+  // Cookie 全量（含 HttpOnly）原生恢复；域不匹配的如实计数跳过
+  const ses = session.fromPartition('persist:stardock-' + profile.id);
+  let set = 0, skipped = 0;
+  for (const c of cookies || []) {
+    try {
+      const host = (c.domain || ('p-' + profile.id)).replace(/^\./, '');
+      const scheme = c.secure ? 'https' : 'http';
+      await ses.cookies.set({
+        url: scheme + '://' + host + (c.path || '/'),
+        name: c.name, value: c.value == null ? '' : String(c.value),
+        domain: c.domain || undefined, path: c.path || '/',
+        secure: !!c.secure, httpOnly: !!c.httpOnly,
+        expirationDate: c.expires ? Math.floor(c.expires / 1000)
+          : (c.expirationDate || undefined),
+        sameSite: c.sameSite || undefined
+      });
+      set++;
+    } catch (e) { skipped++; }
+  }
+  return { storage: report, cookiesSet: set, cookiesSkipped: skipped };
+}
+
 /* ---------------- IPC 白名单 ---------------- */
 const handlers = {
   'app:info': () => ({
@@ -1139,23 +1221,91 @@ const handlers = {
     return profileSnapshots.deleteSnapshot(profileDir(id), snapshotId);
   },
   'profiles:export': async (id) => {
+    // 完整备份：站点文件 + localStorage + IndexedDB + Cookie（含
+    // HttpOnly）+ 配置元数据，格式见 docs/full-backup.md。
+    // 包内含登录数据，导出前明示。
     const profile = findProfile(id);
     if (!profile || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
+    const warn = await showConfirm({
+      type: 'warning', buttons: ['导出完整备份', '取消'],
+      defaultId: 1, cancelId: 1,
+      message: '导出「' + profile.name + '」的完整备份？',
+      detail: '备份包包含站点文件、localStorage、IndexedDB、Cookie（含登录状态）' +
+        '与配置元数据。拿到备份包的人可恢复你的登录状态，请妥善保管，不要随意分享。'
+    });
+    if (warn.response !== 0) return null;
     const res = await dialog.showSaveDialog(mainWindow, {
-      defaultPath: profile.name.replace(/[\\/:*?"<>|]/g, '-') + '.stardock-export.zip',
-      filters: [{ name: 'StarDock 导出包', extensions: ['zip'] }]
+      defaultPath: profile.name.replace(/[\\/:*?"<>|]/g, '-') + '.sdbackup.zip',
+      filters: [{ name: 'StarDock 完整备份', extensions: ['zip'] }]
     });
     if (res.canceled || !res.filePath) return null;
-    // Cookie 随包导出；localStorage/IndexedDB 本体无可移植格式，
-    // profile.json 内 storageExported 如实标注，不假装全量。
-    let cookies = null;
+    const storage = await dumpProfileStorage(profile);
+    let cookies = [];
     try {
       cookies = await session.fromPartition('persist:stardock-' + id).cookies.get({});
     } catch (e) { logCrash('export-cookies', e); }
-    const buf = profileSnapshots.exportProfileZip(profileDir(id),
-      { profile, cookies });
+    const { buf, manifest } = fullBackup.packFullBackup(siteDir(id), {
+      profile: {
+        id: profile.id, name: profile.name, entry: profile.entry,
+        source: profile.source, createdAt: profile.createdAt,
+        updatedAt: profile.updatedAt,
+        permissions: profile.permissions || null,
+        declared: profile.declared || null,
+        granted: profile.granted || null,
+        undeclared: profile.undeclared === true,
+        manifestId: profile.manifestId || null
+      },
+      storage, cookies, appVersion: app.getVersion(),
+      sourcePlatform: 'desktop'
+    });
     fs.writeFileSync(res.filePath, buf);
-    return { path: res.filePath, bytes: buf.length, cookies: cookies ? cookies.length : 0 };
+    return { path: res.filePath, bytes: buf.length, contents: manifest.contents };
+  },
+  'profiles:import-backup': async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      filters: [{ name: 'StarDock 完整备份', extensions: ['zip'] }]
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    const buf = fs.readFileSync(res.filePaths[0]);
+    const manifest = fullBackup.inspectFullBackup(buf);
+    if (!manifest) throw new Error('不是星坞完整备份包（backup.json 缺失或不合法）');
+    const c = manifest.contents || {};
+    const confirm = await showConfirm({
+      type: 'warning', buttons: ['恢复为新配置', '取消'],
+      defaultId: 1, cancelId: 1,
+      message: '从完整备份恢复「' + (manifest.profile.name || '未命名') + '」？',
+      detail: '来源平台 ' + manifest.sourcePlatform + '，导出于 ' +
+        new Date(manifest.exportedAt).toLocaleString() + '。\n' +
+        '站点文件 ' + c.siteFiles + ' 个，localStorage ' +
+        c.localStorageEntries + ' 条，IndexedDB ' + c.indexedDBDatabases +
+        ' 库/' + c.indexedDBRecords + ' 条，Cookie ' + c.cookies + ' 个（含登录状态）。\n' +
+        '将新建配置恢复，不覆盖现有配置；只恢复你自己导出的可信备份。'
+    });
+    if (confirm.response !== 0) return null;
+    const staging = path.join(dataDir(), 'backup-restore-' + Date.now().toString(36));
+    try {
+      const { storage, cookies } = fullBackup.unpackFullBackup(buf, staging);
+      const created = createProfile(manifest.profile.name || '恢复的备份',
+        { kind: 'folder', path: staging });
+      const profile = findProfile(created.id);
+      if (manifest.profile.entry &&
+          fs.existsSync(path.join(siteDir(profile.id), manifest.profile.entry))) {
+        profile.entry = manifest.profile.entry;
+      }
+      if (Array.isArray(manifest.profile.permissions)) {
+        profile.permissions = manifest.profile.permissions.slice();
+        profile.declared = manifest.profile.declared || null;
+        profile.granted = manifest.profile.granted || null;
+        profile.undeclared = manifest.profile.undeclared === true;
+        profile.manifestId = manifest.profile.manifestId || null;
+      }
+      saveProfiles();
+      const report = await restoreProfileStorage(profile, storage, cookies);
+      return { profile: publicProfile(profile), report };
+    } finally {
+      try { fs.rmSync(staging, { recursive: true, force: true }); } catch (e) {}
+    }
   },
   'profiles:open-folder': async (id) => {
     if (!findProfile(id) || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');

@@ -4,8 +4,9 @@
 # use requires the author's written permission.
 """Sync the canonical StarDock API JS (api/) into each platform bundle.
 
-api/stardock-api.js + api/permission-core.js are the single source of
-truth for window.StarDock v2 and the fine-grained permission model.
+api/stardock-api.js + api/permission-core.js + api/backup-core.js are
+the single source of truth for window.StarDock v2, the fine-grained
+permission model and the full-backup storage core.
 Each platform ships a byte-identical copy where its loader expects it:
 
   desktop/                                  Electron guest-preload require
@@ -22,7 +23,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FILES = ["stardock-api.js", "permission-core.js"]
+FILES = ["stardock-api.js", "permission-core.js", "backup-core.js"]
 TARGETS = [
     ROOT / "desktop",
     ROOT / "docs" / "pwa",

@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 /**
@@ -29,9 +30,9 @@ import java.util.zip.ZipOutputStream;
  * 临时目录（list 时清理）；回滚是交换——当前 www 先存为新快照，
  * 再换入目标快照，回滚本身可再回滚；保留上限 5，超限删最旧；
  * 符号链接不跟随。导出为标准 ZIP：profile.json + www/。
- * Web 存储（localStorage/IndexedDB）本体在 WebView 数据目录内，
- * 无可移植导出格式——profile.json 如实标注 storageExported=false，
- * 不假装导出。纯文件逻辑，桌面 JVM 可测（tests/ProfileSnapshotsTest）。
+ * 旧 exportZip 只含站点（storageExported=false 如实标注）；完整备份
+ * exportFullBackup 含 localStorage/IndexedDB/Cookie 转储，见
+ * docs/full-backup.md。纯文件逻辑，JVM 可测。
  */
 final class ProfileSnapshots {
     static final int MAX_SNAPSHOTS = 5;
@@ -291,6 +292,190 @@ final class ProfileSnapshots {
                 zip.closeEntry();
             }
         }
+    }
+
+
+    /* ---------------- 完整备份（docs/full-backup.md） ----------------
+     * 包 = ZIP：backup.json 清单 + www/ 站点 + data/storage.json
+     * （localStorage/IndexedDB 转储，backup-core.js 在页面源内采集）
+     * + data/cookies.json。纯文件逻辑，JVM 可测。 */
+
+    static final class FullBackup {
+        String manifestJson;
+        String storageJson;
+        String cookiesJson;
+        int fileCount;
+        String entry;
+    }
+
+    /** 导出完整备份 ZIP。manifest/storage/cookies 由调用方组装。 */
+    static File exportFullBackup(File profileDir, File outFile,
+                                 String manifestJson, String storageJson,
+                                 String cookiesJson) throws IOException {
+        File www = new File(profileDir, "www");
+        if (!www.isDirectory()) throw new IOException("站点目录不存在");
+        try (ZipOutputStream zip = new ZipOutputStream(
+                new FileOutputStream(outFile))) {
+            putEntry(zip, "backup.json", manifestJson);
+            putEntry(zip, "data/storage.json",
+                    storageJson == null ? "{}" : storageJson);
+            putEntry(zip, "data/cookies.json",
+                    cookiesJson == null ? "[]" : cookiesJson);
+            zipTree(zip, www, "www");
+        }
+        return outFile;
+    }
+
+    private static void putEntry(ZipOutputStream zip, String name,
+                                 String text) throws IOException {
+        zip.putNextEntry(new ZipEntry(name));
+        zip.write(text.getBytes(StandardCharsets.UTF_8));
+        zip.closeEntry();
+    }
+
+    private static String readEntry(ZipFile zip, String name,
+                                    long maxBytes) throws IOException {
+        ZipEntry e = zip.getEntry(name);
+        if (e == null) return null;
+        if (e.getSize() > maxBytes) {
+            throw new IOException("备份条目过大: " + name);
+        }
+        try (InputStream in = zip.getInputStream(e)) {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[65536];
+            int n;
+            long total = 0;
+            while ((n = in.read(buf)) > 0) {
+                total += n;
+                if (total > maxBytes) {
+                    throw new IOException("备份条目过大: " + name);
+                }
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    /** 窥视完整备份清单；不是完整备份返回 null。 */
+    static String peekFullBackup(File archive) {
+        try (ZipFile zip = new ZipFile(archive)) {
+            String manifest = readEntry(zip, "backup.json", 1024 * 1024);
+            if (manifest == null
+                    || !manifest.contains("\"stardock-full-backup\"")) {
+                return null;
+            }
+            return manifest;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * 解包完整备份：www/ 原子换入 profileDir/www（先暂存校验入口），
+     * storage/cookies 写 pending-restore.json 待页面源内恢复。
+     * 路径穿越/符号链接条目整包拒绝。
+     */
+    static FullBackup unpackFullBackup(File archive, File profileDir,
+                                       String entryHint)
+            throws IOException {
+        FullBackup out = new FullBackup();
+        File staging = new File(profileDir, ".backup-restore-staging");
+        deleteTree(staging);
+        File stagingWww = new File(staging, "www");
+        if (!stagingWww.mkdirs()) {
+            throw new IOException("无法创建恢复暂存目录");
+        }
+        try (ZipFile zip = new ZipFile(archive)) {
+            out.manifestJson = readEntry(zip, "backup.json", 1024 * 1024);
+            if (out.manifestJson == null
+                    || !out.manifestJson.contains(
+                            "\"stardock-full-backup\"")) {
+                throw new IOException("不是星坞完整备份包");
+            }
+            out.storageJson = readEntry(zip, "data/storage.json",
+                    256L * 1024 * 1024);
+            out.cookiesJson = readEntry(zip, "data/cookies.json",
+                    16L * 1024 * 1024);
+            java.util.Enumeration<? extends ZipEntry> entries =
+                    zip.entries();
+            long total = 0;
+            String stagingCanon = stagingWww.getCanonicalPath();
+            while (entries.hasMoreElements()) {
+                ZipEntry e = entries.nextElement();
+                String name = e.getName().replace('\\', '/');
+                if (e.isDirectory() || !name.startsWith("www/")) continue;
+                String rel = name.substring(4);
+                if (rel.isEmpty() || rel.contains("../")
+                        || rel.startsWith("/") || rel.contains("\0")) {
+                    throw new IOException("备份包含非法路径: " + name);
+                }
+                File dest = new File(stagingWww, rel);
+                if (!dest.getCanonicalPath().startsWith(
+                        stagingCanon + File.separator)) {
+                    throw new IOException("备份包路径穿越: " + name);
+                }
+                out.fileCount++;
+                if (out.fileCount > MAX_FILES) {
+                    throw new IOException("备份站点文件过多");
+                }
+                total += Math.max(0, e.getSize());
+                if (total > MAX_BYTES) {
+                    throw new IOException("备份站点体积过大");
+                }
+                dest.getParentFile().mkdirs();
+                try (InputStream in = zip.getInputStream(e);
+                     FileOutputStream fos =
+                             new FileOutputStream(dest)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    long written = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        written += n;
+                        if (written > MAX_BYTES) {
+                            throw new IOException("备份站点体积过大");
+                        }
+                        fos.write(buf, 0, n);
+                    }
+                }
+            }
+        } catch (IOException e) {
+            deleteTree(staging);
+            throw e;
+        }
+        String entry = entryHint;
+        if (entry == null || !new File(stagingWww, entry).isFile()) {
+            entry = new File(stagingWww, "index.html").isFile()
+                    ? "index.html" : null;
+        }
+        if (entry == null) {
+            deleteTree(staging);
+            throw new IOException("备份包缺入口文件");
+        }
+        out.entry = entry;
+        File www = new File(profileDir, "www");
+        File old = new File(profileDir, ".backup-restore-old");
+        deleteTree(old);
+        if (www.exists() && !www.renameTo(old)) {
+            deleteTree(staging);
+            throw new IOException("恢复失败：当前站点无法挪开");
+        }
+        if (!stagingWww.renameTo(www)) {
+            old.renameTo(www);
+            deleteTree(staging);
+            throw new IOException("恢复失败：备份站点无法换入");
+        }
+        deleteTree(old);
+        deleteTree(staging);
+        // 待恢复存储：页面加载后在源内应用（见 MainActivity）
+        String pending = "{\"storage\":"
+                + (out.storageJson == null ? "{}" : out.storageJson)
+                + ",\"cookies\":"
+                + (out.cookiesJson == null ? "[]" : out.cookiesJson)
+                + "}";
+        Files.write(new File(profileDir, "pending-restore.json").toPath(),
+                pending.getBytes(StandardCharsets.UTF_8));
+        return out;
     }
 
     private static String jsonString(String s) {

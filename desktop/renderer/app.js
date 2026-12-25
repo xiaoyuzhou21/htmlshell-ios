@@ -990,6 +990,12 @@
     $('btn-import-html').addEventListener('click', () => importViaDialog('html'));
     $('btn-import-zip').addEventListener('click', () => importViaDialog('zip'));
     $('btn-import-folder').addEventListener('click', () => importViaDialog('folder'));
+    $('btn-import-backup').addEventListener('click', async () => {
+      try {
+        const out = await api.invoke('profiles:import-backup');
+        if (out) { await refreshProfiles(); toast(t('imported') + '：' + out.profile.name); openProfile(out.profile.id); }
+      } catch (err) { fail(err); }
+    });
     $('btn-paste').addEventListener('click', () => openModal('paste-modal'));
     $('btn-paste-cancel').addEventListener('click', () => closeModal('paste-modal'));
     $('btn-paste-ok').addEventListener('click', async () => {

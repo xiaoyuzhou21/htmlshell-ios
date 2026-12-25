@@ -103,6 +103,9 @@ final class ShellBridge {
         /** StarDock API v2 generic host call: action + JSON payload,
          *  host replies asynchronously via window.__sdCb[id](json). */
         void bridgeSdCall(String action, String payloadJson, int callbackId);
+
+        /** 完整备份采集/恢复结果回传（token 校验，见 MainActivity）。 */
+        void bridgeBackupResult(String token, String json);
     }
 
     private final Context appContext;
@@ -124,6 +127,16 @@ final class ShellBridge {
     }
 
     // ------------------------------------------------------ polyfills
+
+    @JavascriptInterface
+    public void backupResult(String token, String json) {
+        // 上限防页面塞爆桥线程；超限如实拒绝（备份失败明示）
+        if (json != null && json.length() > 64 * 1024 * 1024) {
+            host.bridgeBackupResult(token, "{\"error\":\"storage dump too large\"}");
+            return;
+        }
+        host.bridgeBackupResult(token, json);
+    }
 
     @JavascriptInterface
     public void share(String title, String text, String url) {

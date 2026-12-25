@@ -91,10 +91,7 @@
 "保存下载文件失败。" = "Failed to save the downloaded file.";
 "正在下载… %@ / %@" = "Downloading… %@ / %@";
 "未知大小" = "unknown size";
-"正在打包配置备份…" = "Packing profile backup…";
 "导出失败" = "Export Failed";
-"打包配置备份时出错。" = "Something went wrong packing the profile backup.";
-"备份包已生成，可保存到「文件」或分享" = "Backup created. Save it to Files or share it";
 "已拦截 http 链接" = "http link blocked";
 "设置里关闭了「允许 http 网站」。如需打开，请先在设置中开启。" = "“Allow http sites” is off in Settings. Turn it on there first if you need this.";
 "打开外部 App？" = "Open External App?";
@@ -174,7 +171,6 @@
 "重命名" = "Rename";
 "删除" = "Delete";
 "复制配置" = "Duplicate Profile";
-"导出备份包" = "Export Backup";
 "恢复上一版站点" = "Restore Previous Site";
 "清缓存（保留登录）" = "Clear Cache (Keep Sign-In)";
 "清全部网站数据" = "Clear All Website Data";
@@ -881,7 +877,6 @@
 "改为始终" = "Change to always";
 "恢复此权限" = "Restore this permission";
 "（含敏感权限，导入即授予，可在权限区随时撤销）" = "(includes sensitive permissions, granted on import; revoke anytime in the permission panel)";
-"localStorage/IndexedDB/cookie 本体在 WKWebsiteDataStore 内，无可移植导出格式，未包含在本包" = "localStorage/IndexedDB/cookies live in WKWebsiteDataStore with no portable export format; not included in this package";
 "作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。" = "The author gave no reason. Denying does not affect saved data; change it anytime in the profile permission panel.";
 "允许附近一键申请（弹窗批准）" = "Allow nearby one-tap requests (approve by dialog)";
 "打开后，附近设备可免配对码申请加入，你在弹窗里批准或拒绝；默认关，防骚扰。" = "When on, nearby devices can request to join without a pairing code; you approve or deny in a dialog. Off by default to prevent harassment.";
@@ -906,3 +901,19 @@
 "访问记录（本地，不上报）" = "Access log (local only)";
 "较已导入版本移除权限：%@" = "Permissions removed vs the imported version: %@";
 "把 iPhone 靠近 NFC 标签" = "Hold your iPhone near the NFC tag";
+"从完整备份恢复「%@」？" = "Restore from full backup \"%@\"?";
+"备份包包含站点文件、localStorage、IndexedDB、Cookie（含登录状态）与配置元数据。拿到备份包的人可恢复你的登录状态，请妥善保管，不要随意分享。" = "The backup contains site files, localStorage, IndexedDB, cookies (including login state) and profile metadata. Anyone with the backup can restore your login state. Store it safely and do not share it casually.";
+"存储采集失败。" = "Storage capture failed.";
+"完整备份包缺入口文件，已取消导入，原内容未动。" = "The full backup has no entry file. Import cancelled; existing content untouched.";
+"完整备份存储已恢复" = "Full backup storage restored";
+"包内含登录数据，妥善保管" = "Contains login data; store safely";
+"完整备份存储恢复失败" = "Full backup storage restore failed";
+"完整备份已生成，可保存到「文件」或分享" = "Full backup created; save it to Files or share it";
+"导出「%@」的完整备份？" = "Export full backup of \"%@\"?";
+"导出完整备份" = "Export full backup";
+"恢复" = "Restore";
+"打包完整备份时出错。" = "Failed to pack the full backup.";
+"未命名" = "Untitled";
+"来源平台 %@，localStorage %@ 条，IndexedDB %@ 条，Cookie %@ 个（含登录状态）。将恢复站点与存储到导入目标配置。只恢复你自己导出的可信备份。" = "Source platform %@, %@ localStorage entries, %@ IndexedDB records, %@ cookies (including login state). Site and storage will be restored into the import target profile. Only restore backups you exported yourself.";
+"正在采集存储并打包完整备份…" = "Capturing storage and packing full backup…";
+"此系统版本无法单独采集非当前配置的存储，请切换到该配置再导出完整备份。" = "This iOS version cannot capture storage of a non-current profile separately. Switch to that profile and export again.";

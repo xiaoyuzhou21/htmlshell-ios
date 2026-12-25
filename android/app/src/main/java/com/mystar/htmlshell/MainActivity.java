@@ -1462,6 +1462,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
                 recordLastUrl(url);
                 updateDockButtons();
+                applyPendingRestore(view, url);
             }
 
             @Override
@@ -4184,6 +4185,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
                 final Importer.Peek peek =
                         Importer.peekPackage(ready.file);
+                // 完整备份包（backup.json）优先识别：恢复站点 +
+                // 存储，不走普通 ZIP/包权限管线
+                final String backupManifest =
+                        ProfileSnapshots.peekFullBackup(ready.file);
                 if (Thread.currentThread().isInterrupted()) {
                     throw new Exception("IMPORT_CANCELLED");
                 }
@@ -4193,6 +4198,72 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         importing = false;
                         deleteStaged(ready);
                         rollbackImportTarget();
+                        return;
+                    }
+                    if (backupManifest != null) {
+                        String name = "恢复的备份";
+                        String entryHint = null;
+                        String detail = "将恢复站点文件、localStorage、"
+                                + "IndexedDB 与 Cookie（含登录状态）"
+                                + "到导入目标配置。只恢复你自己导出的"
+                                + "可信备份。";
+                        try {
+                            org.json.JSONObject m =
+                                    new org.json.JSONObject(backupManifest);
+                            org.json.JSONObject prof =
+                                    m.optJSONObject("profile");
+                            if (prof != null) {
+                                name = prof.optString("name", name);
+                                entryHint = prof.optString("entry", null);
+                            }
+                            org.json.JSONObject c =
+                                    m.optJSONObject("contents");
+                            detail = "来源平台 "
+                                    + m.optString("sourcePlatform")
+                                    + "，localStorage "
+                                    + (c == null ? 0 : c.optInt(
+                                            "localStorageEntries"))
+                                    + " 条，IndexedDB "
+                                    + (c == null ? 0 : c.optInt(
+                                            "indexedDBRecords"))
+                                    + " 条，Cookie "
+                                    + (c == null ? 0 : c.optInt("cookies"))
+                                    + " 个。\n" + detail;
+                        } catch (Exception ignored) {
+                        }
+                        final String fEntryHint = entryHint;
+                        builder()
+                                .setTitle("从完整备份恢复「" + name + "」？")
+                                .setMessage(detail)
+                                .setPositiveButton("恢复", (d, i) ->
+                                        executeImport(source, () -> {
+                                            Profiles.Profile target =
+                                                    importTarget();
+                                            ProfileSnapshots.FullBackup fb =
+                                                    ProfileSnapshots
+                                                            .unpackFullBackup(
+                                                                    ready.file,
+                                                                    profiles.profileDir(target.id),
+                                                                    fEntryHint);
+                                            Importer.Result r =
+                                                    new Importer.Result();
+                                            r.entry = fb.entry;
+                                            r.fileCount = fb.fileCount;
+                                            r.manifest = null;
+                                            return r;
+                                        }, ready.file))
+                                .setNegativeButton(R.string.cancel,
+                                        (d, i) -> {
+                                            importing = false;
+                                            deleteStaged(ready);
+                                            rollbackImportTarget();
+                                        })
+                                .setOnCancelListener(d -> {
+                                    importing = false;
+                                    deleteStaged(ready);
+                                    rollbackImportTarget();
+                                })
+                                .show();
                         return;
                     }
                     if (peek.manifest == null) {
@@ -6206,8 +6277,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 new SheetItem("◷", "版本快照 / 回滚",
                         "保存当前版本、回滚到旧版（回滚可再回滚）",
                         false, () -> showSnapshotPanel(p)),
-                new SheetItem("⇪", "导出数据",
-                        "站点文件打包 ZIP 分享（Web 存储不含，包内如实标注）",
+                new SheetItem("⇪", "完整备份",
+                        "站点+localStorage+IndexedDB+Cookie 打包（需当前配置已打开站点）",
                         false, () -> exportProfile(p)),
                 new SheetItem("✎", getString(R.string.profile_rename), null,
                         false, () -> renameProfile(p)),
@@ -6481,32 +6552,223 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         });
     }
 
-    /** 数据导出：站点 ZIP 经系统分享面板发出。Web 存储本体在
-     *  WebView 数据目录、无可移植格式，profile.json 如实标注。 */
+    /* ---------------- 完整备份（docs/full-backup.md） ----------------
+     * Android 每配置独立 WebView 数据目录且进程内只能访问当前配置，
+     * 故完整备份导出要求先切换到该配置并打开站点；恢复走
+     * pending-restore.json，页面加载后在源内应用。Cookie 经
+     * CookieManager 按站点源采集（无法枚举全部域，如实标注）。 */
+    private String pendingBackupToken;
+    private Profiles.Profile pendingBackupProfile;
+    private boolean pendingRestoreApplying;
+    private String backupCoreJs;
+
+    private String loadBackupCoreJs() {
+        if (backupCoreJs == null) {
+            try (java.io.InputStream in = getAssets()
+                    .open("backup-core.js")) {
+                java.io.ByteArrayOutputStream out =
+                        new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                backupCoreJs = out.toString("UTF-8");
+            } catch (Throwable e) {
+                backupCoreJs = "";
+            }
+        }
+        return backupCoreJs;
+    }
+
     private void exportProfile(final Profiles.Profile p) {
         if (p == null) return;
+        if (current == null || !p.id.equals(current.id)) {
+            Toast.makeText(this,
+                    "完整备份需先切换到该配置并打开站点再导出"
+                            + "（Android 每配置存储隔离，进程内只能"
+                            + "采集当前配置）",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (web == null || currentTopUrl == null
+                || !currentTopUrl.startsWith(LocalSite.ORIGIN)) {
+            Toast.makeText(this, "请先打开该配置的站点，再导出完整备份",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        builder()
+                .setTitle("导出完整备份？")
+                .setMessage("备份包包含站点文件、localStorage、"
+                        + "IndexedDB、Cookie（含登录状态）与配置"
+                        + "元数据。拿到备份包的人可恢复你的登录状态，"
+                        + "请妥善保管，不要随意分享。")
+                .setPositiveButton("导出完整备份", (d, i) -> {
+                    pendingBackupToken = java.util.UUID.randomUUID()
+                            .toString();
+                    pendingBackupProfile = p;
+                    String js = loadBackupCoreJs()
+                            + "\n;(async()=>{try{"
+                            + "var dump=await window.StarDockBackup"
+                            + ".dumpStorage({localStorage:window.localStorage,"
+                            + "indexedDB:window.indexedDB,document:document,"
+                            + "origin:location.origin});"
+                            + "shellBridge.backupResult("
+                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + ",JSON.stringify(dump));"
+                            + "}catch(e){shellBridge.backupResult("
+                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + ",JSON.stringify({error:String(e&&e.message||e)}));}})();";
+                    web.evaluateJavascript(js, null);
+                    Toast.makeText(this, "正在采集存储并打包完整备份…",
+                            Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    @Override
+    public void bridgeBackupResult(String token, String json) {
+        // token 校验：只有本机发起的备份/恢复操作才接受回传
+        if (token == null || pendingBackupToken == null
+                || !token.equals(pendingBackupToken)) return;
+        final Profiles.Profile p = pendingBackupProfile;
+        final boolean isRestore = p == null;
+        pendingBackupToken = null;
+        pendingBackupProfile = null;
+        runOnUiThread(() -> {
+            if (destroyed) return;
+            try {
+                org.json.JSONObject result =
+                        new org.json.JSONObject(json == null ? "{}" : json);
+                if (result.has("error")) {
+                    Toast.makeText(this, "完整备份失败："
+                            + result.optString("error"),
+                            Toast.LENGTH_LONG).show();
+                    if (isRestore) pendingRestoreApplying = false;
+                    return;
+                }
+                if (isRestore) {
+                    pendingRestoreApplying = false;
+                    File pending = new File(
+                            profiles.profileDir(current.id),
+                            "pending-restore.json");
+                    //noinspection ResultOfMethodCallIgnored
+                    pending.delete();
+                    Toast.makeText(this, "完整备份存储已恢复",
+                            Toast.LENGTH_LONG).show();
+                    if (web != null) web.reload();
+                    return;
+                }
+                finishFullBackupExport(p, json, result);
+            } catch (Exception e) {
+                Toast.makeText(this, "完整备份失败：" + e.getMessage(),
+                        Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void finishFullBackupExport(final Profiles.Profile p,
+                                        final String storageJson,
+                                        org.json.JSONObject dump) {
         final File profileDir = profiles.profileDir(p.id);
         bgExecute(() -> {
             File out = null;
+            String error = null;
             try {
+                // Cookie：CookieManager 只能按 URL 取，采集站点源
+                org.json.JSONArray cookies = new org.json.JSONArray();
+                String header = CookieManager.getInstance()
+                        .getCookie(LocalSite.ORIGIN + "/");
+                if (header != null) {
+                    for (String part : header.split(";")) {
+                        int eq = part.indexOf('=');
+                        if (eq <= 0) continue;
+                        org.json.JSONObject c = new org.json.JSONObject();
+                        c.put("name", part.substring(0, eq).trim());
+                        c.put("value", part.substring(eq + 1).trim());
+                        c.put("domain", LocalSite.HOST);
+                        c.put("path", "/");
+                        c.put("secure", true);
+                        c.put("httpOnly", false);
+                        c.put("source", "cookie-manager");
+                        cookies.put(c);
+                    }
+                }
+                int idbRecords = 0;
+                org.json.JSONArray dbs = dump.optJSONArray("indexedDB");
+                if (dbs != null) {
+                    for (int i = 0; i < dbs.length(); i++) {
+                        org.json.JSONArray stores = dbs.optJSONObject(i)
+                                .optJSONArray("stores");
+                        if (stores == null) continue;
+                        for (int j = 0; j < stores.length(); j++) {
+                            org.json.JSONArray recs = stores
+                                    .optJSONObject(j)
+                                    .optJSONArray("records");
+                            if (recs != null) idbRecords += recs.length();
+                        }
+                    }
+                }
+                org.json.JSONObject profile = new org.json.JSONObject();
+                profile.put("id", p.id);
+                profile.put("name", displayName(p));
+                profile.put("entry", p.entry);
+                profile.put("updatedAt", p.updatedAt);
+                if (p.pkg != null) {
+                    profile.put("manifest",
+                            new org.json.JSONObject(p.pkg.toJson()));
+                }
+                org.json.JSONObject contents = new org.json.JSONObject();
+                org.json.JSONArray ls = dump.optJSONArray("localStorage");
+                contents.put("localStorageEntries",
+                        ls == null ? 0 : ls.length());
+                contents.put("indexedDBDatabases",
+                        dbs == null ? 0 : dbs.length());
+                contents.put("indexedDBRecords", idbRecords);
+                contents.put("cookies", cookies.length());
+                contents.put("indexedDBEnumeration",
+                        dump.optString("enumeration", "unavailable"));
+                org.json.JSONObject completeness =
+                        new org.json.JSONObject();
+                completeness.put("site", true);
+                completeness.put("localStorage", true);
+                completeness.put("indexedDB", true);
+                completeness.put("cookies", false);
+                completeness.put("config", true);
+                org.json.JSONObject manifest = new org.json.JSONObject();
+                manifest.put("format", "stardock-full-backup");
+                manifest.put("formatVersion", 1);
+                manifest.put("exportedAt", System.currentTimeMillis());
+                manifest.put("sourcePlatform", "android");
+                manifest.put("appVersion", currentVersionName());
+                manifest.put("profile", profile);
+                manifest.put("contents", contents);
+                manifest.put("completeness", completeness);
+                manifest.put("notes", new org.json.JSONArray()
+                        .put("Android CookieManager 只能按站点源采集"
+                                + " Cookie，第三方域与 HttpOnly 属性"
+                                + "无法完整枚举")
+                        .put("包内含登录数据，妥善保管"));
                 File dir = new File(getCacheDir(), "export");
                 dir.mkdirs();
                 String safe = displayName(p).replaceAll(
                         "[^\\p{L}\\p{N}_-]+", "-");
                 if (safe.length() > 40) safe = safe.substring(0, 40);
                 out = new File(dir, "stardock-" + safe + "-"
-                        + System.currentTimeMillis() + ".zip");
-                ProfileSnapshots.exportZip(profileDir, out,
-                        displayName(p), p.entry,
-                        p.pkg == null ? null : p.pkg.toJson());
+                        + System.currentTimeMillis() + ".sdbackup.zip");
+                ProfileSnapshots.exportFullBackup(profileDir, out,
+                        manifest.toString(2), storageJson,
+                        cookies.toString(2));
             } catch (Exception e) {
+                error = e.getMessage();
                 out = null;
             }
             final File ready = out;
+            final String fError = error;
             runOnUiThread(() -> {
                 if (destroyed) return;
                 if (ready == null) {
-                    Toast.makeText(this, "导出失败",
+                    Toast.makeText(this, "完整备份导出失败"
+                            + (fError == null ? "" : "：" + fError),
                             Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -6518,15 +6780,104 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 send.setType("application/zip");
                 send.putExtra(Intent.EXTRA_STREAM, uri);
                 send.putExtra(Intent.EXTRA_TEXT,
-                        "星坞应用数据导出：" + displayName(p)
-                                + "（站点文件；Web 存储未包含，见包内说明）");
+                        "星坞完整备份：" + displayName(p)
+                                + "（含站点/localStorage/IndexedDB/"
+                                + "Cookie，含登录数据，妥善保管）");
                 send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 try {
                     startActivity(Intent.createChooser(send,
                             getString(R.string.share_chooser)));
                 } catch (Exception e) {
-                    Toast.makeText(this, "导出失败",
+                    Toast.makeText(this, "完整备份导出失败",
                             Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    /** 页面加载后应用待恢复存储（完整备份导入落盘的
+     *  pending-restore.json），只在本地站点源内执行一次。 */
+    private void applyPendingRestore(WebView view, String url) {
+        if (pendingRestoreApplying || current == null || view == null
+                || url == null || !url.startsWith(LocalSite.ORIGIN)) {
+            return;
+        }
+        File pending = new File(profiles.profileDir(current.id),
+                "pending-restore.json");
+        if (!pending.isFile()) return;
+        pendingRestoreApplying = true;
+        bgExecute(() -> {
+            String text;
+            try {
+                text = new String(java.nio.file.Files.readAllBytes(
+                        pending.toPath()), "UTF-8");
+            } catch (Exception e) {
+                pendingRestoreApplying = false;
+                return;
+            }
+            runOnUiThread(() -> {
+                if (destroyed || web == null) {
+                    pendingRestoreApplying = false;
+                    return;
+                }
+                try {
+                    org.json.JSONObject root =
+                            new org.json.JSONObject(text);
+                    org.json.JSONArray cookies =
+                            root.optJSONArray("cookies");
+                    if (cookies != null) {
+                        for (int i = 0; i < cookies.length(); i++) {
+                            org.json.JSONObject c =
+                                    cookies.optJSONObject(i);
+                            if (c == null) continue;
+                            StringBuilder sb = new StringBuilder();
+                            sb.append(c.optString("name")).append('=')
+                                    .append(c.optString("value"));
+                            sb.append("; Path=")
+                                    .append(c.optString("path", "/"));
+                            long exp = c.optLong("expires", 0);
+                            if (exp > 0) {
+                                sb.append("; Expires=").append(
+                                        new java.text.SimpleDateFormat(
+                                                "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+                                                java.util.Locale.US)
+                                                .format(new java.util.Date(exp)));
+                            }
+                            if (c.optBoolean("secure")) {
+                                sb.append("; Secure");
+                            }
+                            if (c.optBoolean("httpOnly")) {
+                                sb.append("; HttpOnly");
+                            }
+                            CookieManager.getInstance().setCookie(
+                                    LocalSite.ORIGIN + "/",
+                                    sb.toString());
+                        }
+                        CookieManager.getInstance().flush();
+                    }
+                    pendingBackupToken = java.util.UUID.randomUUID()
+                            .toString();
+                    pendingBackupProfile = null;
+                    String storage = root.optJSONObject("storage") == null
+                            ? "{}" : root.optJSONObject("storage").toString();
+                    String js = loadBackupCoreJs()
+                            + "\n;(async()=>{try{"
+                            + "var report=await window.StarDockBackup"
+                            + ".restoreStorage(" + storage
+                            + ",{localStorage:window.localStorage,"
+                            + "indexedDB:window.indexedDB,document:document,"
+                            + "origin:location.origin});"
+                            + "shellBridge.backupResult("
+                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + ",JSON.stringify(report));"
+                            + "}catch(e){shellBridge.backupResult("
+                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + ",JSON.stringify({error:String(e&&e.message||e)}));}})();";
+                    web.evaluateJavascript(js, null);
+                } catch (Exception e) {
+                    pendingRestoreApplying = false;
+                    Toast.makeText(this, "完整备份存储恢复失败："
+                            + e.getMessage(), Toast.LENGTH_LONG).show();
                 }
             });
         });

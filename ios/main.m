@@ -2399,6 +2399,10 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 @end
 @interface PopupWebViewController : UIViewController
 @property (nonatomic, strong) WKWebView *webView;
+// 完整备份采集用离屏 WebView（docs/full-backup.md）
+@property (nonatomic, strong) WKWebView *backupWebView;
+@property (nonatomic, strong) LocalSchemeHandler *backupSchemeHandler;
+@property (nonatomic, assign) BOOL pendingRestoreApplying;
 @property (nonatomic, weak) ShellViewController *shell;
 @property (nonatomic, copy) void (^onClose)(void);
 - (instancetype)initWithConfiguration:(WKWebViewConfiguration *)configuration
@@ -3078,7 +3082,7 @@ static NSDictionary *HSEntitlements(void) {
         NSString *path = [NSBundle.mainBundle.bundlePath
             stringByAppendingPathComponent:
                 @"embedded.mobileprovision"];
-        NSData *data = [NSData dataWithContentsOfFile:path];
+        NSData *data = HSLimitedFileData(path, 4 * 1024 * 1024, NULL);
         if (!data.length) return;
         // The profile is a CMS blob wrapping an XML plist.
         NSString *text = [[NSString alloc] initWithData:data
@@ -3239,7 +3243,7 @@ static BOOL HSSyncNetworkAllowed(NSString *profileID, NSURL *url) {
     NSString *path = [[DocumentsDirectory()
         stringByAppendingPathComponent:@"Profiles"]
         stringByAppendingPathComponent:@"profiles.json"];
-    NSData *data = [NSData dataWithContentsOfFile:path];
+    NSData *data = HSLimitedFileData(path, 4 * 1024 * 1024, NULL);
     id parsed = data ? [NSJSONSerialization
         JSONObjectWithData:data options:0 error:nil] : nil;
     NSArray *profiles = [parsed isKindOfClass:NSArray.class]
@@ -9200,6 +9204,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         long long skipped = 0;
         NSString *entryRel = @"index.html";
         NSDictionary *pkgManifest = nil; // v3.7 .stardock manifest
+        NSDictionary *fullBackupManifest = nil; // 完整备份 backup.json
         NSString *pkgIconFileName = nil; // copied next to the profile
         // DevPush already confirmed with the user (or token-authorized
         // auto-sync); every other plain import confirms here.
@@ -9340,6 +9345,27 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             // complete sandbox); plain ZIP/folder is not a silent
             // bypass of the package permission dialog.
             if (ok && !job.cancelled) {
+                // 完整备份包优先识别（backup.json）：确认后恢复
+                // www/ + 存储，不走包权限/未声明管线
+                NSData *backupData = HSLimitedFileData(
+                    [staging stringByAppendingPathComponent:@"backup.json"],
+                    1024 * 1024, NULL);
+                id backupParsed = backupData
+                    ? HSParseJSONData(backupData) : nil;
+                if ([backupParsed isKindOfClass:NSDictionary.class] &&
+                    [backupParsed[@"format"]
+                        isEqualToString:@"stardock-full-backup"] &&
+                    [backupParsed[@"formatVersion"] intValue] == 1) {
+                    fullBackupManifest = backupParsed;
+                    if (![self askFullBackupRestoreConfirmation:
+                            fullBackupManifest presenter:presenter]) {
+                        ok = NO;
+                        error = ShellError(
+                            NSLocalizedString(@"已取消导入", nil));
+                    }
+                }
+            }
+            if (ok && !job.cancelled && !fullBackupManifest) {
                 NSError *pkgError = nil;
                 pkgManifest = HSPackageManifestAtStaging(
                     staging, [ext isEqualToString:@"stardock"], &pkgError);
@@ -9381,7 +9407,30 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 }
             }
             NSString *siteRoot = nil;
-            if (ok && !job.cancelled && pkgManifest) {
+            if (ok && !job.cancelled && fullBackupManifest) {
+                NSString *backupWWW = [staging
+                    stringByAppendingPathComponent:@"www"];
+                NSString *backupEntry = HSStringValue(
+                    fullBackupManifest[@"profile"][@"entry"], 512);
+                if (!backupEntry.length) backupEntry = @"index.html";
+                if ([fm fileExistsAtPath:[backupWWW
+                        stringByAppendingPathComponent:backupEntry]]) {
+                    siteRoot = backupWWW;
+                    entryRel = backupEntry;
+                    if (![backupEntry.lastPathComponent
+                            isEqualToString:@"index.html"] &&
+                        ![fm fileExistsAtPath:[backupWWW
+                            stringByAppendingPathComponent:@"index.html"]]) {
+                        [fm copyItemAtPath:[backupWWW
+                                stringByAppendingPathComponent:backupEntry]
+                            toPath:[backupWWW stringByAppendingPathComponent:
+                                @"index.html"] error:nil];
+                    }
+                } else {
+                    ok = NO;
+                    error = ShellError(NSLocalizedString(@"完整备份包缺入口文件，已取消导入，原内容未动。", nil));
+                }
+            } else if (ok && !job.cancelled && pkgManifest) {
                 NSString *entry = pkgManifest[@"entry"];
                 NSString *entryPath = [staging
                     stringByAppendingPathComponent:entry];
@@ -9495,6 +9544,46 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     HSDirectoryStats(www, &count, &bytes);
                     fileCount = count;
                     totalBytes = bytes;
+                }
+            }
+            if (ok && fullBackupManifest) {
+                // 待恢复存储落盘：页面加载后在源内应用
+                NSData *storageData = HSLimitedFileData(
+                    [staging stringByAppendingPathComponent:
+                        @"data/storage.json"],
+                    256 * 1024 * 1024, NULL);
+                NSData *cookiesData = HSLimitedFileData(
+                    [staging stringByAppendingPathComponent:
+                        @"data/cookies.json"],
+                    16 * 1024 * 1024, NULL);
+                id storageParsed = storageData
+                    ? HSParseJSONData(storageData) : nil;
+                id cookiesParsed = cookiesData
+                    ? HSParseJSONData(cookiesData) : nil;
+                NSDictionary *pending = @{
+                    @"storage": [storageParsed
+                        isKindOfClass:NSDictionary.class]
+                        ? storageParsed : @{},
+                    @"cookies": [cookiesParsed
+                        isKindOfClass:NSArray.class]
+                        ? cookiesParsed : @[]};
+                NSData *pendingData = [NSJSONSerialization
+                    dataWithJSONObject:pending options:0 error:nil];
+                if (pendingData) {
+                    [pendingData writeToFile:[profileDir
+                        stringByAppendingPathComponent:
+                            @"pending-restore.json"] atomically:YES];
+                }
+                NSString *backupName = HSSanitizedDisplayString(
+                    fullBackupManifest[@"profile"][@"name"], 120);
+                if (createdNewProfile && backupName.length &&
+                    snapshotNewName.length == 0) {
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        [self renameProfile:[self profileWithID:profileID]
+                                     toName:backupName];
+                        profileName = backupName;
+                        report[@"profileName"] = backupName;
+                    });
                 }
             }
             if (ok && createdNewProfile) {
@@ -9870,75 +9959,430 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         if (job.cancelled) [task cancel];
     });
 }
+/* ---------------- 完整备份（docs/full-backup.md） ----------------
+ * 导出：离屏 WKWebView（该配置独立 WKWebsiteDataStore + app://
+ * 同源）跑 backup-core.js 采集 localStorage/IndexedDB，Cookie
+ * （含 HttpOnly）走 WKHTTPCookieStore 全量枚举，打包 ZIP：
+ * backup.json + www/ + data/storage.json + data/cookies.json。
+ * 恢复：导入识别 backup.json 后落 pending-restore.json，页面
+ * 加载完成在源内应用。包内含登录数据，导出/恢复前均明示确认。 */
+- (BOOL)askFullBackupRestoreConfirmation:(NSDictionary *)manifest
+                               presenter:(UIViewController *)presenter {
+    __block BOOL confirmed = NO;
+    __block UIAlertController *shownAlert = nil;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSDictionary *contents = [manifest[@"contents"]
+        isKindOfClass:NSDictionary.class] ? manifest[@"contents"] : @{};
+    NSString *name = HSSanitizedDisplayString(
+        manifest[@"profile"][@"name"], 120);
+    NSString *message = [NSString stringWithFormat:
+        NSLocalizedString(@"来源平台 %@，localStorage %@ 条，IndexedDB %@ 条，Cookie %@ 个（含登录状态）。将恢复站点与存储到导入目标配置。只恢复你自己导出的可信备份。", nil),
+        HSStringValue(manifest[@"sourcePlatform"], 32) ?: @"?",
+        contents[@"localStorageEntries"] ?: @0,
+        contents[@"indexedDBRecords"] ?: @0,
+        contents[@"cookies"] ?: @0];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:[NSString stringWithFormat:
+                NSLocalizedString(@"从完整备份恢复「%@」？", nil),
+                name.length ? name : NSLocalizedString(@"未命名", nil)]
+            message:message
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"取消", nil)
+            style:UIAlertActionStyleCancel
+            handler:^(UIAlertAction *a) {
+                dispatch_semaphore_signal(sem);
+            }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"恢复", nil)
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+                confirmed = YES;
+                dispatch_semaphore_signal(sem);
+            }]];
+        UIViewController *top = presenter ?: [self topmostViewController];
+        if (!top.view.window ||
+            UIApplication.sharedApplication.applicationState !=
+                UIApplicationStateActive) {
+            dispatch_semaphore_signal(sem);
+            return;
+        }
+        shownAlert = alert;
+        [top presentViewController:alert animated:YES completion:nil];
+    });
+    long wait = dispatch_semaphore_wait(
+        sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)));
+    if (wait != 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [shownAlert dismissViewControllerAnimated:YES completion:nil];
+        });
+        return NO;
+    }
+    return confirmed;
+}
+
+- (NSString *)backupCoreSource {
+    NSString *path = [NSBundle.mainBundle.bundlePath
+        stringByAppendingPathComponent:@"www/backup-core.js"];
+    return [NSString stringWithContentsOfFile:path
+        encoding:NSUTF8StringEncoding error:nil] ?: @"";
+}
+
+- (WKWebsiteDataStore *)dataStoreForProfileID:(NSString *)pid {
+    (void)WKWebsiteDataStore.defaultDataStore;
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
+        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:pid];
+        if (uuid && [WKWebsiteDataStore
+                respondsToSelector:@selector(dataStoreForIdentifier:)]) {
+            @try {
+                WKWebsiteDataStore *store =
+                    [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+                if (store) return store;
+            } @catch (NSException *e) {
+                HSLog(@"backup data store exception: %@", e.reason ?: e.name);
+            }
+        }
+    }
+    if ([pid isEqualToString:self.currentProfileID] && self.webView) {
+        return self.webView.configuration.websiteDataStore;
+    }
+    return nil; // 旧系统非当前配置无法单独采集，如实失败
+}
+
+- (void)applyPendingRestoreIfNeeded {
+    if (self.pendingRestoreApplying || !self.webView) return;
+    NSURL *url = self.webView.URL;
+    if (![url.scheme isEqualToString:@"app"] ||
+        ![url.host isEqualToString:
+            [self hostForProfileID:self.currentProfileID]]) return;
+    NSString *pendingPath = [[self profileDirectoryForID:
+        self.currentProfileID]
+        stringByAppendingPathComponent:@"pending-restore.json"];
+    NSData *pendingData = HSLimitedFileData(
+        pendingPath, 256 * 1024 * 1024, NULL);
+    if (!pendingData) return;
+    id parsed = HSParseJSONData(pendingData);
+    if (![parsed isKindOfClass:NSDictionary.class]) return;
+    self.pendingRestoreApplying = YES;
+    NSDictionary *pending = parsed;
+    // Cookie 全量（含 HttpOnly）原生恢复
+    WKHTTPCookieStore *cookieStore =
+        self.webView.configuration.websiteDataStore.httpCookieStore;
+    dispatch_group_t group = dispatch_group_create();
+    for (id item in pending[@"cookies"]) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSMutableDictionary *props = [NSMutableDictionary dictionary];
+        props[NSHTTPCookieName] = HSStringValue(item[@"name"], 512) ?: @"";
+        props[NSHTTPCookieValue] =
+            HSStringValue(item[@"value"], 8192) ?: @"";
+        props[NSHTTPCookieDomain] = HSStringValue(item[@"domain"], 512)
+            ?: [self hostForProfileID:self.currentProfileID];
+        props[NSHTTPCookiePath] = HSStringValue(item[@"path"], 512) ?: @"/";
+        double expires = HSDoubleValue(item[@"expires"], 0);
+        if (expires > 0) {
+            props[NSHTTPCookieExpires] =
+                [NSDate dateWithTimeIntervalSince1970:expires / 1000.0];
+        }
+        if (HSBoolValue(item[@"secure"], NO)) {
+            props[NSHTTPCookieSecure] = @"TRUE";
+        }
+        NSHTTPCookie *cookie = [NSHTTPCookie cookieWithProperties:props];
+        if (!cookie) continue;
+        dispatch_group_enter(group);
+        [cookieStore setCookie:cookie completionHandler:^{
+            dispatch_group_leave(group);
+        }];
+    }
+    dispatch_group_notify(group, dispatch_get_main_queue(), ^{
+        NSDictionary *storage = [pending[@"storage"]
+            isKindOfClass:NSDictionary.class] ? pending[@"storage"] : @{};
+        NSData *storageData = [NSJSONSerialization
+            dataWithJSONObject:storage options:0 error:nil];
+        NSString *storageJSON = storageData
+            ? [[NSString alloc] initWithData:storageData
+                encoding:NSUTF8StringEncoding] : @"{}";
+        NSString *script = [NSString stringWithFormat:
+            @"%@\nreturn await window.StarDockBackup.restoreStorage(%@,"
+            @"{localStorage:window.localStorage,"
+            @"indexedDB:window.indexedDB,document:document,"
+            @"origin:location.origin});",
+            [self backupCoreSource], storageJSON];
+        __weak __typeof(self) weakSelf = self;
+        [self.webView callAsyncJavaScript:script arguments:@{}
+            inFrame:nil inContentWorld:WKContentWorld.pageWorld
+            completionHandler:^(id result, NSError *error) {
+                __strong __typeof(weakSelf) self2 = weakSelf;
+                self2.pendingRestoreApplying = NO;
+                if (error) {
+                    [self2 showAlertWithTitle:
+                        NSLocalizedString(@"完整备份存储恢复失败", nil)
+                        message:error.localizedDescription ?: @""];
+                    return;
+                }
+                [NSFileManager.defaultManager removeItemAtPath:pendingPath
+                                                         error:nil];
+                [self2 showToast:NSLocalizedString(@"完整备份存储已恢复", nil) success:YES];
+                [self2.webView reload];
+            }];
+    });
+}
+
 - (void)exportProfile:(NSDictionary *)profile
     fromViewController:(UIViewController *)presenter {
     NSString *pid = HSStringValue(profile[@"id"], 64);
     if (!pid.length) return;
+    NSString *name = HSSanitizedDisplayString(profile[@"name"], 120);
+    if (!name.length) name = NSLocalizedString(@"配置", nil);
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"导出「%@」的完整备份？", nil), name]
+        message:NSLocalizedString(@"备份包包含站点文件、localStorage、IndexedDB、Cookie（含登录状态）与配置元数据。拿到备份包的人可恢复你的登录状态，请妥善保管，不要随意分享。", nil)
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak __typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"导出完整备份", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            [weakSelf performFullBackupExport:profile
+                                presenter:presenter];
+        }]];
+    UIViewController *top = presenter ?: [self topmostViewController];
+    [top presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)performFullBackupExport:(NSDictionary *)profile
+                      presenter:(UIViewController *)presenter {
+    NSString *pid = HSStringValue(profile[@"id"], 64);
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSString *name = HSSanitizedDisplayString(profile[@"name"], 120);
+    if (!name.length) name = NSLocalizedString(@"配置", nil);
+    WKWebsiteDataStore *store = [self dataStoreForProfileID:pid];
+    if (!store) {
+        [self showAlertWithTitle:NSLocalizedString(@"导出失败", nil)
+            message:NSLocalizedString(@"此系统版本无法单独采集非当前配置的存储，请切换到该配置再导出完整备份。", nil)];
+        return;
+    }
+    [self showToast:NSLocalizedString(@"正在采集存储并打包完整备份…", nil)];
+    // 离屏 WebView：同配置数据存储 + app:// 同源，加载站点入口
+    WKWebViewConfiguration *config =
+        [[WKWebViewConfiguration alloc] init];
+    config.websiteDataStore = store;
+    LocalSchemeHandler *handler = [[LocalSchemeHandler alloc] init];
+    handler.rootDirectory = www;
+    handler.expectedHost = [self hostForProfileID:pid];
+    [config setURLSchemeHandler:handler forURLScheme:@"app"];
+    self.backupSchemeHandler = handler;
+    WKWebView *backupView = [[WKWebView alloc]
+        initWithFrame:CGRectMake(0, 0, 400, 300) configuration:config];
+    self.backupWebView = backupView;
+    NSString *urlString = [NSString stringWithFormat:
+        @"app://%@/index.html", [self hostForProfileID:pid]];
+    [backupView loadRequest:[NSURLRequest
+        requestWithURL:[NSURL URLWithString:urlString]
+        cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+        timeoutInterval:30]];
+    __weak __typeof(self) weakSelf = self;
+    // 等加载完成（轮询，30s 超时）后在源内采集
+    __block NSInteger attempts = 0;
+    __block void (^poll)(void);
+    poll = ^{
+        __strong __typeof(weakSelf) self2 = weakSelf;
+        if (!self2 || self2.backupWebView != backupView) return;
+        if (backupView.loading && attempts++ < 60) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.5 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), poll);
+            return;
+        }
+        NSString *script = [NSString stringWithFormat:
+            @"%@\nreturn await window.StarDockBackup.dumpStorage("
+            @"{localStorage:window.localStorage,"
+            @"indexedDB:window.indexedDB,document:document,"
+            @"origin:location.origin});",
+            [self2 backupCoreSource]];
+        [backupView callAsyncJavaScript:script arguments:@{}
+            inFrame:nil inContentWorld:WKContentWorld.pageWorld
+            completionHandler:^(id result, NSError *error) {
+                __strong __typeof(weakSelf) self3 = weakSelf;
+                if (!self3) return;
+                self3.backupWebView = nil;
+                self3.backupSchemeHandler = nil;
+                if (error || ![result isKindOfClass:NSDictionary.class]) {
+                    [self3 showAlertWithTitle:
+                        NSLocalizedString(@"导出失败", nil)
+                        message:error.localizedDescription ?:
+                            NSLocalizedString(@"存储采集失败。", nil)];
+                    return;
+                }
+                [store.httpCookieStore getAllCookies:
+                    ^(NSArray<NSHTTPCookie *> *cookies) {
+                    NSMutableArray *cookieList = [NSMutableArray array];
+                    for (NSHTTPCookie *c in cookies) {
+                        NSMutableDictionary *item =
+                            [NSMutableDictionary dictionary];
+                        item[@"name"] = c.name ?: @"";
+                        item[@"value"] = c.value ?: @"";
+                        item[@"domain"] = c.domain ?: @"";
+                        item[@"path"] = c.path ?: @"/";
+                        item[@"secure"] = @(c.secure);
+                        item[@"httpOnly"] = @(c.HTTPOnly);
+                        if (c.expiresDate) {
+                            item[@"expires"] = @((long long)
+                                (c.expiresDate.timeIntervalSince1970
+                                    * 1000));
+                        }
+                        [cookieList addObject:item];
+                    }
+                    [self3 finishFullBackupExport:profile
+                        storage:result cookies:cookieList
+                        presenter:presenter];
+                }];
+            }];
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), poll);
+}
+
+- (void)finishFullBackupExport:(NSDictionary *)profile
+                       storage:(NSDictionary *)storage
+                       cookies:(NSArray *)cookies
+                     presenter:(UIViewController *)presenter {
+    NSString *pid = HSStringValue(profile[@"id"], 64);
     NSString *www = [self wwwDirectoryForProfileID:pid];
     NSString *name = HSSanitizedDisplayString(profile[@"name"], 120);
     if (!name.length) name = NSLocalizedString(@"配置", nil);
     NSString *safeName = [[name componentsSeparatedByCharactersInSet:
         [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"]]
         componentsJoinedByString:@"-"];
-    NSString *outPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"%@.htmlshell", safeName]];
-    [self showToast:NSLocalizedString(@"正在打包配置备份…", nil)];
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSString *outPath = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"%@.sdbackup.zip", safeName]];
+    dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
         NSFileManager *fm = NSFileManager.defaultManager;
         [fm removeItemAtPath:outPath error:nil];
-        hs_zip_writer *writer = hs_zip_create(outPath.UTF8String);
-        BOOL ok = writer != NULL;
-        if (ok) {
-            NSDictionary *meta = @{@"id": pid, @"name": name,
+        // 统计站点文件
+        long long siteFiles = 0;
+        unsigned long long siteBytes = 0;
+        NSDirectoryEnumerator *counter = [fm enumeratorAtPath:www];
+        NSString *rel;
+        while ((rel = [counter nextObject])) {
+            NSDictionary *attrs = counter.fileAttributes;
+            if (![attrs[NSFileType]
+                    isEqualToString:NSFileTypeRegular]) continue;
+            siteFiles++;
+            siteBytes += [attrs[NSFileSize] unsignedLongLongValue];
+        }
+        NSInteger idbRecords = 0;
+        for (id db in storage[@"indexedDB"]) {
+            if (![db isKindOfClass:NSDictionary.class]) continue;
+            for (id storeItem in db[@"stores"]) {
+                if ([storeItem isKindOfClass:NSDictionary.class]) {
+                    idbRecords += [storeItem[@"records"] count];
+                }
+            }
+        }
+        NSString *appVersion = NSBundle.mainBundle
+            .infoDictionary[@"CFBundleShortVersionString"] ?: @"";
+        NSDictionary *manifest = @{
+            @"format": @"stardock-full-backup",
+            @"formatVersion": @1,
+            @"exportedAt": @((long long)
+                (NSDate.date.timeIntervalSince1970 * 1000)),
+            @"sourcePlatform": @"ios",
+            @"appVersion": appVersion,
+            @"profile": @{
+                @"id": pid, @"name": name, @"entry": @"index.html",
                 @"created": @(HSDoubleValue(profile[@"created"], 0)),
-                @"importedAt": @(HSDoubleValue(profile[@"importedAt"], 0)),
-                @"siteTitle": HSSanitizedDisplayString(profile[@"siteTitle"], 120),
-                @"exportedAt": @(NSDate.date.timeIntervalSince1970),
-                @"storageExported": @NO,
-                @"storageNote": NSLocalizedString(@"localStorage/IndexedDB/cookie 本体在 WKWebsiteDataStore 内，无可移植导出格式，未包含在本包", nil),
-                @"format": @"htmlshell-backup-v1"};
-            NSData *metaData = [NSJSONSerialization dataWithJSONObject:meta
-                                                               options:0 error:nil];
-            ok = hs_zip_add_data(writer, "profile.json",
-                                 metaData.bytes, metaData.length) == 0;
+                @"importedAt": @(HSDoubleValue(
+                    profile[@"importedAt"], 0)),
+                @"siteTitle": HSSanitizedDisplayString(
+                    profile[@"siteTitle"], 120) ?: @""},
+            @"contents": @{
+                @"siteFiles": @(siteFiles),
+                @"siteBytes": @(siteBytes),
+                @"localStorageEntries":
+                    @([storage[@"localStorage"] count]),
+                @"indexedDBDatabases":
+                    @([storage[@"indexedDB"] count]),
+                @"indexedDBRecords": @(idbRecords),
+                @"cookies": @(cookies.count),
+                @"indexedDBEnumeration":
+                    HSStringValue(storage[@"enumeration"], 64)
+                        ?: @"unavailable"},
+            @"completeness": @{
+                @"site": @YES, @"localStorage": @YES,
+                @"indexedDB": @YES, @"cookies": @YES,
+                @"config": @YES},
+            @"notes": @[NSLocalizedString(@"包内含登录数据，妥善保管", nil)]};
+        NSData *manifestData = [NSJSONSerialization
+            dataWithJSONObject:manifest options:0 error:nil];
+        NSData *storageData = [NSJSONSerialization
+            dataWithJSONObject:storage options:0 error:nil];
+        NSData *cookiesData = [NSJSONSerialization
+            dataWithJSONObject:cookies options:0 error:nil];
+        hs_zip_writer *writer = hs_zip_create(outPath.UTF8String);
+        BOOL ok = writer != NULL && manifestData && storageData
+            && cookiesData;
+        if (ok) {
+            ok = hs_zip_add_data(writer, "backup.json",
+                    manifestData.bytes, manifestData.length) == 0
+                && hs_zip_add_data(writer, "data/storage.json",
+                    storageData.bytes, storageData.length) == 0
+                && hs_zip_add_data(writer, "data/cookies.json",
+                    cookiesData.bytes, cookiesData.length) == 0;
+        }
+        if (ok) {
             NSDirectoryEnumerator *en = [fm enumeratorAtPath:www];
-            NSString *rel;
             long long exportedFiles = 0;
             unsigned long long exportedBytes = 0;
             while (ok && (rel = [en nextObject])) {
                 NSDictionary *attrs = en.fileAttributes;
-                if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
+                if (![attrs[NSFileType]
+                        isEqualToString:NSFileTypeRegular]) continue;
                 exportedFiles++;
-                exportedBytes += [attrs[NSFileSize] unsignedLongLongValue];
+                exportedBytes +=
+                    [attrs[NSFileSize] unsignedLongLongValue];
                 if (exportedFiles > 50000 ||
                     exportedBytes > 2ULL * 1024 * 1024 * 1024) {
                     ok = NO;
                     break;
                 }
                 NSString *arc = [@"www/" stringByAppendingString:rel];
-                const char *arcUTF8 = arc.UTF8String;
-                const char *pathUTF8 =
-                    [www stringByAppendingPathComponent:rel].UTF8String;
-                if (!arcUTF8 || !pathUTF8) { ok = NO; break; }
-                ok = hs_zip_add_file(writer, arcUTF8, pathUTF8) == 0;
+                ok = hs_zip_add_file(writer, arc.UTF8String,
+                    [www stringByAppendingPathComponent:rel].UTF8String)
+                    == 0;
             }
+        }
+        if (writer) {
             if (ok) ok = hs_zip_finish(writer) == 0;
             else hs_zip_abort(writer);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (!ok) {
-                [self showAlertWithTitle:NSLocalizedString(@"导出失败", nil) message:NSLocalizedString(@"打包配置备份时出错。", nil)];
+                [self showAlertWithTitle:
+                    NSLocalizedString(@"导出失败", nil)
+                    message:NSLocalizedString(@"打包完整备份时出错。", nil)];
                 return;
             }
-            UIActivityViewController *share = [[UIActivityViewController alloc]
-                initWithActivityItems:@[[NSURL fileURLWithPath:outPath]]
-                applicationActivities:nil];
-            share.popoverPresentationController.sourceView = presenter.view;
+            UIActivityViewController *share =
+                [[UIActivityViewController alloc]
+                    initWithActivityItems:@[[NSURL
+                        fileURLWithPath:outPath]]
+                    applicationActivities:nil];
+            share.popoverPresentationController.sourceView =
+                presenter.view;
             share.popoverPresentationController.sourceRect =
                 CGRectMake(presenter.view.bounds.size.width / 2,
-                           presenter.view.bounds.size.height / 2, 1, 1);
-            [presenter presentViewController:share animated:YES completion:nil];
-            [self showToast:NSLocalizedString(@"备份包已生成，可保存到「文件」或分享", nil) success:YES];
+                    presenter.view.bounds.size.height / 2, 1, 1);
+            [presenter presentViewController:share animated:YES
+                                  completion:nil];
+            [self showToast:NSLocalizedString(@"完整备份已生成，可保存到「文件」或分享", nil)
+                success:YES];
         });
     });
 }
@@ -10110,6 +10554,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [self saveInteractionState];
         [self restoreFormSnapshotIfNeeded];
         [self updateDockButtons];
+        [self applyPendingRestoreIfNeeded];
     }
 }
 - (void)handleNavigationError:(NSError *)error webView:(WKWebView *)webView {
@@ -14345,7 +14790,7 @@ static UILabel *HSSectionTitle(NSString *title) {
                     [self.shell presentSnapshotsForProfile:p
                                         fromViewController:self];
                 }]];
-            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"导出备份包", nil)
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"导出完整备份", nil)
                 image:HSSymbol(@"square.and.arrow.up", 16, nil) identifier:nil
                 handler:^(__kindof UIAction *a) {
                     [self.shell exportProfile:p fromViewController:self];

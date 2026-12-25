@@ -86,6 +86,35 @@ public class ProfileSnapshotsTest {
                     "export labels web storage not exported");
         }
 
+        // 完整备份往返：打包 -> 窥视 -> 解包到新配置
+        File backupZip = new File(root, "full.sdbackup.zip");
+        String manifest = "{\"format\":\"stardock-full-backup\","
+                + "\"formatVersion\":1,\"profile\":{\"name\":\"测试应用\","
+                + "\"entry\":\"index.html\"}}";
+        String storage = "{\"localStorage\":[[\"save\",\"{\\\"level\\\":7}\"]],"
+                + "\"indexedDB\":[],\"cookies\":[]}";
+        String cookies = "[{\"name\":\"sid\",\"value\":\"x\","
+                + "\"httpOnly\":true}]";
+        ProfileSnapshots.exportFullBackup(profile, backupZip,
+                manifest, storage, cookies);
+        check(ProfileSnapshots.peekFullBackup(backupZip) != null,
+                "peek full backup");
+        check(ProfileSnapshots.peekFullBackup(out) == null,
+                "plain export is not full backup");
+        File profile2 = new File(root, "p2");
+        write(new File(profile2, "www/index.html"), "old");
+        ProfileSnapshots.FullBackup fb =
+                ProfileSnapshots.unpackFullBackup(backupZip, profile2,
+                        "index.html");
+        check("v2".equals(read(new File(profile2, "www/index.html"))),
+                "full backup restores site");
+        check(fb.fileCount == 2, "full backup file count");
+        String pending = read(new File(profile2,
+                "pending-restore.json"));
+        check(pending.contains("localStorage")
+                && pending.contains("sid"),
+                "pending restore carries storage+cookies");
+
         String id = ProfileSnapshots.list(profile).get(0).id;
         check(ProfileSnapshots.delete(profile, id), "delete snapshot");
         check(!ProfileSnapshots.delete(profile, "../evil"),

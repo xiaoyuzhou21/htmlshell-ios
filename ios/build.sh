@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.16.1 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.17.0 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.16.1-unsigned.ipa}"
+OUT="${1:-StarDock-3.17.0-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -81,6 +81,7 @@ cp www/index.html "$APP/www/index.html"
 cp www/catalog.html "$APP/www/catalog.html"
 cp www/stardock-api.js "$APP/www/stardock-api.js"
 cp www/permission-core.js "$APP/www/permission-core.js"
+cp www/backup-core.js "$APP/www/backup-core.js"
 cp PrivacyInfo.xcprivacy "$APP/PrivacyInfo.xcprivacy"
 # Localization: bundle zh-Hans/en .lproj (Localizable.strings +
 # InfoPlist.strings). Source tables carry the real names (zh 星坞 /

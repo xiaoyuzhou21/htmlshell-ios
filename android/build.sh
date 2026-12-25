@@ -4,7 +4,7 @@
 # build-tools 34.0.0. Point ANDROID_HOME at the SDK (or ANDROID_SDK_ROOT).
 #
 #   export ANDROID_HOME=$HOME/Android/Sdk
-#   ./build.sh            # -> build/StarDock-android-1.14.1-release.apk (formal key)
+#   ./build.sh            # -> build/StarDock-android-1.15.0-release.apk (formal key)
 # Formal signing: set STARDOCK_KEYSTORE + STARDOCK_KS_PASS (+ STARDOCK_KEY_ALIAS,
 # default stardock). CI injects them from GitHub Secrets. Without them the
 # build falls back to a local DEBUG key for testing only (NOT a release signature).
@@ -31,7 +31,7 @@ echo "== aapt2 compile/link resources =="
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 28 --target-sdk-version 34 \
-  --version-code 35 --version-name 1.14.1 \
+  --version-code 36 --version-name 1.15.0 \
   "$OUT/compiled_res.zip"
 
 echo "== javac =="
@@ -53,18 +53,18 @@ java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release \
 echo "== package =="
 cp "$OUT/unsigned.apk" "$OUT/packaged.apk"
 (cd "$OUT" && zip -q packaged.apk classes.dex)
-(cd app/src/main && zip -q "$OLDPWD/$OUT/packaged.apk" assets/catalog.html)
+(cd app/src/main && zip -q "$OLDPWD/$OUT/packaged.apk" assets/catalog.html assets/stardock-api.js assets/permission-core.js assets/backup-core.js)
 "$BT/zipalign" -f 4 "$OUT/packaged.apk" "$OUT/aligned.apk"
 
 if [ -n "${STARDOCK_KEYSTORE:-}" ] && [ -n "${STARDOCK_KS_PASS:-}" ]; then
   echo "== sign (formal release key) =="
-  APK="$OUT/StarDock-android-1.14.1-release.apk"
+  APK="$OUT/StarDock-android-1.15.0-release.apk"
   "$BT/apksigner" sign --ks "$STARDOCK_KEYSTORE" --ks-pass env:STARDOCK_KS_PASS \
     --key-pass env:STARDOCK_KS_PASS --ks-key-alias "${STARDOCK_KEY_ALIAS:-stardock}" \
     --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$APK" "$OUT/aligned.apk"
 else
   echo "== sign (DEBUG key fallback — NOT for release) =="
-  APK="$OUT/StarDock-android-1.13.0-debug.apk"
+  APK="$OUT/StarDock-android-1.15.0-debug.apk"
   if [ ! -f "$OUT/debug.keystore" ]; then
     keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android \
       -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \

@@ -1,11 +1,13 @@
 # Changelog
 
-## Unreleased — API v2 残余补齐：小组件四端 / iOS 快捷方式与 NFC / 系统级后台同步
+## v3.17.0 — 完整备份 + 小组件四端 + 联邦签名 (iOS 3.17.0 + Android 1.15.0 + 桌面 1.9.0)
 
+- 完整备份（`stardock-full-backup` v1，规范 docs/full-backup.md）：站点文件 + localStorage + IndexedDB + Cookie + 配置元数据一包可移植，三端+PWA 导出/导入恢复，共享核心 api/backup-core.js 四端同份；包内含登录数据，导出/恢复前明示确认。诚实边界：Android 须当前配置已打开站点、Cookie 按站点源采集（completeness 如实标注）；PWA 读不到 HttpOnly Cookie；iOS 16 及以下非当前配置须先切换。往返测试：桌面 Node、Android JVM、tools CLI 全过；真机互导待实测
 - 小组件：Android 真 AppWidget（推送刷新、点按直达、pin 请求）、桌面置顶小窗、PWA manifest widgets（Edge/Windows）、iOS WidgetKit 扩展源码 + macOS 条件构建（需 App Group，Linux 包如实 false）
 - iOS 快捷方式：动态长按菜单 + NSUserActivity 捐赠 + 快捷指令引导；App Intents 源码待 Xcode target。iOS NFC：CoreNFC 真实现，签名带 NFC entitlement 才报告可用
 - 后台同步系统级：iOS BGTaskScheduler、Android JobScheduler 周期任务（无 AndroidX 链，WorkManager 同一系统服务）、桌面主进程常驻+托盘+可选登录启动、PWA SW sync/periodic；`register(tag, opts)` 支持周期/约束/https 端点，新增 `unregister/list/onSync`
-- 未验证：真机小组件放置手感、BGTask/Job 实际唤醒时机（系统决定）、带 entitlement 签名的 NFC/WidgetKit 实机
+- 联邦签名：官方签名信任锚与客户端验签强制/警告分级（三端精选页+自测+文档 docs/federation-signing.md）
+- 未验证：真机小组件放置手感、BGTask/Job 实际唤醒时机（系统决定）、带 entitlement 签名的 NFC/WidgetKit 实机、完整备份真机互导与登录态恢复
 
 ## v3.16.1 — 发布口径调整 (iOS 3.16.1 + Android 1.14.1 + 桌面 1.8.1)
 

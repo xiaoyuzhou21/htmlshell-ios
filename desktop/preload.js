@@ -13,7 +13,7 @@ const INVOKE_CHANNELS = new Set([
   'profiles:import-code', 'profiles:update-site', 'profiles:rename',
   'profiles:delete', 'profiles:clear-data', 'profiles:open-folder',
   'profiles:snapshots', 'profiles:snapshot-create', 'profiles:snapshot-restore',
-  'profiles:snapshot-delete', 'profiles:export',
+  'profiles:snapshot-delete', 'profiles:export', 'profiles:import-backup',
   'screenshot:save',
   'update:check', 'shell:open-github', 'shell:open-url',
   'lan:snapshot', 'lan:host', 'lan:discover', 'lan:join', 'lan:leave', 'lan:send',

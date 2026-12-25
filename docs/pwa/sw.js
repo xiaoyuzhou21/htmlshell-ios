@@ -1,5 +1,5 @@
-const CACHE = 'stardock-pwa-v3';
-const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.png', '../stardock-play.js', './stardock-api.js', './permission-core.js', './widget-template.json', './widget-data.json'];
+const CACHE = 'stardock-pwa-v4';
+const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.png', '../stardock-play.js', './stardock-api.js', './permission-core.js', './backup-core.js', './widget-template.json', './widget-data.json'];
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
 });

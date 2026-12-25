@@ -50,6 +50,11 @@ background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-sh
 <button class="btn ghost" id="permClose" type="button">关闭权限面板</button></div>
 <div class="card"><h3 style="margin:4px 0">已保存</h3><div id="list"></div>
 <p class="note" id="empty">还没有保存的页面。</p></div>
+<div class="card"><h3 style="margin:4px 0">完整备份</h3>
+<p class="note">把全部已存页面、localStorage、IndexedDB 与可见 Cookie 打成可移植备份包（格式见仓库 docs/full-backup.md），可恢复到星坞三端/PWA。包内含登录数据，妥善保管。PWA 读不到 HttpOnly Cookie，如实标注。</p>
+<button class="btn" id="backupExportBtn" type="button">导出完整备份</button>
+<button class="btn ghost" id="backupImportBtn" type="button">从完整备份恢复</button>
+<input type="file" id="backupFile" accept=".zip,application/zip" hidden></div>
 <p class="note">数据只存在本机浏览器（localStorage），不上传。清浏览器数据会丢失，请自行备份重要文件。</p>
 </div>
 <div id="viewer"><iframe id="frame" sandbox="allow-scripts allow-modals allow-forms"></iframe></div>
@@ -57,6 +62,7 @@ background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-sh
 <script src="../stardock-play.js"></script>
 <script src="permission-core.js"></script>
 <script src="stardock-api.js"></script>
+<script src="backup-core.js"></script>
 <script>
 var KEY='stardock-pwa-pages';
 function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){return[]}}
@@ -375,6 +381,95 @@ if(window.StarDockAPI){
       call:function(action,payload){return sdHostAction(action,payload);}});
   });
 }
+
+/* 完整备份（docs/full-backup.md）：ZIP store 写入 + StarDockPlay.unzip 读取 */
+var SD_CRC_TABLE=null;
+function sdCrc32(bytes){if(!SD_CRC_TABLE){SD_CRC_TABLE=[];for(var n=0;n<256;n++){var c=n;for(var k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;SD_CRC_TABLE[n]=c>>>0;}}
+var crc=0xffffffff;for(var i=0;i<bytes.length;i++)crc=SD_CRC_TABLE[(crc^bytes[i])&0xff]^(crc>>>8);return (crc^0xffffffff)>>>0;}
+function sdZipStore(entries){
+  var enc=new TextEncoder(),chunks=[],central=[],offset=0;
+  entries.forEach(function(e){
+    var name=enc.encode(e.name),data=typeof e.data==='string'?enc.encode(e.data):e.data;
+    var crc=sdCrc32(data),local=new DataView(new ArrayBuffer(30));
+    local.setUint32(0,0x04034b50,true);local.setUint16(4,20,true);
+    local.setUint16(6,0x800,true);local.setUint32(14,crc,true);
+    local.setUint32(18,data.length,true);local.setUint32(22,data.length,true);
+    local.setUint16(26,name.length,true);
+    chunks.push(new Uint8Array(local.buffer),name,data);
+    var cen=new DataView(new ArrayBuffer(46));
+    cen.setUint32(0,0x02014b50,true);cen.setUint16(4,20,true);cen.setUint16(6,20,true);
+    cen.setUint16(8,0x800,true);cen.setUint32(16,crc,true);
+    cen.setUint32(20,data.length,true);cen.setUint32(24,data.length,true);
+    cen.setUint16(28,name.length,true);cen.setUint32(42,offset,true);
+    central.push(new Uint8Array(cen.buffer),name);
+    offset+=30+name.length+data.length;
+  });
+  var centralSize=central.reduce(function(n,c){return n+c.length;},0);
+  var end=new DataView(new ArrayBuffer(22));
+  end.setUint32(0,0x06054b50,true);end.setUint16(8,entries.length,true);
+  end.setUint16(10,entries.length,true);end.setUint32(12,centralSize,true);
+  end.setUint32(16,offset,true);
+  return new Blob(chunks.concat(central,[new Uint8Array(end.buffer)]),{type:'application/zip'});
+}
+document.getElementById('backupExportBtn').onclick=async function(){
+  if(!confirm('导出完整备份？包内含全部已存页面、localStorage、IndexedDB 与可见 Cookie（含登录数据），请妥善保管。'))return;
+  try{
+    var storage=await StarDockBackup.dumpStorage({localStorage:localStorage,indexedDB:indexedDB,document:document,origin:location.origin});
+    var pages=load(),entries=[];
+    var indexLinks=pages.map(function(pg,i){
+      var file='pages/'+(i+1)+'.html';
+      entries.push({name:'www/'+file,data:pg.html});
+      return '<li><a href="'+file+'">'+pg.title.replace(/[<>&"]/g,'')+'</a></li>';
+    }).join('');
+    entries.unshift({name:'www/index.html',data:'<!doctype html><meta charset="utf-8"><title>星坞 PWA 备份</title><h1>星坞 PWA 备份页面</h1><ul>'+indexLinks+'</ul>'});
+    var manifest=StarDockBackup.buildManifest({
+      profile:{name:'星坞 PWA 全部数据',entry:'index.html',pages:pages.map(function(pg){return {title:pg.title};})},
+      storage:storage,sourcePlatform:'pwa',appVersion:'pwa',
+      siteFiles:entries.length,
+      completeness:{site:true,localStorage:true,indexedDB:true,cookies:false,config:true},
+      notes:['PWA 只能导出 document.cookie 可见的 Cookie，HttpOnly Cookie 不在包内',
+             'localStorage/IndexedDB 为 PWA 外壳源的全部数据（含已存页面与权限记录）']});
+    var all=[{name:'backup.json',data:JSON.stringify(manifest,null,2)},
+      {name:'data/storage.json',data:JSON.stringify(storage)},
+      {name:'data/cookies.json',data:JSON.stringify(storage.cookies,null,2)}].concat(entries);
+    var blob=sdZipStore(all),a=document.createElement('a');
+    a.href=URL.createObjectURL(blob);a.download='stardock-pwa-full-backup.sdbackup.zip';
+    a.click();setTimeout(function(){URL.revokeObjectURL(a.href);},5000);
+    setStatus('完整备份已导出：'+manifest.contents.siteFiles+' 个站点文件，localStorage '+
+      manifest.contents.localStorageEntries+' 条，IndexedDB '+manifest.contents.indexedDBRecords+' 条');
+  }catch(e){alert('备份导出失败：'+(e&&e.message||e));}
+};
+document.getElementById('backupImportBtn').onclick=function(){document.getElementById('backupFile').click();};
+document.getElementById('backupFile').onchange=async function(){
+  var f=this.files[0];this.value='';if(!f)return;
+  try{
+    var files=await StarDockPlay.unzip(await f.arrayBuffer());
+    var dec=new TextDecoder();
+    if(!files.has('backup.json'))throw new Error('不是星坞完整备份包');
+    var manifest=JSON.parse(dec.decode(files.get('backup.json')));
+    var errs=StarDockBackup.validateManifest(manifest);
+    if(errs.length)throw new Error(errs.join('；'));
+    var c=manifest.contents||{};
+    if(!confirm('从完整备份恢复「'+(manifest.profile.name||'未命名')+'」？\n来源 '+manifest.sourcePlatform+
+      '，站点文件 '+c.siteFiles+' 个，localStorage '+c.localStorageEntries+' 条，IndexedDB '+
+      c.indexedDBRecords+' 条，Cookie '+c.cookies+' 个。\n将覆盖 PWA 当前存储（HttpOnly Cookie 无法由 PWA 恢复，会跳过）。只恢复可信备份。'))return;
+    var storage=files.has('data/storage.json')?JSON.parse(dec.decode(files.get('data/storage.json')))
+      :{localStorage:[],indexedDB:[],cookies:[]};
+    if(files.has('data/cookies.json'))storage.cookies=JSON.parse(dec.decode(files.get('data/cookies.json')));
+    var report=await StarDockBackup.restoreStorage(storage,
+      {localStorage:localStorage,indexedDB:indexedDB,document:document,origin:location.origin});
+    if(manifest.sourcePlatform!=='pwa'){
+      var entry='www/'+(manifest.profile.entry||'index.html');
+      if(files.has(entry)){
+        var a=load();a.unshift({title:manifest.profile.name||'恢复的备份',html:dec.decode(files.get(entry))});save(a);
+      }
+    }
+    render();
+    setStatus('备份已恢复：localStorage '+report.localStorage+' 条，IndexedDB '+report.records+
+      ' 条，Cookie '+report.cookies+' 个（跳过 HttpOnly '+report.skippedCookies+' 个）');
+  }catch(e){alert('备份恢复失败：'+(e&&e.message||e));}
+};
+
 render();
 if(new URLSearchParams(location.search).get('action')==='import'){
   setStatus('点「导入 HTML / .stardock / .zip 文件」选择要导入的文件，或在下方粘贴代码。');
