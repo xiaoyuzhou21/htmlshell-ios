@@ -166,6 +166,11 @@ HTML 与 `.stardock` 本质一样、照常不限制，App 内分享默认打包�
 `.stardock` 并写入可溯源信息（作者、来源、分享者、时间与内容哈希，
 导入确认可查看、哈希不一致会警告），只有官方精选上架才要求 `.stardock`。
 
+## 星坞精选游戏库
+
+精选游戏与内容包收集仓库：[xiaoyuzhou21/stardock-games](https://github.com/xiaoyuzhou21/stardock-games)，
+在线展示页 https://xiaoyuzhou21.github.io/stardock-games/ 可下载 `.stardock` 包一键导入，也欢迎投稿上传你的游戏。
+
 ## 许可证与版权
 
 Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock。**个人自用免费，
