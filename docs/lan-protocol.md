@@ -13,7 +13,7 @@
 - **SHOULD（应）**：默认照做，偏离须记录理由。**MAY（可）**：可选。
 - 三个版本号各管一件事：
   - 协议大版本 `v`（整数，TXT `v` + `hello.v` + `welcome.v`）：破坏性变更才升；不兼容时回 `bad_version`，不静默错乱。
-  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+ `enc`、`replay-log`、`chunk`（v2，§12）。
+  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+ `enc`、`replay-log`、`chunk`（v2，§12）+ `approve`、`roles`（社交增补，§12.8）。
   - 应用版本 `app`（v1.1 新增，`hello.app{platform,version}`）：仅排障，不参与协商判定。
 - 字段只增不删不改义；删字段/改义 = 升 `v`。功能增补走 caps，永不靠偷偷改字段。
 - 未知 `t`、未知字段：忽略，不回错误、不断线（向前兼容）。
@@ -59,7 +59,7 @@
 | 服务类型 | `_stardock._tcp`（域 `local.`） |
 | 实例名 | `StarDock-<短id>`（冲突时按 mDNS 规则自动改名） |
 | 端口 | 主机 TCP 监听端口（以 SRV 记录为准） |
-| TXT 记录 | `v=1`、`room=<房间名>`、`host=<主机设备名>`、`caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk`（可选；v2 端宣告全集） |
+| TXT 记录 | `v=1`、`room=<房间名>`、`host=<主机设备名>`、`caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk,approve,roles`（可选；v2 端宣告全集） |
 
 规则（MUST）：
 
@@ -422,3 +422,43 @@ window.addEventListener('stardock-lan', (e) => {
 - 诚实边界：`hello` 明文、`code/none` 未验证防不了主动中间人、DevPush
   仍为明文信道（续传只解决断点，不解决保密）；真机跨端互通以发版说明为准，
   未实测不得宣称。
+
+### 12.8 社交增补 caps：approve / roles（只增不改）
+
+现行 cap 全集再增 `approve`、`roles`（wire `v=1` 不变，旧端忽略未知
+cap 与未知字段，行为不变；加密分级不因新 cap 降级）。
+
+**approve（附近一键入房）**：房主默认关闭、显式开启「允许附近申请」后，
+加入者 `hello` 可带 `approve:true` + `deviceKey`（持久设备标识材料）而不带
+正确配对码。房主回 `{"t":"pending","reason":"awaiting_approval"}` 并弹
+批准请求（显示名/角色/设备指纹 = SHA-256(deviceKey) 前 32 hex，指纹绝不进
+mDNS TXT）；批准后照常走 enc 协商与 `welcome`（`trust:"approve"`，UI 标注
+「房主批准」，不与扫码已验证混称），拒绝回 `reject approval_denied`，
+30s 未决回 `approval_timeout`，未开启回 `approve_disabled`，拉黑设备回
+`blocked`。批准时可记住指纹（TOFU 熟设备，`trust:"trusted"`，下次免码
+直入；仅存房主本地、可撤销/拉黑）。申请限流：同来源 5 次/分钟、同时待批
+≤8。TXT 可带非秘密 `approve=1` 与 `tpl=<模板id>` 供附近列表展示。
+
+**roles（玩家/观战/大屏/手柄）**：`hello.role` ∈
+`player|spectator|display|controller`（无 roles cap 时房主按 player）；
+`welcome.role/trust/template` 回告实际角色，`peers[]` 每项带 `role/trust`。
+配额：player+controller 占 16 人上限，spectator+display 独立 +32 名额。
+spectator/display 只读在原生层强制：其 `msg` 被房主拒绝并回
+`{"t":"error","reason":"role_readonly"}`，本机 `send` 同样返回失败。
+房主可中途改角色：下发 `{"t":"role","role":...}` 并广播 peers。
+观战延迟由房主/模板声明（你画我猜 10s、桌游 15s 量级），应用消息延后
+投递给 spectator（peers/welcome 不延迟）；脱敏责任在页面。
+手机手柄高频输入建议 ≤40ms 批量打包（`{kind:"input-batch",inputs:[...]}`）。
+
+**房间模板**：`quiz/draw/board/vote/class/party` 六模板 = 联机包 + 预设
+（人数、角色、席位保留、观战延迟、附近批准默认开）。包清单
+`lan.template{id,minPlayers,maxPlayers,roles,spectator}` 供目录/邀请页
+展示，字段只增不改。邀请链接 fragment 增 `role=`（预选角色）与
+`pkg=<包id>`（先导入再入房），口径见 lan-social.md §3；NFC 碰一碰 =
+把邀请链接写成 NDEF URI 记录，零协议改动。
+
+**回放与排行榜**：房主显式开启录制（全员可见标识）后，事件流
+`{ts,from,to?,seq,data}` + 清单导出为 `.stardock-replay`（NDJSON，
+消息流回放非录像，页面只读重放）。排行榜分房内实时榜（包内）与本机
+历史榜（按模板本地累计，设备 id 为身份、房主权威计分，不联网、无全球榜）。
+断线重连沿用 resume + replay-log；模板可声明更长席位（课堂/桌游 10 分钟）。

@@ -1,0 +1,33 @@
+{
+  "formatVersion": 1,
+  "name": "星坞桌游",
+  "version": "1.0.0",
+  "author": "xiaoyuzhou21",
+  "description": "手机手柄持手牌 + 大屏公共面：定向私有信息、回合状态机、观战延迟。",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "permissions": [
+    "lan",
+    "storage"
+  ],
+  "lan": {
+    "supported": true,
+    "required": false,
+    "protocol": 1,
+    "template": {
+      "id": "board",
+      "minPlayers": 2,
+      "maxPlayers": 8,
+      "roles": [
+        "player",
+        "controller",
+        "display",
+        "spectator"
+      ],
+      "spectator": true
+    }
+  },
+  "themeColor": "#1b2a4a",
+  "id": "com.xiaoyuzhou21.lan-board",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

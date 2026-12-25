@@ -1,0 +1,32 @@
+{
+  "formatVersion": 1,
+  "name": "星坞投票",
+  "version": "1.0.0",
+  "author": "xiaoyuzhou21",
+  "description": "同一 Wi-Fi 多人投票：房主汇总、揭晓前不广播明细、大屏看结果。房主可见明细，非真匿名。",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "permissions": [
+    "lan",
+    "storage"
+  ],
+  "lan": {
+    "supported": true,
+    "required": false,
+    "protocol": 1,
+    "template": {
+      "id": "vote",
+      "minPlayers": 2,
+      "maxPlayers": 16,
+      "roles": [
+        "player",
+        "controller",
+        "display"
+      ],
+      "spectator": true
+    }
+  },
+  "themeColor": "#1b2a4a",
+  "id": "com.xiaoyuzhou21.lan-vote",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

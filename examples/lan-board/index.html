@@ -1,0 +1,70 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>星坞桌游</title>
+<style>body{font-family:-apple-system,'PingFang SC',sans-serif;background:#10182e;color:#eef2ff;margin:0;padding:20px}
+.card{max-width:760px;margin:0 auto;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:20px;padding:22px}
+h1{margin:.1em 0}.badge{background:#2b3a66;border-radius:99px;padding:3px 10px;font-size:13px}
+button{background:#ffd166;border:0;border-radius:12px;padding:11px 18px;font-size:16px;font-weight:600;margin:5px;cursor:pointer}
+button:disabled{opacity:.45}input{padding:11px;border-radius:12px;border:1px solid #445;font-size:16px;width:65%}
+.opt{display:block;width:100%;text-align:left;background:#24335c;color:#fff}
+.bar{height:14px;background:#ffd166;border-radius:7px;min-width:2px}
+.muted{color:#aab6d8;font-size:14px}table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid #334}
+.display{font-size:1.5em}</style></head><body><div class="card">
+<h1>星坞桌游</h1><p id="meta"></p><div id="app"></div></div>
+<script>
+var LAN = window.StarDockLAN || null;
+var hasApi = !!(LAN && LAN.available);
+function st(){ try{ return hasApi ? (LAN.state()||{}) : {}; }catch(e){ return {}; } }
+function connected(){ return !!st().connected; }
+function isHost(){ return st().role === 'host' || !connected(); }
+function selfId(){ return st().selfId || 'local'; }
+function selfRole(){ return st().selfRole || 'player'; }
+function peers(){ try{ var p = hasApi ? LAN.peers() : []; return Array.isArray(p)?p:[]; }catch(e){ return []; } }
+function hostId(){ var p=peers(); for(var i=0;i<p.length;i++) if(p[i].host) return p[i].id; return selfId(); }
+function bcast(d){ if(!connected()) return false; try{ return LAN.broadcast(d)!==false; }catch(e){ return false; } }
+function sendTo(d,id){ if(!connected()) return false; try{ return LAN.send(d,id)!==false; }catch(e){ return false; } }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
+function nameOf(id){ var p=peers(); for(var i=0;i<p.length;i++) if(p[i].id===id) return p[i].name||id; return id===selfId()?'我':String(id).slice(0,8); }
+function roleBadge(){ var r=selfRole(); var label={player:'玩家',spectator:'观战（只读）',display:'大屏展示',controller:'手机手柄'}[r]||r;
+  return '<span class="badge">'+esc(label)+'</span> <span class="badge">'+(connected()?(isHost()?'房主':'已入房'):'单机预览')+'</span>'; }
+if(hasApi && LAN.onMessage) LAN.onMessage(function(m){ handle(m&&m.data, m&&m.from); });
+if(hasApi && LAN.onEvent) LAN.onEvent(function(e){
+  if(e && (e.kind==='sync' || e.kind==='peer-joined' || e.peerJoined) && isHost() && connected()) snapshot();
+});
+setInterval(function(){ var el=document.getElementById('meta'); if(el) el.innerHTML=roleBadge()+' · '+peers().length+' 人在房'; }, 1000);
+
+
+var S = {turn:0, pos:{}, hand:{}, log:['等待房主开局'], started:false, winner:null};
+function order(){ return peers().filter(function(p){return p.role!=='spectator'&&p.role!=='display';}).map(function(p){return p.id;}); }
+function snapshot(){ bcast({kind:'board-snap', S:{turn:S.turn,pos:S.pos,log:S.log,started:S.started,winner:S.winner}});
+  Object.keys(S.hand).forEach(function(id){ if(id!==selfId()) sendTo({kind:'board-hand', cards:S.hand[id]}, id); }); }
+function handle(d, from){ if(!d) return;
+  if(d.kind==='board-snap' && !isHost()){ var keep=S.hand[selfId()]; S=Object.assign(S,d.S); if(keep) S.hand[selfId()]=keep; render(); }
+  if(d.kind==='board-hand'){ S.hand[selfId()]=d.cards; render(); }
+  if(d.kind==='board-roll' && isHost()) roll(from);
+}
+function start(){ var ids=order(); if(!ids.length) ids=[selfId()];
+  S={turn:0,pos:{},hand:{},log:['开局！先到 30 格获胜'],started:true,winner:null};
+  ids.forEach(function(id){ S.pos[id]=0; S.hand[id]=['加速+2','护盾','换位'].slice(0,2); });
+  snapshot(); render(); }
+function roll(who){ var ids=order(); if(!S.started||S.winner) return;
+  if(ids[S.turn%ids.length]!==who) return;
+  var d=1+Math.floor(Math.random()*6); S.pos[who]=(S.pos[who]||0)+d;
+  S.log.unshift(nameOf(who)+' 掷出 '+d+' → 第 '+S.pos[who]+' 格');
+  if(S.pos[who]>=30){ S.winner=who; S.log.unshift('🏆 '+nameOf(who)+' 获胜'); }
+  S.turn++; snapshot(); render(); }
+function myRoll(){ if(isHost()) roll(selfId()); else sendTo({kind:'board-roll'}, hostId()); }
+function render(){ var ids=Object.keys(S.pos); var cur=ids.length?order()[S.turn%Math.max(1,order().length)]:null;
+  var h='<p class="muted">大屏只看公共牌面；手牌只定向发到本人手机（手柄端）。观战延迟防报点。</p>';
+  if(S.winner) h+='<h2>🏆 '+esc(nameOf(S.winner))+' 获胜</h2>';
+  h+='<table><tr><th>玩家</th><th>位置</th><th></th></tr>';
+  ids.forEach(function(id){ h+='<tr><td>'+esc(nameOf(id))+(id===cur?' ← 回合':'')+'</td><td>'+S.pos[id]+'/30</td><td><div class="bar" style="width:'+Math.min(100,S.pos[id]/30*100)+'%"></div></td></tr>'; });
+  h+='</table>';
+  var my=S.hand[selfId()];
+  if(my && selfRole()!=='display') h+='<p>我的手牌（仅自己可见）：'+my.map(esc).join(' · ')+'</p>';
+  if(isHost() && !S.started) h+='<button onclick="start()">开局</button>';
+  if(S.started && !S.winner && selfRole()!=='spectator' && selfRole()!=='display')
+    h+='<button onclick="myRoll()" '+(cur===selfId()?'':'disabled')+'>🎲 掷骰子</button>';
+  h+='<p class="muted">'+S.log.slice(0,6).map(esc).join('<br>')+'</p>';
+  document.getElementById('app').innerHTML=h; }
+
+render();</script></body></html>

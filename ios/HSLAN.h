@@ -94,6 +94,24 @@ extern NSString * const HSLANStateChangedNotification;
 // Host setting (persisted): refuse plaintext (pre-v2) joiners
 // with reject reason "enc_required" instead of labelling them.
 @property (nonatomic, assign) BOOL encryptionOnly;
+// Social caps (approve/roles, additive; wire v stays 1).
+// allowApprove: nearby one-tap join with host approval (default
+// OFF, anti-harassment). Requests arrive via onEvent
+// {kind:"join-request", requestId, id, name, role, fingerprint};
+// answer with approveJoinRequest:trust: / denyJoinRequest:.
+// Trusted/blocked device fingerprints persist locally only.
+@property (nonatomic, assign) BOOL allowApprove;
+@property (nonatomic, copy, readonly) NSString *selfRole;
+@property (nonatomic, copy) NSString *roomTemplate;
+- (BOOL)approveJoinRequest:(NSString *)requestId trust:(BOOL)trust;
+- (BOOL)denyJoinRequest:(NSString *)requestId;
+- (BOOL)blockDeviceFingerprint:(NSString *)fingerprint;
+- (BOOL)setRole:(NSString *)role forPeer:(NSString *)peerID;
+// Nearby one-tap join without a code (host must allowApprove).
+- (void)joinHostApprove:(NSString *)host
+                   port:(NSInteger)port
+               roomName:(NSString *)roomName
+                   role:(NSString *)role;
 
 // Page bridge callbacks (always invoked on the main queue).
 // onMessage: application messages only, {data, from, fromName?, to?}.

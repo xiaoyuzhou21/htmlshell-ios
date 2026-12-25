@@ -95,8 +95,35 @@ static const NSUInteger kLANMaxNameLength = 32;
 // splitting for snapshots.
 static NSArray<NSString *> *HSLANCaps(void) {
     return @[@"resume", @"sync-hook", @"bye-reason",
-             @"enc", @"replay-log", @"chunk"];
+             @"enc", @"replay-log", @"chunk",
+             @"approve", @"roles"];
 }
+// Social caps: roles player/spectator/display/controller;
+// spectator+display are read-only (enforced host-side) and use a
+// separate quota. approve = nearby one-tap join, host-approved.
+static NSString *HSLANNormalizeRole(id value) {
+    if ([value isKindOfClass:NSString.class] &&
+        [@[@"player", @"spectator", @"display", @"controller"]
+            containsObject:value])
+        return value;
+    return @"player";
+}
+static BOOL HSLANReadonlyRole(NSString *role) {
+    return [role isEqualToString:@"spectator"] ||
+           [role isEqualToString:@"display"];
+}
+static NSString *HSLANDeviceFingerprint(NSString *deviceKey) {
+    NSData *data = [(deviceKey ?: @"")
+        dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:32];
+    for (int i = 0; i < 16; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+static const NSUInteger kLANMaxSpectators = 32;
+static const NSTimeInterval kLANApproveTimeout = 30.0;
 static const NSUInteger kLANReplayLogMaxEntries = 500;
 static const NSUInteger kLANReplayLogMaxBytes = 2 * 1024 * 1024;
 // Chunking: raw slice per chunk frame (96KB, matching the
@@ -673,6 +700,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 @property (nonatomic, copy, readonly) NSString *remoteAddress; // peer IP
 @property (nonatomic, copy) NSString *peerID;
 @property (nonatomic, copy) NSString *peerName;
+@property (nonatomic, copy) NSString *role;
+@property (nonatomic, copy) NSString *trust;
+@property (nonatomic, copy) NSString *fingerprint;
+@property (nonatomic, assign) BOOL approvedJoin;
 @property (atomic, assign) BOOL authed;
 @property (nonatomic, assign) NSTimeInterval lastSeen;
 @property (nonatomic, assign) NSUInteger joinGeneration;
@@ -1237,6 +1268,12 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 @property (nonatomic, assign, readwrite) NSInteger hostPort;
 - (NSString *)shortID;
 - (int)connectToAddress:(NSData *)address timeout:(NSTimeInterval)timeout;
+- (void)handleHostPacket:(NSDictionary *)packet
+              fromClient:(HSLANConnection *)conn
+                    type:(NSString *)type;
+- (void)rejectClient:(HSLANConnection *)conn reason:(NSString *)reason;
+- (void)dropClient:(HSLANConnection *)conn keepSeat:(BOOL)keepSeat;
+- (void)broadcastPeers;
 @end
 
 @implementation HSLANManager {
@@ -1292,6 +1329,16 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     NSMutableArray<NSDictionary *> *_replayLog; // {seq,packet,bytes}
     NSUInteger _replayLogBytes;
     uint64_t _lastSeq;     // client: highest host seq delivered
+    // Social caps state.
+    BOOL _allowApprove;
+    NSString *_selfRole;
+    NSString *_roomTemplate;
+    BOOL _joinApprove;
+    NSString *_joinRole;
+    NSMutableDictionary<NSString *, NSDictionary *>
+        *_pendingApprovals; // requestId -> {conn, packet, fingerprint}
+    NSMutableSet<NSString *> *_trustedDevices;
+    NSMutableSet<NSString *> *_blockedDevices;
 }
 
 @synthesize state = _state, isHost = _isHost, pairingCode = _pairingCode, roomName = _roomName, selfID = _selfID, selfName = _selfName, lastError = _lastError, peers = _peers, discoveredRooms = _discoveredRooms, browsing = _browsing, onMessage = _onMessage, onState = _onState, onEvent = _onEvent;
@@ -1408,6 +1455,107 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                                           forKey:@"lan.encryptionOnly"];
     [self notifyState];
 }
+- (BOOL)allowApprove { return _allowApprove; }
+- (void)setAllowApprove:(BOOL)allowApprove {
+    _allowApprove = allowApprove;
+    if (!allowApprove) {
+        for (NSString *rid in [_pendingApprovals.allKeys copy])
+            [self denyJoinRequest:rid];
+    }
+    [self notifyState];
+}
+- (NSString *)selfRole {
+    return self.isHost ? @"player" : (_selfRole ?: @"player");
+}
+- (NSString *)roomTemplate { return _roomTemplate; }
+- (void)setRoomTemplate:(NSString *)roomTemplate {
+    _roomTemplate = [roomTemplate copy];
+}
+- (NSMutableSet<NSString *> *)trustedSet {
+    if (!_trustedDevices) {
+        NSArray *saved = [NSUserDefaults.standardUserDefaults
+            arrayForKey:@"lan.trustedDevices"];
+        _trustedDevices = [NSMutableSet setWithArray:saved ?: @[]];
+    }
+    return _trustedDevices;
+}
+- (NSMutableSet<NSString *> *)blockedSet {
+    if (!_blockedDevices) {
+        NSArray *saved = [NSUserDefaults.standardUserDefaults
+            arrayForKey:@"lan.blockedDevices"];
+        _blockedDevices = [NSMutableSet setWithArray:saved ?: @[]];
+    }
+    return _blockedDevices;
+}
+- (void)persistTrustSets {
+    [NSUserDefaults.standardUserDefaults
+        setObject:self.trustedSet.allObjects
+           forKey:@"lan.trustedDevices"];
+    [NSUserDefaults.standardUserDefaults
+        setObject:self.blockedSet.allObjects
+           forKey:@"lan.blockedDevices"];
+}
+- (BOOL)approveJoinRequest:(NSString *)requestId trust:(BOOL)trust {
+    NSDictionary *pend = _pendingApprovals[requestId];
+    if (!pend || !self.isHost) return NO;
+    [_pendingApprovals removeObjectForKey:requestId];
+    if (trust) {
+        [self.trustedSet addObject:pend[@"fingerprint"]];
+        [self persistTrustSets];
+    }
+    HSLANConnection *conn = pend[@"conn"];
+    conn.approvedJoin = YES;
+    conn.trust = @"approve";
+    [self handleHostPacket:pend[@"packet"] fromClient:conn
+                      type:@"hello"];
+    return YES;
+}
+- (BOOL)denyJoinRequest:(NSString *)requestId {
+    NSDictionary *pend = _pendingApprovals[requestId];
+    if (!pend) return NO;
+    [_pendingApprovals removeObjectForKey:requestId];
+    [self rejectClient:pend[@"conn"] reason:@"approval_denied"];
+    return YES;
+}
+- (BOOL)blockDeviceFingerprint:(NSString *)fingerprint {
+    if (!fingerprint.length) return NO;
+    [self.blockedSet addObject:fingerprint];
+    [self.trustedSet removeObject:fingerprint];
+    [self persistTrustSets];
+    for (NSString *rid in [_pendingApprovals.allKeys copy]) {
+        if ([_pendingApprovals[rid][@"fingerprint"]
+                isEqualToString:fingerprint])
+            [self denyJoinRequest:rid];
+    }
+    for (HSLANConnection *conn in [_clients copy]) {
+        if ([conn.fingerprint isEqualToString:fingerprint])
+            [self dropClient:conn keepSeat:NO];
+    }
+    return YES;
+}
+- (BOOL)setRole:(NSString *)role forPeer:(NSString *)peerID {
+    if (!self.isHost) return NO;
+    for (HSLANConnection *conn in _clients) {
+        if (conn.authed && [conn.peerID isEqualToString:peerID]) {
+            conn.role = HSLANNormalizeRole(role);
+            [conn enqueueDictionary:@{@"t": @"role",
+                                      @"role": conn.role}];
+            [self broadcastPeers];
+            return YES;
+        }
+    }
+    return NO;
+}
+- (void)joinHostApprove:(NSString *)host
+                   port:(NSInteger)port
+               roomName:(NSString *)roomName
+                   role:(NSString *)role {
+    _joinApprove = YES;
+    _joinRole = HSLANNormalizeRole(role);
+    _selfRole = _joinRole;
+    [self joinHost:host port:port code:@"0000" roomName:roomName
+secret: <redacted>
+}
 // Weakest-link auth level of the live session (see HSLAN.h).
 - (NSString *)encAuth {
     if (self.isHost) {
@@ -1464,6 +1612,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     dict[@"auth"] = self.encAuth ?: [NSNull null];
     dict[@"encOnly"] = @(self.encryptionOnly);
     dict[@"caps"] = HSLANCaps();
+    dict[@"selfRole"] = self.selfRole;
+    dict[@"template"] = _roomTemplate ?: [NSNull null];
+    dict[@"allowApprove"] = @(_allowApprove);
     return dict;
 }
 - (void)notifyState {
@@ -1614,6 +1765,11 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         @"caps": HSLANTXTData([HSLANCaps()
             componentsJoinedByString:@","]),
     };
+    NSMutableDictionary *txtMut = [txt mutableCopy];
+    if (_roomTemplate.length)
+        txtMut[@"tpl"] = HSLANTXTData(_roomTemplate);
+    if (_allowApprove) txtMut[@"approve"] = HSLANTXTData(@"1");
+    txt = txtMut;
     [_publishedService setTXTRecordData:
         [NSNetService dataFromTXTRecordDictionary:txt]];
     [_publishedService publish];
@@ -1709,7 +1865,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 - (void)refreshHostPeers {
     [self purgeExpiredSeats];
     NSMutableArray *peers = [NSMutableArray arrayWithObject:@{
-        @"id": self.selfID, @"name": self.selfName, @"host": @YES}];
+        @"id": self.selfID, @"name": self.selfName, @"host": @YES,
+        @"role": @"player"}];
     NSMutableSet *present = [NSMutableSet setWithObject:self.selfID];
     for (HSLANConnection *conn in _clients) {
         if (conn.authed && conn.peerID &&
@@ -1719,7 +1876,12 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                                 @"name": conn.peerName ?: @"",
                                 @"host": @NO,
                                 @"auth": conn.authLevel ?: @"plain",
-                                @"enc": conn.authLevel ?: @"plain"}];
+            @"role": conn.role ?: @"player",
+            @"trust": conn.trust ?: @"code",
+            @"template": _roomTemplate ?: [NSNull null],
+                                @"enc": conn.authLevel ?: @"plain",
+                                @"role": conn.role ?: @"player",
+                                @"trust": conn.trust ?: @"code"}];
         }
     }
     // Retained resume seats stay visible, marked away, for 90s.
@@ -2314,6 +2476,11 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         prepareClientHandshakeWithSecret:_joinSecret
                                     auth:_joinAuth ?: @"none"];
     if (encBlock) hello[@"enc"] = encBlock;
+    hello[@"role"] = _joinRole ?: @"player";
+    if (_joinApprove) {
+        hello[@"approve"] = @YES;
+        hello[@"deviceKey"] = self.selfID ?: @"";
+    }
     if (_resumeToken.length) {
         // Canonical field is resumeToken; token rides along as an
         // alias other implementations may read.
@@ -2612,7 +2779,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                 dispatch_once(&once, ^{
                     knownTypes = [NSSet setWithObjects:@"hello",
                         @"welcome", @"reject", @"peers", @"msg",
-                        @"bye", @"need_snapshot", @"enc-ack", nil];
+                        @"bye", @"need_snapshot", @"enc-ack",
+                        @"pending", @"role", @"error", nil];
                 });
                 if (![knownTypes containsObject:type]) {
                     // Unknown-type floods still cost a JSON parse;
@@ -2720,7 +2888,11 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             peer[@"enc"] = auth;
         }
         [peers addObject:peer];
-        if (peers.count >= (NSUInteger)kLANMaxRoomMembers) break;
+        peer[@"role"] = HSLANNormalizeRole(item[@"role"]);
+        if ([item[@"trust"] isKindOfClass:NSString.class])
+            peer[@"trust"] = HSLANSanitized(item[@"trust"], 16);
+        if (peers.count >= (NSUInteger)kLANMaxRoomMembers +
+                kLANMaxSpectators) break;
     }
     return peers;
 }
@@ -2753,6 +2925,21 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             _lastSeq = [seqValue unsignedLongLongValue];
         [self emitEvent:@{@"kind": @"need_snapshot",
                           @"seq": @(_lastSeq)}];
+        return;
+    }
+    if ([type isEqualToString:@"pending"]) {
+        [self emitEvent:@{@"kind": @"join-pending",
+            @"reason": packet[@"reason"] ?: @"awaiting_approval"}];
+        return;
+    }
+    if ([type isEqualToString:@"role"]) {
+        _selfRole = HSLANNormalizeRole(packet[@"role"]);
+        [self notifyState];
+        return;
+    }
+    if ([type isEqualToString:@"error"]) {
+        [self emitErrorCode:packet[@"reason"] ?: @"host_error"
+                    message:@"Host rejected the message"];
         return;
     }
     if ([type isEqualToString:@"welcome"]) {
@@ -2790,6 +2977,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             _lastSeq = [welcomeSeq unsignedLongLongValue];
         }
         self.peers = [self sanitizedPeers:packet[@"peers"]];
+        _selfRole = HSLANNormalizeRole(packet[@"role"]);
+        if ([packet[@"template"] isKindOfClass:NSString.class])
+            _roomTemplate = HSLANSanitized(packet[@"template"], 32);
         if ([packet[@"room"] isKindOfClass:NSString.class]) {
             self.roomName = HSLANSanitized(packet[@"room"], 48);
         }
@@ -2956,7 +3146,81 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         NSMutableDictionary *seat = _seats[pid];
         BOOL tokenOK = token.length && seat &&
             HSLANConstantTimeEqual(token, seat[@"token"] ?: @"");
-        if (!tokenOK) {
+        conn.role = [caps containsObject:@"roles"]
+            ? HSLANNormalizeRole(packet[@"role"]) : @"player";
+        {
+            NSString *deviceKey =
+                [packet[@"deviceKey"] isKindOfClass:NSString.class]
+                    ? packet[@"deviceKey"] : pid;
+            conn.fingerprint =
+                HSLANDeviceFingerprint(deviceKey);
+        }
+        if (!tokenOK && !conn.approvedJoin) {
+            NSString *code0 = [packet[@"code"]
+                isKindOfClass:NSString.class] ? packet[@"code"] : @"";
+            BOOL codeOK = HSLANConstantTimeEqual(
+                code0, self.pairingCode ?: @"");
+            BOOL approveReq = !codeOK &&
+                HSLANBoolValue(packet[@"approve"]) &&
+                [caps containsObject:@"approve"];
+            if (approveReq) {
+                if (!_allowApprove) {
+                    [self rejectClient:conn
+                                reason:@"approve_disabled"];
+                    return;
+                }
+                if ([self.blockedSet
+                        containsObject:conn.fingerprint]) {
+                    [self rejectClient:conn reason:@"blocked"];
+                    return;
+                }
+                if ([self.trustedSet
+                        containsObject:conn.fingerprint]) {
+                    conn.approvedJoin = YES;
+                    conn.trust = @"trusted";
+                } else {
+                    if (!_pendingApprovals)
+                        _pendingApprovals =
+                            [NSMutableDictionary dictionary];
+                    if (_pendingApprovals.count >= 8) {
+                        [self rejectClient:conn
+                                    reason:@"rate_limited"];
+                        return;
+                    }
+                    NSString *requestId =
+                        NSUUID.UUID.UUIDString;
+                    _pendingApprovals[requestId] = @{
+                        @"conn": conn, @"packet": packet,
+                        @"fingerprint": conn.fingerprint};
+                    [conn enqueueDictionary:@{
+                        @"t": @"pending",
+                        @"reason": @"awaiting_approval"}];
+                    [self emitEvent:@{
+                        @"kind": @"join-request",
+                        @"requestId": requestId,
+                        @"id": pid, @"name": name,
+                        @"role": conn.role,
+                        @"fingerprint": conn.fingerprint}];
+                    __weak typeof(self) weakSelf = self;
+                    dispatch_after(dispatch_time(
+                        DISPATCH_TIME_NOW,
+                        (int64_t)(kLANApproveTimeout *
+                                  NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        HSLANManager *strongSelf = weakSelf;
+                        if (strongSelf &&
+                            strongSelf->_pendingApprovals[requestId]) {
+                            [strongSelf->_pendingApprovals
+                                removeObjectForKey:requestId];
+                            [strongSelf rejectClient:conn
+                                reason:@"approval_timeout"];
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        if (!tokenOK && !conn.approvedJoin) {
             // Pairing-code gate: 5 consecutive failures from one IP
             // cool that IP down for 30s; during cooldown even the
             // right code is refused as rate_limited. A valid resume
@@ -2986,10 +3250,20 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             if ([_seats[seatID][@"awaySince"] doubleValue] > 0)
                 [members addObject:seatID];
         }
-        if (![members containsObject:pid] &&
-            (NSInteger)members.count >= kLANMaxRoomMembers) {
-            [self rejectClient:conn reason:@"room_full"];
-            return;
+        if (![members containsObject:pid]) {
+            NSInteger spectators = 0;
+            for (HSLANConnection *other in _clients) {
+                if (other.authed &&
+                    HSLANReadonlyRole(other.role ?: @"player"))
+                    spectators++;
+            }
+            BOOL full = HSLANReadonlyRole(conn.role ?: @"player")
+                ? spectators >= (NSInteger)kLANMaxSpectators
+                : (NSInteger)members.count >= kLANMaxRoomMembers;
+            if (full) {
+                [self rejectClient:conn reason:@"room_full"];
+                return;
+            }
         }
         // Duplicate ids (same device rejoining): evict the stale
         // connection without touching its seat.
@@ -3053,6 +3327,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         seat[@"awaySince"] = @0;
         conn.peerID = pid;
         conn.peerName = name;
+        if (!conn.trust)
+            conn.trust = tokenOK ? @"resume" : @"code";
         conn.authed = YES;
         [self refreshHostPeers];
         [conn enqueueDictionary:@{
@@ -3069,6 +3345,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             @"seq": @(_hostSeq),
             @"resumed": @(tokenOK),
             @"auth": conn.authLevel ?: @"plain",
+            @"role": conn.role ?: @"player",
+            @"trust": conn.trust ?: @"code",
+            @"template": _roomTemplate ?: [NSNull null],
             @"enc": @{@"suite": @"P256-AES256GCM",
                       @"auth": conn.authLevel ?: @"plain"},
         }];
@@ -3127,6 +3406,11 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         return;
     }
     if ([type isEqualToString:@"msg"]) {
+        if (HSLANReadonlyRole(conn.role ?: @"player")) {
+            [conn enqueueDictionary:@{@"t": @"error",
+                @"reason": @"role_readonly"}];
+            return;
+        }
         id data = packet[@"data"];
         if (data == nil) return;
         NSString *to = [packet[@"to"] isKindOfClass:NSString.class]
@@ -3154,9 +3438,24 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             // delivered on resume; unknown target: logged but
             // never claimed (ring eviction bounds it).
         } else {
+            NSTimeInterval specDelay =
+                [_roomTemplate isEqualToString:@"draw"] ? 10.0
+                : [_roomTemplate isEqualToString:@"board"] ? 15.0
+                : 0;
             for (HSLANConnection *other in [_clients copy]) {
                 if (other != conn && other.authed) {
-                    [other enqueueDictionary:relay];
+                    if (specDelay > 0 &&
+                        [other.role isEqualToString:@"spectator"]) {
+                        dispatch_after(dispatch_time(
+                            DISPATCH_TIME_NOW,
+                            (int64_t)(specDelay * NSEC_PER_SEC)),
+                            dispatch_get_main_queue(), ^{
+                            if (other.authed)
+                                [other enqueueDictionary:relay];
+                        });
+                    } else {
+                        [other enqueueDictionary:relay];
+                    }
                 }
             }
             [self deliverMessage:relay]; // host page sees broadcasts
@@ -3184,6 +3483,11 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 #pragma mark Sending / heartbeat / teardown
 
 - (BOOL)sendData:(id)data to:(NSString *)peerID {
+    if (!self.isHost && HSLANReadonlyRole(self.selfRole)) {
+        [self emitErrorCode:@"role_readonly"
+                    message:@"Spectator/display roles are read-only"];
+        return NO;
+    }
     if (data == nil) data = NSNull.null;
     if (![NSJSONSerialization isValidJSONObject:@[data]]) {
         [self emitErrorCode:@"invalid_data"

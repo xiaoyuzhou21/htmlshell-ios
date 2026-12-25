@@ -188,7 +188,8 @@ let lan = null;
 let lanState = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: '', selfId: '', peerCount: 0, encMode: null, encVerified: false, encOnly: false };
 let lanPeers = [];
 let lanCode = '';
-let lanQrSvg = ''; // 房主二维码（stardock://join?…&s=秘密，扫码加入=已验证加密）
+let lanQrSvg = '';
+let lanInviteLink = ''; // 邀请链接（fragment 口径，=房间钥匙） // 房主二维码（stardock://join?…&s=秘密，扫码加入=已验证加密）
 
 /* ---------------- 持久化 ---------------- */
 function dataDir() { return app.getPath('userData'); }
@@ -682,7 +683,7 @@ function ensureLan() {
       if (kind === 'peers') lanPeers = Array.isArray(payload) ? payload.slice(0, 64) : ((payload && payload.peers) || []).slice(0, 64);
       if (kind === 'state') {
         lanState = normalizeLanState(payload);
-        if (!lanState.connected) { lanPeers = []; lanCode = ''; lanQrSvg = ''; }
+        if (!lanState.connected) { lanPeers = []; lanCode = ''; lanQrSvg = ''; lanInviteLink = ''; }
       }
       sendToRenderer('evt:lan', { kind, payload, state: lanState, peers: lanPeers, code: lanCode, qrSvg: lanQrSvg });
     } catch (e) { logCrash('lanForward:' + kind, e); }
@@ -693,6 +694,8 @@ function ensureLan() {
     lan.on('state', forward('state'));
     lan.on('error', forward('error'));
     lan.on('sync', forward('sync'));
+    lan.on('join-request', forward('join-request'));
+    lan.on('join-pending', forward('join-pending'));
   }
   syncLanSnapshot();
   return lan;
@@ -710,7 +713,11 @@ function normalizeLanState(s) {
     // v2 加密状态标识（UI 标注 qr 已验证 / code 未验证 / plain 明文）
     encMode: typeof s.encMode === 'string' ? s.encMode : null,
     encVerified: s.encVerified === true,
-    encOnly: s.encOnly === true
+    encOnly: s.encOnly === true,
+    selfRole: s.selfRole || 'player',
+    template: s.template || null,
+    allowApprove: s.allowApprove === true,
+    recording: s.recording === true
   };
 }
 function syncLanSnapshot() {
@@ -720,7 +727,7 @@ function syncLanSnapshot() {
 }
 function lanSnapshot() {
   syncLanSnapshot();
-  return { available: lanAvailable(), state: lanState, peers: lanPeers, code: lanCode, qrSvg: lanQrSvg };
+  return { available: lanAvailable(), state: lanState, peers: lanPeers, code: lanCode, qrSvg: lanQrSvg, inviteLink: lanInviteLink };
 }
 
 /* ---------------- 窗口 ---------------- */
@@ -1172,11 +1179,26 @@ const handlers = {
   /* ---- LAN ---- */
   'lan:snapshot': () => lanSnapshot(),
   'lan:host': async (arg) => {
-    const { roomName, encOnly } = asObj(arg);
+    const { roomName, encOnly, template, allowApprove } = asObj(arg);
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
     const room = String(roomName || settings.deviceName + ' 的星坞');
-    const result = await inst.host(room, { encOnly: encOnly === true });
+    const social = require('./lan-social');
+    const hostOpts = template
+      ? social.templateHostOpts(String(template), { encOnly: encOnly === true })
+      : { encOnly: encOnly === true };
+    if (allowApprove !== undefined) hostOpts.allowApprove = allowApprove === true;
+    const result = await inst.host(room, hostOpts);
+    if (result) {
+      try {
+        const ip = typeof devpush.lanIp === 'function' ? devpush.lanIp() : '127.0.0.1';
+        result.inviteLink = social.buildInviteLink({
+          host: ip, port: result.port, code: result.code, room,
+          secret: result.secret, template: result.template || undefined,
+        });
+        lanInviteLink = result.inviteLink;
+      } catch (e) { lanInviteLink = ''; }
+    }
     if (result && result.code) lanCode = String(result.code);
     else if (result && result.pairingCode) lanCode = String(result.pairingCode);
     // 房主二维码：stardock://join?host&port&code&room&s=<128-bit 秘密>（扫码=已验证加密）
@@ -1202,7 +1224,7 @@ const handlers = {
     return Array.isArray(rooms) ? rooms : [];
   },
   'lan:join': async (arg) => {
-    const { room, host, port, code, secret } = asObj(arg);
+    const { room, host, port, code, secret, role, approve } = asObj(arg);
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
     // 发现列表传 room 对象、手动加入传 host/port，统一解析（此前 room 对象未拆导致加入失败）
@@ -1215,15 +1237,39 @@ const handlers = {
     }
     await inst.join({
       host: targetHost, port: targetPort, code: String(code || ''),
+      role: role || undefined, approve: approve === true,
       secret: typeof secret === 'string' && secret ? secret : undefined,
     });
     syncLanSnapshot();
     return lanSnapshot();
   },
+  'lan:approve': (arg) => {
+    const { requestId, trust } = asObj(arg);
+    return !!(lan && lan.approveJoin(String(requestId || ''), { trust: trust !== false }));
+  },
+  'lan:deny': (arg) => {
+    const { requestId } = asObj(arg);
+    return !!(lan && lan.denyJoin(String(requestId || '')));
+  },
+  'lan:set-role': (arg) => {
+    const { peerId, role } = asObj(arg);
+    return !!(lan && lan.setRole(String(peerId || ''), String(role || 'player')));
+  },
+  'lan:set-approve': (arg) => {
+    const { on } = asObj(arg);
+    return !!(lan && lan.setAllowApprove(on === true));
+  },
+  'lan:record': (arg) => {
+    const { on } = asObj(arg);
+    if (!lan) return null;
+    if (on) return lan.startRecording();
+    const rec = lan.stopRecording();
+    return rec ? lan.exportReplay(rec) : null;
+  },
   'lan:leave': async () => {
     if (lan && typeof lan.leave === 'function') await lan.leave();
     lanState = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: '', selfId: settings.deviceId, peerCount: 0, encMode: null, encVerified: false, encOnly: false };
-    lanPeers = []; lanCode = ''; lanQrSvg = '';
+    lanPeers = []; lanCode = ''; lanQrSvg = ''; lanInviteLink = '';
     return lanSnapshot();
   },
   'lan:send': (arg) => {

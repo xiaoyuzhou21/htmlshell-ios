@@ -120,6 +120,9 @@ function parseInvite(get, nowSec) {
     room: clip(get('room'), 48),
     secret: secret,
     tpl: clip(get('tpl'), 24),
+    role: ['player','spectator','display','controller'].indexOf(clip(get('role'), 16)) >= 0
+      ? clip(get('role'), 16) : '',
+    pkg: /^[a-zA-Z0-9._-]{1,128}$/.test(clip(get('pkg'), 128)) ? clip(get('pkg'), 128) : '',
     exp: isFinite(exp) && exp > 0 ? exp : 0
   };
 }
@@ -130,6 +133,9 @@ function buildJoinLink(inv) {
     '&code=' + encodeURIComponent(inv.code);
   if (inv.room) q += '&room=' + encodeURIComponent(inv.room);
   if (inv.secret) q += '&s=' + encodeURIComponent(inv.secret);
+  if (inv.tpl) q += '&tpl=' + encodeURIComponent(inv.tpl);
+  if (inv.role) q += '&role=' + encodeURIComponent(inv.role);
+  if (inv.pkg) q += '&pkg=' + encodeURIComponent(inv.pkg);
   return 'stardock://join?' + q;
 }
 
@@ -140,6 +146,8 @@ function buildInviteLink(base, inv) {
   if (inv.room) q += '&room=' + encodeURIComponent(inv.room);
   if (inv.secret) q += '&s=' + encodeURIComponent(inv.secret);
   if (inv.tpl) q += '&tpl=' + encodeURIComponent(inv.tpl);
+  if (inv.role) q += '&role=' + encodeURIComponent(inv.role);
+  if (inv.pkg) q += '&pkg=' + encodeURIComponent(inv.pkg);
   if (inv.exp) q += '&exp=' + inv.exp;
   return base + '#' + q;
 }
@@ -185,7 +193,8 @@ var STR = {
     foot: '中文默认，中英双语', langBtn: 'English',
     roomFallback: '局域网房间', lanTag: '同一 Wi-Fi 加入', verifiedTag: '已验证加密邀请',
     unverifiedTag: '加密未验证（以 App 内标注为准）',
-    tplTag: '玩法：', expTag: '邀请有效期至 ',
+    tplTag: '玩法：', expTag: '邀请有效期至 ', roleTag: '以角色加入：', pkgTag: '需先导入联机包：',
+    nfcNote: '也可以把这条邀请链接写入 NFC 贴纸（NDEF URI 记录），客人碰一碰即可打开本页入房。',
     okNote: '点上面按钮会在星坞内弹出加入确认。邀请链接等同于房间钥匙：不要转发到公开渠道；不在同一 Wi-Fi 时加入会失败，这是局域网房间的正常边界。',
     missing: '这个链接里没有房间邀请信息',
     missingNote: '请让房主在星坞里建房后，把邀请链接（或房主二维码）发给你；也可以打开星坞的「局域网联机」，在附近房间列表里点选房间并输入 4 位配对码。',
@@ -207,7 +216,8 @@ var STR = {
     foot: 'Chinese by default, bilingual', langBtn: '中文',
     roomFallback: 'LAN room', lanTag: 'Same Wi-Fi', verifiedTag: 'Verified-encrypted invite',
     unverifiedTag: 'Unverified encryption (see in-app label)',
-    tplTag: 'Game: ', expTag: 'Invite valid until ',
+    tplTag: 'Game: ', expTag: 'Invite valid until ', roleTag: 'Join as: ', pkgTag: 'Import pack first: ',
+    nfcNote: 'You can also write this invite link to an NFC tag (NDEF URI record); guests tap to open this page and join.',
     okNote: 'The button above opens a join confirmation in StarDock. An invite link is a room key: do not forward it publicly. Joining fails off the host Wi-Fi — that is the normal LAN boundary.',
     missing: 'This link carries no room invite',
     missingNote: 'Ask the host to create a room in StarDock and send you the invite link (or the host QR code). Or open LAN multiplayer in StarDock, pick the nearby room and type the 4-digit code.',
@@ -282,10 +292,12 @@ function render() {
   addTag(inv.secret ? t('verifiedTag') : t('unverifiedTag'), !inv.secret);
   var tplName = (en ? TPL.en : TPL.zh)[inv.tpl];
   if (tplName) addTag(t('tplTag') + tplName, false);
+  if (inv.role) addTag(t('roleTag') + inv.role, false);
+  if (inv.pkg) addTag(t('pkgTag') + inv.pkg, true);
   if (inv.exp) {
     addTag(t('expTag') + new Date(inv.exp * 1000).toLocaleString(en ? 'en-US' : 'zh-CN', { hour12: false }), false);
   }
-  $('roomNote').textContent = t('okNote');
+  $('roomNote').textContent = t('okNote') + ' ' + t('nfcNote');
   $('joinBtn').href = buildJoinLink(inv);
   $('joinBtn').removeAttribute('aria-disabled');
   document.title = (inv.room || t('roomFallback')) + ' · ' + t('title');

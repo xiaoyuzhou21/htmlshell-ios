@@ -671,6 +671,32 @@ public class LanProtocolTest {
         }
         check(chunkThrew, "conflicting chunk duplicate rejected");
 
+        // Social caps: approve + roles + templates.
+        check(java.util.Arrays.asList(LanProtocol.CAPS_V2)
+                .contains("approve"), "approve cap advertised");
+        check(java.util.Arrays.asList(LanProtocol.CAPS_V2)
+                .contains("roles"), "roles cap advertised");
+        check("spectator".equals(
+                LanProtocol.normalizeRole("spectator")),
+                "role spectator kept");
+        check("player".equals(
+                LanProtocol.normalizeRole("hacker")),
+                "unknown role falls back to player");
+        check(LanProtocol.isReadonlyRole("display")
+                && !LanProtocol.isReadonlyRole("controller"),
+                "readonly roles are spectator/display");
+        check(LanProtocol.deviceFingerprint("key-1").length() == 32
+                && LanProtocol.deviceFingerprint("key-1").equals(
+                        LanProtocol.deviceFingerprint("key-1"))
+                && !LanProtocol.deviceFingerprint("key-1").equals(
+                        LanProtocol.deviceFingerprint("key-2")),
+                "device fingerprint stable and distinct");
+        check(LanProtocol.TEMPLATES.size() == 6
+                && LanProtocol.TEMPLATES.get("class")[1] == 600_000,
+                "six room templates with presets");
+        check(LanProtocol.MAX_SPECTATORS == 32,
+                "spectator quota separate from players");
+
         System.out.println("LanProtocolTest: " + passed + " passed");
     }
 }

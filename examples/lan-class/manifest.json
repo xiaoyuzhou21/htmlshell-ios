@@ -1,0 +1,33 @@
+{
+  "formatVersion": 1,
+  "name": "星坞课堂",
+  "version": "1.0.0",
+  "author": "xiaoyuzhou21",
+  "description": "教师大屏 + 学生手柄：签到、举手、随堂答题，长席位断线重连。",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "permissions": [
+    "lan",
+    "storage"
+  ],
+  "lan": {
+    "supported": true,
+    "required": false,
+    "protocol": 1,
+    "template": {
+      "id": "class",
+      "minPlayers": 2,
+      "maxPlayers": 16,
+      "roles": [
+        "player",
+        "controller",
+        "display",
+        "spectator"
+      ],
+      "spectator": true
+    }
+  },
+  "themeColor": "#1b2a4a",
+  "id": "com.xiaoyuzhou21.lan-class",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

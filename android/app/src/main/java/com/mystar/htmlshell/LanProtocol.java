@@ -675,7 +675,60 @@ final class LanProtocol {
      *  and v2 features negotiate via caps + hello enc. */
     static final int PROTOCOL_V2 = 2;
     static final String[] CAPS_V2 = {"resume", "sync-hook",
-            "bye-reason", "enc", "replay-log", "chunk"};
+            "bye-reason", "enc", "replay-log", "chunk",
+            "approve", "roles"};
+
+    // Social caps (additive, wire v stays 1): "approve" = nearby
+    // one-tap join with host approval / trusted-device TOFU;
+    // "roles" = player/spectator/display/controller with native
+    // read-only enforcement for spectator+display. Spectators and
+    // displays use a separate quota beyond MAX_ROOM_PEOPLE.
+    static final String[] ROLES = {"player", "spectator",
+            "display", "controller"};
+    static final int MAX_SPECTATORS = 32;
+    static final long APPROVE_TIMEOUT_MS = 30_000;
+    static final int MAX_PENDING_APPROVALS = 8;
+    /** Room templates: id -> {maxPlayers, resumeSeatMs,
+     *  spectatorDelayMs}. Mirrors desktop/lan-social.js. */
+    static final java.util.Map<String, long[]> TEMPLATES =
+            new java.util.HashMap<>();
+    static {
+        TEMPLATES.put("quiz", new long[]{16, 90_000, 0});
+        TEMPLATES.put("draw", new long[]{12, 180_000, 10_000});
+        TEMPLATES.put("board", new long[]{8, 600_000, 15_000});
+        TEMPLATES.put("vote", new long[]{16, 180_000, 0});
+        TEMPLATES.put("class", new long[]{16, 600_000, 0});
+        TEMPLATES.put("party", new long[]{16, 90_000, 0});
+    }
+
+    static String normalizeRole(String role) {
+        if (role != null) {
+            for (String r : ROLES) if (r.equals(role)) return r;
+        }
+        return "player";
+    }
+
+    static boolean isReadonlyRole(String role) {
+        return "spectator".equals(role) || "display".equals(role);
+    }
+
+    /** Device fingerprint for approve TOFU/block lists: first
+     *  32 hex chars of SHA-256(deviceKey). Never in mDNS TXT. */
+    static String deviceFingerprint(String deviceKey) {
+        try {
+            byte[] digest = java.security.MessageDigest
+                    .getInstance("SHA-256").digest(
+                            (deviceKey == null ? "" : deviceKey)
+                                    .getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(32);
+            for (int i = 0; i < 16; i++) {
+                sb.append(String.format("%02x", digest[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
     static final String ENC_SUITE = "P256-AES256GCM";
     static final String ENC_AAD = "stardock-lan-v2";
     static final int ENC_NONCE_BYTES = 16;   // handshake nonce

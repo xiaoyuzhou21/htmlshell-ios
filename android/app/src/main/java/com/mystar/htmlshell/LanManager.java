@@ -123,6 +123,8 @@ final class LanManager {
         final boolean encrypted;
         final String auth;
         final boolean legacy;
+        final String role;
+        final String trust;
 
         Peer(String id, String name, boolean host, boolean away) {
             this(id, name, host, away, false, "none", false);
@@ -137,6 +139,19 @@ final class LanManager {
             this.encrypted = encrypted;
             this.auth = auth == null ? "none" : auth;
             this.legacy = legacy;
+            this.role = "player";
+            this.trust = "code";
+        }
+
+        Peer(String id, String name, boolean host, boolean away,
+             boolean encrypted, String auth, boolean legacy,
+             String role, String trust) {
+            this.id = id; this.name = name; this.host = host;
+            this.away = away; this.encrypted = encrypted;
+            this.auth = auth == null ? "none" : auth;
+            this.legacy = legacy;
+            this.role = LanProtocol.normalizeRole(role);
+            this.trust = trust == null ? "code" : trust;
         }
     }
 
@@ -198,6 +213,11 @@ final class LanManager {
          *  connect_failed / host_left / host_timeout / not_lan /
          *  discovery_failed / host_failed / nsd_register_failed. */
         void onLanError(String code);
+
+        /** Nearby one-tap join request awaiting host approval. */
+        default void onLanJoinRequest(String requestId, String id,
+                                      String name, String role,
+                                      String fingerprint) {}
     }
 
     /**
@@ -239,6 +259,9 @@ final class LanManager {
         volatile boolean activated = false;
         volatile boolean resumedJoin = false;
         volatile long joinLastSeq = -1;
+        volatile String role = "player";
+        volatile String trust = "code";
+        volatile String fingerprint = "";
         volatile LanProtocol.ResumeSeats.Seat claimedSeat;
         final Set<String> peerCaps = Collections.newSetFromMap(
                 new java.util.concurrent.ConcurrentHashMap<>());
@@ -439,6 +462,8 @@ final class LanManager {
     private volatile String joinHost = "";
     private volatile int joinPort = 0;
     private volatile String joinCode = "";
+    private volatile boolean joinApprove = false;
+    private volatile String joinRole = "player";
     private volatile String resumeToken = "";
     // v2 security / replay state.
     private volatile boolean encOnly = false;
@@ -459,6 +484,114 @@ final class LanManager {
      *  Lock order: seqLock -> this. */
     private final Object seqLock = new Object();
     private final Set<Conn> pendingAck = new HashSet<>();
+    // Social caps: nearby approval (default off), roles, template.
+    private volatile boolean allowApprove = false;
+    private volatile String template = "";
+    private volatile String selfRole = "player";
+    private volatile long spectatorDelayMs = 0;
+    private final Set<String> trustedDevices =
+            Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<>());
+    private final Set<String> blockedDevices =
+            Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<>());
+    private static final class PendingApproval {
+        final String requestId; final String peerId;
+        final String name; final String role;
+        final String fingerprint;
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        volatile boolean approved = false;
+        PendingApproval(String r, String id, String n,
+                        String role, String fp) {
+            requestId = r; peerId = id; name = n;
+            this.role = role; fingerprint = fp;
+        }
+    }
+    private final Map<String, PendingApproval> pendingApprovals =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    void setAllowApprove(boolean on) {
+        allowApprove = on;
+        if (!on) {
+            for (String rid : new ArrayList<>(
+                    pendingApprovals.keySet())) denyJoin(rid);
+        }
+    }
+    boolean allowApprove() { return allowApprove; }
+    void setTemplate(String tpl) {
+        template = tpl == null ? "" : tpl;
+        long[] preset = LanProtocol.TEMPLATES.get(template);
+        if (preset != null) spectatorDelayMs = preset[2];
+    }
+    String selfRole() { return selfRole; }
+    java.util.Set<String> trustedDevices() {
+        return new HashSet<>(trustedDevices);
+    }
+    void setTrustedDevices(java.util.Collection<String> fps) {
+        trustedDevices.clear();
+        if (fps != null) trustedDevices.addAll(fps);
+    }
+    java.util.Set<String> blockedDevices() {
+        return new HashSet<>(blockedDevices);
+    }
+    void setBlockedDevices(java.util.Collection<String> fps) {
+        blockedDevices.clear();
+        if (fps != null) blockedDevices.addAll(fps);
+    }
+    boolean approveJoin(String requestId, boolean trust) {
+        PendingApproval pend = pendingApprovals.remove(requestId);
+        if (pend == null) return false;
+        if (trust) trustedDevices.add(pend.fingerprint);
+        pend.approved = true;
+        pend.latch.countDown();
+        return true;
+    }
+    boolean denyJoin(String requestId) {
+        PendingApproval pend = pendingApprovals.remove(requestId);
+        if (pend == null) return false;
+        pend.approved = false;
+        pend.latch.countDown();
+        return true;
+    }
+    boolean blockDevice(String fingerprint) {
+        if (fingerprint == null || fingerprint.isEmpty()) {
+            return false;
+        }
+        blockedDevices.add(fingerprint);
+        trustedDevices.remove(fingerprint);
+        for (PendingApproval pend : new ArrayList<>(
+                pendingApprovals.values())) {
+            if (fingerprint.equals(pend.fingerprint)) {
+                denyJoin(pend.requestId);
+            }
+        }
+        synchronized (this) {
+            for (Conn c : new ArrayList<>(clients.values())) {
+                if (fingerprint.equals(c.fingerprint)) {
+                    c.closeNow();
+                }
+            }
+        }
+        return true;
+    }
+    /** Host reassigns a member role; pushes {t:role} + peers. */
+    boolean setRole(String peerId, String role) {
+        Conn c;
+        synchronized (this) { c = clients.get(peerId); }
+        if (c == null || state != State.HOSTING) return false;
+        c.role = LanProtocol.normalizeRole(role);
+        JSONObject frame = new JSONObject();
+        try {
+            frame.put("t", "role");
+            frame.put("role", c.role);
+        } catch (Exception ignored) {}
+        c.send(frame);
+        synchronized (this) { rebuildRosterLocked(); }
+        broadcastPeers(null);
+        postPeers();
+        return true;
+    }
     private final LanProtocol.SendQueue sendQueue =
             new LanProtocol.SendQueue();
     private final LanProtocol.RateLimiter pageSendRate =
@@ -851,22 +984,96 @@ final class LanManager {
                     .isEmpty() ? null
                     : seats.claim(peerId, offeredToken, now);
             boolean resumed = claimed != null;
+            conn.role = conn.peerCaps.contains("roles")
+                    ? LanProtocol.normalizeRole(
+                            hello.optString("role")) : "player";
+            conn.trust = resumed ? "resume"
+                    : "qr".equals(auth) ? "qr" : "code";
+            String deviceKey = hello.optString("deviceKey");
+            conn.fingerprint = LanProtocol.deviceFingerprint(
+                    deviceKey.isEmpty() ? peerId : deviceKey);
             if (!resumed) {
-                if (codeLimiter.isCoolingDown(remoteIp, now)) {
-                    reject(conn, "rate_limited");
-                    return;
-                }
-                if (!LanProtocol.codeEquals(code,
-                        hello.optString("code"))) {
+                boolean codeOk = LanProtocol.codeEquals(code,
+                        hello.optString("code"));
+                boolean approveReq = !codeOk
+                        && hello.optBoolean("approve", false)
+                        && conn.peerCaps.contains("approve");
+                if (approveReq) {
+                    if (!allowApprove) {
+                        reject(conn, "approve_disabled");
+                        return;
+                    }
+                    if (blockedDevices.contains(
+                            conn.fingerprint)) {
+                        reject(conn, "blocked");
+                        return;
+                    }
+                    if (trustedDevices.contains(
+                            conn.fingerprint)) {
+                        conn.trust = "trusted";
+                    } else {
+                        if (pendingApprovals.size()
+                                >= LanProtocol
+                                        .MAX_PENDING_APPROVALS) {
+                            reject(conn, "rate_limited");
+                            return;
+                        }
+                        String requestId = Long.toHexString(
+                                random.nextLong());
+                        PendingApproval pend =
+                                new PendingApproval(requestId,
+                                        peerId, peerName,
+                                        conn.role,
+                                        conn.fingerprint);
+                        pendingApprovals.put(requestId, pend);
+                        JSONObject pending = new JSONObject();
+                        pending.put("t", "pending");
+                        pending.put("reason",
+                                "awaiting_approval");
+                        conn.sendPlain(pending);
+                        listener.onLanJoinRequest(requestId,
+                                peerId, peerName, conn.role,
+                                conn.fingerprint);
+                        boolean decided;
+                        try {
+                            decided = pend.latch.await(
+                                    LanProtocol
+                                            .APPROVE_TIMEOUT_MS,
+                                    java.util.concurrent
+                                            .TimeUnit.MILLISECONDS);
+                        } catch (InterruptedException e) {
+                            decided = false;
+                        }
+                        pendingApprovals.remove(requestId);
+                        if (!decided) {
+                            reject(conn, "approval_timeout");
+                            return;
+                        }
+                        if (!pend.approved) {
+                            reject(conn, "approval_denied");
+                            return;
+                        }
+                        conn.trust = "approve";
+                    }
+                    seats.remove(peerId);
+                } else if (!codeOk) {
+                    if (codeLimiter.isCoolingDown(remoteIp, now)) {
+                        reject(conn, "rate_limited");
+                        return;
+                    }
                     boolean cooling = codeLimiter.recordFailure(
                             remoteIp, now);
                     reject(conn, cooling
                             ? "rate_limited" : "bad_code");
                     return;
+                } else {
+                    if (codeLimiter.isCoolingDown(remoteIp, now)) {
+                        reject(conn, "rate_limited");
+                        return;
+                    }
+                    codeLimiter.recordSuccess(remoteIp);
+                    seats.remove(peerId);
                 }
-                codeLimiter.recordSuccess(remoteIp);
-                // A fresh code join supersedes any held seat.
-                seats.remove(peerId);
             }
             String newToken =
                     LanProtocol.generateResumeToken(random);
@@ -886,10 +1093,26 @@ final class LanManager {
                     conn.closeNow();
                     return;
                 }
-                int people = 1 + clients.size()
-                        + seats.size(now) + pendingAck.size();
-                if (!clients.containsKey(peerId)
-                        && people >= LanProtocol.MAX_ROOM_PEOPLE) {
+                int people = 1 + seats.size(now);
+                int spectators = 0;
+                for (Conn c : clients.values()) {
+                    if (LanProtocol.isReadonlyRole(c.role)) {
+                        spectators++;
+                    } else {
+                        people++;
+                    }
+                }
+                for (Conn c : pendingAck) {
+                    if (LanProtocol.isReadonlyRole(c.role)) {
+                        spectators++;
+                    } else {
+                        people++;
+                    }
+                }
+                boolean full = LanProtocol.isReadonlyRole(conn.role)
+                        ? spectators >= LanProtocol.MAX_SPECTATORS
+                        : people >= LanProtocol.MAX_ROOM_PEOPLE;
+                if (!clients.containsKey(peerId) && full) {
                     if (claimed != null) seats.reserve(claimed);
                     conn.claimedSeat = null;
                     reject(conn, "room_full");
@@ -1023,6 +1246,11 @@ final class LanManager {
         welcome.put("seq", replayLog.currentSeq());
         welcome.put("encrypted", conn.enc != null);
         welcome.put("auth", conn.auth);
+        welcome.put("role", conn.role);
+        welcome.put("trust", conn.trust);
+        if (!template.isEmpty()) {
+            welcome.put("template", template);
+        }
         if (conn.enc != null) {
             JSONObject encInfo = new JSONObject();
             encInfo.put("suite", LanProtocol.ENC_SUITE);
@@ -1170,10 +1398,20 @@ final class LanManager {
     /** secretB64: base64url QR secret from the pairing link
      *  (auth=qr, verified), or null for a manual-code join
      *  (auth=code, encrypted but unverified). */
+    /** Nearby one-tap join: no code, host approves (or trusted
+     *  device). role: player/spectator/display/controller. */
+    synchronized boolean joinApprove(String host, int port,
+                                     String roomHint,
+                                     String role) {
+        joinApprove = true;
+        joinRole = LanProtocol.normalizeRole(role);
+        return join(host, port, "0000", roomHint, null);
+    }
+
     synchronized boolean join(String host, int port, String joinCode,
                               String roomHint, String secretB64) {
         if (state != State.IDLE) return false;
-        if (!LanProtocol.isValidCode(joinCode)) {
+        if (!joinApprove && !LanProtocol.isValidCode(joinCode)) {
             postError("bad_code");
             return false;
         }
@@ -1301,7 +1539,8 @@ final class LanManager {
             pendingConn = conn;
             boolean hadPriorSession = !resumeToken.isEmpty()
                     || seqDedup.last() > 0;
-            String auth = joinSecret != null ? "qr" : "code";
+            String auth = joinSecret != null ? "qr"
+                    : joinApprove ? "none" : "code";
             LanProtocol.EncHandshake handshake =
                     new LanProtocol.EncHandshake(random);
             JSONObject hello = new JSONObject();
@@ -1311,6 +1550,11 @@ final class LanManager {
             hello.put("name", selfName);
             hello.put("id", selfId);
             hello.put("caps", capsJson());
+            hello.put("role", joinRole);
+            if (joinApprove) {
+                hello.put("approve", true);
+                hello.put("deviceKey", selfId);
+            }
             hello.put("enc", encBlockJson(handshake, auth));
             if (hadPriorSession) {
                 hello.put("lastSeq", seqDedup.last());
@@ -1323,9 +1567,16 @@ final class LanManager {
                         "connect_failed");
             }
             long deadline = System.currentTimeMillis()
-                    + WELCOME_TIMEOUT_MS;
+                    + WELCOME_TIMEOUT_MS
+                    + (joinApprove
+                            ? LanProtocol.APPROVE_TIMEOUT_MS : 0);
             JSONObject reply = readHandshakeFrame(conn, socket,
                     deadline);
+            if (reply != null
+                    && "pending".equals(reply.optString("t"))) {
+                // Awaiting host approval; next frame decides.
+                reply = readHandshakeFrame(conn, socket, deadline);
+            }
             if (reply == null) {
                 return attemptFailed(gen, reconnecting,
                         "connect_failed");
@@ -1424,6 +1675,9 @@ final class LanManager {
                 String welcomeRoom =
                         truncate(welcome.optString("room"), 64);
                 if (!welcomeRoom.isEmpty()) room = welcomeRoom;
+                selfRole = LanProtocol.normalizeRole(
+                        welcome.optString("role", joinRole));
+                template = welcome.optString("template", "");
                 roster = parseRoster(
                         welcome.optJSONArray("peers"));
                 resumeToken = truncate(
@@ -1807,6 +2061,15 @@ final class LanManager {
 
     /** Host relay: stamp sender, route by optional "to". */
     private void relayFromClient(Conn from, JSONObject obj) {
+        if (LanProtocol.isReadonlyRole(from.role)) {
+            JSONObject err = new JSONObject();
+            try {
+                err.put("t", "error");
+                err.put("reason", "role_readonly");
+            } catch (Exception ignored) {}
+            from.send(err);
+            return;
+        }
         try {
             JSONObject env = new JSONObject();
             env.put("t", "msg");
@@ -1827,6 +2090,24 @@ final class LanManager {
      * delivery order always matches seq order and resume replay
      * cannot interleave with live traffic.
      */
+    /** Spectator delay (anti screen-peek) for app messages. */
+    private void deliver(Conn c, String json) {
+        if ("spectator".equals(c.role) && spectatorDelayMs > 0) {
+            Thread t = new Thread(() -> {
+                try {
+                    Thread.sleep(spectatorDelayMs);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (c.open) c.sendEnvelope(json);
+            }, "lan-spec-delay");
+            t.setDaemon(true);
+            t.start();
+            return;
+        }
+        c.sendEnvelope(json);
+    }
+
     private void routeFromHost(JSONObject env, String to,
                                String fromId) {
         synchronized (seqLock) {
@@ -1850,7 +2131,7 @@ final class LanManager {
                 }
                 // Missing or away target: drop (no offline
                 // mailbox; the replay log covers resume).
-                if (target != null) target.sendEnvelope(json);
+                if (target != null) deliver(target, json);
                 return;
             }
             // Broadcast: host page (unless host is the sender)
@@ -1862,7 +2143,7 @@ final class LanManager {
             }
             for (Conn c : targets) {
                 if (c.id != null && !c.id.equals(fromId)) {
-                    c.sendEnvelope(json);
+                    deliver(c, json);
                 }
             }
         }
@@ -2453,7 +2734,8 @@ final class LanManager {
                 true, "none", false));
         for (Conn c : clients.values()) {
             list.add(new Peer(c.id, c.name, false, false,
-                    c.enc != null, c.auth, c.legacy));
+                    c.enc != null, c.auth, c.legacy,
+                    c.role, c.trust));
         }
         List<LanProtocol.ResumeSeats.Seat> away =
                 seats.seats(System.currentTimeMillis());
@@ -2482,11 +2764,13 @@ final class LanManager {
             }
             arr.put(peerJson(p.id, p.name,
                     p.host || isHostPeer(p.id), p.away,
-                    p.encrypted, p.auth, p.legacy));
+                    p.encrypted, p.auth, p.legacy,
+                    p.role, p.trust));
         }
         if (!extraSeen) {
             arr.put(peerJson(extra.id, extra.name, false, false,
-                    extra.enc != null, extra.auth, extra.legacy));
+                    extra.enc != null, extra.auth, extra.legacy,
+                    extra.role, extra.trust));
         }
         return arr;
     }
@@ -2494,7 +2778,8 @@ final class LanManager {
     private static JSONObject peerJson(String id, String name,
                                        boolean host, boolean away,
                                        boolean encrypted,
-                                       String auth, boolean legacy) {
+                                       String auth, boolean legacy,
+                                       String role, String trust) {
         JSONObject o = new JSONObject();
         try {
             o.put("id", id);
@@ -2506,6 +2791,8 @@ final class LanManager {
             // iOS/desktop roster shape: enc = auth level/plain.
             o.put("enc", encrypted ? auth : "plain");
             if (legacy) o.put("legacy", true);
+            o.put("role", LanProtocol.normalizeRole(role));
+            if (trust != null) o.put("trust", trust);
         } catch (Exception ignored) {
         }
         return o;

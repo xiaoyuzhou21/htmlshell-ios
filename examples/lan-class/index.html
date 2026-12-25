@@ -1,0 +1,60 @@
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>星坞课堂</title>
+<style>body{font-family:-apple-system,'PingFang SC',sans-serif;background:#10182e;color:#eef2ff;margin:0;padding:20px}
+.card{max-width:760px;margin:0 auto;background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.14);border-radius:20px;padding:22px}
+h1{margin:.1em 0}.badge{background:#2b3a66;border-radius:99px;padding:3px 10px;font-size:13px}
+button{background:#ffd166;border:0;border-radius:12px;padding:11px 18px;font-size:16px;font-weight:600;margin:5px;cursor:pointer}
+button:disabled{opacity:.45}input{padding:11px;border-radius:12px;border:1px solid #445;font-size:16px;width:65%}
+.opt{display:block;width:100%;text-align:left;background:#24335c;color:#fff}
+.bar{height:14px;background:#ffd166;border-radius:7px;min-width:2px}
+.muted{color:#aab6d8;font-size:14px}table{width:100%;border-collapse:collapse}td,th{padding:7px;border-bottom:1px solid #334}
+.display{font-size:1.5em}</style></head><body><div class="card">
+<h1>星坞课堂</h1><p id="meta"></p><div id="app"></div></div>
+<script>
+var LAN = window.StarDockLAN || null;
+var hasApi = !!(LAN && LAN.available);
+function st(){ try{ return hasApi ? (LAN.state()||{}) : {}; }catch(e){ return {}; } }
+function connected(){ return !!st().connected; }
+function isHost(){ return st().role === 'host' || !connected(); }
+function selfId(){ return st().selfId || 'local'; }
+function selfRole(){ return st().selfRole || 'player'; }
+function peers(){ try{ var p = hasApi ? LAN.peers() : []; return Array.isArray(p)?p:[]; }catch(e){ return []; } }
+function hostId(){ var p=peers(); for(var i=0;i<p.length;i++) if(p[i].host) return p[i].id; return selfId(); }
+function bcast(d){ if(!connected()) return false; try{ return LAN.broadcast(d)!==false; }catch(e){ return false; } }
+function sendTo(d,id){ if(!connected()) return false; try{ return LAN.send(d,id)!==false; }catch(e){ return false; } }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
+function nameOf(id){ var p=peers(); for(var i=0;i<p.length;i++) if(p[i].id===id) return p[i].name||id; return id===selfId()?'我':String(id).slice(0,8); }
+function roleBadge(){ var r=selfRole(); var label={player:'玩家',spectator:'观战（只读）',display:'大屏展示',controller:'手机手柄'}[r]||r;
+  return '<span class="badge">'+esc(label)+'</span> <span class="badge">'+(connected()?(isHost()?'房主':'已入房'):'单机预览')+'</span>'; }
+if(hasApi && LAN.onMessage) LAN.onMessage(function(m){ handle(m&&m.data, m&&m.from); });
+if(hasApi && LAN.onEvent) LAN.onEvent(function(e){
+  if(e && (e.kind==='sync' || e.kind==='peer-joined' || e.peerJoined) && isHost() && connected()) snapshot();
+});
+setInterval(function(){ var el=document.getElementById('meta'); if(el) el.innerHTML=roleBadge()+' · '+peers().length+' 人在房'; }, 1000);
+
+
+var S = {signed:{}, hands:{}, q:'1+1=?', options:['1','2','3'], answers:{}, revealed:false};
+function snapshot(){ bcast({kind:'class-snap', S:S}); }
+function handle(d, from){ if(!d) return;
+  if(d.kind==='class-snap' && !isHost()){ S=d.S; render(); }
+  if(!isHost()) return;
+  if(d.kind==='class-sign'){ S.signed[from]=Date.now(); snapshot(); render(); }
+  if(d.kind==='class-hand'){ S.hands[from]=!S.hands[from]; snapshot(); render(); }
+  if(d.kind==='class-answer'){ S.answers[from]=d.choice; snapshot(); render(); }
+}
+function act(kind, choice){ if(isHost()){ handle({kind:kind,choice:choice}, selfId()); }
+  else sendTo({kind:kind, choice:choice}, hostId()); }
+function reveal(){ S.revealed=true; snapshot(); render(); }
+function render(){ var big=selfRole()==='display'||isHost();
+  var h='<div class="'+(big?'display':'')+'">';
+  h+='<p>签到 '+Object.keys(S.signed).length+' 人 · 举手 '+Object.keys(S.hands).filter(function(k){return S.hands[k];}).length+' 人 · 已答 '+Object.keys(S.answers).length+' 人</p>';
+  h+='<h2>'+esc(S.q)+'</h2>';
+  S.options.forEach(function(o,i){ var n=Object.keys(S.answers).filter(function(k){return S.answers[k]===i;}).length;
+    h+='<button class="opt" onclick="act(\'class-answer\','+i+')">'+esc(o)+(S.revealed?' — '+n+' 人':'')+'</button>'; });
+  if(selfRole()!=='display' && selfRole()!=='spectator')
+    h+='<button onclick="act(\'class-sign\')">签到</button><button onclick="act(\'class-hand\')">举手/放下</button>';
+  if(isHost()) h+='<button onclick="reveal()">揭晓答题分布</button>';
+  h+='<p class="muted">教师大屏 + 学生手机手柄；附近批准入房免报码；长席位保留，断线重连无感续课。</p></div>';
+  document.getElementById('app').innerHTML=h; }
+
+render();</script></body></html>
