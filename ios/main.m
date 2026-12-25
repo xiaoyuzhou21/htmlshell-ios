@@ -2399,10 +2399,6 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 @end
 @interface PopupWebViewController : UIViewController
 @property (nonatomic, strong) WKWebView *webView;
-// 完整备份采集用离屏 WebView（docs/full-backup.md）
-@property (nonatomic, strong) WKWebView *backupWebView;
-@property (nonatomic, strong) LocalSchemeHandler *backupSchemeHandler;
-@property (nonatomic, assign) BOOL pendingRestoreApplying;
 @property (nonatomic, weak) ShellViewController *shell;
 @property (nonatomic, copy) void (^onClose)(void);
 - (instancetype)initWithConfiguration:(WKWebViewConfiguration *)configuration
@@ -2433,6 +2429,10 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
     UIGestureRecognizerDelegate>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) LocalSchemeHandler *schemeHandler;
+// 完整备份采集用离屏 WebView（docs/full-backup.md）
+@property (nonatomic, strong) WKWebView *backupWebView;
+@property (nonatomic, strong) LocalSchemeHandler *backupSchemeHandler;
+@property (nonatomic, assign) BOOL pendingRestoreApplying;
 @property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *profiles;
 @property (nonatomic, copy) NSString *currentProfileID;
 @property (nonatomic, copy) NSString *previousProfileID;
