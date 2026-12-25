@@ -3,6 +3,23 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [v3.3.1] - 2026-12-25
+
+iOS app version 3.3.1, Android app version 1.2.2.
+
+- Cold start lands on Home (guide/profiles) instead of auto-jumping
+  back into the last HTML page; hot resume keeps the page. Data is
+  kept; Home offers "Continue Last Page" / 「继续上次页面」.
+- Leaving a page now offers Suspend vs Exit (bilingual, Chinese
+  default): Suspend keeps the exact page state for one-tap resume
+  from Home (survives process kill, Home shows the suspended entry);
+  Exit closes the page after flushing data (localStorage/cookie/
+  profiles kept), reopening from the site home next time. Cancel
+  stays on the page.
+- Android build remains only lightly verified on an emulator;
+  potential issues may exist — community real-device testing invited /
+  Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。
+
 ## [v3.3.0] - 2026-12-25
 
 Polished-packaging release. iOS app version 3.3, Android app version 1.2.1.

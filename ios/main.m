@@ -892,6 +892,7 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
 @property (nonatomic, copy) NSString *guideToken;     // non-nil => guide page mode
 @property (nonatomic, copy) NSString *guideProfileName;
 @property (nonatomic, assign) BOOL guideHasSite; // exited-to-home with a site
+@property (nonatomic, assign) BOOL guideSuspended; // page suspended, one-tap resume
 @property (nonatomic, assign) BOOL spaFallback;
 @property (nonatomic, assign) BOOL crossOriginIsolation;
 @end
@@ -1066,6 +1067,8 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
             // whether a site exists so it can offer "open current site".
             html = [html stringByReplacingOccurrencesOfString:@"{{HAS_SITE}}"
                                                     withString:self.guideHasSite ? @"1" : @"0"];
+            html = [html stringByReplacingOccurrencesOfString:@"{{SUSPENDED}}"
+                                                    withString:self.guideSuspended ? @"1" : @"0"];
             [self respond:task url:url status:200 headers:@{
                 @"Content-Type": @"text/html; charset=utf-8",
                 @"Cache-Control": @"no-store",
@@ -1646,6 +1649,8 @@ typedef NS_ENUM(NSInteger, DockState) {
 - (void)switchToProfileID:(NSString *)pid completion:(void (^)(void))completion;
 - (void)exitToHome;
 - (void)exitToHomeWithMessage:(NSString *)message;
+- (void)presentExitChoice;
+- (void)loadGuideHomePage;
 - (void)clearSavedPageStateForProfileID:(NSString *)pid;
 - (void)resumeCurrentSite;
 - (void)flushPageDataWithReason:(NSString *)reason
@@ -1756,6 +1761,7 @@ static void HSRegisterDefaults(void) {
     UIScrollView *_observedScrollView;
     BOOL _scrollFadeArmed;
     BOOL _exitInProgress;
+    BOOL _coldStartHomePending; // cold start lands on Home, not last page
     BOOL _flushInProgress;
     NSMutableArray<void (^)(void)> *_flushWaiters;
 }
@@ -2280,6 +2286,11 @@ static void HSRegisterDefaults(void) {
     [self syncV1DocumentsIfNeeded];
     [self installChrome];
     [self installDock];
+    // Cold start (process was killed / first launch): land on the
+    // guide/profile Home page, never auto-jump back into the last
+    // HTML page. Data stays; Home offers continue-last-page.
+    // Hot resume never re-runs viewDidLoad, so it keeps the page.
+    _coldStartHomePending = YES;
     [self rebuildWebViewAndLoad];
     [self applyDockSettings];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -2828,6 +2839,14 @@ static void HSRegisterDefaults(void) {
     }];
 }
 - (void)loadCurrentProfilePage {
+    if (_coldStartHomePending) {
+        _coldStartHomePending = NO;
+        if ([self profileHasSite:self.currentProfileID]) {
+            HSLog(NSLocalizedString(@"冷启动：默认进入主界面，上次页面保留待继续", nil));
+            [self loadGuideHomePage];
+            return;
+        }
+    }
     NSString *www = [self wwwDirectoryForProfileID:self.currentProfileID];
     BOOL hasSite = [self profileHasSite:self.currentProfileID];
     self.guideShowing = !hasSite;
@@ -2837,6 +2856,7 @@ static void HSRegisterDefaults(void) {
     self.schemeHandler.guideToken = hasSite ? nil : self.guideToken;
     self.schemeHandler.guideProfileName = self.currentProfile[@"name"];
     self.schemeHandler.guideHasSite = hasSite;
+    self.schemeHandler.guideSuspended = [self.currentProfile[@"suspended"] boolValue];
     self.schemeHandler.expectedHost = [self hostForProfileID:self.currentProfileID];
     _wwwSignature = DirectorySignature(www);
     NSDictionary *profile = self.currentProfile;
@@ -2885,9 +2905,97 @@ static void HSRegisterDefaults(void) {
 // first, lastURL + interactionState + form snapshot are kept, and
 // "open current site" (or Back on the home page) returns to the exact
 // page left. Imported site files are untouched.
+- (void)loadGuideHomePage {
+    BOOL hasSite = [self profileHasSite:self.currentProfileID];
+    self.guideShowing = YES;
+    self.schemeHandler.rootDirectory =
+        [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"www"];
+    self.schemeHandler.guideToken = self.guideToken;
+    self.schemeHandler.guideProfileName = self.currentProfile[@"name"];
+    self.schemeHandler.guideHasSite = hasSite;
+    self.schemeHandler.guideSuspended =
+        [self.currentProfile[@"suspended"] boolValue];
+    self.schemeHandler.expectedHost =
+        [self hostForProfileID:self.currentProfileID];
+    NSString *urlString = [NSString stringWithFormat:@"app://%@/index.html",
+                           [self hostForProfileID:self.currentProfileID]];
+    [self.webView loadRequest:[NSURLRequest
+        requestWithURL:[NSURL URLWithString:urlString]
+           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+       timeoutInterval:30]];
+    [self setDockState:DockStateBright animated:YES];
+    [_dockTimer invalidate];
+    [self updateDockButtons];
+}
+// Exit choice (v3.3.1): Suspend keeps the exact page state for
+// one-tap resume from Home; Direct exit closes the page (restore
+// point cleared) after flushing, website data/config untouched.
+// Cancel stays on the page. Never a dead key.
+- (void)presentExitChoice {
+    if (self.guideShowing) {
+        [self showToast:NSLocalizedString(@"已在主页，先导入站点即可开始", nil)];
+        [self updateDockButtons];
+        return;
+    }
+    if (_exitInProgress) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"退出当前页面？", nil)
+        message:NSLocalizedString(@"挂起：保留当前页面状态，回主界面可一键恢复继续。直接退出：关闭当前页面，数据落盘保留，下次从配置重新打开。", nil)
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"挂起", nil)
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+            __strong typeof(weakSelf) self2 = weakSelf;
+            if (!self2) return;
+            for (NSMutableDictionary *p in self2.profiles) {
+                if ([p[@"id"] isEqualToString:self2.currentProfileID]) {
+                    p[@"suspended"] = @YES;
+                    p[@"suspendedAt"] = @(NSDate.date.timeIntervalSince1970);
+                }
+            }
+            [self2 saveProfiles];
+            HSLog(NSLocalizedString(@"挂起当前页面并回主界面", nil));
+            [self2 exitToHomeWithMessage:
+                NSLocalizedString(@"已挂起，主界面可一键恢复继续", nil)];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"直接退出", nil)
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            __strong typeof(weakSelf) self2 = weakSelf;
+            if (!self2 || self2->_exitInProgress) return;
+            self2->_exitInProgress = YES;
+            HSLog(NSLocalizedString(@"直接退出：先落盘再关闭当前页面", nil));
+            [self2 flushPageDataWithReason:NSLocalizedString(@"直接退出", nil)
+                          blurActiveElement:YES completion:^{
+                __strong typeof(weakSelf) self3 = weakSelf;
+                if (!self3) return;
+                self3->_exitInProgress = NO;
+                for (NSMutableDictionary *p in self3.profiles) {
+                    if ([p[@"id"] isEqualToString:self3.currentProfileID]) {
+                        [p removeObjectForKey:@"interactionState"];
+                        [p removeObjectForKey:@"lastURL"];
+                        [p removeObjectForKey:@"suspended"];
+                        [p removeObjectForKey:@"suspendedAt"];
+                    }
+                }
+                [self3 clearSavedPageStateForProfileID:self3.currentProfileID];
+                [self3 saveProfiles];
+                [self3 loadGuideHomePage];
+                [self3 showToast:NSLocalizedString(@"已退出，数据已落盘保留", nil) success:YES];
+            }];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+        style:UIAlertActionStyleCancel handler:nil]];
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds),
+                   CGRectGetMaxY(self.view.bounds) - 1, 1, 1);
+    [self presentAlertQueued:alert];
+}
 - (void)exitToHome {
-    [self exitToHomeWithMessage:
-        NSLocalizedString(@"已保存并回到主页，站点与数据都保留", nil)];
+    [self presentExitChoice];
 }
 - (void)exitToHomeWithMessage:(NSString *)message {
     if (_exitInProgress) return;
@@ -2907,24 +3015,7 @@ static void HSRegisterDefaults(void) {
         // Record last page BEFORE the guide flag flips, so the guide
         // URL can never overwrite lastURL/interactionState.
         [self2 saveInteractionState];
-        BOOL hasSite = [self2 profileHasSite:self2.currentProfileID];
-        self2.guideShowing = YES;
-        self2.schemeHandler.rootDirectory =
-            [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"www"];
-        self2.schemeHandler.guideToken = self2.guideToken;
-        self2.schemeHandler.guideProfileName = self2.currentProfile[@"name"];
-        self2.schemeHandler.guideHasSite = hasSite;
-        self2.schemeHandler.expectedHost =
-            [self2 hostForProfileID:self2.currentProfileID];
-        NSString *urlString = [NSString stringWithFormat:@"app://%@/index.html",
-                               [self2 hostForProfileID:self2.currentProfileID]];
-        [self2.webView loadRequest:[NSURLRequest
-            requestWithURL:[NSURL URLWithString:urlString]
-               cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
-           timeoutInterval:30]];
-        [self2 setDockState:DockStateBright animated:YES];
-        [self2->_dockTimer invalidate];
-        [self2 updateDockButtons];
+        [self2 loadGuideHomePage];
         [self2 showToast:message success:YES];
     }];
 }
@@ -2934,6 +3025,14 @@ static void HSRegisterDefaults(void) {
         return;
     }
     HSLog(NSLocalizedString(@"从主页打开当前站点（恢复上次页面）", nil));
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:self.currentProfileID] &&
+            [p[@"suspended"] boolValue]) {
+            [p removeObjectForKey:@"suspended"];
+            [p removeObjectForKey:@"suspendedAt"];
+            [self saveProfiles];
+        }
+    }
     [self loadCurrentProfilePage];
     [self showToast:NSLocalizedString(@"已回到上次页面", nil) success:YES];
 }
@@ -3548,10 +3647,9 @@ static void HSRegisterDefaults(void) {
                     if (weakSelf.webView.canGoBack) [weakSelf.webView goBack];
                 }];
             } else {
-                HSLog(NSLocalizedString(@"返回键：没有上一页，回主页", nil));
+                HSLog(NSLocalizedString(@"返回键：没有上一页，弹出退出选择", nil));
                 [self dockCollapse];
-                [self exitToHomeWithMessage:
-                    NSLocalizedString(@"没有上一页，已保存并回到主页", nil)];
+                [self presentExitChoice];
             }
             break;
         case 1:

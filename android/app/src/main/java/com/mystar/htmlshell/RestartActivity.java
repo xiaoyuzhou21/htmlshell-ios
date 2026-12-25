@@ -58,6 +58,10 @@ public class RestartActivity extends Activity {
         attempts++;
         try {
             Intent intent = new Intent(this, MainActivity.class);
+            // Forward the profile-switch marker so MainActivity goes
+            // straight to the new profile's site (1.2.2 cold-start home
+            // applies to launcher/process-kill starts, not switches).
+            intent.putExtra(MainActivity.EXTRA_PROFILE_SWITCH, true);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                     | Intent.FLAG_ACTIVITY_CLEAR_TASK);
             startActivity(intent);

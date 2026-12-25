@@ -97,5 +97,17 @@
     <string name="settings_clear_data_desc">Cookies, localStorage and more for this profile</string>
     <string name="about_version">Version %1$s</string>
     <string name="dock_mode_changed">Dock visibility: %1$s</string>
+    <string name="exit_title">Leave this page?</string>
+    <string name="exit_subtitle">Suspend to resume in one tap, or exit and close the page — your data is kept either way.</string>
+    <string name="exit_suspend">Suspend page</string>
+    <string name="exit_suspend_desc">Keep this page exactly as-is and go home; tap “Resume suspended page” to continue</string>
+    <string name="exit_direct">Exit page</string>
+    <string name="exit_direct_desc">Close this page and go home; data is kept, next open starts at the site home</string>
+    <string name="guide_resume_suspended">Resume suspended page</string>
+    <string name="guide_continue_last">Continue last page</string>
+    <string name="guide_suspended_hint">Page suspended (%1$s) — state kept, tap below to resume</string>
+    <string name="guide_last_page_hint">Your last page is saved — tap below to continue, or import a new site</string>
+    <string name="toast_suspended">Suspended — page state kept</string>
+    <string name="toast_exited">Page closed — data kept</string>
 </resources>
 

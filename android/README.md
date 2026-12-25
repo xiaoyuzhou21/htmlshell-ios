@@ -34,7 +34,7 @@
 
 ## 安装
 
-`StarDock-android-1.2.1-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.2.2-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -49,7 +49,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.2.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.2.2-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -157,6 +157,21 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   `升级说明.md` §0。Android 版仅经模拟器轻度验证，可能存在
   潜在问题，邀请社区真机测试反馈。
 
+## 冷启动主页与退出选择（1.2.2）
+
+- **冷启动默认主页**：杀后台/进程被杀后重进（或点桌面图标冷启动），
+  默认进引导/配置主页，不自动跳回原 HTML；主页按钮显示「继续上次
+  页面」，主动点才恢复。热启动（进程未杀切回）保持原页面不变。
+  主动切换/新建/删除配置后的重启直达新配置站点，不落主页。
+- **退出可选挂起/直接退出**：点悬窗主页键，或无网页历史时按系统
+  返回键，弹出液态玻璃选择：①挂起——保留当前页面状态回主页，
+  主页显示「继续挂起的页面」一键恢复（进程被杀后标记与页面地址
+  仍保留）；②直接退出——关闭当前页面回主页，localStorage/Cookie/
+  配置数据落盘保留，下次从站点首页打开。取消留在原页面。
+- 1.2.2（versionCode 8）包名、minSdk 28 与 debug 签名不变，可覆盖
+  安装保留数据。Android 版仅经模拟器轻度验证，可能存在潜在问题，
+  邀请社区真机测试反馈。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
@@ -221,7 +236,7 @@ English, any other system language falls back to Chinese (default
 
 ## Install
 
-`StarDock-android-1.2.1-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.2.2-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -238,7 +253,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.2.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.2.2-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -381,6 +396,28 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   notes. The Android version has only been lightly verified on
   an emulator and may contain potential issues. Community
   testing on real devices is welcome.
+
+## Cold-start home & exit choice (1.2.2)
+
+- **Cold start lands on home**: after the process is killed (swiped
+  away / reclaimed) or on a launcher cold start, the app opens the
+  guide/profile home page instead of jumping straight back into the
+  HTML; the home button reads "Continue last page" and only a tap
+  restores it. A hot start (process alive) keeps the current page.
+  A user-initiated profile switch/create/delete restart goes straight
+  to the new profile's site, not home.
+- **Exit: suspend or exit directly**: the dock home button, or system
+  back with no web history, opens a liquid-glass choice: (1) Suspend
+  — keep the page exactly as-is, go home, resume in one tap via
+  "Resume suspended page" (marker + URL survive a process kill);
+  (2) Exit page — close the page and go home with localStorage /
+  cookies / profile data kept on disk; next open starts at the site
+  home. Cancel stays on the page.
+- 1.2.2 (versionCode 8) keeps the package name, minSdk 28 and the
+  same debug signature; install over the previous version to keep
+  data. The Android version has only been lightly verified on an
+  emulator and may contain potential issues; community testing on
+  real devices is welcome.
 
 ## Known limitations
 

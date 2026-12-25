@@ -97,5 +97,17 @@
     <string name="settings_clear_data_desc">清本配置的 Cookie、localStorage 等</string>
     <string name="about_version">版本 %1$s</string>
     <string name="dock_mode_changed">悬窗显隐：%1$s</string>
+    <string name="exit_title">离开当前页面？</string>
+    <string name="exit_subtitle">挂起可一键继续；直接退出则关闭页面，数据保留。</string>
+    <string name="exit_suspend">挂起页面</string>
+    <string name="exit_suspend_desc">保留当前页面状态回主页，点「继续挂起的页面」一键恢复</string>
+    <string name="exit_direct">直接退出</string>
+    <string name="exit_direct_desc">关闭当前页面回主页；数据保留，下次从站点首页打开</string>
+    <string name="guide_resume_suspended">继续挂起的页面</string>
+    <string name="guide_continue_last">继续上次页面</string>
+    <string name="guide_suspended_hint">页面已挂起（%1$s）— 状态保留，点下方一键继续</string>
+    <string name="guide_last_page_hint">上次页面已保存 — 点下方继续，或导入新站点</string>
+    <string name="toast_suspended">已挂起，页面状态保留</string>
+    <string name="toast_exited">已退出页面，数据保留</string>
 </resources>
 

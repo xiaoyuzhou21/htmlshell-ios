@@ -142,7 +142,7 @@
            stroke-linecap="round" stroke-linejoin="round">
         <path d="M5 12l7-7 7 7"/><path d="M7 10v9h10v-9"/>
       </svg>
-      <span data-i18n="resume">打开当前站点（回到上次页面）</span>
+      <span data-i18n="resume">继续上次页面</span>
     </button>
     <button class="big" id="importBtn" onclick="shell('importFile')">
       <svg viewBox="0 0 24 24" fill="none" stroke="#4a3503" stroke-width="2.2"
@@ -211,8 +211,10 @@ var SHELL_LANG="{{SHELL_LANG}}";
       pillAria: '当前配置，点按打开配置列表',
       currentPrefix: '当前配置：',
       storageSuffix: ' · 单独存储',
-      resume: '打开当前站点（回到上次页面）',
+      resume: '继续上次页面',
+      resumeSuspended: '继续挂起的页面',
       subHome: '已回到主页。站点与数据都保留，点下面继续，或导入新站点。',
+      subSuspended: '页面已挂起，状态保留。点下面一键恢复继续，或导入新站点。',
       importBig: '导入 HTML / ZIP',
       importFolder: '导入文件夹',
       profiles: '多开配置',
@@ -237,8 +239,10 @@ var SHELL_LANG="{{SHELL_LANG}}";
       pillAria: 'Current profile. Tap to open the profiles list',
       currentPrefix: 'Current profile: ',
       storageSuffix: ' · separate storage',
-      resume: 'Open Current Site (Back to Last Page)',
+      resume: 'Continue Last Page',
+      resumeSuspended: 'Resume Suspended Page',
       subHome: 'You are back Home. Your site and data are kept — continue below, or import a new site.',
+      subSuspended: 'Page suspended with its state kept. Resume below in one tap, or import a new site.',
       importBig: 'Import HTML / ZIP',
       importFolder: 'Import Folder',
       profiles: 'Profiles',
@@ -279,10 +283,15 @@ var SHELL_LANG="{{SHELL_LANG}}";
   applyI18n();
   // Exited-to-home with an existing site: offer resume, swap the sub.
   var SHELL_HAS_SITE = "{{HAS_SITE}}";
+  var SHELL_SUSPENDED = "{{SUSPENDED}}";
   if (SHELL_HAS_SITE === '1') {
     document.getElementById('resumeBtn').style.display = 'flex';
     var sub = document.querySelector('.sub');
-    if (sub) sub.textContent = T.subHome;
+    if (SHELL_SUSPENDED === '1') {
+      var label = document.querySelector('#resumeBtn [data-i18n="resume"]');
+      if (label) label.textContent = T.resumeSuspended;
+      if (sub) sub.textContent = T.subSuspended;
+    } else if (sub) sub.textContent = T.subHome;
   }
   function shell(action) {
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.shell) {

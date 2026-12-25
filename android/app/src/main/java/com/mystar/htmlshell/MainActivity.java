@@ -97,6 +97,11 @@ import java.util.Locale;
  * shadow/highlight and continuous (squircle) corners.
  */
 public class MainActivity extends Activity {
+    /** Intent extra: this cold start is a user-initiated profile switch
+     *  (via RestartActivity), so go straight to that profile's site
+     *  instead of the cold-start home page. */
+    public static final String EXTRA_PROFILE_SWITCH =
+            "com.mystar.htmlshell.extra.PROFILE_SWITCH";
     private static final int REQ_IMPORT = 1001;
     private static final int REQ_FILE_CHOOSER = 1002;
     private static final int REQ_PERMISSIONS = 1003;
@@ -131,6 +136,14 @@ public class MainActivity extends Activity {
     private Button guideOpenBtn, guideMinBtn;
     /** True while the guide/home page is shown over an imported site. */
     private boolean homeShown = false;
+    /** True after the user directly exited the page (1.2.2): the page is
+     *  closed (about:blank), its last-URL record is cleared, and flushes
+     *  must not re-record the old URL while the blank page settles.
+     *  Cleared when a site is opened/imported again. Data (cookies /
+     *  localStorage / profile config) is never touched by exiting. */
+    private boolean pageClosed = false;
+    /** Guards against stacking two exit-choice dialogs (dock + back). */
+    private boolean exitDialogShown = false;
     private SharedPreferences prefs;
     /** True once a profile switch restart is in flight (double-tap guard). */
     private boolean switching = false;
@@ -194,13 +207,38 @@ public class MainActivity extends Activity {
         buildDock();
         setContentView(root);
         registerPredictiveBack();
-        refreshGuide();
-        if (web != null && current.entry != null) {
-            // Restore the last page of this profile (recorded on every
-            // page finish and on every flush); fall back to the entry.
-            String last = prefs.getString(lastUrlKey(), null);
-            web.loadUrl(isRestorable(last) ? last : site.entryUrl());
+        // 1.2.2 cold start: after the process was killed (swiped away /
+        // system reclaim) or launched from the launcher, land on the
+        // guide/home page -- do NOT jump straight back into the HTML.
+        // The last page stays recorded; the home button offers
+        // "continue last page" / "resume suspended page" and only a tap
+        // restores it. Nothing is loaded into the WebView yet and no
+        // data is cleared. Two deliberate exceptions go straight to the
+        // site: (a) a user-initiated profile switch/create/delete restart
+        // (EXTRA_PROFILE_SWITCH via RestartActivity) -- landing on home
+        // there would just confuse; (b) import success / incoming share
+        // import, handled in runImport()/handleIncoming() below.
+        // A hot start (process alive, task brought forward) never reaches
+        // onCreate, and onNewIntent() does not reset homeShown/page, so
+        // the current page is kept exactly as left.
+        boolean profileSwitch = getIntent() != null
+                && getIntent().getBooleanExtra(EXTRA_PROFILE_SWITCH, false);
+        if (current.entry != null && profileSwitch) {
+            homeShown = false;
+            pageClosed = false;
+            // Switching into a profile resumes it: a stale suspended
+            // marker for it no longer applies once its page is shown.
+            prefs.edit().remove(suspendedKey()).commit();
+            if (web != null) {
+                String last = prefs.getString(lastUrlKey(), null);
+                web.loadUrl(isRestorable(last) ? last : site.entryUrl());
+            }
+            log("launch profile-switch -> site");
+        } else if (current.entry != null) {
+            homeShown = true;
+            log("launch cold -> home (last page kept for continue)");
         }
+        refreshGuide();
         if (web == null) {
             Toast.makeText(this, R.string.webview_unavailable,
                     Toast.LENGTH_LONG).show();
@@ -254,11 +292,14 @@ public class MainActivity extends Activity {
      *   fullscreen video -> exit fullscreen
      *   dock expanded    -> collapse dock
      *   web history      -> go back one page
-     *   no history       -> show home/guide page (data flushed first)
+     *   no history       -> exit-choice dialog (1.2.2): suspend the page
+     *                       (state kept, one-tap resume from home) or exit
+     *                       it directly (page closed, data kept, next
+     *                       open starts at the site entry); cancel stays.
      *   already home     -> minimize to launcher (moveTaskToBack);
      *                       the process and all site data stay intact.
-     * Back NEVER clears cache/history/storage and never finishes the
-     * activity, so no profile data can be lost by pressing back.
+     * Back NEVER clears cache/storage and never finishes the activity,
+     * so no profile data can be lost by pressing back.
      */
     private void handleBack() {
         if (customView != null) {
@@ -268,7 +309,7 @@ public class MainActivity extends Activity {
         } else if (!isHomeVisible() && web != null && web.canGoBack()) {
             web.goBack();
         } else if (!isHomeVisible()) {
-            goHome();
+            showExitChoice();
         } else {
             minimizeApp();
         }
@@ -278,24 +319,112 @@ public class MainActivity extends Activity {
         return current.entry == null || homeShown;
     }
 
-    /** Show the home/guide page over the site; site + data stay loaded. */
-    private void goHome() {
-        flushWebData("home");
-        homeShown = true;
-        refreshGuide();
-        log("back -> home");
-        Toast.makeText(this, R.string.toast_home, Toast.LENGTH_SHORT).show();
+    private String suspendedKey() {
+        return "suspended_" + Profiles.sanitize(current.id);
     }
 
-    /** Leave the site view and return to the last page. */
-    private void openSite() {
-        homeShown = false;
+    private boolean isSuspended() {
+        return prefs.getBoolean(suspendedKey(), false);
+    }
+
+    /**
+     * 1.2.2 exit choice, shown by the dock home button and by system
+     * back with no web history. Liquid-glass sheet (same showSheet as
+     * import/profiles/settings, so it inherits the glass dialog rim);
+     * Cancel / outside tap / system back all stay on the page -- no
+     * dead keys, every path does something visible.
+     */
+    private void showExitChoice() {
+        if (isHomeVisible() || exitDialogShown) return;
+        exitDialogShown = true;
+        showSheet(() -> exitDialogShown = false,
+                getString(R.string.exit_title),
+                getString(R.string.exit_subtitle),
+                new SheetItem("⏸", getString(R.string.exit_suspend),
+                        getString(R.string.exit_suspend_desc), false,
+                        this::suspendPage),
+                new SheetItem("✕", getString(R.string.exit_direct),
+                        getString(R.string.exit_direct_desc), false,
+                        this::exitPageDirectly));
+        // Cancel / outside tap / system back dismiss via showSheet's
+        // onDismiss hook (see showSheet overload), clearing the guard
+        // and staying on the page.
+    }
+
+    /**
+     * Suspend: flush + record the current URL, persist the suspended
+     * marker for this profile, and show home OVER the still-loaded page.
+     * The WebView keeps its exact state (scroll, JS, form input) for a
+     * one-tap resume while the process lives; if the process is killed
+     * meanwhile, the marker + recorded URL restore the same page from
+     * the cold-start home ("resume suspended page").
+     */
+    private void suspendPage() {
+        flushWebData("suspend");
+        prefs.edit().putBoolean(suspendedKey(), true).commit();
+        homeShown = true;
         refreshGuide();
-        if (web != null && web.getUrl() == null && current.entry != null) {
-            String last = prefs.getString(lastUrlKey(), null);
+        log("page suspended -> home");
+        Toast.makeText(this, R.string.toast_suspended,
+                Toast.LENGTH_SHORT).show();
+    }
+
+    /**
+     * Direct exit: close the current page and show home. Cookies are
+     * flushed and all site data (localStorage / IndexedDB / cookies /
+     * profile config) stays on disk untouched -- only the last-URL
+     * record and the suspended marker are cleared, so the next open
+     * starts from the site entry (home page). pageClosed stops later
+     * flushes (onPause/onStop/destroy) from re-recording the old URL
+     * while about:blank settles; the blank page's history is cleared
+     * on finish so back cannot resurrect the exited page. Cache and
+     * storage are deliberately NOT cleared.
+     */
+    private void exitPageDirectly() {
+        pageClosed = true;
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+        }
+        prefs.edit().remove(lastUrlKey()).remove(suspendedKey()).commit();
+        if (web != null) {
+            web.stopLoading();
+            web.loadUrl("about:blank");
+        }
+        homeShown = true;
+        refreshGuide();
+        // Cookie flush + storage probe; recordLastUrl is suppressed by
+        // pageClosed, so this cannot resurrect the exited URL.
+        flushWebData("exit-direct");
+        log("page exited directly -> home (data kept)");
+        Toast.makeText(this, R.string.toast_exited,
+                Toast.LENGTH_SHORT).show();
+    }
+
+    /**
+     * Open the site from home. A still-loaded page (suspended in this
+     * process) is simply revealed with its state intact; otherwise the
+     * recorded last page is restored (cold-start continue / suspended
+     * resume), or -- after a direct exit, which cleared the record --
+     * the site entry. Resuming clears the suspended marker.
+     */
+    private void openSite() {
+        if (current.entry == null) return;
+        boolean wasClosed = pageClosed;
+        boolean livePage = web != null && !wasClosed
+                && isRestorable(web.getUrl());
+        homeShown = false;
+        pageClosed = false;
+        if (isSuspended()) {
+            prefs.edit().remove(suspendedKey()).commit();
+        }
+        refreshGuide();
+        if (web != null && !livePage) {
+            String last = wasClosed ? null
+                    : prefs.getString(lastUrlKey(), null);
             web.loadUrl(isRestorable(last) ? last : site.entryUrl());
         }
-        log("home -> site");
+        log("home -> site" + (livePage ? " (live page)" : ""));
     }
 
     /**
@@ -325,7 +454,9 @@ public class MainActivity extends Activity {
     }
 
     private void recordLastUrl(String url) {
-        if (isRestorable(url)) {
+        // After a direct exit the old URL must never be re-recorded by a
+        // late flush/page-finish, or "next open from entry" would break.
+        if (!pageClosed && isRestorable(url)) {
             // commit() (synchronous) so the value survives an immediate
             // process kill / profile-switch restart.
             prefs.edit().putString(lastUrlKey(), url).commit();
@@ -476,6 +607,12 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                if (pageClosed && "about:blank".equals(url)) {
+                    // Direct exit settled: drop back/forward history so
+                    // the exited page cannot be navigated back to.
+                    // Storage/cookies/cache are untouched.
+                    view.clearHistory();
+                }
                 recordLastUrl(url);
                 updateDockButtons();
             }
@@ -807,13 +944,36 @@ public class MainActivity extends Activity {
         guide.setVisibility(show ? View.VISIBLE : View.GONE);
         if (guideOpenBtn != null) {
             guideOpenBtn.setVisibility(empty ? View.GONE : View.VISIBLE);
+            // 1.2.2: home distinguishes a suspended page, a saved last
+            // page (cold start), and a plain open (after direct exit).
+            if (!empty) {
+                String last = prefs.getString(lastUrlKey(), null);
+                boolean hasLast = !pageClosed && (isRestorable(last)
+                        || (web != null && isRestorable(web.getUrl())));
+                guideOpenBtn.setText(isSuspended()
+                        ? "⏸  " + getString(R.string.guide_resume_suspended)
+                        : hasLast
+                        ? "▶  " + getString(R.string.guide_continue_last)
+                        : "▶  " + getString(R.string.guide_open_site));
+            }
         }
         guideProfile.setText(getString(R.string.current_profile, displayName(current)));
         if (guideStatus != null) {
-            guideStatus.setText(empty
-                    ? getString(R.string.guide_empty_hint)
-                    : getString(R.string.guide_site_ready, current.entry));
+            if (empty) {
+                guideStatus.setText(R.string.guide_empty_hint);
+            } else if (isSuspended()) {
+                guideStatus.setText(getString(R.string.guide_suspended_hint,
+                        current.entry));
+            } else if (!pageClosed
+                    && isRestorable(prefs.getString(lastUrlKey(), null))
+                    && (web == null || !isRestorable(web.getUrl()))) {
+                guideStatus.setText(R.string.guide_last_page_hint);
+            } else {
+                guideStatus.setText(getString(R.string.guide_site_ready,
+                        current.entry));
+            }
         }
+        updateDockButtons();
         if (show && !wasVisible) {
             // Page transition: fade in + rise (respecting system
             // animation settings).
@@ -945,7 +1105,7 @@ public class MainActivity extends Activity {
         });
         homeBtn = dockRow("⌂", R.string.dock_home, v -> {
             setDockExpanded(false);
-            if (!isHomeVisible()) goHome();
+            if (!isHomeVisible()) showExitChoice();
         });
         fwdBtn = dockRow("→", R.string.dock_forward, v -> {
             if (web != null && web.canGoForward()) web.goForward();
@@ -1505,7 +1665,9 @@ public class MainActivity extends Activity {
                     current.entry = r.entry;
                     current.updatedAt = System.currentTimeMillis();
                     profiles.save();
-                    prefs.edit().remove(lastUrlKey()).commit();
+                    prefs.edit().remove(lastUrlKey())
+                            .remove(suspendedKey()).commit();
+                    pageClosed = false;
                     homeShown = false;
                     site = new LocalSite(profiles.wwwDir(current.id), current.entry);
                     refreshGuide();
@@ -1796,6 +1958,9 @@ public class MainActivity extends Activity {
                     + committed + " saved=" + saved + ")");
             try {
                 Intent intent = new Intent(this, RestartActivity.class);
+                // User-initiated switch: the relaunched MainActivity goes
+                // straight to the new profile's site, not cold-start home.
+                intent.putExtra(EXTRA_PROFILE_SWITCH, true);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_CLEAR_TASK);
                 startActivity(intent);
@@ -1870,7 +2035,9 @@ public class MainActivity extends Activity {
                                 web.clearHistory();
                                 web.clearFormData();
                             }
-                            prefs.edit().remove(lastUrlKey()).commit();
+                            prefs.edit().remove(lastUrlKey())
+                                    .remove(suspendedKey()).commit();
+                            pageClosed = false;
                             log("web data cleared");
                             Toast.makeText(this, R.string.cleared,
                                     Toast.LENGTH_SHORT).show();
@@ -2181,6 +2348,11 @@ public class MainActivity extends Activity {
      */
     private void showSheet(String title, String subtitle,
                            SheetItem... items) {
+        showSheet(null, title, subtitle, items);
+    }
+
+    private void showSheet(Runnable onDismiss, String title,
+                           String subtitle, SheetItem... items) {
         LinearLayout col = sheetColumn();
         TextView titleView = text(title, 20, ink());
         titleView.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
@@ -2241,6 +2413,9 @@ public class MainActivity extends Activity {
         holder[0] = builder().setView(scroll)
                 .setNegativeButton(R.string.cancel, null)
                 .create();
+        if (onDismiss != null) {
+            holder[0].setOnDismissListener(d -> onDismiss.run());
+        }
         holder[0].show();
     }
 
