@@ -1547,6 +1547,110 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
     return @"gb18030";
 }
 
+// Import content sniffing (WeChat compatibility): files forwarded
+// through WeChat/QQ "open in other app" often arrive with the
+// extension lost, a temp name (mmexport<timestamp>), or a doubled
+// extension (file.html.1), so the import pipeline must not rely on
+// the extension alone. Returns @"zip" for ZIP magic (PK\x03\x04 /
+// empty-archive PK\x05\x06 / spanned PK\x07\x08 -- a .stardock or
+// .htmlshell package is a ZIP, and its root manifest.json is then
+// recognized after extraction exactly as before), @"html" for
+// HTML-looking content, or nil when neither matches.
+static NSString *HSImportSniffedKindAtPath(NSString *path) {
+    if (!path.length) return nil;
+    NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!h) return nil;
+    NSData *head = [h readDataOfLength:8192];
+    [h closeFile];
+    const unsigned char *b = head.bytes;
+    if (head.length >= 4 && b[0] == 'P' && b[1] == 'K' &&
+        ((b[2] == 0x03 && b[3] == 0x04) ||
+         (b[2] == 0x05 && b[3] == 0x06) ||
+         (b[2] == 0x07 && b[3] == 0x08)))
+        return @"zip";
+    NSString *text = nil;
+    if (head.length >= 2 && b[0] == 0xFF && b[1] == 0xFE)
+        text = [[NSString alloc] initWithData:head
+                                     encoding:NSUTF16LittleEndianStringEncoding];
+    else if (head.length >= 2 && b[0] == 0xFE && b[1] == 0xFF)
+        text = [[NSString alloc] initWithData:head
+                                     encoding:NSUTF16BigEndianStringEncoding];
+    if (!text)
+        text = [[NSString alloc] initWithData:head
+                                     encoding:NSISOLatin1StringEncoding];
+    if (!text.length) return nil;
+    NSMutableCharacterSet *trimSet =
+        [NSCharacterSet.whitespaceAndNewlineCharacterSet mutableCopy];
+    [trimSet addCharactersInString:
+        [NSString stringWithFormat:@"%C", (unichar)0xFEFF]];
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:trimSet];
+    // A real page/fragment starts with a tag; plain text that merely
+    // mentions markup later is not imported as HTML.
+    if (![trimmed hasPrefix:@"<"]) return nil;
+    NSString *lower = trimmed.lowercaseString;
+    for (NSString *marker in @[@"<!doctype html", @"<html", @"<head",
+             @"<body", @"<meta", @"<title", @"<script", @"<style",
+             @"<link", @"<div", @"<main", @"<section", @"<article",
+             @"<canvas", @"<svg", @"<form", @"<table", @"<ul", @"<ol",
+             @"<p>", @"<p ", @"<a ", @"<h1", @"<button", @"<input",
+             @"<!--"]) {
+        if ([lower containsString:marker]) return @"html";
+    }
+    return nil;
+}
+// Suggested new-profile name from an import file name: strip the
+// extension chain (site.stardock, page.html.1, pack.zip.tmp) and
+// drop names that carry no meaning (index/download/mmexport<ts>/
+// tmp...) so the field stays blank for auto-naming / package
+// manifest name adoption instead of pre-filling junk.
+static NSString *HSSuggestedProfileNameForFileName(NSString *fileName) {
+    NSString *name = [fileName.lastPathComponent
+        stringByRemovingPercentEncoding] ?: fileName.lastPathComponent;
+    NSSet<NSString *> *stripExts = [NSSet setWithArray:
+        @[@"html", @"htm", @"xhtml", @"zip", @"stardock", @"htmlshell",
+          @"tmp", @"part", @"partial", @"download", @"crdownload",
+          @"dat", @"bin", @"txt"]];
+    while (name.pathExtension.length) {
+        NSString *ext = name.pathExtension.lowercaseString;
+        BOOL numeric = [ext rangeOfCharacterFromSet:
+            NSCharacterSet.decimalDigitCharacterSet.invertedSet].location ==
+            NSNotFound;
+        if (!numeric && ![stripExts containsObject:ext]) break;
+        name = name.stringByDeletingPathExtension;
+    }
+    name = [name stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *lower = name.lowercaseString;
+    if (!name.length || [lower isEqualToString:@"index"] ||
+        [lower isEqualToString:@"main"] ||
+        [lower isEqualToString:@"download"] ||
+        [lower isEqualToString:@"file"] ||
+        [lower hasPrefix:@"mmexport"] || [lower hasPrefix:@"tmp"] ||
+        [lower hasPrefix:@"temp"])
+        return @"";
+    return HSSanitizedDisplayString(name, 60);
+}
+// Suggested new-profile name from inline deep-link HTML: its
+// <title>, or @"" when there is none.
+static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
+    if (!html.length) return @"";
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression
+            regularExpressionWithPattern:@"<title[^>]*>([^<]{1,120})</title>"
+                                 options:NSRegularExpressionCaseInsensitive
+                                   error:nil];
+    });
+    NSString *head = html.length > 65536
+        ? [html substringToIndex:65536] : html;
+    NSTextCheckingResult *m = [re firstMatchInString:head options:0
+                                               range:NSMakeRange(0, head.length)];
+    if (!m || m.numberOfRanges < 2) return @"";
+    return HSSanitizedDisplayString(
+        [head substringWithRange:[m rangeAtIndex:1]], 60) ?: @"";
+}
+
 #pragma mark - Scheme handler (app://p-<profile>/)
 
 @interface LocalSchemeHandler : NSObject <WKURLSchemeHandler>
@@ -8124,6 +8228,23 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         BOOL isDir = NO;
         BOOL exists = url && [fm fileExistsAtPath:url.path isDirectory:&isDir];
         NSString *ext = url.pathExtension.lowercaseString;
+        // Content sniffing fallback (WeChat etc. lose/double the
+        // extension): ZIP magic or HTML content decides the branch
+        // when it disagrees with the name; a .stardock manifest
+        // inside a sniffed ZIP is still recognized below. Only
+        // when sniffing is inconclusive does the extension rule.
+        NSString *sniffedKind = (exists && !isDir)
+            ? HSImportSniffedKindAtPath(url.path) : nil;
+        BOOL sniffedZip = [sniffedKind isEqualToString:@"zip"];
+        BOOL sniffedHTML = [sniffedKind isEqualToString:@"html"];
+        BOOL isHTMLImport = !isDir && (sniffedHTML ||
+            (!sniffedZip && ([ext isEqualToString:@"html"] ||
+                             [ext isEqualToString:@"htm"] ||
+                             [ext isEqualToString:@"xhtml"])));
+        BOOL isArchiveImport = isDir || sniffedZip ||
+            (!sniffedHTML && ([ext isEqualToString:@"zip"] ||
+                              [ext isEqualToString:@"htmlshell"] ||
+                              [ext isEqualToString:@"stardock"]));
         NSData *inlineData = [options[@"inlineData"] isKindOfClass:NSData.class] ? options[@"inlineData"] : nil; // clipboard HTML
         long long fileCount = 0;
         unsigned long long totalBytes = 0;
@@ -8161,9 +8282,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             }
         } else if (!exists) {
             error = ShellError(NSLocalizedString(@"选中的文件不存在或无法访问。", nil));
-        } else if (!isDir && ([ext isEqualToString:@"html"] ||
-                              [ext isEqualToString:@"htm"] ||
-                              [ext isEqualToString:@"xhtml"])) {
+        } else if (isHTMLImport) {
             NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
             totalBytes = [attrs[NSFileSize] unsignedLongLongValue];
             if (totalBytes > 2ULL * 1024 * 1024 * 1024) {
@@ -8188,9 +8307,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     error = ShellError(NSLocalizedString(@"导入单个 HTML 失败。", nil));
                 fileCount = 1;
             }
-        } else if (isDir || [ext isEqualToString:@"zip"] ||
-                   [ext isEqualToString:@"htmlshell"] ||
-                   [ext isEqualToString:@"stardock"]) {
+        } else if (isArchiveImport) {
             [fm removeItemAtPath:staging error:nil];
             [fm createDirectoryAtPath:staging withIntermediateDirectories:YES
                            attributes:nil error:nil];
@@ -8660,11 +8777,19 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 @[@"zip", @"stardock", @"htmlshell", @"html", @"htm",
                   @"xhtml"]];
             if (![allowedExts containsObject:name.pathExtension.lowercaseString]) {
+                // Extension lost/doubled (file.html.1, mmexport<ts>):
+                // sniff the downloaded bytes before guessing from
+                // MIME, and rebuild a clean base name.
+                NSString *sniffedKind =
+                    HSImportSniffedKindAtPath(location.path);
                 NSString *mime = response.MIMEType ?: @"";
-                NSString *base = name.stringByDeletingPathExtension;
+                NSString *base =
+                    HSSuggestedProfileNameForFileName(name);
                 if (!base.length) base = @"download";
+                BOOL asZip = [sniffedKind isEqualToString:@"zip"] ||
+                    (!sniffedKind && [mime containsString:@"zip"]);
                 name = [base stringByAppendingPathExtension:
-                    [mime containsString:@"zip"] ? @"zip" : @"html"];
+                    asZip ? @"zip" : @"html"];
             }
             NSString *tmp = [NSTemporaryDirectory()
                 stringByAppendingPathComponent:
@@ -12023,14 +12148,25 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self buildResultView];
     [self showState:self.optionsView];
     if (hasExternalSource) {
-        [self updateTargetLabel];
-        if (self.deepLinkName.length) {
-            // name= suggestion: pre-select 新建配置 with the name
-            // filled in; the user can still switch back to overwrite.
-            self.nameFieldForNew.text = self.deepLinkName;
-            self.targetModeSeg.selectedSegmentIndex = 1;
-            [self targetModeChanged];
-        }
+        // External sources (share sheet / 打开方式 file, deep-link
+        // download, deep-link HTML) default to 新建配置导入 so a
+        // shared file never silently overwrites the current
+        // profile; the user can still switch back to 覆盖当前配置
+        // (which then asks for overwrite confirmation as before).
+        // In-app imports keep the overwrite-current default.
+        NSString *suggestedName = self.deepLinkName;
+        if (!suggestedName.length && self.externalURL)
+            suggestedName = HSSuggestedProfileNameForFileName(
+                self.externalURL.lastPathComponent);
+        if (!suggestedName.length && self.deepLinkRemoteURL)
+            suggestedName = HSSuggestedProfileNameForFileName(
+                self.deepLinkRemoteURL.lastPathComponent);
+        if (!suggestedName.length && self.deepLinkText.length)
+            suggestedName =
+                HSSuggestedProfileNameForHTMLText(self.deepLinkText);
+        self.nameFieldForNew.text = suggestedName ?: @"";
+        self.targetModeSeg.selectedSegmentIndex = 1;
+        [self targetModeChanged];
     } else if (self.initialAction) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -12217,6 +12353,15 @@ static UILabel *HSSectionTitle(NSString *title) {
         HSLayoutRowControl(cleanRow, w);
         [self.optionsView addSubview:cleanRow];
         y += 52 + 8;
+        // WeChat import guidance: the share/open-in path is the one
+        // users actually take for forwarded files, and it defaults
+        // to a new profile (never overwrites the current one).
+        UILabel *wechatGuide = HSLabel(
+            NSLocalizedString(@"从微信导入：微信里点开文件 → 右上角 … → 用其他应用打开 → 选星坞。分享/打开方式进来的文件默认新建配置导入，不会覆盖当前配置（也可在上方改选覆盖）。文件名丢了扩展名也没关系，星坞会按内容识别 HTML / ZIP / 星坞包。", nil),
+            13, UIFontWeightRegular, HSTextSecondary());
+        wechatGuide.frame = CGRectMake(0, y, w, 78);
+        [self.optionsView addSubview:wechatGuide];
+        y += 78 + 8;
     }
     UILabel *footnote = HSLabel(
         NSLocalizedString(@"ZIP/.stardock/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 用星坞打开 .html/.zip/.stardock，或点 stardock://import 深链进来（都会先确认，不静默安装）。", nil),
@@ -12320,6 +12465,13 @@ static UILabel *HSSectionTitle(NSString *title) {
     }
 }
 - (void)updateTargetLabel {
+    if (self.targetModeSeg.selectedSegmentIndex == 1) {
+        // Say so plainly: the prominent target pill must not keep
+        // naming the current profile while 新建 is selected.
+        self.targetLabel.text =
+            NSLocalizedString(@"目标：新建配置（不覆盖当前配置）", nil);
+        return;
+    }
     NSDictionary *current = self.shell.currentProfile;
     BOOL hasSite = [self.shell profileHasSite:current[@"id"]];
     self.targetLabel.text = [NSString stringWithFormat:NSLocalizedString(@"目标：%@ · 单独存储%@", nil),
@@ -12351,8 +12503,9 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.optionsView.frame = f;
     self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width,
                                              f.size.height + 24);
-    // Only grab focus on a user tap (view on screen); the deep-link
-    // name= pre-selection runs in viewDidLoad and must not pop the
+    [self updateTargetLabel];
+    // Only grab focus on a user tap (view on screen); the external
+    // pre-selection runs in viewDidLoad and must not pop the
     // keyboard over the confirmation sheet.
     if (newProfile && self.view.window)
         [self.nameFieldForNew becomeFirstResponder];
@@ -12491,19 +12644,26 @@ static UILabel *HSSectionTitle(NSString *title) {
         [self startImportWithURL:url];
         return;
     }
-    // Extension gate (picker is intentionally permissive).
+    // Extension gate (picker is intentionally permissive), with a
+    // content-sniffing fallback: WeChat-forwarded files often lose
+    // the extension or gain a doubled one (file.html.1,
+    // mmexport<timestamp>), so ZIP magic / HTML content also pass.
+    NSString *sniffedKind = HSImportSniffedKindAtPath(url.path);
     NSSet<NSString *> *htmlExts = [NSSet setWithArray:@[@"html", @"htm", @"xhtml"]];
     NSSet<NSString *> *packExts = [NSSet setWithArray:@[@"zip", @"htmlshell", @"stardock"]];
     BOOL ok = NO;
     NSString *want = nil;
     if ([self.pendingKind isEqualToString:@"single"]) {
-        ok = [htmlExts containsObject:ext];
+        ok = [htmlExts containsObject:ext] ||
+             [sniffedKind isEqualToString:@"html"];
         want = NSLocalizedString(@".html / .htm / .xhtml 单个文件", nil);
     } else if ([self.pendingKind isEqualToString:@"backup"]) {
-        ok = [packExts containsObject:ext];
+        ok = [packExts containsObject:ext] ||
+             [sniffedKind isEqualToString:@"zip"];
         want = NSLocalizedString(@".htmlshell 配置备份包（或 .zip / .stardock）", nil);
     } else {
-        ok = [htmlExts containsObject:ext] || [packExts containsObject:ext];
+        ok = [htmlExts containsObject:ext] || [packExts containsObject:ext] ||
+             sniffedKind.length > 0;
         want = NSLocalizedString(@".html / .htm / .xhtml 文件，或 .zip 整站包 / .stardock 星坞包 / .htmlshell 备份包", nil);
     }
     if (!ok) {
@@ -12511,7 +12671,7 @@ static UILabel *HSSectionTitle(NSString *title) {
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:NSLocalizedString(@"这个文件不能导入", nil)
                              message:[NSString stringWithFormat:
-                NSLocalizedString(@"你选的是「%@」%@，这里需要 %@。\n\n如果你的页面是 .html，请确认文件名以 .html 结尾再选；整站请先打成 .zip 或 .stardock。原站点没有被改动。", nil),
+                NSLocalizedString(@"你选的是「%@」%@，这里需要 %@，且内容也识别不出是 HTML / ZIP / 星坞包。\n\n微信转发的文件常丢扩展名，星坞已按内容识别；识别不了的请确认原文件是 .html 单页，或先把整站打成 .zip / .stardock 再选。原站点没有被改动。", nil),
                 url.lastPathComponent,
                 ext.length ? [NSString stringWithFormat:@"（.%@）", ext] : @"",
                 want]
@@ -12527,6 +12687,12 @@ static UILabel *HSSectionTitle(NSString *title) {
         [self presentViewController:alert animated:YES completion:nil];
         return;
     }
+    // New-profile import with a blank name field: suggest the
+    // picked file's name (extension chain stripped).
+    if (self.targetModeSeg.selectedSegmentIndex == 1 &&
+        !self.nameFieldForNew.text.length)
+        self.nameFieldForNew.text =
+            HSSuggestedProfileNameForFileName(url.lastPathComponent);
     [self startImportWithURL:url];
 }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {

@@ -547,7 +547,7 @@
 "不支持的 .stardock 包格式版本（formatVersion=%ld），请升级星坞后重试。已取消导入，原内容未动。" = "Unsupported .stardock package format version (formatVersion=%ld); update StarDock and retry. Import cancelled, existing content untouched.";
 "不支持的文件类型（.%@）。请选择 .html、.zip 整站包、.stardock 星坞包、配置备份包，或整个文件夹。" = "Unsupported file type (.%@). Choose .html, a .zip site pack, a .stardock package, a profile backup, or a whole folder.";
 "作者：%@" = "Author: %@";
-"你选的是「%@」%@，这里需要 %@。\n\n如果你的页面是 .html，请确认文件名以 .html 结尾再选；整站请先打成 .zip 或 .stardock。原站点没有被改动。" = "You picked \"%@\"%@; this needs %@.\n\nIf your page is .html, make sure the file name ends in .html; pack a whole site as .zip or .stardock first. The existing site was not changed.";
+"你选的是「%@」%@，这里需要 %@，且内容也识别不出是 HTML / ZIP / 星坞包。\n\n微信转发的文件常丢扩展名，星坞已按内容识别；识别不了的请确认原文件是 .html 单页，或先把整站打成 .zip / .stardock 再选。原站点没有被改动。" = "You picked \"%@\"%@; this needs %@, and its contents are not recognizable as HTML / ZIP / a StarDock package either.\n\nFiles forwarded through WeChat often lose their extension, so StarDock already checks the contents; if that fails, make sure the original is an .html page, or pack the whole site as .zip / .stardock first. The existing site was not changed.";
 "剪贴板" = "Clipboard";
 "剪贴板是空的。先复制一个 .zip/.stardock/.html 链接，或一段 HTML 代码，再回来导入。" = "The clipboard is empty. Copy a .zip/.stardock/.html link or some HTML code first, then import.";
 "剪贴板里既不是链接，也不像 HTML 代码。请复制 .zip/.stardock/.html 链接或完整的 HTML 代码再试。" = "The clipboard holds neither a link nor HTML code. Copy a .zip/.stardock/.html link or complete HTML code and retry.";
@@ -841,3 +841,5 @@
 "用法：stardock://open?profile=配置ID。配置ID不用手填，在配置列表长按某个配置，选「添加到主屏幕」即可复制现成的直达链接。" = "Usage: stardock://open?profile=<profile ID>. You do not need to type the ID: long-press a profile in the profile list and choose “Add to Home Screen” to copy a ready-made direct link.";
 "导入正在进行" = "Import in progress";
 "等这次导入完成后再点主屏幕图标打开配置，以免切换打断导入。" = "Wait for this import to finish, then tap the Home Screen icon again, so switching profiles does not interrupt the import.";
+"目标：新建配置（不覆盖当前配置）" = "Target: new profile (current profile untouched)";
+"从微信导入：微信里点开文件 → 右上角 … → 用其他应用打开 → 选星坞。分享/打开方式进来的文件默认新建配置导入，不会覆盖当前配置（也可在上方改选覆盖）。文件名丢了扩展名也没关系，星坞会按内容识别 HTML / ZIP / 星坞包。" = "Importing from WeChat: open the file in WeChat → … at the top right → Open in Other App → choose StarDock. Files shared or opened into StarDock default to a new profile and never overwrite the current one (you can switch to overwrite above). Lost file extensions are fine — StarDock recognizes HTML / ZIP / StarDock packages by their contents.";
