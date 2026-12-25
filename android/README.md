@@ -31,10 +31,14 @@
 - **中英双语，跟随系统语言** — 中文默认；系统中文→中文，系统英文→
   英文，其他语言回退中文。
 - **自检日志** — 设置里可看最近操作与崩溃记录，方便截图反馈。
+- **GitHub 链接与更新自检（1.5.1）** — 设置 → 关于里有仓库 / 最新
+  Release / 反馈 Issue / 安装页链接行（系统浏览器打开）、安装源
+  （apps.json）一键复制，以及检查更新：启动后静默检查一次，关于页
+  可手动检查；有新版弹窗提醒，可去下载、稍后或关闭该版本提醒。
 
 ## 安装
 
-`StarDock-android-1.5-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.5.1-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -49,7 +53,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.5-debug.apk
+./build.sh                              # -> build/StarDock-android-1.5.1-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -267,6 +271,24 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   经模拟器轻度验证，局域网联机未经真机双机验证，可能存在潜在
   问题，邀请社区真机测试反馈。
 
+## GitHub 链接与更新自检（1.5.1）
+
+- 设置 → 关于新增链接行：GitHub 仓库、最新 Release、反馈 Issue、
+  安装页（均用系统浏览器打开，无浏览器时有提示不崩），以及「复制
+  安装源地址」（apps.json 源地址复制到剪贴板并 Toast 提示）。
+- 更新自检：启动后延迟静默检查一次，关于页「检查更新」可手动检查。
+  后台请求 GitHub 最新 Release 接口（8 秒超时）；Android 版本从
+  Release 资产名 `StarDock-android-X.Y.Z`（或发布说明中的 Android
+  版号）读取，与当前版本比较——仓库 tag 是 v3.x 级版本，绝不直接
+  与 Android 版号比大小误报。取不到 Android 版号时启动静默不弹，
+  手动检查提示去 Release 页查看；无网时启动静默、手动提示失败。
+- 有新版弹窗：新版本号、去下载（打开 Release 页）、稍后、关闭该
+  版本提醒（记住忽略的版本，之后启动不再为该版弹窗；手动检查仍
+  如实报告）。手动检查无新版提示已是最新。
+- 1.5.1（versionCode 13）包名 `com.mystar.htmlshell`、minSdk 28 与
+  debug 签名不变，可覆盖安装保留数据。实验版标注不变：Android 版
+  仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
@@ -328,10 +350,16 @@ English, any other system language falls back to Chinese (default
   back to Chinese.
 - **Self-check log** — Settings → Self-check log shows recent actions
   and crash records, handy for screenshots in bug reports.
+- **GitHub links & update self-check (1.5.1)** — Settings → About
+  links to the repository / latest release / issue tracker / install
+  page (system browser), copies the apps.json install-source URL,
+  and checks for updates: once silently after launch, or manually
+  from About. A newer build prompts with download / later / ignore
+  this version.
 
 ## Install
 
-`StarDock-android-1.5-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.5.1-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -348,7 +376,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.5-debug.apk
+./build.sh                              # -> build/StarDock-android-1.5.1-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -648,6 +676,35 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   previous version to keep data. Experimental: the Android
   version has only been lightly verified on an emulator and LAN
   multiplayer is not yet verified on two real devices; community
+  testing on real devices is welcome.
+
+## GitHub links & update self-check (1.5.1)
+
+- Settings → About gains link rows: GitHub repository, latest
+  release, report an issue and the install page (all open in the
+  system browser; a toast, not a crash, when no browser exists),
+  plus "Copy install-source URL" (apps.json source to the
+  clipboard with a confirmation toast).
+- Update self-check: one silent check shortly after launch, plus a
+  manual "Check for updates" in About. It queries the GitHub
+  latest-release API in the background (8s timeouts) and reads the
+  Android version from the release asset name
+  `StarDock-android-X.Y.Z` (or the Android version stated in the
+  release notes) — the repo tag is a v3.x-level version and is
+  never compared against the Android version. If no Android
+  version can be determined, the silent check stays quiet and a
+  manual check points at the release page; offline is silent at
+  startup and reported on manual check.
+- A newer build prompts with the new version number, Download
+  (opens the release page), Later, and Ignore this version
+  (remembered, so that version stops prompting at startup; a
+  manual check still reports it). Manual check with no newer
+  build says you are already on the latest version.
+- 1.5.1 (versionCode 13) keeps package `com.mystar.htmlshell`,
+  minSdk 28 and the same debug signature; install over the
+  previous version to keep data. Experimental labelling is
+  unchanged: the Android version has only been lightly verified
+  on an emulator and may contain potential issues; community
   testing on real devices is welcome.
 
 ## Known limitations

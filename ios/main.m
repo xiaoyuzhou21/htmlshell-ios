@@ -1,4 +1,9 @@
-// 星坞 StarDock v3.6 — HTML runner shell
+// 星坞 StarDock v3.6.1 — HTML runner shell
+// v3.6.1 GitHub 链接 + 更新自检：设置「关于」区仓库/Release/Issue/
+// 安装源（复制）/安装页链接（系统浏览器打开）+「检查更新」；启动后
+// 延迟静默查 GitHub 最新 Release，优先按 StarDock-X.Y.Z-unsigned.ipa
+// 资产名里的 iOS 版本比较（防电脑版发版误报），取不到退回 tag 比较；
+// 有新版弹窗（去下载/稍后/不再提醒此版本，忽略 tag 持久化）。
 // v3.6 试验性局域网组网联机：Bonjour _stardock._tcp 发现 + TCP
 // newline-JSON 协议 v1（与 Android 互通），4 位配对码建房/加入、
 // 主机中继广播、window.StarDockLAN JS 桥 + stardock-lan 事件、
@@ -1995,6 +2000,9 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)showToast:(NSString *)text;
 - (void)showToast:(NSString *)text success:(BOOL)success;
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message;
+// v3.6.1 update self-check (manual=NO is the silent launch check)
+- (void)checkForUpdateManual:(BOOL)manual
+                  completion:(void (^)(void))completion;
 - (void)applyDockSettings;
 // v3.5 screen adaptation: per profile x orientation (spec §4).
 // Flat dict: mode/allowIntrusion/dockAutoFade (per profile) +
@@ -2218,6 +2226,120 @@ static void HSRegisterDefaults(void) {
     }];
 }
 
+
+#pragma mark - GitHub links + update self-check (v3.6.1)
+
+// Canonical project links, shared by Settings > About rows and the
+// update reminder. All open in the system browser (never in-app),
+// except the install-source URL which is copied to the pasteboard.
+static NSString * const kHSGitHubRepoURL =
+    @"https://github.com/xiaoyuzhou21/htmlshell-ios";
+static NSString * const kHSGitHubLatestReleaseURL =
+    @"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/latest";
+static NSString * const kHSGitHubIssuesURL =
+    @"https://github.com/xiaoyuzhou21/htmlshell-ios/issues";
+static NSString * const kHSInstallSourceURL =
+    @"https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json";
+static NSString * const kHSInstallPageURL =
+    @"https://xiaoyuzhou21.github.io/htmlshell-ios/";
+static NSString * const kHSGitHubLatestReleaseAPIURL =
+    @"https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest";
+// Tag the user chose "don't remind me about this version" for; the
+// silent launch check stays quiet for exactly that tag (a manual
+// check still shows it, and a newer tag reminds again).
+static NSString * const kUpdateIgnoredTag = @"update.ignoredTag";
+
+static void HSOpenExternalURLString(NSString *urlString,
+                                    void (^completion)(BOOL ok)) {
+    NSURL *url = [NSURL URLWithString:urlString ?: @""];
+    if (!url || ![url.scheme isEqualToString:@"https"]) {
+        if (completion) completion(NO);
+        return;
+    }
+    [UIApplication.sharedApplication openURL:url options:@{}
+        completionHandler:^(BOOL ok) {
+            if (completion) completion(ok);
+        }];
+}
+
+// Leading numeric version -> components ("v3.6.1" -> [3,6,1],
+// "3.7.0-beta" -> [3,7,0]); nil when there is no leading number.
+static NSArray<NSNumber *> *HSVersionComponents(NSString *version) {
+    if (![version isKindOfClass:NSString.class]) return nil;
+    NSString *v = [version stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([v hasPrefix:@"v"] || [v hasPrefix:@"V"])
+        v = [v substringFromIndex:1];
+    NSMutableArray<NSNumber *> *parts = [NSMutableArray array];
+    NSUInteger i = 0;
+    while (i < v.length) {
+        NSUInteger start = i;
+        while (i < v.length) {
+            unichar c = [v characterAtIndex:i];
+            if (c < '0' || c > '9') break;
+            i++;
+        }
+        if (start == i) return nil; // empty segment ("3..1", "abc")
+        [parts addObject:@([[v substringWithRange:
+            NSMakeRange(start, i - start)] integerValue])];
+        if (i < v.length && [v characterAtIndex:i] == '.') {
+            i++;
+            if (i >= v.length) return nil; // trailing dot
+            continue;
+        }
+        break; // suffix like "-beta" ends the numeric version
+    }
+    return parts.count ? parts : nil;
+}
+
+// Numeric-segment compare, missing segments count as 0
+// ("3.6" == "3.6.0" < "3.6.1" < "3.7" < "3.10").
+static NSComparisonResult HSCompareVersions(NSString *a, NSString *b) {
+    NSArray<NSNumber *> *ca = HSVersionComponents(a);
+    NSArray<NSNumber *> *cb = HSVersionComponents(b);
+    if (!ca || !cb) return NSOrderedSame;
+    NSUInteger n = MAX(ca.count, cb.count);
+    for (NSUInteger i = 0; i < n; i++) {
+        NSInteger va = i < ca.count ? ca[i].integerValue : 0;
+        NSInteger vb = i < cb.count ? cb[i].integerValue : 0;
+        if (va != vb)
+            return va > vb ? NSOrderedDescending : NSOrderedAscending;
+    }
+    return NSOrderedSame;
+}
+
+// iOS version from the Release assets: the X.Y.Z in
+// "StarDock-X.Y.Z-unsigned.ipa" (highest if several). This is the
+// primary comparison source so a desktop/Android-only Release with
+// a higher repo tag never false-alarms an iOS update; callers fall
+// back to tag_name only when no such asset exists.
+static NSString *HSIOSVersionFromReleaseAssets(id assets) {
+    if (![assets isKindOfClass:NSArray.class]) return nil;
+    NSString *prefix = @"StarDock-";
+    NSString *suffix = @"-unsigned.ipa";
+    NSCharacterSet *notVersion = [[NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789."] invertedSet];
+    NSString *best = nil;
+    for (id item in (NSArray *)assets) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        id name = ((NSDictionary *)item)[@"name"];
+        if (![name isKindOfClass:NSString.class]) continue;
+        NSString *file = (NSString *)name;
+        if (![file hasPrefix:prefix] || ![file hasSuffix:suffix] ||
+            file.length <= prefix.length + suffix.length) continue;
+        NSString *candidate = [file substringWithRange:NSMakeRange(
+            prefix.length,
+            file.length - prefix.length - suffix.length)];
+        if ([candidate rangeOfCharacterFromSet:notVersion].location
+                != NSNotFound ||
+            !HSVersionComponents(candidate)) continue;
+        if (!best || HSCompareVersions(candidate, best)
+                == NSOrderedDescending)
+            best = candidate;
+    }
+    return best;
+}
+
 @implementation ShellViewController {
     NSString *_v1SyncSignature;
     NSString *_wwwSignature;
@@ -2253,6 +2375,8 @@ static void HSRegisterDefaults(void) {
     BOOL _suspendedToggleAnimating; // refresh must not snap mid-spring
     NSInteger _suspendedToggleGeneration; // stale spring completions
     NSString *_lastScreenSignature; // dedupe CSS-var pushes to page
+    BOOL _updateCheckInProgress; // v3.6.1 shared update request
+    NSMutableArray<NSDictionary *> *_updateCheckWaiters;
 }
 
 #pragma mark Status bar / orientation
@@ -2942,6 +3066,16 @@ static void HSRegisterDefaults(void) {
         [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwake];
     HSLog(NSLocalizedString(@"v3 启动，配置 %lu 个，当前 %@", nil), (unsigned long)self.profiles.count,
           self.currentProfile[@"name"]);
+    // v3.6.1: delayed silent update check (never blocks launch;
+    // no network / no update / ignored tag all stay quiet).
+    {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf checkForUpdateManual:NO completion:nil];
+        });
+    }
 }
 - (void)appWillResignActive {
     // v3.2 data safety: flush page data (save hook + localStorage
@@ -5712,6 +5846,170 @@ static void HSRegisterDefaults(void) {
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
                                               style:UIAlertActionStyleDefault handler:nil]];
     [self presentAlertQueued:alert];
+}
+
+#pragma mark Update self-check (v3.6.1)
+
+// Finish one GitHub latest-Release check for every waiter (the
+// silent launch check and/or a manual Settings check share a single
+// in-flight request). Silent: only a newer, not-ignored version
+// pops a reminder; failure/parse errors stay quiet. Manual: also
+// reports "already latest" / "check failed", and shows the update
+// even for a tag the user previously chose to ignore.
+- (void)finishUpdateCheckWithData:(NSData *)data
+                         response:(NSURLResponse *)response
+                            error:(NSError *)error
+                   currentVersion:(NSString *)currentVersion {
+    NSArray<NSDictionary *> *waiters = [_updateCheckWaiters copy];
+    [_updateCheckWaiters removeAllObjects];
+    _updateCheckInProgress = NO;
+    BOOL anyManual = NO;
+    for (NSDictionary *waiter in waiters) {
+        if ([waiter[@"manual"] boolValue]) anyManual = YES;
+        id completion = waiter[@"completion"];
+        if (completion && completion != NSNull.null)
+            ((void (^)(void))completion)();
+    }
+    // Parse: tag_name + assets + html_url, all type-checked.
+    NSString *tag = nil;
+    NSString *candidate = nil; // version compared against current
+    NSString *releaseURL = kHSGitHubLatestReleaseURL;
+    BOOL ok = NO;
+    NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+        ? ((NSHTTPURLResponse *)response).statusCode : 0;
+    if (!error && data.length && status >= 200 && status < 300) {
+        id json = [NSJSONSerialization JSONObjectWithData:data
+                                                  options:0 error:nil];
+        if ([json isKindOfClass:NSDictionary.class]) {
+            NSDictionary *release = (NSDictionary *)json;
+            if ([release[@"tag_name"] isKindOfClass:NSString.class])
+                tag = release[@"tag_name"];
+            // Prefer the iOS asset version; fall back to the
+            // repo-level tag only when no iOS asset is present.
+            candidate = HSIOSVersionFromReleaseAssets(release[@"assets"]);
+            if (!candidate && tag) {
+                NSString *stripped = ([tag hasPrefix:@"v"] ||
+                                      [tag hasPrefix:@"V"])
+                    ? [tag substringFromIndex:1] : tag;
+                if (HSVersionComponents(stripped)) candidate = stripped;
+            }
+            if ([release[@"html_url"] isKindOfClass:NSString.class] &&
+                [release[@"html_url"] hasPrefix:@"https://github.com/"])
+                releaseURL = release[@"html_url"];
+            ok = tag.length > 0 && candidate.length > 0 &&
+                 HSVersionComponents(currentVersion) != nil;
+        }
+    }
+    if (!ok) {
+        HSLog(@"update check failed (status %ld, error %@)",
+              (long)status, error.localizedDescription ?: @"parse");
+        if (anyManual) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:NSLocalizedString(@"检查更新", nil)
+                                 message:NSLocalizedString(@"检查更新失败，请检查网络后重试", nil)
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:NSLocalizedString(@"好", nil)
+                          style:UIAlertActionStyleDefault handler:nil]];
+            [self presentAlertQueued:alert];
+        }
+        return;
+    }
+    BOOL hasUpdate = HSCompareVersions(candidate, currentVersion)
+        == NSOrderedDescending;
+    HSLog(@"update check: current %@, latest %@ (tag %@)%@",
+          currentVersion, candidate, tag,
+          hasUpdate ? @" -- update available" : @"");
+    if (!hasUpdate) {
+        if (anyManual) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:NSLocalizedString(@"检查更新", nil)
+                                 message:[NSString stringWithFormat:
+                    NSLocalizedString(@"已是最新版本（%@）", nil),
+                    currentVersion]
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:NSLocalizedString(@"好", nil)
+                          style:UIAlertActionStyleDefault handler:nil]];
+            [self presentAlertQueued:alert];
+        }
+        return;
+    }
+    NSString *ignored = [NSUserDefaults.standardUserDefaults
+        stringForKey:kUpdateIgnoredTag];
+    if (!anyManual && [ignored isEqualToString:tag]) return;
+    // Never pop the silent reminder over a backgrounded app; the
+    // next launch checks again.
+    if (!anyManual && UIApplication.sharedApplication.applicationState
+            != UIApplicationStateActive) return;
+    // Nor over the document picker; next launch checks again.
+    if (!anyManual && [[self topmostViewController]
+            isKindOfClass:UIDocumentPickerViewController.class]) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+                NSLocalizedString(@"发现新版本 %@", nil), candidate]
+                         message:[NSString stringWithFormat:
+                NSLocalizedString(@"当前版本 %@，新版本 %@ 已发布。去 GitHub Release 页下载最新安装包，覆盖安装即可升级（数据保留）。", nil),
+                currentVersion, candidate]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"去下载", nil)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+        HSOpenExternalURLString(releaseURL, nil);
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"不再提醒此版本", nil)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+        [NSUserDefaults.standardUserDefaults setObject:tag
+                                                forKey:kUpdateIgnoredTag];
+        HSLog(@"update reminder ignored for tag %@", tag);
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"稍后", nil)
+                  style:UIAlertActionStyleCancel handler:nil]];
+    [self presentAlertQueued:alert];
+}
+
+// One shared in-flight request: concurrent callers (silent launch
+// check + manual tap) join as waiters instead of double-fetching
+// or double-alerting. 8s timeout; no network / bad payload is a
+// quiet no-op for the silent path.
+- (void)checkForUpdateManual:(BOOL)manual
+                  completion:(void (^)(void))completion {
+    if (!_updateCheckWaiters) _updateCheckWaiters = [NSMutableArray array];
+    [_updateCheckWaiters addObject:@{
+        @"manual": @(manual),
+        @"completion": completion ? (id)[completion copy] : (id)NSNull.null,
+    }];
+    if (_updateCheckInProgress) return;
+    _updateCheckInProgress = YES;
+    NSString *current = NSBundle.mainBundle
+        .infoDictionary[@"CFBundleShortVersionString"] ?: @"";
+    NSMutableURLRequest *request = [NSMutableURLRequest
+        requestWithURL:[NSURL URLWithString:kHSGitHubLatestReleaseAPIURL]
+           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+       timeoutInterval:8];
+    [request setValue:[NSString stringWithFormat:@"StarDock/%@ (iOS)",
+                        current.length ? current : @"?"]
+        forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"application/vnd.github+json"
+        forHTTPHeaderField:@"Accept"];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDataTask *task = [NSURLSession.sharedSession
+        dataTaskWithRequest:request
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self2 = weakSelf;
+            if (!self2) return;
+            [self2 finishUpdateCheckWithData:data response:response
+                                       error:error
+                              currentVersion:current];
+        });
+    }];
+    [task resume];
 }
 
 #pragma mark KVO
@@ -8985,6 +9283,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 @property (nonatomic, strong) UILabel *positionLabel;
 @property (nonatomic, strong) UILabel *zoomValue;
 @property (nonatomic, strong) UILabel *storageLabel;
+@property (nonatomic, strong) UIButton *updateCheckButton; // v3.6.1
 @property (nonatomic, assign) BOOL previewExpanded;
 // v3.5 screen adaptation controls
 @property (nonatomic, strong) UISegmentedControl *screenModeSeg;
@@ -9576,6 +9875,42 @@ static UILabel *HSSectionTitle(NSString *title) {
     about.frame = CGRectMake(16, 14, w - 32, aboutSize.height);
     [card5 addSubview:about];
     cy = 14 + aboutSize.height + 14;
+    // v3.6.1: update check + GitHub links (native rows, real wiring;
+    // links open in the system browser, install source is copied).
+    self.updateCheckButton = HSPrimaryButton(
+        NSLocalizedString(@"检查更新", nil), @"arrow.clockwise");
+    self.updateCheckButton.frame = CGRectMake(14, cy, w - 28, 46);
+    [self.updateCheckButton addTarget:self
+        action:@selector(checkUpdateTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [card5 addSubview:self.updateCheckButton];
+    cy += 46 + 10;
+    NSArray<NSArray<NSString *> *> *linkButtons = @[
+        @[NSLocalizedString(@"GitHub 仓库", nil),
+          @"chevron.left.forwardslash.chevron.right", @"githubRepoTapped"],
+        @[NSLocalizedString(@"最新 Release（下载）", nil),
+          @"arrow.down.circle", @"latestReleaseTapped"],
+        @[NSLocalizedString(@"反馈问题（Issue）", nil),
+          @"exclamationmark.bubble", @"githubIssuesTapped"],
+        @[NSLocalizedString(@"复制安装源地址", nil),
+          @"doc.on.doc", @"copyInstallSourceTapped"],
+        @[NSLocalizedString(@"安装页", nil),
+          @"safari", @"installPageTapped"],
+    ];
+    for (NSArray<NSString *> *link in linkButtons) {
+        UIButton *b = HSGhostButton(link[0], link[1]);
+        b.frame = CGRectMake(14, cy, w - 28, 46);
+        b.contentHorizontalAlignment =
+            UIControlContentHorizontalAlignmentLeft;
+        UIButtonConfiguration *linkCfg = b.configuration;
+        linkCfg.contentInsets =
+            NSDirectionalEdgeInsetsMake(0, 18, 0, 18);
+        b.configuration = linkCfg;
+        [b addTarget:self action:NSSelectorFromString(link[2])
+            forControlEvents:UIControlEventTouchUpInside];
+        [card5 addSubview:b];
+        cy += 46 + 10;
+    }
     UIButton *diag = HSGhostButton(NSLocalizedString(@"导出诊断日志", nil), @"doc.text");
     diag.frame = CGRectMake(14, cy, w - 28, 46);
     [diag addTarget:self action:@selector(diagnosticsTapped)
@@ -9991,6 +10326,64 @@ static UILabel *HSSectionTitle(NSString *title) {
     share.popoverPresentationController.sourceRect =
         CGRectMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2, 1, 1);
     [self presentViewController:share animated:YES completion:nil];
+}
+
+#pragma mark GitHub links + update check (v3.6.1)
+
+- (void)openSettingsLink:(NSString *)urlString {
+    HSLog(@"open link %@", urlString);
+    __weak typeof(self) weakSelf = self;
+    HSOpenExternalURLString(urlString, ^(BOOL ok) {
+        if (ok) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self2 = weakSelf;
+            if (!self2 || !self2.view.window) return;
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:NSLocalizedString(@"没有能打开这个链接的 App", nil)
+                                 message:urlString
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction
+                actionWithTitle:NSLocalizedString(@"好", nil)
+                          style:UIAlertActionStyleDefault handler:nil]];
+            [self2 presentViewController:alert animated:YES completion:nil];
+        });
+    });
+}
+- (void)githubRepoTapped { [self openSettingsLink:kHSGitHubRepoURL]; }
+- (void)latestReleaseTapped {
+    [self openSettingsLink:kHSGitHubLatestReleaseURL];
+}
+- (void)githubIssuesTapped { [self openSettingsLink:kHSGitHubIssuesURL]; }
+- (void)installPageTapped { [self openSettingsLink:kHSInstallPageURL]; }
+- (void)copyInstallSourceTapped {
+    UIPasteboard.generalPasteboard.string = kHSInstallSourceURL;
+    HSLog(@"install source URL copied");
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"安装源地址已复制", nil)
+                         message:kHSInstallSourceURL
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"好", nil)
+                  style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)checkUpdateTapped {
+    UIButton *button = self.updateCheckButton;
+    button.enabled = NO;
+    UIButtonConfiguration *cfg = button.configuration;
+    cfg.title = NSLocalizedString(@"正在检查更新…", nil);
+    button.configuration = cfg;
+    __weak typeof(self) weakSelf = self;
+    void (^restore)(void) = ^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        UIButtonConfiguration *done = self2.updateCheckButton.configuration;
+        done.title = NSLocalizedString(@"检查更新", nil);
+        self2.updateCheckButton.configuration = done;
+        self2.updateCheckButton.enabled = YES;
+    };
+    if (!self.shell) { restore(); return; }
+    [self.shell checkForUpdateManual:YES completion:restore];
 }
 @end
 

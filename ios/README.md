@@ -1,4 +1,4 @@
-# 星坞 StarDock v3.6 — 源码
+# 星坞 StarDock v3.6.1 — 源码
 
 **星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
@@ -7,9 +7,14 @@
 iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.6（build 360），
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.6.1（build 361），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
+
+v3.6.1 更新：设置 →「关于」新增 GitHub 仓库 / 最新 Release / 反馈 Issue /
+安装源地址（复制）/ 安装页链接与「检查更新」；启动后延迟静默检查一次
+GitHub 最新 Release（优先按 `StarDock-X.Y.Z-unsigned.ipa` 资产名里的
+iOS 版本比较，取不到再退回 tag 比较），有新版弹窗提醒，可关闭该版本提醒。
 
 v3.6 更新：**试验性局域网组网联机**（设置 →「局域网联机（试验性）」）。
 同一 Wi-Fi 下一台设备建房显示 4 位配对码，其他设备搜索房间输码加入；

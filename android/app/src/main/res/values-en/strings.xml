@@ -55,7 +55,7 @@
     <string name="settings_clear_data">Clear all web data for this profile</string>
     <string name="cleared">Cleared.</string>
     <string name="about_title">About StarDock （星坞） (Android)</string>
-    <string name="about_body">StarDock （星坞） — HTML runner shell.\n\nEXPERIMENTAL BUILD — The Android version has only been lightly verified on an emulator and may contain potential issues. Community testing on real devices is welcome.\n\nPlease report issues (device model / Android version / what happened) on GitHub:\nhttps://github.com/xiaoyuzhou21/htmlshell-ios\n\nOpen source under the MIT License. Interface language follows your system language (Chinese system -> Chinese, English system -> English; other languages fall back to Chinese, the default language).</string>
+    <string name="about_body">StarDock （星坞） — HTML runner shell.\n\nEXPERIMENTAL BUILD — The Android version has only been lightly verified on an emulator and may contain potential issues. Community testing on real devices is welcome.\n\nPlease report issues (device model / Android version / what happened) on GitHub via \"Report an issue\" below.\n\nOpen source under the MIT License. Interface language follows your system language (Chinese system -> Chinese, English system -> English; other languages fall back to Chinese, the default language).</string>
     <string name="log_title">Self-check log (recent actions)</string>
     <string name="log_empty">No actions recorded yet.</string>
     <string name="download_started">Download started: %1$s</string>
@@ -90,7 +90,7 @@
     <string name="profile_current_badge">Current</string>
     <string name="profile_switch_to">Switch to this profile</string>
     <string name="profile_new_desc">Create a new isolated storage space</string>
-    <string name="settings_about_desc">Version, community testing and feedback</string>
+    <string name="settings_about_desc">Version, update check, GitHub links and feedback</string>
     <string name="settings_log_desc">Recent actions and crash records for bug reports</string>
     <string name="settings_dock_desc">Auto-hide / always show / hidden</string>
     <string name="settings_clear_cache_desc">Cache only; logins are kept</string>
@@ -228,4 +228,31 @@
     <string name="lan_err_nsd">Room created, but LAN broadcast failed: others may not find it in search — ask them to join manually with the address below.</string>
     <string name="lan_toast_hosting">Room created — share the pairing code.</string>
     <string name="lan_toast_connected">Joined the room.</string>
+    <!-- 1.5.1 GitHub links + update self-check -->
+    <string name="about_links_title">Links &amp; updates</string>
+    <string name="update_check">Check for updates</string>
+    <string name="update_check_desc">See whether a newer Android build is on GitHub</string>
+    <string name="link_github_repo">GitHub repository</string>
+    <string name="link_github_repo_desc">Source code, docs and community testing</string>
+    <string name="link_latest_release">Latest release</string>
+    <string name="link_latest_release_desc">Download the newest install package</string>
+    <string name="link_feedback_issue">Report an issue</string>
+    <string name="link_feedback_issue_desc">Report a problem (device / Android version / steps)</string>
+    <string name="link_install_source">Copy install-source URL</string>
+    <string name="link_install_source_desc">apps.json source URL for compatible installers</string>
+    <string name="link_install_page">Install page</string>
+    <string name="link_install_page_desc">Open the install guide in your browser</string>
+    <string name="link_copied">Install-source URL copied</string>
+    <string name="link_copy_failed">Copy failed — please try again.</string>
+    <string name="link_open_failed">Could not open the link: no browser available.</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_up_to_date">Already on the latest version (%1$s)</string>
+    <string name="update_check_failed">Update check failed — check your network and try again.</string>
+    <string name="update_available_title">New version available</string>
+    <string name="update_available_body">Android version %1$s is out (you have %2$s). Download it from the release page and install over this version — your data is kept.</string>
+    <string name="update_download">Download</string>
+    <string name="update_later">Later</string>
+    <string name="update_ignore_version">Ignore this version</string>
+    <string name="update_unknown">Could not confirm the latest Android version number — please check the release page.</string>
+    <string name="update_view_release">View release page</string>
 </resources>

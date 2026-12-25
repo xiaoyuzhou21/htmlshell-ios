@@ -248,6 +248,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private EditText lanManualCodeInput;
     private long lastShareAt = 0;
     private long lastPrintAt = 0;
+    // 1.5.1 GitHub links + update self-check state. The ignored
+    // version is the Android version the user chose "关闭该版本
+    // 提醒" for; the silent startup check respects it, a manual
+    // check always reports what it found (see UpdateCheck).
+    private static final String KEY_IGNORED_UPDATE_VERSION =
+            "ignored_update_version";
+    private boolean updateCheckInFlight = false;
+    /** A manual check tapped while the silent one is still in
+     *  flight upgrades that result to manual feedback. */
+    private boolean updateCheckManualPending = false;
+    private boolean updateDialogShowing = false;
     private GeolocationPermissions.Callback pendingGeoCallback;
     private String pendingGeoOrigin;
     private boolean importing = false;
@@ -417,6 +428,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             log("previous crash reported to user");
         }
         handleIncoming(getIntent());
+        // 1.5.1 update self-check: one silent check shortly after
+        // a cold start (never on the profile-switch restart, which
+        // is the same session continuing). Offline / unknown /
+        // already-latest all stay silent; only a genuinely newer
+        // Android version prompts, and only if the user has not
+        // ignored that version. Manual check lives in About.
+        if (!profileSwitch) {
+            handler.postDelayed(() -> {
+                if (!destroyed) checkForUpdate(false);
+            }, 4000);
+        }
     }
 
     @Override
@@ -4280,25 +4302,302 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         title.setGravity(Gravity.CENTER);
         col.addView(title, matchWrap(0, 0, 0, dp(4)));
-        String version = "";
-        try {
-            version = getPackageManager()
-                    .getPackageInfo(getPackageName(), 0).versionName;
-        } catch (Exception ignored) {
-        }
-        TextView ver = text(getString(R.string.about_version, version),
-                13, accentText());
+        TextView ver = text(getString(R.string.about_version,
+                currentVersionName()), 13, accentText());
         ver.setGravity(Gravity.CENTER);
         col.addView(ver, matchWrap(0, 0, 0, dp(16)));
         TextView body = text(getString(R.string.about_body), 15, ink2());
         body.setLineSpacing(0, 1.3f);
         body.setTextIsSelectable(true);
-        col.addView(body, matchWrap(0, 0, 0, 0));
+        col.addView(body, matchWrap(0, 0, 0, dp(16)));
+        // 1.5.1 links & updates: every row is wired — external
+        // links open in the system browser, the install source
+        // copies to the clipboard, and 检查更新 runs the same
+        // check as the silent startup one, but with feedback.
+        TextView linksTitle = text(getString(R.string.about_links_title),
+                13, ink2());
+        linksTitle.setTypeface(Typeface.create("sans-serif",
+                Typeface.BOLD));
+        col.addView(linksTitle, matchWrap(dp(4), 0, 0, dp(8)));
+        col.addView(aboutLinkRow("↻", R.string.update_check,
+                R.string.update_check_desc,
+                () -> checkForUpdate(true)),
+                matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("↗", R.string.link_github_repo,
+                R.string.link_github_repo_desc,
+                () -> openExternalUrl(UpdateCheck.REPO_URL)),
+                matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("↗", R.string.link_latest_release,
+                R.string.link_latest_release_desc,
+                () -> openExternalUrl(UpdateCheck.RELEASES_LATEST_URL)),
+                matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("↗", R.string.link_feedback_issue,
+                R.string.link_feedback_issue_desc,
+                () -> openExternalUrl(UpdateCheck.ISSUES_URL)),
+                matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("⧉", R.string.link_install_source,
+                R.string.link_install_source_desc,
+                this::copyInstallSource),
+                matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("↗", R.string.link_install_page,
+                R.string.link_install_page_desc,
+                () -> openExternalUrl(UpdateCheck.INSTALL_PAGE_URL)),
+                matchWrap(0, 0, 0, 0));
         ScrollView scroll = new ScrollView(this);
         scroll.addView(col);
         builder().setView(scroll)
                 .setPositiveButton(R.string.ok, null)
                 .show();
+    }
+
+    /** Glass link row for the About sheet, same construction as
+     *  the showSheet rows but without dismissing the dialog —
+     *  copying the install source or checking for updates should
+     *  keep the About sheet where it is. */
+    private LinearLayout aboutLinkRow(String glyph, int titleRes,
+                                      int descRes, Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(Glass.button(glassSpec(18, false),
+                darkMode ? Color.argb(80, 255, 255, 255)
+                        : Color.argb(60, 60, 90, 180)));
+        row.setElevation(dp(3));
+        row.setPadding(dp(16), dp(12), dp(16), dp(12));
+        row.setMinimumHeight(dp(56));
+        row.setClickable(true);
+        row.setFocusable(true);
+        String title = getString(titleRes);
+        String desc = getString(descRes);
+        row.setContentDescription(title + "，" + desc);
+
+        TextView glyphView = text(glyph, 18, accentText());
+        glyphView.setGravity(Gravity.CENTER);
+        glyphView.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(glyphView, new LinearLayout.LayoutParams(
+                dp(32), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = text(title, 15, ink());
+        t.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        texts.addView(t, matchWrap(0, 0, 0, dp(2)));
+        TextView st = text(desc, 13, ink2());
+        st.setMaxLines(2);
+        texts.addView(st, matchWrap(0, 0, 0, 0));
+        row.addView(texts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        row.setOnClickListener(v -> {
+            if (action != null) action.run();
+        });
+        installPressScale(row);
+        return row;
+    }
+
+    private String currentVersionName() {
+        try {
+            String version = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+            return version == null ? "" : version;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    /** Open a link in the system browser. A device with no
+     *  browser (or a ROM that blocks the intent) gets a toast,
+     *  never a crash. */
+    private void openExternalUrl(String url) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(url));
+            intent.addCategory(Intent.CATEGORY_BROWSABLE);
+            startActivity(intent);
+            log("open external " + url);
+        } catch (Exception e) {
+            log("open external failed " + url + " " + e);
+            Toast.makeText(this, R.string.link_open_failed,
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Copy the apps.json install-source URL for installers that
+     *  accept a source address. */
+    private void copyInstallSource() {
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) {
+                throw new IllegalStateException("no clipboard service");
+            }
+            cm.setPrimaryClip(ClipData.newPlainText(
+                    getString(R.string.link_install_source),
+                    UpdateCheck.APPS_JSON_URL));
+            log("install source copied");
+            Toast.makeText(this, R.string.link_copied,
+                    Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            log("copy install source failed " + e);
+            Toast.makeText(this, R.string.link_copy_failed,
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    // ------------------------------------- 1.5.1 update self-check
+
+    /**
+     * Check GitHub for a newer Android build. Manual (About →
+     * 检查更新） always reports back: new version dialog, 已是
+     * 最新， unknown-version pointer to the Release page, or a
+     * failure toast. Silent (startup) only ever shows the
+     * new-version dialog — offline, unknown and up-to-date are
+     * all quiet. The repo tag (v3.x) is never compared against
+     * the Android version; UpdateCheck reads the Android version
+     * from the release asset name / notes instead.
+     */
+    private void checkForUpdate(final boolean manual) {
+        if (updateCheckInFlight) {
+            if (manual) {
+                updateCheckManualPending = true;
+                Toast.makeText(this, R.string.update_checking,
+                        Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        updateCheckInFlight = true;
+        if (manual) {
+            Toast.makeText(this, R.string.update_checking,
+                    Toast.LENGTH_SHORT).show();
+        }
+        final String current = currentVersionName();
+        // Dedicated thread, not bgExecutor: a slow network must
+        // not queue suspended-preview snapshots behind it.
+        Thread thread = new Thread(() -> {
+            String json = null;
+            String error = null;
+            try {
+                json = fetchLatestReleaseJson(current);
+            } catch (Exception e) {
+                error = String.valueOf(e);
+            }
+            final String resultJson = json;
+            final String resultError = error;
+            runOnUiThread(() -> {
+                updateCheckInFlight = false;
+                boolean effectiveManual = manual
+                        || updateCheckManualPending;
+                updateCheckManualPending = false;
+                if (destroyed || isFinishing()) return;
+                onUpdateCheckResult(effectiveManual, current,
+                        resultJson, resultError);
+            });
+        }, "stardock-update-check");
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    /** Latest-release JSON from the GitHub API, 8s timeouts,
+     *  body capped at 512KB (a release payload is far smaller;
+     *  the cap only guards against a pathological response). */
+    private String fetchLatestReleaseJson(String current)
+            throws Exception {
+        HttpURLConnection conn = (HttpURLConnection)
+                new URL(UpdateCheck.LATEST_RELEASE_API_URL)
+                        .openConnection();
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(8000);
+        conn.setInstanceFollowRedirects(true);
+        conn.setRequestProperty("User-Agent",
+                "StarDock-Android/" + current
+                        + " (+" + UpdateCheck.REPO_URL + ")");
+        conn.setRequestProperty("Accept",
+                "application/vnd.github+json");
+        try {
+            int code = conn.getResponseCode();
+            if (code < 200 || code >= 300) {
+                throw new Exception("HTTP " + code);
+            }
+            try (InputStream in = conn.getInputStream()) {
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                    if (out.size() > 512 * 1024) break;
+                }
+                return new String(out.toByteArray(), "UTF-8");
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private void onUpdateCheckResult(boolean manual, String current,
+                                     String json, String error) {
+        if (json == null) {
+            log("update check failed manual=" + manual + " " + error);
+            if (manual) {
+                Toast.makeText(this, R.string.update_check_failed,
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        String latest = UpdateCheck.extractAndroidVersion(json);
+        log("update check manual=" + manual + " current=" + current
+                + " latestAndroid=" + latest
+                + " tag=" + UpdateCheck.extractTagName(json));
+        if (latest == null
+                || UpdateCheck.parseVersion(current) == null) {
+            // Cannot tell — never guess from the repo tag. Silent
+            // stays silent; manual points at the Release page.
+            if (manual) {
+                final String releaseUrl =
+                        UpdateCheck.extractReleaseUrl(json);
+                builder().setTitle(R.string.update_check)
+                        .setMessage(R.string.update_unknown)
+                        .setPositiveButton(R.string.update_view_release,
+                                (d, i) -> openExternalUrl(releaseUrl))
+                        .setNegativeButton(R.string.cancel, null)
+                        .show();
+            }
+            return;
+        }
+        String ignored = prefs.getString(
+                KEY_IGNORED_UPDATE_VERSION, null);
+        if (UpdateCheck.shouldPrompt(current, latest, ignored, manual)) {
+            showUpdateDialog(current, latest,
+                    UpdateCheck.extractReleaseUrl(json));
+        } else if (manual) {
+            Toast.makeText(this,
+                    getString(R.string.update_up_to_date, current),
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showUpdateDialog(String current, final String latest,
+                                  final String releaseUrl) {
+        if (updateDialogShowing) return;
+        updateDialogShowing = true;
+        AlertDialog dialog = builder()
+                .setTitle(R.string.update_available_title)
+                .setMessage(getString(R.string.update_available_body,
+                        latest, current))
+                .setPositiveButton(R.string.update_download,
+                        (d, i) -> openExternalUrl(releaseUrl))
+                .setNegativeButton(R.string.update_later, null)
+                .setNeutralButton(R.string.update_ignore_version,
+                        (d, i) -> {
+                            prefs.edit().putString(
+                                    KEY_IGNORED_UPDATE_VERSION, latest)
+                                    .apply();
+                            log("update version ignored " + latest);
+                        })
+                .create();
+        dialog.setOnDismissListener(d -> updateDialogShowing = false);
+        dialog.show();
     }
 
     private void showLog() {

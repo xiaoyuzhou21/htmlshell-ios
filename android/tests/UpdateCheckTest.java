@@ -1,0 +1,184 @@
+package com.mystar.htmlshell;
+
+/**
+ * Desktop-JVM tests for the 1.5.1 update self-check pure logic:
+ * version parsing/comparison, Android-version extraction from a
+ * GitHub latest-release JSON (asset name first, release notes as
+ * fallback, repo tag NEVER used), release-URL validation and the
+ * prompt/ignore decision. The HTTP fetch and dialogs in
+ * MainActivity are covered by the TESTING.md checklist.
+ *
+ * Run: javac -encoding UTF-8 -d /tmp/t \
+ *        app/src/main/java/com/mystar/htmlshell/UpdateCheck.java \
+ *        tests/UpdateCheckTest.java
+ *      java -cp /tmp/t com.mystar.htmlshell.UpdateCheckTest
+ * (The test lives in the app package to reach package-private
+ * pure-logic helpers.)
+ */
+public class UpdateCheckTest {
+    private static int passed = 0;
+
+    private static void check(boolean cond, String name) {
+        if (!cond) throw new AssertionError("FAIL: " + name);
+        passed++;
+        System.out.println("ok - " + name);
+    }
+
+    private static void checkEq(Object actual, Object expected,
+                                String name) {
+        if (expected == null ? actual != null
+                : !expected.equals(actual)) {
+            throw new AssertionError("FAIL: " + name
+                    + " expected=" + expected + " actual=" + actual);
+        }
+        passed++;
+        System.out.println("ok - " + name);
+    }
+
+    public static void main(String[] args) {
+        // Link constants are exactly the published addresses.
+        checkEq(UpdateCheck.REPO_URL,
+                "https://github.com/xiaoyuzhou21/htmlshell-ios",
+                "repo url");
+        checkEq(UpdateCheck.RELEASES_LATEST_URL,
+                "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/latest",
+                "releases latest url");
+        checkEq(UpdateCheck.ISSUES_URL,
+                "https://github.com/xiaoyuzhou21/htmlshell-ios/issues",
+                "issues url");
+        checkEq(UpdateCheck.APPS_JSON_URL,
+                "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json",
+                "apps.json url");
+        checkEq(UpdateCheck.INSTALL_PAGE_URL,
+                "https://xiaoyuzhou21.github.io/htmlshell-ios/",
+                "install page url");
+        checkEq(UpdateCheck.LATEST_RELEASE_API_URL,
+                "https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest",
+                "api url");
+
+        // Version parsing / comparison.
+        check(UpdateCheck.parseVersion("1.5.1") != null, "parse 1.5.1");
+        check(UpdateCheck.parseVersion("v1.5") != null, "parse v1.5");
+        check(UpdateCheck.parseVersion("") == null, "parse empty null");
+        check(UpdateCheck.parseVersion(null) == null, "parse null null");
+        check(UpdateCheck.parseVersion("abc") == null, "parse abc null");
+        check(UpdateCheck.parseVersion("1.x.1") == null,
+                "parse 1.x.1 null");
+        check(UpdateCheck.compareVersions("1.5.1", "1.5") > 0,
+                "1.5.1 > 1.5");
+        check(UpdateCheck.compareVersions("1.6", "1.6.0") == 0,
+                "1.6 == 1.6.0");
+        check(UpdateCheck.compareVersions("1.10.0", "1.9.9") > 0,
+                "1.10 > 1.9 numeric not lexical");
+        check(UpdateCheck.compareVersions("v3.7.0", "3.7.0") == 0,
+                "v prefix ignored");
+        check(UpdateCheck.isNewer("1.6.0", "1.5.1"), "1.6.0 newer");
+        check(!UpdateCheck.isNewer("1.5.1", "1.5.1"), "same not newer");
+        check(!UpdateCheck.isNewer("1.5.0", "1.5.1"), "older not newer");
+        check(!UpdateCheck.isNewer(null, "1.5.1"), "null latest safe");
+        check(!UpdateCheck.isNewer("1.6.0", ""), "empty current safe");
+
+        // Asset-name extraction (primary path).
+        String withAsset = "{"
+                + "\"tag_name\":\"v3.7.0\","
+                + "\"html_url\":\"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.7.0\","
+                + "\"body\":\"iOS 3.7.0 / Android 版同步更新\","
+                + "\"assets\":["
+                + "{\"name\":\"StarDock-3.7.0.ipa\","
+                + "\"browser_download_url\":\"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.7.0/StarDock-3.7.0.ipa\","
+                + "\"uploader\":{\"html_url\":\"https://github.com/xiaoyuzhou21\"}},"
+                + "{\"name\":\"StarDock-android-1.6.0-debug.apk\","
+                + "\"browser_download_url\":\"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.7.0/StarDock-android-1.6.0-debug.apk\"}"
+                + "]}";
+        checkEq(UpdateCheck.extractAndroidVersion(withAsset), "1.6.0",
+                "android version from asset name, not tag v3.7.0");
+        checkEq(UpdateCheck.extractTagName(withAsset), "v3.7.0",
+                "tag extracted for logging");
+        checkEq(UpdateCheck.extractReleaseUrl(withAsset),
+                "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.7.0",
+                "release url, not uploader url");
+
+        // Two-component asset names (the 1.5 shape) still parse.
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"assets\":[{\"name\":\"StarDock-android-1.5-debug.apk\"}]}"),
+                "1.5", "two-component asset version");
+
+        // Several Android assets: highest wins.
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"assets\":["
+                                + "{\"name\":\"StarDock-android-1.5.1-debug.apk\"},"
+                                + "{\"name\":\"StarDock-android-1.6.0-debug.apk\"}]}"),
+                "1.6.0", "max asset version wins");
+
+        // THE trap: tag-only release must be unknown, never a
+        // phantom "3.7.0 > 1.5.1" update.
+        String tagOnly = "{\"tag_name\":\"v3.7.0\","
+                + "\"html_url\":\"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.7.0\","
+                + "\"body\":\"iOS 版 3.7.0 发布。需要 Android 14 或更高。\","
+                + "\"assets\":[{\"name\":\"StarDock-3.7.0.ipa\"}]}";
+        checkEq(UpdateCheck.extractAndroidVersion(tagOnly), null,
+                "tag-only release is unknown, no phantom update");
+
+        // Body fallback shapes.
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"tag_name\":\"v3.7.0\",\"body\":\"Android 版 1.6.1 已发布\"}"),
+                "1.6.1", "body Android 版 X.Y.Z");
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"body\":\"安卓版：1.6.2\"}"),
+                "1.6.2", "body 安卓版：X.Y.Z");
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"body\":\"Android version: 1.6.3\"}"),
+                "1.6.3", "body Android version X.Y.Z");
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"body\":\"Android \\u7248 1.6.4\"}"),
+                "1.6.4", "body escaped-unicode 版");
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"body\":\"\\u5b89\\u5353\\u7248 1.6.5\"}"),
+                "1.6.5", "body escaped-unicode 安卓版");
+        // OS-version mentions must not match the fallback.
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"body\":\"Requires Android 14, iOS 17.4.1\"}"),
+                null, "OS versions do not match body fallback");
+        // Asset beats body when both exist.
+        checkEq(UpdateCheck.extractAndroidVersion(
+                        "{\"body\":\"Android 版 9.9.9\","
+                                + "\"assets\":[{\"name\":\"StarDock-android-1.6.0-debug.apk\"}]}"),
+                "1.6.0", "asset wins over body");
+
+        // Release-URL validation / fallback.
+        checkEq(UpdateCheck.extractReleaseUrl("{}"),
+                UpdateCheck.RELEASES_LATEST_URL,
+                "release url fallback");
+        checkEq(UpdateCheck.extractReleaseUrl(
+                        "{\"html_url\":\"https://evil.example/releases/tag/v9\"}"),
+                UpdateCheck.RELEASES_LATEST_URL,
+                "foreign html_url rejected");
+        checkEq(UpdateCheck.extractReleaseUrl(null),
+                UpdateCheck.RELEASES_LATEST_URL,
+                "null json release url fallback");
+        checkEq(UpdateCheck.extractAndroidVersion(null), null,
+                "null json version null");
+        checkEq(UpdateCheck.extractTagName("{}"), null,
+                "missing tag null");
+
+        // Prompt decision: ignore respected silently, manual
+        // always reports, up-to-date never prompts.
+        check(UpdateCheck.shouldPrompt("1.5.1", "1.6.0", null, false),
+                "silent prompt on newer");
+        check(!UpdateCheck.shouldPrompt("1.5.1", "1.6.0", "1.6.0",
+                false), "ignored version stays silent");
+        check(!UpdateCheck.shouldPrompt("1.5.1", "1.6", "1.6.0",
+                false), "ignored 1.6.0 covers latest 1.6");
+        check(UpdateCheck.shouldPrompt("1.5.1", "1.6.0", "1.6.0",
+                true), "manual check reports ignored version");
+        check(UpdateCheck.shouldPrompt("1.5.1", "1.7.0", "1.6.0",
+                false), "newer than ignored prompts again");
+        check(!UpdateCheck.shouldPrompt("1.5.1", "1.5.1", null, true),
+                "up to date never prompts");
+        check(!UpdateCheck.shouldPrompt("1.5.1", null, null, true),
+                "unknown never prompts");
+
+        System.out.println("UpdateCheckTest: " + passed
+                + " checks passed");
+    }
+}

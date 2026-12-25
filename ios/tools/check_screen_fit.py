@@ -31,8 +31,8 @@ def check(cond, msg):
         fails.append(msg)
 
 
-check(info['CFBundleShortVersionString'] == '3.6'
-      and info['CFBundleVersion'] == '360', 'version 3.6 (360)')
+check(info['CFBundleShortVersionString'] == '3.6.1'
+      and info['CFBundleVersion'] == '361', 'version 3.6.1 (361)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged')
 for token, msg in [

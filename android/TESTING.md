@@ -240,7 +240,7 @@ Please tick off what you tried / 请逐项试并反馈结果：
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.5 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.5.1 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:
@@ -308,3 +308,29 @@ Self-check log screenshot / 自检日志截图:
       Android <-> iOS host/join/message interop
 - [ ] (1.5 回归) 1.5 覆盖安装 1.4 数据保留；导入/多开/挂起/屏幕
       适配/悬浮坞无回归 / Overlay install keeps data; no regressions
+
+## 1.5.1 GitHub 链接与更新自检 / GitHub links & update self-check checklist
+
+- [ ] (1.5.1) 设置 → 关于：实验版标注仍在；「链接与更新」区六行
+  （检查更新 / GitHub 仓库 / 最新 Release / 反馈 Issue / 复制安装源
+  地址 / 安装页）中英随系统、中文默认 / About keeps the experimental
+  labelling; the six Links & updates rows follow the system language
+  (Chinese by default)
+- [ ] (1.5.1) 仓库 / Release / Issue / 安装页四行用系统浏览器打开
+  正确地址；无浏览器设备有提示不崩 / The four link rows open the
+  right URLs in the system browser; no-browser devices get a toast
+- [ ] (1.5.1) 「复制安装源地址」后 Toast 已复制，粘贴出来是
+  apps.json 源地址 / Copy row toasts and pastes the apps.json URL
+- [ ] (1.5.1) 手动检查更新：已是最新有提示；断网有失败提示；有新版
+  弹窗显示新版本号，去下载打开 Release 页 / Manual check reports
+  up-to-date, failure offline, and prompts with the new version
+- [ ] (1.5.1) 启动静默检查：无新版 / 断网时不弹窗、不打扰；有新版
+  才弹窗；「稍后」下次启动再提醒，「关闭该版本提醒」后该版不再
+  弹窗（手动检查仍如实报告）/ Silent startup check only prompts
+  for a genuinely newer, non-ignored version
+- [ ] (1.5.1) 仓库 tag 为 v3.x 时不误报更新（只认资产名 / 发布说明
+  里的 Android 版号）/ A v3.x repo tag never triggers a phantom
+  update prompt
+- [ ] (1.5.1 回归) 1.5.1 覆盖安装 1.5 数据保留；导入/多开/挂起/
+  屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps data;
+  no regressions

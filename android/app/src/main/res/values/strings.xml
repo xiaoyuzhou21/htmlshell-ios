@@ -55,7 +55,7 @@
     <string name="settings_clear_data">清本配置全部网页数据</string>
     <string name="cleared">已清理。</string>
     <string name="about_title">关于星坞 StarDock（Android）</string>
-    <string name="about_body">星坞 StarDock — HTML 运行空壳。\n\n实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。\n\n请在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）：\nhttps://github.com/xiaoyuzhou21/htmlshell-ios\n\nMIT 许可证开源。界面语言跟随系统语言（系统中文→中文，系统英文→英文；中英之外的语言回退中文，中文为默认语言）。</string>
+    <string name="about_body">星坞 StarDock — HTML 运行空壳。\n\n实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。\n\n请通过下方「反馈 Issue」在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）。\n\nMIT 许可证开源。界面语言跟随系统语言（系统中文→中文，系统英文→英文；中英之外的语言回退中文，中文为默认语言）。</string>
     <string name="log_title">自检日志（最近操作）</string>
     <string name="log_empty">还没有记录。</string>
     <string name="download_started">开始下载：%1$s</string>
@@ -90,7 +90,7 @@
     <string name="profile_current_badge">当前</string>
     <string name="profile_switch_to">切换到这个配置</string>
     <string name="profile_new_desc">新建一个隔离的存储空间</string>
-    <string name="settings_about_desc">版本、社区测试与反馈方式</string>
+    <string name="settings_about_desc">版本、检查更新、GitHub 链接与反馈</string>
     <string name="settings_log_desc">最近操作与崩溃记录，方便截图反馈</string>
     <string name="settings_dock_desc">自动隐藏 / 常显 / 完全隐藏</string>
     <string name="settings_clear_cache_desc">只清缓存，登录状态保留</string>
@@ -228,4 +228,31 @@
     <string name="lan_err_nsd">房间已创建，但局域网广播失败：同伴可能搜不到，请让同伴用下方地址手动加入。</string>
     <string name="lan_toast_hosting">房间已创建，把配对码告诉同伴。</string>
     <string name="lan_toast_connected">已加入房间。</string>
+    <!-- 1.5.1 GitHub links + update self-check -->
+    <string name="about_links_title">链接与更新</string>
+    <string name="update_check">检查更新</string>
+    <string name="update_check_desc">查看 GitHub 上是否有新版 Android 版</string>
+    <string name="link_github_repo">GitHub 仓库</string>
+    <string name="link_github_repo_desc">源码、说明与社区测试</string>
+    <string name="link_latest_release">最新 Release</string>
+    <string name="link_latest_release_desc">下载最新版安装包</string>
+    <string name="link_feedback_issue">反馈 Issue</string>
+    <string name="link_feedback_issue_desc">报告问题（机型 / Android 版本 / 步骤）</string>
+    <string name="link_install_source">复制安装源地址</string>
+    <string name="link_install_source_desc">apps.json 源地址，粘贴到支持的安装器</string>
+    <string name="link_install_page">安装页</string>
+    <string name="link_install_page_desc">在浏览器打开安装引导页</string>
+    <string name="link_copied">安装源地址已复制</string>
+    <string name="link_copy_failed">复制失败，请重试。</string>
+    <string name="link_open_failed">无法打开链接：没有可用的浏览器。</string>
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_up_to_date">已是最新版（%1$s）</string>
+    <string name="update_check_failed">检查更新失败，请检查网络后重试。</string>
+    <string name="update_available_title">发现新版本</string>
+    <string name="update_available_body">Android 版 %1$s 已发布（当前 %2$s）。前往 Release 页下载新版安装包覆盖安装，数据保留。</string>
+    <string name="update_download">去下载</string>
+    <string name="update_later">稍后</string>
+    <string name="update_ignore_version">关闭该版本提醒</string>
+    <string name="update_unknown">未能确认最新 Android 版本号，请到 Release 页查看。</string>
+    <string name="update_view_release">去 Release 页查看</string>
 </resources>
