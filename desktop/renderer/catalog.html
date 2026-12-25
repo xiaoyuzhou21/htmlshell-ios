@@ -33,6 +33,7 @@ dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
 <script>
 const MIRROR='https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json';
 const RAW='https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json';
+const OFFICIAL_CATALOG='https://github.com/xiaoyuzhou21/stardock-games';const OFFICIAL_SRC='https://github.com/xiaoyuzhou21/htmlshell-ios';
 const EN=(navigator.language||'').toLowerCase().startsWith('en');
 if(EN){document.getElementById('t').textContent='⭐ StarDock Picks';document.getElementById('sub').textContent='Official picks · one-tap import · mirror first';document.getElementById('q').placeholder='Search name / author';}
 let apps=[],filter='all';
@@ -47,7 +48,7 @@ async function load(){
  if(data){localStorage.setItem('sd-catalog-cache',JSON.stringify(data));}
  else{try{data=JSON.parse(localStorage.getItem('sd-catalog-cache'));src='离线缓存';}catch(e){}}
  if(!data||!Array.isArray(data.apps)){$('state').innerHTML=(EN?'Failed to load. ':'加载失败，网络恢复后重试。')+'<br><button class="chip" onclick="load()">重试</button>';return;}
- apps=data.apps;$('sub').textContent=(EN?'Official picks · one-tap import · ':'官方精选内容包 · 一键导入 · ')+src+' · '+apps.length+(EN?' picks':' 个');
+ apps=data.apps;const official=data.official===true&&data.source===OFFICIAL_CATALOG;if(!official){$('sub').textContent=EN?'⚠ Non-official catalog source — verify before importing':'⚠ 非官方精选目录 — 导入前请核对来源';}if(official)$('sub').textContent=(EN?'Official picks · one-tap import · ':'官方精选内容包 · 一键导入 · ')+src+' · '+apps.length+(EN?' picks':' 个');
  render();
 }
 function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -102,4 +103,4 @@ function detail(i){
 }
 document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');filter=b.dataset.f;render();});
 $('q').oninput=render;$('refresh').onclick=load;load();
-</script></body></html>
+</script><footer style="text-align:center;opacity:.55;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: github.com/xiaoyuzhou21/htmlshell-ios · 精选目录与加密密钥只走官方渠道</footer></body></html>

@@ -19,7 +19,7 @@ AES-256-GCM 加密、每份分发包唯一指纹水印，授权密钥写入单�
   --provenance author=小明 --provenance source=ai-skill   可重复，key=value
   --provenance author=小明,source=manual       逗号分隔（值含逗号时改用 JSON）
   --provenance '{"author":"小明","source":"ai-skill","sharedBy":"阿星"}'
-  可写字段: author / source / createdAt / sharedBy / sharedAt / parentSha256
+  可写字段: author / source / createdAt / sharedBy / sharedAt / parentSha256 / officialSource
   packageSha256 由工具按规范自动计算写入，手填会被忽略并提示；
   distributionId（加密分发指纹）同理由 --encrypt 随机生成。
 --encrypt 选项（仅官方精选/付费，见 docs/package-encryption.md）:
@@ -46,7 +46,7 @@ PROVENANCE_SOURCES = {"app", "stardock-desktop", "stardock-ios",
                       "stardock-android", "ai-skill", "website", "cli",
                       "manual", "unknown"}
 PROVENANCE_FIELDS = {"author", "source", "createdAt", "sharedBy", "sharedAt",
-                     "packageSha256", "parentSha256", "distributionId"}
+                     "packageSha256", "parentSha256", "distributionId", "officialSource"}
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
