@@ -10258,8 +10258,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         decisionHandler(WKPermissionDecisionGrant);
         return;
     }
-    if (status == kkCLAuthorizationStatusDenied ||
-        status == kkCLAuthorizationStatusRestricted) {
+    if (status == kCLAuthorizationStatusDenied ||
+        status == kCLAuthorizationStatusRestricted) {
         decisionHandler(WKPermissionDecisionDeny);
         [self showToast:NSLocalizedString(@"定位已被系统拒绝，可在系统设置里为 星坞 开启", nil)];
         return;
@@ -10299,7 +10299,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
     CLAuthorizationStatus status = manager.authorizationStatus;
-    if (status == kkCLAuthorizationStatusNotDetermined) return;
+    if (status == kCLAuthorizationStatusNotDetermined) return;
     BOOL granted = status == kCLAuthorizationStatusAuthorizedWhenInUse ||
                    status == kCLAuthorizationStatusAuthorizedAlways;
     NSArray *waiters = [_geoWaiters copy];
