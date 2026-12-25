@@ -69,8 +69,8 @@ check(info.get('CFBundleLocalizations') == ['zh-Hans', 'en'],
 check(info.get('CFBundleIdentifier') == 'com.mystar.htmlshell',
       'Info.plist: bundle ID unchanged (in-place upgrade)')
 check(info.get('CFBundleShortVersionString') == '3.11.0'
-      and info.get('CFBundleVersion') == "3110",
-      'Info.plist: version 3.11.0 (3110)')
+      and info.get('CFBundleVersion') == "3112",
+      'Info.plist: version 3.11.2 (3112)')
 # Rename 星坞 StarDock: base (fallback) name is Chinese 星坞, so
 # non-en/non-zh systems fall back to 星坞; en table shows StarDock.
 check(info.get('CFBundleDisplayName') == '星坞'
