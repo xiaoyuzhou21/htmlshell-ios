@@ -41,7 +41,7 @@
       newProfileName: '新配置', entryFile: '入口', updatedAt: '更新于',
       zoom: '缩放', orientationPortrait: '竖屏', orientationLandscape: '横屏',
       safeTop: '上', safeBottom: '下', safeLeft: '左', safeRight: '右',
-      version: '版本', about: '星坞 StarDock 电脑版 · HTML 空壳 · 多开 · 手机界面模拟 · 局域网联机（试验性）'
+      version: '版本', githubRepo: 'GitHub 仓库', githubReleases: '发布页 Releases', githubIssues: '反馈 Issues', githubSource: '源码下载（安装源）', checkUpdate: '检查更新', checkingUpdate: '正在检查更新…', upToDate: '已是最新版', updateAvailable: '有新版可用', goDownload: '去下载', dismissUpdate: '忽略此版', autoUpdateCheck: '启动时自动检查更新', autoUpdateCheckHint: '只查 GitHub 公开 Release，不上传任何数据；可随时关闭', updateCheckFailed: '检查更新失败（网络或 GitHub 限流），稍后再试', about: '星坞 StarDock 电脑版 · HTML 空壳 · 多开 · 手机界面模拟 · 局域网联机（试验性）'
     },
     en: {
       appName: 'StarDock', appNameEn: 'STARDOCK',
@@ -77,7 +77,7 @@
       newProfileName: 'New profile', entryFile: 'Entry', updatedAt: 'Updated',
       zoom: 'Zoom', orientationPortrait: 'Portrait', orientationLandscape: 'Landscape',
       safeTop: 'T', safeBottom: 'B', safeLeft: 'L', safeRight: 'R',
-      version: 'Version', about: 'StarDock Desktop · HTML shell · multi-profile · phone simulation · LAN multiplayer (experimental)'
+      version: 'Version', githubRepo: 'GitHub repository', githubReleases: 'Releases', githubIssues: 'Issues', githubSource: 'Source download', checkUpdate: 'Check for updates', checkingUpdate: 'Checking for updates…', upToDate: 'You are up to date', updateAvailable: 'A new version is available', goDownload: 'Download', dismissUpdate: 'Skip this version', autoUpdateCheck: 'Check for updates on launch', autoUpdateCheckHint: 'Only queries the public GitHub Release; nothing is uploaded. Can be turned off anytime', updateCheckFailed: 'Update check failed (network or GitHub rate limit), try again later', about: 'StarDock Desktop · HTML shell · multi-profile · phone simulation · LAN multiplayer (experimental)'
     }
   };
 

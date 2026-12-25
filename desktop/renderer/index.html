@@ -137,6 +137,18 @@
       <span><span data-i18n="autoReload">文件变化自动刷新</span>
       <small data-i18n="autoReloadHint">监听导入目录，文件保存后自动刷新页面</small></span>
     </label>
+    <label class="check field-check"><input type="checkbox" id="set-update-check">
+      <span><span data-i18n="autoUpdateCheck">启动时自动检查更新</span>
+      <small data-i18n="autoUpdateCheckHint">只查 GitHub 公开 Release，不上传任何数据；可随时关闭</small></span>
+    </label>
+    <div class="github-links">
+      <button class="btn" data-github="repo" data-i18n="githubRepo">GitHub 仓库</button>
+      <button class="btn" data-github="releases" data-i18n="githubReleases">发布页 Releases</button>
+      <button class="btn" data-github="issues" data-i18n="githubIssues">反馈 Issues</button>
+      <button class="btn" data-github="source" data-i18n="githubSource">源码下载（安装源）</button>
+      <button class="btn" id="btn-check-update" data-i18n="checkUpdate">检查更新</button>
+    </div>
+    <p class="about" id="update-status"></p>
     <p class="about" id="about-line"></p>
     <div class="modal-actions">
       <button id="btn-settings-close" class="btn btn-primary" data-i18n="ok">确定</button>
@@ -209,6 +221,11 @@
 </div>
 
 <div id="toast" hidden></div>
+<div id="update-banner" class="glass-strong" hidden>
+  <span id="update-banner-text"></span>
+  <button class="btn btn-primary" id="btn-update-download" data-i18n="goDownload">去下载</button>
+  <button class="btn" id="btn-update-dismiss" data-i18n="dismissUpdate">忽略此版</button>
+</div>
 <div id="drop-overlay" hidden><span data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</span></div>
 
 <script src="../shared.js"></script>

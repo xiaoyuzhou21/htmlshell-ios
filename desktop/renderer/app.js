@@ -181,7 +181,8 @@
     if (state.activeId === id) {
       const next = state.running.keys().next();
       if (!next.done) activate(next.value);
-      else { state.activeId = null; $('stage-empty').hidden = false; $('current-name').textContent = ''; }
+      else { state.activeId = null; $('stage-empty').hidden = false;
+    if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {}); $('current-name').textContent = ''; }
     }
     renderProfiles(); renderSuspended(); updateToolbar();
   }
@@ -191,7 +192,8 @@
     if (state.activeId === id) {
       const next = state.running.keys().next();
       if (!next.done) activate(next.value);
-      else { state.activeId = null; $('stage-empty').hidden = false; $('current-name').textContent = ''; }
+      else { state.activeId = null; $('stage-empty').hidden = false;
+    if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {}); $('current-name').textContent = ''; }
     }
     if (!silent) { renderProfiles(); renderSuspended(); updateToolbar(); }
   }
@@ -581,6 +583,7 @@
       fillDeviceSelect($('set-device'), state.settings.defaultDevice);
       $('set-device-name').value = state.settings.deviceName;
       $('set-autoreload').checked = !!state.settings.autoReload;
+      $('set-update-check').checked = state.settings.updateCheck !== false;
       $('about-line').textContent = t('about') + ' · ' + t('version') + ' ' + state.info.version;
       $('settings-modal').hidden = false;
     });
@@ -590,15 +593,47 @@
         theme: $('set-theme').value,
         defaultDevice: $('set-device').value,
         deviceName: $('set-device-name').value.trim() || state.settings.deviceName,
-        autoReload: $('set-autoreload').checked
+        autoReload: $('set-autoreload').checked,
+        updateCheck: $('set-update-check').checked
       });
       state.lang = S.resolveLang(state.settings.language, state.info.systemLocale);
       applyTheme(); applyI18n();
     };
-    ['set-language', 'set-theme', 'set-device', 'set-autoreload'].forEach((id) =>
+    ['set-language', 'set-theme', 'set-device', 'set-autoreload', 'set-update-check'].forEach((id) =>
       $(id).addEventListener('change', saveSettings));
     $('set-device-name').addEventListener('change', saveSettings);
     $('btn-settings-close').addEventListener('click', () => { $('settings-modal').hidden = true; });
+    document.querySelectorAll('[data-github]').forEach((el) =>
+      el.addEventListener('click', () => api.invoke('shell:open-github', el.dataset.github)));
+    let pendingUpdate = null;
+    async function runUpdateCheck(manual) {
+      if (manual) $('update-status').textContent = t('checkingUpdate');
+      const r = await api.invoke('update:check');
+      if (r.error) { if (manual) $('update-status').textContent = t('updateCheckFailed'); return; }
+      if (r.hasUpdate) {
+        pendingUpdate = r;
+        const msg = t('updateAvailable') + '：' + r.latest + '（' + t('version') + ' ' + r.current + '）';
+        if (manual) $('update-status').textContent = msg;
+        if (r.latest !== state.settings.dismissedUpdateVersion) {
+          $('update-banner-text').textContent = msg;
+          $('update-banner').hidden = false;
+        }
+      } else if (manual) {
+        $('update-status').textContent = t('upToDate') + '（' + r.current + '）';
+      }
+    }
+    $('btn-check-update').addEventListener('click', () => runUpdateCheck(true));
+    $('btn-update-download').addEventListener('click', () => {
+      if (pendingUpdate) api.invoke('shell:open-url', pendingUpdate.url);
+      $('update-banner').hidden = true;
+    });
+    $('btn-update-dismiss').addEventListener('click', async () => {
+      if (pendingUpdate) {
+        state.settings = await api.invoke('settings:set', { dismissedUpdateVersion: pendingUpdate.latest });
+      }
+      $('update-banner').hidden = true;
+    });
+    state.runUpdateCheck = runUpdateCheck;
 
     /* LAN */
     $('btn-lan').addEventListener('click', async () => {
@@ -692,6 +727,7 @@
     await refreshProfiles();
     applyI18n();
     $('stage-empty').hidden = false;
+    if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {});
   }
   init().catch(fail);
 })();

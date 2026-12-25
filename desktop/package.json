@@ -18,7 +18,8 @@
       "lan.js",
       "renderer/**",
       "assets/icon.png",
-      "package.json"
+      "package.json",
+      "updates.js"
     ],
     "mac": {
       "category": "public.app-category.developer-tools",

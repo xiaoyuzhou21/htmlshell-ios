@@ -15,6 +15,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { extractZip } = require('./zip.js');
 const shared = require('./shared.js');
+const updates = require('./updates.js');
 
 /* LAN 模块由另一条线实现；不存在时优雅降级（UI 明确提示，不静默失败） */
 let createLan = null;
@@ -53,7 +54,8 @@ function writeJson(file, value) {
 let profiles = [];
 let settings = {
   language: 'auto', theme: 'dark', autoReload: true,
-  deviceName: '', defaultDevice: 'iphone-17-pro-max', deviceId: ''
+  deviceName: '', defaultDevice: 'iphone-17-pro-max', deviceId: '',
+  updateCheck: true, dismissedUpdateVersion: ''
 };
 
 function loadState() {
@@ -284,10 +286,24 @@ const handlers = {
   }),
   'settings:get': () => Object.assign({}, settings),
   'settings:set': (patch) => {
-    const allowed = ['language', 'theme', 'autoReload', 'deviceName', 'defaultDevice'];
+    const allowed = ['language', 'theme', 'autoReload', 'deviceName', 'defaultDevice', 'updateCheck', 'dismissedUpdateVersion'];
     for (const k of allowed) if (k in (patch || {})) settings[k] = patch[k];
     saveSettings();
     return Object.assign({}, settings);
+  },
+  'update:check': async () => {
+    try { return await updates.checkForUpdate(app.getVersion()); }
+    catch (e) { return { current: app.getVersion(), latest: null, hasUpdate: false, error: String(e && e.message || e), url: updates.LINKS.releases }; }
+  },
+  'shell:open-github': (key) => {
+    const url = updates.LINKS[String(key || '')];
+    if (url) shell.openExternal(url);
+    return !!url;
+  },
+  'shell:open-url': (url) => {
+    const u = String(url || '');
+    if (/^https:\/\/github\.com\/xiaoyuzhou21\/htmlshell-ios(\/|$)/.test(u)) { shell.openExternal(u); return true; }
+    return false;
   },
   'profiles:list': () => profiles.map(publicProfile),
   'profiles:import-dialog': async (kind) => {
