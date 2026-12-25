@@ -14,6 +14,7 @@ const { extractZipFromFile, listEntriesFromFile, extractEntryFromFile } = zip;
 const cryptoPkg = require('./crypto-package.js');
 const shared = require('./shared.js');
 const permCore = require('./permission-core.js');
+const identity = require('./identity-core.js');
 
 const IMPORT_LIMITS = {
   maxZipBytes: 200 * 1024 * 1024,      // ZIP/.stardock 压缩包文件本身（与 DevPush 200MB 口径对齐）
@@ -392,12 +393,38 @@ function profileAllowsPermission(profile, perm) {
   return effectivePermissions(profile).includes(perm);
 }
 /**
+ * 请求方身份是否恰为本配置源（纯逻辑，可单测）。
+ * details.requestingUrl（request handler）/ details.securityOrigin
+ * 或 details.origin（check handler）任一给出时必须精确等于
+ * sdock://p-<profile.id>；远程 https、file、其它配置源、跨源
+ * 子框架一律不算本配置身份。身份信息全缺失时拒绝敏感能力
+ * （旧调用方须补传身份，不再默认信任 partition）。
+ */
+function requesterIsProfile(profile, details) {
+  if (!profile || !profile.id) return false;
+  const d = details || {};
+  if (typeof d.requestingUrl === 'string' && d.requestingUrl) {
+    return identity.isProfileOriginUrl(d.requestingUrl, profile.id);
+  }
+  const origin = d.securityOrigin || d.origin;
+  if (typeof origin === 'string' && origin) {
+    return identity.isProfileOrigin(origin, profile.id);
+  }
+  return false;
+}
+
+/**
  * Electron session 权限名 -> 是否放行（纯逻辑，可单测）。
- * media 按 details.mediaTypes 拆 camera/microphone；未映射的敏感类
- * （display-capture/midi/idle-detection 等）默认拒绝；fullscreen/
- * pointerLock 属页面交互基线放行。clipboard 两向都归 clipboard 声明。
+ * 先绑身份：请求方不是本配置源（远程页/跨源子框架/身份缺失）
+ * 时敏感能力全拒，fullscreen/pointerLock 交互基线也不给远程页
+ * 借配置权限；身份成立后再按声明集裁决。media 按
+ * details.mediaTypes 拆 camera/microphone；未映射的敏感类
+ * （display-capture/midi/idle-detection 等）默认拒绝。
+ * clipboard 两向都归 clipboard 声明。tier（once/session 宿主
+ * 确认）由 main.js 在此之上再闸（decide），本函数只判身份+声明。
  */
 function electronPermissionAllowed(profile, permission, details) {
+  if (!requesterIsProfile(profile, details)) return false;
   const allows = (perm) => profileAllowsPermission(profile, perm);
   switch (permission) {
     case 'media': {
@@ -1118,8 +1145,8 @@ module.exports = {
   MAX_PROFILES_BYTES, MAX_SETTINGS_BYTES, MAX_MANIFEST_BYTES,
   KNOWN_PERMISSIONS, PERMISSION_LABELS, SUPPORTED_FORMAT_VERSION,
   UNDECLARED_DEFAULT_PERMISSIONS, SENSITIVE_PERMISSIONS,
-  effectivePermissions, profileAllowsPermission, permCore,
-  electronPermissionAllowed,
+  effectivePermissions, profileAllowsPermission, permCore, identity,
+  electronPermissionAllowed, requesterIsProfile,
   sanitizeProfiles, sanitizeSettings,
   writeJsonAtomic, readJsonWithBak, preserveCorruptFile, readFileCapped,
   parsePackageManifest, peekStardockManifest, peekFolderManifest,

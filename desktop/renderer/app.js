@@ -16,7 +16,7 @@
     running: new Map(),   // id -> {container, panes:[pane]}
     suspended: new Map(), // id -> {snapshot(dataURL|null), at}
     dockCollapsed: false,
-    lan: { available: false, state: { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 }, peers: [], code: '', qrSvg: '' },
+    lan: { available: false, state: { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 }, peers: [], code: '', qrSvg: '', boundProfileId: null },
     rooms: []
   };
   const t = (key) => S.t(state.lang, key);
@@ -799,9 +799,14 @@
     wv.addEventListener('did-navigate', updateToolbar);
     wv.addEventListener('did-navigate-in-page', updateToolbar);
     wv.addEventListener('ipc-message', async (e) => {
+      /* 身份边界：guest 已导航离开本配置源（远程页）时桥失效，
+       * 不转发其任何消息；主进程按 webContentsId 再核对一次。 */
+      if (!paneOnProfileOrigin(pane)) return;
+      let guestContentsId = null;
+      try { guestContentsId = wv.getWebContentsId(); } catch (err) {}
       if (e.channel === 'stardock-lan-send') {
         const { data, to } = e.args[0] || {};
-        try { await api.invoke('lan:send', { data, to: to || null, profileId: pane.profileId }); }
+        try { await api.invoke('lan:send', { data, to: to || null, profileId: pane.profileId, guestContentsId }); }
         catch (err) { sendLanDetail(wv, { kind: 'error', reason: String(err.message || err) }); }
       } else if (e.channel === 'stardock-lan-ready') {
         pushLanToWebview(wv, pane.profileId);
@@ -810,7 +815,7 @@
         let ok = false; let result = false;
         try {
           const r = await api.invoke('capability:action',
-            { action: req.action, key: pane.capKey, profileId: pane.profileId, payload: req.payload || {} });
+            { action: req.action, key: pane.capKey, profileId: pane.profileId, guestContentsId, payload: req.payload || {} });
           ok = !!(r && r.ok);
           result = r && r.result !== undefined ? r.result : ok;
           if (ok && req.action === 'share') toast(state.lang === 'en' ? 'Share text copied' : '分享文案已复制到剪贴板');
@@ -822,21 +827,38 @@
   function sendLanDetail(wv, detail) {
     try { wv.send('stardock-lan', detail); } catch (e) {}
   }
-  /* LAN 消息/状态只推给声明 lan 的配置：未声明内容默认拒绝，
-   * 不能靠宿主广播白嫖联机数据（发送侧主进程再闸一次）。 */
+  /* guest 当前是否停留在该配置自己的 sdock 源（桥的身份） */
+  function paneOnProfileOrigin(pane) {
+    try {
+      const u = new URL(pane.webview.getURL());
+      return u.protocol === 'sdock:' &&
+        u.hostname === 'p-' + pane.profileId;
+    } catch (err) { return false; }
+  }
+  /* LAN 消息/状态只推给房间绑定的那个应用：声明 lan 还不够，
+   * 别的 lan 配置不能靠宿主广播白嫖联机数据（发送侧主进程
+   * 再闸一次）。未绑定时不推任何人，认领后经 evt:lan bound
+   * 补推快照。 */
   function profileAllowsLan(profileId) {
     const p = profileById(profileId);
     return !!(p && Array.isArray(p.permissions) && p.permissions.includes('lan'));
   }
+  function lanBoundTo(profileId) {
+    return !!state.lan.boundProfileId &&
+      state.lan.boundProfileId === profileId &&
+      profileAllowsLan(profileId);
+  }
   function pushLanToWebview(wv, profileId) {
-    if (!profileAllowsLan(profileId)) return;
+    if (!lanBoundTo(profileId)) return;
     sendLanDetail(wv, { kind: 'state', state: state.lan.state });
     sendLanDetail(wv, { kind: 'peers', peers: state.lan.peers });
   }
   function broadcastLanDetail(detail) {
     for (const rec of state.running.values()) {
       rec.panes.forEach((pane) => {
-        if (profileAllowsLan(pane.profileId)) sendLanDetail(pane.webview, detail);
+        if (lanBoundTo(pane.profileId) && paneOnProfileOrigin(pane)) {
+          sendLanDetail(pane.webview, detail);
+        }
       });
     }
   }
@@ -960,7 +982,8 @@
   }
   async function lanJoin(payload) {
     try {
-      state.lan = await api.invoke('lan:join', payload);
+      state.lan = await api.invoke('lan:join',
+        Object.assign({ profileId: state.activeId }, payload));
       renderLan();
       if (!state.lan.state.connected) toast(t('lanBadCode'));
     } catch (err) { toast(lanErrorText(err)); }
@@ -1144,6 +1167,7 @@
         state.lan = await api.invoke('lan:host', {
           roomName: $('lan-room-name').value.trim(),
           encOnly: $('lan-enc-only').checked,
+          profileId: state.activeId,
         });
         renderLan();
       } catch (err) { fail(err); }
@@ -1213,6 +1237,7 @@
       const rec = state.running.get(detail.profileId);
       if (!rec) return; // 页面没开：事件已排队，onSync 订阅时拉取
       rec.panes.forEach((pane) => {
+        if (!paneOnProfileOrigin(pane)) return;
         try { pane.webview.send('stardock-sync', detail); } catch (e) {}
       });
     });
@@ -1223,11 +1248,20 @@
         if (profileId === state.activeId) toast(t('filesChanged'));
       }
     });
-    api.on('evt:lan', ({ kind, payload, state: lanState, peers, code, qrSvg }) => {
+    api.on('evt:lan', ({ kind, payload, state: lanState, peers, code, qrSvg, boundProfileId }) => {
       if (lanState) state.lan.state = lanState;
       if (peers) state.lan.peers = peers;
       if (code !== undefined) state.lan.code = code;
       if (qrSvg !== undefined) state.lan.qrSvg = qrSvg;
+      if (boundProfileId !== undefined) state.lan.boundProfileId = boundProfileId;
+      if (kind === 'bound' && state.lan.boundProfileId) {
+        const rec = state.running.get(state.lan.boundProfileId);
+        if (rec) rec.panes.forEach((pane) => {
+          if (paneOnProfileOrigin(pane)) {
+            pushLanToWebview(pane.webview, pane.profileId);
+          }
+        });
+      }
       if (kind === 'message') {
         const msg = payload || {};
         broadcastLanDetail({

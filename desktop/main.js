@@ -11,8 +11,9 @@
  *   profiles/<id>/site/      该配置的站点文件（独立目录）
  *   会话存储：session partition `persist:stardock-<id>`（独立存储）
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker, Notification, Tray, Menu, powerMonitor, net } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker, Notification, Tray, Menu, powerMonitor, net, webContents } = require('electron');
 const siteProtocol = require('./site-protocol.js');
+const identity = require('./identity-core.js');
 /* Virtual secure origin for imported sites (file:// breaks modules/
  * fetch/workers). sdock://p-<profileId>/... per partition session. */
 try { protocol.registerSchemesAsPrivileged([{ scheme: 'sdock', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]); } catch (e) {}
@@ -27,16 +28,46 @@ function ensureSiteProtocol(partition) {
      * 旧配置无权限字段同样按未声明默认集（guards.effectivePermissions）。
      * 闸门每次请求现读配置，更新站点换权限集后立即生效。 */
     const profileOfPartition = () =>
-      findProfile(partition.replace(/^persist:stardock-/, ''));
+      findProfile(identity.profileIdOfPartition(partition));
+    /* 身份绑定：请求方源必须恰为本配置 sdock 源（details.
+     * requestingUrl/securityOrigin），远程页与跨源子框架借不到
+     * 配置权限；身份成立后 tier 再下沉到此（once/session 须
+     * 宿主确认，check handler 同步只认已批准）。 */
     ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
-      callback(guards.electronPermissionAllowed(
-        profileOfPartition(), permission, details));
+      const profile = profileOfPartition();
+      if (!guards.electronPermissionAllowed(profile, permission, details)) {
+        callback(false);
+        return;
+      }
+      const perms = electronPermToDeclared(permission, details);
+      if (!perms.length) { callback(true); return; } // fullscreen 等基线
+      (async () => {
+        for (const perm of perms) {
+          if (!(await ensureTierApproval(profile, perm))) return false;
+        }
+        return true;
+      })().then((ok) => callback(!!ok)).catch(() => callback(false));
     });
-    ses.setPermissionCheckHandler((_wc, permission, _origin, details) =>
-      guards.electronPermissionAllowed(
-        profileOfPartition(), permission, details));
-    ses.on('will-download', (event) => {
-      if (!guards.profileAllowsPermission(profileOfPartition(), 'downloads')) {
+    ses.setPermissionCheckHandler((_wc, permission, origin, details) => {
+      const profile = profileOfPartition();
+      const merged = Object.assign({}, details, {
+        securityOrigin: (details && details.securityOrigin) || origin
+      });
+      if (!guards.electronPermissionAllowed(profile, permission, merged)) {
+        return false;
+      }
+      const perms = electronPermToDeclared(permission, merged);
+      if (!perms.length) return true;
+      const approved = sessionApproved.get(profile.id) || new Set();
+      return perms.every((perm) =>
+        guards.permCore.decide(profile, perm, approved) === 'allow');
+    });
+    ses.on('will-download', (event, item, wc) => {
+      const profile = profileOfPartition();
+      const fromProfile = wc && identity.isProfileOriginUrl(
+        wc.getURL(), profile && profile.id);
+      if (!fromProfile ||
+          !guards.profileAllowsPermission(profile, 'downloads')) {
         event.preventDefault();
       }
     });
@@ -56,8 +87,13 @@ function ensureSiteProtocol(partition) {
       });
     ses.protocol.handle('sdock', async (request) => {
       try {
+        /* 跨配置隔离：本 session 只能读自己 partition 的配置源，
+         * 知道他人 profileId 也读不到其站点文件。 */
+        if (!identity.sdockRequestAllowed(partition, request.url)) {
+          return new Response('forbidden', { status: 403 });
+        }
         const u = new URL(request.url);
-        const id = decodeURIComponent(u.hostname.replace(/^p-/, ''));
+        const id = identity.parseSdockUrl(request.url).profileId;
         const prof = findProfile(id);
         if (!prof) return new Response('unknown profile', { status: 404 });
         const headers = {}; request.headers.forEach((v, k) => { headers[k] = v; });
@@ -66,7 +102,8 @@ function ensureSiteProtocol(partition) {
           return new Response('<!doctype html><title>StarDock backup</title>',
             { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
         }
-        const r = siteProtocol.serveSiteFile(siteDir(id), prof.entry, u.pathname, headers);
+        const r = siteProtocol.serveSiteFile(siteDir(id), prof.entry, u.pathname, headers,
+          { allowedOrigin: identity.profileOrigin(id) });
         const body = r.body !== undefined ? r.body : fs.createReadStream(r.file, { start: r.start, end: r.end });
         return new Response(body, { status: r.status, headers: r.headers });
       } catch (e) { return new Response('500', { status: 500 }); }
@@ -278,6 +315,98 @@ function saveSettings() {
 function findProfile(id) { return profiles.find((p) => p.id === id) || null; }
 /* ---- 细粒度权限（permission-audit.md）：日志/会话授权/安全存储 ---- */
 const sessionApproved = new Map(); // profileId -> Set<perm>（不落盘）
+/* LAN 房间应用绑定：房间只属于一个 profile（建房/加入时由
+ * 宿主 UI 指定当前应用，或首个声明 lan 的发送方认领），
+ * 其它声明 lan 的配置收不到消息、也发不进房间。 */
+let lanBoundProfileId = null;
+function setLanBoundProfileId(id) {
+  const next = id && findProfile(id) &&
+    guards.profileAllowsPermission(findProfile(id), 'lan') ? id : null;
+  if (lanBoundProfileId === next) return;
+  lanBoundProfileId = next;
+  sendToRenderer('evt:lan', { kind: 'bound', boundProfileId: next,
+    state: lanState, peers: lanPeers });
+}
+/* Electron session 权限名 -> 声明权限（tier 裁决用）；基线返回 [] */
+function electronPermToDeclared(permission, details) {
+  switch (permission) {
+    case 'media': {
+      const types = details && Array.isArray(details.mediaTypes)
+        ? details.mediaTypes : [];
+      if (!types.length) return ['camera', 'microphone'];
+      return types.map((t) => t === 'video' ? 'camera' : 'microphone');
+    }
+    case 'geolocation': return ['location'];
+    case 'notifications': return ['notifications'];
+    case 'sensors': return ['sensors'];
+    case 'bluetooth': return ['bluetooth'];
+    case 'clipboard-read':
+    case 'clipboard-sanitized-write': return ['clipboard'];
+    default: return [];
+  }
+}
+/*
+ * tier 下沉：能力真正执行前在主进程裁决，不信任页面先调
+ * authorize。deny 直接拒；once 每次宿主确认；session 首次
+ * 确认后本次运行放行；always 直接放行。确认弹窗与 authorize
+ * 同形（仅本次/本次运行/始终允许/拒绝，默认拒绝）。
+ */
+async function ensureTierApproval(profile, perm) {
+  if (!profile || !guards.permCore.isKnown(perm)) return false;
+  const approved = sessionApproved.get(profile.id) || new Set();
+  const decision = guards.permCore.decide(profile, perm, approved);
+  if (decision === 'allow') return true;
+  if (decision === 'deny') {
+    logAccess(profile, { type: 'deny', perm, result: 'deny' });
+    return false;
+  }
+  const reason = profile.permissionReasons &&
+    profile.permissionReasons[perm];
+  const r = await showConfirm({
+    type: 'question',
+    buttons: ['仅本次', '本次运行', '始终允许', '拒绝'],
+    defaultId: 3, cancelId: 3,
+    message: '「' + profile.name + '」请求' +
+      (guards.PERMISSION_LABELS[perm] || perm) + '权限',
+    detail: reason || '作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。'
+  });
+  if (r.response === 3) {
+    logAccess(profile, { type: 'deny', perm, result: 'deny' });
+    return false;
+  }
+  if (r.response === 1) {
+    approved.add(perm);
+    sessionApproved.set(profile.id, approved);
+  } else if (r.response === 2) {
+    profile.tiers = Object.assign({}, profile.tiers, { [perm]: 'always' });
+    try { saveProfiles(); } catch (e) {}
+  }
+  logAccess(profile, { type: 'grant', perm, result: 'allow',
+    detail: ['once', 'session', 'always'][r.response] });
+  return true;
+}
+/*
+ * 桥调用方绑定校验：渲染层转发时带 guest webContentsId，
+ * 主进程亲自核对该 guest 当前 URL 恰为该 profile 的 sdock
+ * 源、且其 session partition 属于该 profile。guest 导航到
+ * 远程页后 URL 不再匹配，桥立即失效；渲染层伪造 profileId
+ * 也过不了 partition 核对。返回 true 才可执行能力。
+ */
+function guestBridgeVerified(profileId, guestContentsId) {
+  const profile = findProfile(profileId);
+  if (!profile || !Number.isInteger(guestContentsId)) return false;
+  let contents = null;
+  try { contents = webContents.fromId(guestContentsId); } catch (e) {}
+  if (!contents || contents.isDestroyed() ||
+      contents.getType() !== 'webview') return false;
+  if (!identity.guestBridgeAllowed({
+    url: contents.getURL(), profileId, isMainFrame: true
+  })) return false;
+  try {
+    return contents.session ===
+      session.fromPartition(identity.partitionOf(profileId));
+  } catch (e) { return false; }
+}
 function safeHost(url) {
   try { return new URL(String(url)).hostname; } catch (e) { return ''; }
 }
@@ -357,7 +486,9 @@ function deviceFingerprint() {
 }
 
 function createProfile(name, source) {
-  const id = crypto.randomUUID().slice(0, 8) + '-' + Date.now().toString(36);
+  /* 128bit 随机 id：旧式 8 位 UUID 前缀约 32bit 可枚举，
+   * profileId 会出现在 sdock 源/partition 中，不可猜。 */
+  const id = crypto.randomBytes(16).toString('hex');
   let entry;
   try {
     entry = materializeSite(id, source);
@@ -690,9 +821,9 @@ function ensureLan() {
       if (kind === 'peers') lanPeers = Array.isArray(payload) ? payload.slice(0, 64) : ((payload && payload.peers) || []).slice(0, 64);
       if (kind === 'state') {
         lanState = normalizeLanState(payload);
-        if (!lanState.connected) { lanPeers = []; lanCode = ''; lanQrSvg = ''; lanInviteLink = ''; }
+        if (!lanState.connected) { lanPeers = []; lanCode = ''; lanQrSvg = ''; lanInviteLink = ''; lanBoundProfileId = null; }
       }
-      sendToRenderer('evt:lan', { kind, payload, state: lanState, peers: lanPeers, code: lanCode, qrSvg: lanQrSvg });
+      sendToRenderer('evt:lan', { kind, payload, state: lanState, peers: lanPeers, code: lanCode, qrSvg: lanQrSvg, boundProfileId: lanBoundProfileId });
     } catch (e) { logCrash('lanForward:' + kind, e); }
   };
   if (lan && typeof lan.on === 'function') {
@@ -734,7 +865,7 @@ function syncLanSnapshot() {
 }
 function lanSnapshot() {
   syncLanSnapshot();
-  return { available: lanAvailable(), state: lanState, peers: lanPeers, code: lanCode, qrSvg: lanQrSvg, inviteLink: lanInviteLink };
+  return { available: lanAvailable(), state: lanState, peers: lanPeers, code: lanCode, qrSvg: lanQrSvg, inviteLink: lanInviteLink, boundProfileId: lanBoundProfileId };
 }
 
 /* ---------------- 窗口 ---------------- */
@@ -796,19 +927,45 @@ function createWindow() {
   });
   const win = mainWindow;
   win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
-  win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
+  const rendererFile = path.join(__dirname, 'renderer', 'index.html');
+  win.loadFile(rendererFile)
     .catch((e) => logCrash('loadFile', e));
   win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
   attachRendererRecovery(win);
 
-  /* guest webview 安全：禁 node、注入 LAN preload、外链走系统浏览器 */
+  /* 主窗口导航守卫：主窗口带 preload IPC 桥，只许停留在本机
+   * renderer 文件；远程页一旦导航进来绝不能继承桥。外链走
+   * 系统浏览器，弹窗一律拒绝（https 转系统浏览器）。 */
+  const isRendererUrl = (url) => {
+    try {
+      const u = new URL(String(url || ''));
+      return u.protocol === 'file:' &&
+        decodeURIComponent(u.pathname) === rendererFile;
+    } catch (e) { return false; }
+  };
+  win.webContents.on('will-navigate', (event, url) => {
+    if (!isRendererUrl(url)) event.preventDefault();
+  });
+  win.webContents.on('will-redirect', (event, url) => {
+    if (!isRendererUrl(url)) event.preventDefault();
+  });
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) safeOpenExternal(url);
+    return { action: 'deny' };
+  });
+
+  /* guest webview 安全：禁 node、注入桥 preload（桥内再按源
+   * 自行决定是否暴露）；partition 必须对应真实存在的配置，
+   * 且初始 src 恰为该配置源，防冒用他人 partition/身份。 */
   mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
     delete webPreferences.preload;
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
     webPreferences.preload = path.join(__dirname, 'guest-preload.js');
-    if (!/^persist:stardock-/.test(params.partition || '')) {
+    const ownerId = identity.profileIdOfPartition(params.partition || '');
+    if (!ownerId || !findProfile(ownerId) ||
+        !identity.isProfileOriginUrl(params.src || '', ownerId)) {
       event.preventDefault();
     } else ensureSiteProtocol(params.partition);
   });
@@ -819,9 +976,21 @@ app.on('child-process-gone', (_e, details) => {
 });
 app.on('web-contents-created', (event, contents) => {
   if (contents.getType() === 'webview') {
+    /* guest 所属配置由其 session partition 决定（创建后不变）；
+     * 导航/弹窗只许本配置源与 http(s)（远程页无桥），file/data
+     * 与其它配置 sdock 源一律拒绝。 */
+    const ownerProfileId = () => {
+      for (const p of profiles) {
+        try {
+          if (contents.session ===
+              session.fromPartition(identity.partitionOf(p.id))) return p.id;
+        } catch (e) {}
+      }
+      return null;
+    };
     contents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//i.test(url)) safeOpenExternal(url);
-      else if (/^(file|sdock):\/\//i.test(url)) {
+      else if (identity.isProfileOriginUrl(url, ownerProfileId())) {
         try {
           const r = contents.loadURL(url);
           if (r && r.catch) r.catch((e) => logCrash('guestLoadURL', e));
@@ -830,7 +999,14 @@ app.on('web-contents-created', (event, contents) => {
       return { action: 'deny' };
     });
     contents.on('will-navigate', (e, url) => {
-      if (!/^(sdock|file|https?|about|data|blob):/i.test(url)) e.preventDefault();
+      if (!identity.guestNavigationAllowed(url, ownerProfileId())) {
+        e.preventDefault();
+      }
+    });
+    contents.on('will-redirect', (e, url) => {
+      if (!identity.guestNavigationAllowed(url, ownerProfileId())) {
+        e.preventDefault();
+      }
     });
     // guest 崩溃留痕（渲染层窗格内另有错误态+一键重载）
     contents.on('render-process-gone', (_e, details) => {
@@ -1330,7 +1506,7 @@ const handlers = {
   /* ---- LAN ---- */
   'lan:snapshot': () => lanSnapshot(),
   'lan:host': async (arg) => {
-    const { roomName, encOnly, template, allowApprove } = asObj(arg);
+    const { roomName, encOnly, template, allowApprove, profileId } = asObj(arg);
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
     const room = String(roomName || settings.deviceName + ' 的星坞');
@@ -1366,6 +1542,9 @@ const handlers = {
       } catch (e) { lanQrSvg = ''; } // 二维码生成失败不阻塞建房（配对码兜底）
     }
     syncLanSnapshot();
+    /* 房间绑建房时宿主指定的应用（当前打开的 lan 配置）；
+     * 未指定则留待首个声明 lan 的发送方认领。 */
+    if (lanState.connected) setLanBoundProfileId(profileId || null);
     return lanSnapshot();
   },
   'lan:discover': async () => {
@@ -1375,7 +1554,7 @@ const handlers = {
     return Array.isArray(rooms) ? rooms : [];
   },
   'lan:join': async (arg) => {
-    const { room, host, port, code, secret, role, approve } = asObj(arg);
+    const { room, host, port, code, secret, role, approve, profileId } = asObj(arg);
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
     // 发现列表传 room 对象、手动加入传 host/port，统一解析（此前 room 对象未拆导致加入失败）
@@ -1392,6 +1571,7 @@ const handlers = {
       secret: typeof secret === 'string' && secret ? secret : undefined,
     });
     syncLanSnapshot();
+    if (lanState.connected) setLanBoundProfileId(profileId || null);
     return lanSnapshot();
   },
   'lan:approve': (arg) => {
@@ -1420,16 +1600,29 @@ const handlers = {
   'lan:leave': async () => {
     if (lan && typeof lan.leave === 'function') await lan.leave();
     lanState = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: '', selfId: settings.deviceId, peerCount: 0, encMode: null, encVerified: false, encOnly: false };
-    lanPeers = []; lanCode = ''; lanQrSvg = ''; lanInviteLink = '';
+    lanPeers = []; lanCode = ''; lanQrSvg = ''; lanInviteLink = ''; lanBoundProfileId = null;
     return lanSnapshot();
   },
-  'lan:send': (arg) => {
-    const { data, to, profileId } = asObj(arg);
+  'lan:send': async (arg) => {
+    const { data, to, profileId, guestContentsId } = asObj(arg);
     // 页面发 LAN 须该配置声明 lan；未声明内容默认拒绝（宿主 UI 建房/
     // 加入是用户操作，不受此限，但页面收发消息受限）。
     if (!guards.profileAllowsPermission(findProfile(profileId), 'lan')) {
       throw new Error('未声明局域网联机权限，已拒绝发送');
     }
+    /* 身份绑定：发送方 guest 必须仍停留在该配置源（导航到
+     * 远程页后桥失效），且必须是房间绑定的那个应用；未绑定
+     * 时首个合格发送方认领房间。tier 同步下沉到此。 */
+    if (!guestBridgeVerified(profileId, guestContentsId)) {
+      throw new Error('页面已离开本应用源，局域网桥已失效');
+    }
+    if (!identity.lanBoundAllows(lanBoundProfileId, profileId)) {
+      throw new Error('局域网房间已绑定其它应用，已拒绝发送');
+    }
+    if (!(await ensureTierApproval(findProfile(profileId), 'lan'))) {
+      throw new Error('局域网联机权限未获批准');
+    }
+    if (!lanBoundProfileId) setLanBoundProfileId(profileId);
     const inst = ensureLan();
     if (!inst) return false;
     if (typeof inst.send === 'function') return inst.send(data, to || undefined);
@@ -1848,6 +2041,14 @@ handlers['capability:action'] = async (arg) => {
   const profile = findProfile(a.profileId);
   const fail = { ok: false, result: false };
   const done = (result) => ({ ok: result !== false, result });
+  /* 身份绑定（profile+origin+frame）：除释放 keepAwake 外，
+   * 所有能力都要求发送方 guest 仍停留在该配置的 sdock 源主
+   * 框架；导航到远程页后桥失效，远程默认无桥。 */
+  const releasingKeepAwake = a.action === 'keepAwake' && !payload.on;
+  if (!releasingKeepAwake &&
+      !guestBridgeVerified(a.profileId, a.guestContentsId)) {
+    return fail;
+  }
   if (a.action === 'hostInfo') {
     return done({ appVersion: app.getVersion(),
       permissions: profile ? guards.effectivePermissions(profile) : [] });
@@ -1865,42 +2066,13 @@ handlers['capability:action'] = async (arg) => {
   if (a.action === 'authorize') {
     const perm = String(payload.perm || '');
     if (!profile || !guards.permCore.isKnown(perm)) return fail;
-    const approved = sessionApproved.get(profile.id) || new Set();
-    const decision = guards.permCore.decide(profile, perm, approved);
-    if (decision === 'allow') return done(true);
-    if (decision === 'deny') {
-      logAccess(profile, { type: 'deny', perm, result: 'deny' });
-      return fail;
-    }
-    const reason = profile.permissionReasons &&
-      profile.permissionReasons[perm];
-    const r = await showConfirm({
-      type: 'question',
-      buttons: ['仅本次', '本次运行', '始终允许', '拒绝'],
-      defaultId: 3, cancelId: 3,
-      message: '「' + profile.name + '」请求' +
-        (guards.PERMISSION_LABELS[perm] || perm) + '权限',
-      detail: reason || '作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。'
-    });
-    if (r.response === 3) {
-      logAccess(profile, { type: 'deny', perm, result: 'deny' });
-      return fail;
-    }
-    if (r.response === 1) {
-      approved.add(perm);
-      sessionApproved.set(profile.id, approved);
-    } else if (r.response === 2) {
-      profile.tiers = Object.assign({}, profile.tiers, { [perm]: 'always' });
-      try { saveProfiles(); } catch (e) {}
-    }
-    logAccess(profile, { type: 'grant', perm, result: 'allow',
-      detail: ['once', 'session', 'always'][r.response] });
-    return done(true);
+    return (await ensureTierApproval(profile, perm)) ? done(true) : fail;
   }
   const perm = CAP_ACTION_PERM[a.action];
   if (perm) {
-    if (!profile || !guards.profileAllowsPermission(profile, perm)) {
-      if (profile) logAccess(profile, { type: 'deny', perm, result: 'deny' });
+    /* tier 下沉：不信任页面先调 authorize，执行前主进程裁决
+     * （once/session 宿主确认）；未声明/已撤销直接拒绝。 */
+    if (!profile || !(await ensureTierApproval(profile, perm))) {
       return fail;
     }
     logAccess(profile, { type: 'use', perm, result: 'allow' });
@@ -1921,8 +2093,11 @@ handlers['capability:action'] = async (arg) => {
     return done(true);
   }
   if (a.action === 'share') {
-    // 桌面 share 降级为写剪贴板，归 clipboard 权限（同旧口径）。
-    if (!guards.profileAllowsPermission(profile, 'clipboard')) return fail;
+    // 桌面 share 降级为写剪贴板，归 clipboard 权限（同旧口径），
+    // tier 同样下沉裁决。
+    if (!profile || !(await ensureTierApproval(profile, 'clipboard'))) {
+      return fail;
+    }
     const parts = [payload.title, payload.text, payload.url]
       .map((v) => String(v || '').trim()).filter(Boolean);
     if (!parts.length) return fail;
@@ -2042,10 +2217,14 @@ handlers['capability:action'] = async (arg) => {
     } catch (e) { return fail; }
   }
   if (a.action === 'discoverLAN') {
-    /* 发现与配对在宿主 LAN 层；页面只见 peers/state 快照 */
+    /* 页面只见净化后的 peers/state 摘要：配对码、邀请链接、
+     * 二维码、secret、peer 地址绝不进内容页；且只有房间绑定
+     * 的应用（或未绑定时）可见，别的 lan 应用探不到房间。 */
+    if (!identity.lanBoundAllows(lanBoundProfileId, profile && profile.id)) {
+      return fail;
+    }
     try {
-      const snap = handlers['lan:snapshot'] ? handlers['lan:snapshot']() : null;
-      return done(snap || { state: null, peers: [] });
+      return done(identity.sanitizeLanSnapshotForGuest(lanSnapshot()));
     } catch (e) { return fail; }
   }
   if (a.action === 'updateWidget') {
@@ -2214,6 +2393,17 @@ function registerIpc() {
       if (!mainWindow || event.sender !== mainWindow.webContents) {
         throw new Error('IPC sender not allowed');
       }
+      /* 发送者 frame 必须是主窗口本机 renderer 文件：远程页
+       * 即使 somehow 进了主窗口也拿不到 IPC。 */
+      const frameUrl = event.senderFrame && event.senderFrame.url;
+      let frameOk = false;
+      try {
+        const u = new URL(String(frameUrl || ''));
+        frameOk = u.protocol === 'file:' &&
+          decodeURIComponent(u.pathname) ===
+            path.join(__dirname, 'renderer', 'index.html');
+      } catch (e) {}
+      if (!frameOk) throw new Error('IPC sender frame not allowed');
       return fn(arg);
     });
   }

@@ -12,6 +12,17 @@
  */
 const { ipcRenderer, contextBridge } = require('electron');
 
+/* 身份边界：桥只属于配置自己的 sdock:// 源。guest 导航到
+ * 远程 https/file/data 后 preload 仍会注入，但不暴露任何
+ * StarDock/StarDockLAN、不向宿主发消息——远程默认无桥；
+ * 主进程还会按 guest 当前 URL + partition 再核对一次。 */
+const BRIDGE_ALLOWED = (() => {
+  try {
+    return location.protocol === 'sdock:' &&
+      /^p-[A-Za-z0-9_-]{1,64}$/.test(location.hostname);
+  } catch (e) { return false; }
+})();
+
 let peersCache = [];
 let stateCache = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: null, selfId: '', peerCount: 0 };
 const messageCallbacks = new Set();
@@ -56,8 +67,10 @@ const api = {
 
 /* contextIsolation: direct window assignment is invisible to the
  * page main world — must go through contextBridge. */
-try { contextBridge.exposeInMainWorld('StarDockLAN', api); }
-catch (e) { try { window.StarDockLAN = api; } catch (e2) {} }
+if (BRIDGE_ALLOWED) {
+  try { contextBridge.exposeInMainWorld('StarDockLAN', api); }
+  catch (e) { try { window.StarDockLAN = api; } catch (e2) {} }
+}
 
 ipcRenderer.on('stardock-lan', (_event, detail) => {
   if (!detail || typeof detail !== 'object') return;
@@ -83,7 +96,7 @@ ipcRenderer.on('stardock-lan', (_event, detail) => {
 });
 
 /* 页面就绪后向宿主索要当前快照（peers/state），避免错过建房后的状态 */
-ipcRenderer.sendToHost('stardock-lan-ready', {});
+if (BRIDGE_ALLOWED) ipcRenderer.sendToHost('stardock-lan-ready', {});
 
 /* ------------------------------------------------------------------ *
  * window.StarDock — 内容能力 API v2（共享层 stardock-api.js，与
@@ -140,11 +153,13 @@ const starDockApi = createStarDock({
   syncVibrate: () => false
 });
 
-try { contextBridge.exposeInMainWorld('StarDock', starDockApi); }
-catch (e) { try { window.StarDock = starDockApi; } catch (e2) {} }
+if (BRIDGE_ALLOWED) {
+  try { contextBridge.exposeInMainWorld('StarDock', starDockApi); }
+  catch (e) { try { window.StarDock = starDockApi; } catch (e2) {} }
+}
 
 /* 向宿主要 appVersion + 有效权限集（撤销后宿主亦会主动推送） */
-capRequest('hostInfo', {}).then((info) => {
+if (BRIDGE_ALLOWED) capRequest('hostInfo', {}).then((info) => {
   if (info && typeof info === 'object') {
     if (info.appVersion) starDockApi.appVersion = String(info.appVersion);
     if (Array.isArray(info.permissions)) {

@@ -40,6 +40,8 @@ const fakeWindow = {
 };
 const sandbox = {
   window: fakeWindow,
+  // 桥只在配置 sdock 源暴露（身份边界），沙箱模拟该源
+  location: { protocol: 'sdock:', hostname: 'p-testprofile' },
   console, setTimeout, clearTimeout, TextEncoder, URL, Promise, Map, Set,
   require(name) {
     if (name === './stardock-api.js') return require('../stardock-api.js');

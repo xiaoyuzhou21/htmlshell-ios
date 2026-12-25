@@ -299,6 +299,8 @@ async function main() {
     class CustomEventMock { constructor(type, opts) { this.type = type; this.detail = opts && opts.detail; } }
     const sandbox = {
       window: windowMock,
+      // 桥只在配置 sdock 源暴露（身份边界），沙箱模拟该源
+      location: { protocol: 'sdock:', hostname: 'p-testprofile' },
       CustomEvent: CustomEventMock,
       TextEncoder,
       console,

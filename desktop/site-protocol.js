@@ -83,7 +83,11 @@ function resolveInRoot(root, rel) {
   if (real !== rootReal && !real.startsWith(rootReal + path.sep)) return null;
   return cur;
 }
-function serveSiteFile(root, entry, urlPath, headers) {
+/* options.allowedOrigin：唯一可回显 CORS 的源（本配置
+ * sdock://p-<id>）。同源请求本不需要 CORS；跨源（远程页、
+ * 其它配置源）一律不回 Access-Control-*，浏览器据此拦截
+ * 读取——旧版通配 * 让任何源都能读本配置站点文件。 */
+function serveSiteFile(root, entry, urlPath, headers, options) {
   headers = headers || {};
   let rel = decodeURIComponent(urlPath || '/').replace(/\\/g, '/');
   if (rel === '/' || rel === '') rel = '/' + (entry || 'index.html');
@@ -113,11 +117,15 @@ function serveSiteFile(root, entry, urlPath, headers) {
   const out = {
     'Content-Type': mime,
     'Cache-Control': 'no-cache',
-    'Accept-Ranges': 'bytes',
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-    'Access-Control-Allow-Headers': '*'
+    'Accept-Ranges': 'bytes'
   };
+  const reqOrigin = headers.origin || headers.Origin;
+  const allowedOrigin = options && options.allowedOrigin;
+  if (allowedOrigin && reqOrigin === allowedOrigin) {
+    out['Access-Control-Allow-Origin'] = allowedOrigin;
+    out['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS';
+    out['Vary'] = 'Origin';
+  }
   if (/^(text\/|application\/(json|javascript|xml|xhtml))/.test(mime)
       || mime.includes('javascript')) {
     const fd = fs.openSync(file, 'r');

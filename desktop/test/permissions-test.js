@@ -46,7 +46,8 @@ ok(!guards.profileAllowsPermission({ permissions: [] }, 'network'),
 ok(!guards.profileAllowsPermission(declared, 'bogus'), 'unknown permission denied');
 
 /* ---- Electron 权限名映射 ---- */
-const plain = { undeclared: true, permissions: ['network', 'storage'] };
+const plain = { id: 'plain1', undeclared: true, permissions: ['network', 'storage'] };
+const ownUrl = 'sdock://p-plain1/index.html';
 ok(!guards.electronPermissionAllowed(plain, 'media', { mediaTypes: ['video'] }),
   'plain camera denied');
 ok(!guards.electronPermissionAllowed(plain, 'media', { mediaTypes: ['audio'] }),
@@ -58,14 +59,16 @@ ok(!guards.electronPermissionAllowed(plain, 'clipboard-sanitized-write'),
   'plain clipboard-write denied');
 ok(!guards.electronPermissionAllowed(plain, 'display-capture'),
   'unmapped sensitive permission denied by default');
-ok(guards.electronPermissionAllowed(plain, 'fullscreen'), 'fullscreen baseline allowed');
-const full = { permissions: guards.KNOWN_PERMISSIONS.slice() };
-ok(guards.electronPermissionAllowed(full, 'media', { mediaTypes: ['video', 'audio'] }),
+ok(guards.electronPermissionAllowed(plain, 'fullscreen', { requestingUrl: ownUrl }), 'fullscreen baseline allowed for own origin');
+const full = { id: 'full1', permissions: guards.KNOWN_PERMISSIONS.slice() };
+ok(guards.electronPermissionAllowed(full, 'media',
+  { mediaTypes: ['video', 'audio'], requestingUrl: 'sdock://p-full1/index.html' }),
   'declared camera+mic allowed');
 ok(!guards.electronPermissionAllowed(
   { permissions: ['camera'] }, 'media', { mediaTypes: ['video', 'audio'] }),
   'camera-only declaration denies camera+mic request');
-ok(guards.electronPermissionAllowed(full, 'clipboard-read'),
+ok(guards.electronPermissionAllowed(full, 'clipboard-read',
+  { requestingUrl: 'sdock://p-full1/index.html' }),
   'declared clipboard-read allowed');
 
 /* ---- sanitizeProfiles 权限集净化 ---- */
@@ -97,7 +100,7 @@ for (const [needle, name] of [
   ['onBeforeRequest', 'network gate installed'],
   ['UNDECLARED_DEFAULT_PERMISSIONS.slice()', 'default set persisted on import'],
   ["profileAllowsPermission(findProfile(profileId), 'lan')", 'LAN send gated'],
-  ["profileAllowsPermission(profile, 'clipboard')", 'share-to-clipboard gated'],
+  ["ensureTierApproval(profile, 'clipboard')", 'share-to-clipboard gated'],
   ["handlers['permissions:revoke']", 'one-tap revoke handler'],
   ["handlers['permissions:global-revoke-sensitive']", 'global revoke handler'],
   ['diffPermissions', 'update permission diff'],
