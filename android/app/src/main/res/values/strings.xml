@@ -473,4 +473,9 @@
     <string name="share_card_footer">⭐ 星坞 StarDock · HTML 内容运行壳</string>
     <string name="share_card_text">我在星坞里玩「%1$s」，一起来看看：%2$s</string>
     <string name="share_card_failed">分享卡生成失败，请重试。</string>
+    <string name="ssl_error_title">证书不受信任</string>
+    <string name="ssl_error_msg">%1$s 的证书无法验证（可能是自签名证书）。仅当你信任该设备时继续。</string>
+    <string name="ssl_continue">继续访问</string>
+    <string name="auth_user">用户名</string>
+    <string name="auth_pass">密码</string>
 </resources>

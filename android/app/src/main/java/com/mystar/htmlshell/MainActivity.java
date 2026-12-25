@@ -1411,6 +1411,54 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
             }
 
+
+            @Override
+            public void onReceivedSslError(WebView view,
+                    final android.webkit.SslErrorHandler handler,
+                    android.net.http.SslError error) {
+                // Self-signed LAN devices (NAS/router/dev server):
+                // never silently proceed; user confirms per host.
+                final String host = error != null && error.getUrl() != null
+                        ? Uri.parse(error.getUrl()).getHost() : "?";
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle(R.string.ssl_error_title)
+                        .setMessage(getString(R.string.ssl_error_msg, host))
+                        .setPositiveButton(R.string.ssl_continue,
+                                (d, w) -> handler.proceed())
+                        .setNegativeButton(android.R.string.cancel,
+                                (d, w) -> handler.cancel())
+                        .setOnCancelListener(d -> handler.cancel())
+                        .show();
+            }
+
+            @Override
+            public void onReceivedHttpAuthRequest(WebView view,
+                    final android.webkit.HttpAuthHandler handler,
+                    String host, String realm) {
+                final android.widget.EditText user =
+                        new android.widget.EditText(MainActivity.this);
+                user.setHint(R.string.auth_user);
+                final android.widget.EditText pass =
+                        new android.widget.EditText(MainActivity.this);
+                pass.setHint(R.string.auth_pass);
+                pass.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                        | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                android.widget.LinearLayout box =
+                        new android.widget.LinearLayout(MainActivity.this);
+                box.setOrientation(android.widget.LinearLayout.VERTICAL);
+                box.addView(user); box.addView(pass);
+                new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle(host)
+                        .setView(box)
+                        .setPositiveButton(android.R.string.ok, (d, w) ->
+                                handler.proceed(user.getText().toString(),
+                                        pass.getText().toString()))
+                        .setNegativeButton(android.R.string.cancel,
+                                (d, w) -> handler.cancel())
+                        .setOnCancelListener(d -> handler.cancel())
+                        .show();
+            }
+
             @Override
             public boolean onRenderProcessGone(WebView view,
                                                android.webkit.RenderProcessGoneDetail detail) {
@@ -7596,6 +7644,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 return;
             }
             int major = PerfPolicy.parseMajorVersion(info.versionName);
+            if (major < 0) {
+                major = PerfPolicy.parseChromeMajorFromUa(
+                        android.webkit.WebSettings.getDefaultUserAgent(this));
+            }
             log("webview " + info.packageName + " " + info.versionName);
             if (PerfPolicy.webViewKernelOld(major)) {
                 Toast.makeText(this,
@@ -11464,7 +11516,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "try{if(!navigator.share){navigator.share=function(d){d=d||{};"
             + "bridge().share(d.title||document.title||'',d.text||'',d.url||location.href);"
             + "return Promise.resolve();};}}catch(e){}"
-            + "try{if(!navigator.clipboard||!navigator.clipboard.writeText){"
+            + "try{if(true){/* bridge clipboard always: native readText rejects in WebView */"
             + "var clip={writeText:function(t){bridge().clipboardWrite(String(t));"
             + "return Promise.resolve();},"
             + "readText:function(){return new Promise(function(res,rej){"
@@ -11512,7 +11564,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "try{if('serviceWorker' in navigator){"
             + "var register=navigator.serviceWorker.register.bind(navigator.serviceWorker);"
             + "navigator.serviceWorker.register=function(){"
-            + "return register.apply(null,arguments).catch(function(){return undefined;});};}}catch(e){}"
+            + "return register.apply(null,arguments).catch(function(){return{scope:location.href,update:function(){return Promise.resolve();},unregister:function(){return Promise.resolve(true);},addEventListener:function(){},removeEventListener:function(){}};});};}}catch(e){}"
             + "try{if(!('Notification' in window)){"
             + "window.Notification={permission:'denied',"
             + "requestPermission:function(){return Promise.resolve('denied');}};}}catch(e){}"
@@ -11537,6 +11589,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "navigator.clipboard.read=function(){return navigator.clipboard.readText().then(function(t){return[{types:['text/plain'],getType:function(){return Promise.resolve(new Blob([t],{type:'text/plain'}));}}];});};}}catch(e){}"
             + "try{if(!navigator.vibrate){navigator.vibrate=function(p){return window.StarDock?window.StarDock.vibrate(p):false;};}}catch(e){}"
             + "try{if(!navigator.wakeLock){navigator.wakeLock={request:function(type){if(type&&type!=='screen')return Promise.reject(new Error('unsupported'));var ok=window.StarDock&&window.StarDock.keepAwake(true);if(!ok)return Promise.reject(new Error('denied'));var cbs=[];var sentinel={type:'screen',released:false,release:function(){if(!sentinel.released){sentinel.released=true;if(window.StarDock)window.StarDock.keepAwake(false);cbs.forEach(function(cb){try{cb();}catch(e){}});}return Promise.resolve();},addEventListener:function(n,cb){if(n==='release')cbs.push(cb);},removeEventListener:function(n,cb){var i=cbs.indexOf(cb);if(i>=0)cbs.splice(i,1);}};return Promise.resolve(sentinel);}};}}catch(e){}"
+            // window.open/_blank: no popup windows in shell; external
+            // http(s) goes to system browser, local stays in-page.
+            + "try{var __sdOpen=window.open;window.open=function(u){try{var url=u?new URL(u,location.href):null;"
+            + "if(url&&/^https?:$/.test(url.protocol)&&url.host!=='app.htmlshell.local'){bridge().openExternal(url.href);return null;}"
+            + "if(url){location.href=url.href;return window;}}catch(e){}return null;};"
+            + "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[target=\"_blank\"]'):null;"
+            + "if(!a||!a.href)return;try{var u=new URL(a.href);"
+            + "if(/^https?:$/.test(u.protocol)&&u.host!=='app.htmlshell.local'){e.preventDefault();bridge().openExternal(u.href);}}catch(err){}},true);}catch(e){}"
             // Experimental LAN multiplayer: window.StarDockLAN,
             // standard dialect (same shape on every platform):
             //   state() -> {connected, role:'host'|'peer'|'none',

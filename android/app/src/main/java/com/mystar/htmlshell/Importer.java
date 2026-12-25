@@ -1015,8 +1015,9 @@ public class Importer {
                 } else {
                     String n = k.getName()
                             .toLowerCase(Locale.ROOT);
-                    if (!n.endsWith(".html")
-                            && !n.endsWith(".htm")) {
+                    if (!n.endsWith(".html") && !n.endsWith(".htm")
+                            && !n.endsWith(".xhtml")
+                            && !n.endsWith(".shtml")) {
                         continue;
                     }
                     if (best == null
@@ -1029,12 +1030,22 @@ public class Importer {
         return best == null ? null : relativize(root, best);
     }
 
+    private static int entryRank(File f) {
+        String n = f.getName().toLowerCase(Locale.ROOT);
+        if (n.equals("index.html") || n.equals("index.htm")
+                || n.equals("index.xhtml")) return 0;
+        if (n.equals("main.html") || n.equals("home.html")
+                || n.equals("default.html") || n.equals("app.html")) return 1;
+        return 2;
+    }
+
     private static boolean isBetterEntry(File root, File cand, File cur) {
+        // index anywhere beats a root non-index page (dist/index.html
+        // over about.html); then shallower; then name priority.
+        int rc = entryRank(cand), ru = entryRank(cur);
+        if (rc != ru) return rc < ru;
         int dc = depth(root, cand), du = depth(root, cur);
         if (dc != du) return dc < du;
-        boolean ic = cand.getName().equalsIgnoreCase("index.html");
-        boolean iu = cur.getName().equalsIgnoreCase("index.html");
-        if (ic != iu) return ic;
         return cand.getPath().compareTo(cur.getPath()) < 0;
     }
 

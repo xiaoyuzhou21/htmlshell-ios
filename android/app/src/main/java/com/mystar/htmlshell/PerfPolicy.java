@@ -135,11 +135,22 @@ final class PerfPolicy {
      *  the WebView kernel is old. 90 shipped in early 2021; imported
      *  sites using newer JS/CSS may degrade below it. */
     static boolean webViewKernelOld(int chromiumMajor) {
-        return chromiumMajor > 0 && chromiumMajor < 90;
+        return chromiumMajor > 0 && chromiumMajor < 105; // <105: no :has/container queries; dvh/oklch newer still
     }
 
     /** Parse the leading major number of a version string such as
      *  "120.0.6099.43"; returns -1 when unparseable. */
+    /** Extract Chrome major from a UA string (vendor WebViews whose
+     *  versionName does not start with the Chromium major). */
+    static int parseChromeMajorFromUa(String ua) {
+        if (ua == null) return -1;
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("Chrome/(\\d+)").matcher(ua);
+        if (!m.find()) return -1;
+        try { return Integer.parseInt(m.group(1)); }
+        catch (NumberFormatException e) { return -1; }
+    }
+
     static int parseMajorVersion(String version) {
         if (version == null) return -1;
         int end = 0;

@@ -473,4 +473,9 @@
     <string name="share_card_footer">⭐ StarDock · HTML content shell</string>
     <string name="share_card_text">I am using \"%1$s\" in StarDock — take a look: %2$s</string>
     <string name="share_card_failed">Could not create the share card. Please retry.</string>
+    <string name="ssl_error_title">Untrusted certificate</string>
+    <string name="ssl_error_msg">The certificate for %1$s cannot be verified (possibly self-signed). Continue only if you trust this device.</string>
+    <string name="ssl_continue">Continue</string>
+    <string name="auth_user">Username</string>
+    <string name="auth_pass">Password</string>
 </resources>

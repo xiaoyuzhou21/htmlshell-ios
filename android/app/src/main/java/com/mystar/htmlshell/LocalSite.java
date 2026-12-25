@@ -87,11 +87,35 @@ public class LocalSite {
         try {
             String path = Uri.decode(request.getUrl().getPath());
             if (path == null || path.equals("/")) path = "/" + (entry == null ? "index.html" : entry);
+            // Directory without trailing slash: 301 so relative
+            // references resolve against the directory, not parent.
+            String lastSeg = path.substring(path.lastIndexOf('/') + 1)
+                    .toLowerCase(Locale.ROOT);
+            if (!path.endsWith("/") && !lastSeg.startsWith("index.")) {
+                File dirCheck = resolve(path);
+                if (dirCheck != null && dirCheck.isFile()
+                        && dirCheck.getParentFile() != null
+                        && dirCheck.getName().toLowerCase(Locale.ROOT)
+                                .startsWith("index.")) {
+                    Map<String, String> h = new HashMap<>();
+                    h.put("Location", path + "/");
+                    return new WebResourceResponse("text/plain", null,
+                            301, "Moved", h,
+                            new ByteArrayInputStream(new byte[0]));
+                }
+            }
             File file = resolve(path);
             if (file == null || !file.isFile()) {
-                // SPA fallback: extension-less routes serve the entry page.
+                // SPA fallback: navigation requests only (Accept
+                // html), never /api/ or asset-like paths.
                 String last = path.substring(path.lastIndexOf('/') + 1);
-                if (!last.contains(".") && entry != null) {
+                String accept = header(request.getRequestHeaders(),
+                        "Accept");
+                boolean nav = accept != null
+                        && accept.contains("text/html");
+                if (nav && !path.startsWith("/api/")
+                        && !last.matches(".*\\.[a-zA-Z0-9]{1,8}$")
+                        && entry != null) {
                     file = resolve("/" + entry);
                 }
             }
@@ -145,11 +169,44 @@ public class LocalSite {
         if (!canon.equals(root) && !canon.startsWith(root + File.separator)) {
             return null; // traversal attempt
         }
+        if (!f.exists()) {
+            // Case/NFC-insensitive fallback: sites authored on
+            // case-insensitive filesystems referencing App.JS
+            // while the file is app.js (or NFD vs NFC names).
+            File cur = wwwDir;
+            for (String seg : rel.split("/")) {
+                if (seg.isEmpty() || seg.equals(".")) continue;
+                File exact = new File(cur, seg);
+                if (exact.exists()) { cur = exact; continue; }
+                File[] kids = cur.listFiles();
+                File hit = null;
+                if (kids != null) {
+                    String want = java.text.Normalizer.normalize(
+                            seg, java.text.Normalizer.Form.NFC)
+                            .toLowerCase(Locale.ROOT);
+                    for (File k : kids) {
+                        if (java.text.Normalizer.normalize(k.getName(),
+                                java.text.Normalizer.Form.NFC)
+                                .toLowerCase(Locale.ROOT).equals(want)) {
+                            hit = k; break;
+                        }
+                    }
+                }
+                if (hit == null) return f;
+                cur = hit;
+            }
+            f = cur;
+            String c2 = f.getCanonicalPath();
+            if (!c2.equals(root) && !c2.startsWith(root + File.separator)) {
+                return null;
+            }
+        }
         if (f.isDirectory()) {
-            File idx = new File(f, "index.html");
-            if (idx.isFile()) return idx;
-            idx = new File(f, "index.htm");
-            if (idx.isFile()) return idx;
+            for (String n : new String[]{"index.html", "index.htm",
+                    "index.xhtml", "Index.html", "INDEX.HTML"}) {
+                File idx = new File(f, n);
+                if (idx.isFile()) return idx;
+            }
             return null;
         }
         return f;

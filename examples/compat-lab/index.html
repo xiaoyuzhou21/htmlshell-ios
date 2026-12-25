@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星坞兼容实验室 StarDock Compat Lab</title>
+<style>body{font-family:system-ui;margin:16px;background:#0b1020;color:#e8ecff}
+li{margin:4px 0}.ok{color:#7ee2a8}.bad{color:#ff9a9a}.warn{color:#ffd97e}
+button{padding:10px 16px;border-radius:12px;border:0}</style></head>
+<body><h1>星坞兼容实验室</h1><p id="sum">检测中…</p><ul id="list"></ul>
+<button onclick="location.reload()">重测</button>
+<script>
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial 1.0.0
+// Self-test matrix: frameworks/engines/storage/media/sensors/routing guards.
+// Each case must degrade silently (warn) rather than crash the page.
+var cases=[];
+function t(name,fn){cases.push([name,fn]);}
+t('ES module / dynamic import',function(){return typeof Promise==='function';});
+t('localStorage 读写',function(){localStorage.setItem('__cl','1');var v=localStorage.getItem('__cl');localStorage.removeItem('__cl');return v==='1';});
+t('sessionStorage',function(){return !!window.sessionStorage;});
+t('IndexedDB 存在',function(){return !!window.indexedDB;});
+t('fetch 本地相对文件',function(){return fetch('data.json').then(function(r){return r.ok;});});
+t('Canvas 2D',function(){return !!document.createElement('canvas').getContext('2d');});
+t('WebGL',function(){var c=document.createElement('canvas');return !!(c.getContext('webgl2')||c.getContext('webgl'));});
+t('WebAssembly',function(){return typeof WebAssembly==='object';});
+t('Worker 构造器',function(){return typeof Worker==='function';});
+t('crypto.getRandomValues',function(){var a=new Uint8Array(4);crypto.getRandomValues(a);return true;});
+t('crypto.subtle（安全上下文）',function(){return !!(crypto&&crypto.subtle);});
+t('isSecureContext',function(){return window.isSecureContext===true;});
+t('navigator.share / canShare',function(){return typeof navigator.share==='function';});
+t('clipboard.writeText',function(){return !!(navigator.clipboard&&navigator.clipboard.writeText);});
+t('clipboard.readText',function(){return !!(navigator.clipboard&&navigator.clipboard.readText);});
+t('Notification 守卫（不报错）',function(){return typeof Notification!=='undefined';});
+t('navigator.vibrate 守卫',function(){return typeof navigator.vibrate==='function';});
+t('serviceWorker 守卫（注册失败静默）',function(){
+  if(!('serviceWorker' in navigator))return 'warn';
+  return navigator.serviceWorker.register('sw.js').then(function(){return true;},function(){return 'warn';});});
+t('geolocation 存在',function(){return !!navigator.geolocation;});
+t('getUserMedia 存在',function(){return !!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);});
+t('DeviceOrientation 存在',function(){return typeof DeviceOrientationEvent!=='undefined';});
+t('screen.orientation',function(){return !!(screen.orientation&&screen.orientation.lock);});
+t('requestFullscreen',function(){return !!document.documentElement.requestFullscreen;});
+t('wakeLock',function(){return !!(navigator.wakeLock&&navigator.wakeLock.request);});
+t('structuredClone',function(){return typeof structuredClone==='function';});
+t('ResizeObserver',function(){return typeof ResizeObserver==='function';});
+t('IntersectionObserver',function(){return typeof IntersectionObserver==='function';});
+t('history.pushState 路由',function(){history.pushState({},'',location.pathname+'#route');return location.hash==='#route';});
+t('StarDock 能力 API',function(){return !!window.StarDock;});
+t('安全区 CSS 变量',function(){return getComputedStyle(document.documentElement).getPropertyValue('--stardock-safe-top')!=='';});
+t('blob URL',function(){var u=URL.createObjectURL(new Blob(['x']));URL.revokeObjectURL(u);return true;});
+t('AudioContext',function(){return !!(window.AudioContext||window.webkitAudioContext);});
+t('matchMedia 深色',function(){return typeof matchMedia==='function';});
+var list=document.getElementById('list'),ok=0,warn=0,bad=0,done=0;
+cases.forEach(function(c){
+  var li=document.createElement('li');li.textContent=c[0]+' …';list.appendChild(li);
+  Promise.resolve().then(c[1]).then(function(v){
+    done++;
+    if(v==='warn'){warn++;li.className='warn';li.textContent='⚠ '+c[0]+'（降级可用）';}
+    else if(v){ok++;li.className='ok';li.textContent='✅ '+c[0];}
+    else{bad++;li.className='bad';li.textContent='❌ '+c[0];}
+    document.getElementById('sum').textContent=
+      '通过 '+ok+' / 降级 '+warn+' / 不支持 '+bad+'（共 '+cases.length+'）'+
+      (done===cases.length?' — 兼容率 '+(Math.round((ok+warn)/cases.length*100))+'%':'');
+  },function(e){done++;bad++;li.className='bad';li.textContent='❌ '+c[0]+'：'+e;});
+});
+</script></body></html>

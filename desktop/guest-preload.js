@@ -10,7 +10,7 @@
  * 通道：sendToHost('stardock-lan-send') → 宿主渲染层 → 主进程 lan.js；
  *       宿主 webview.send('stardock-lan', detail) → 本脚本转发给页面。
  */
-const { ipcRenderer } = require('electron');
+const { ipcRenderer, contextBridge } = require('electron');
 
 let peersCache = [];
 let stateCache = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: null, selfId: '', peerCount: 0 };
@@ -54,13 +54,10 @@ const api = {
   state() { return Object.assign({}, stateCache); }
 };
 
-try {
-  Object.defineProperty(window, 'StarDockLAN', {
-    value: api, writable: false, configurable: false, enumerable: true
-  });
-} catch (e) {
-  window.StarDockLAN = api;
-}
+/* contextIsolation: direct window assignment is invisible to the
+ * page main world — must go through contextBridge. */
+try { contextBridge.exposeInMainWorld('StarDockLAN', api); }
+catch (e) { try { window.StarDockLAN = api; } catch (e2) {} }
 
 ipcRenderer.on('stardock-lan', (_event, detail) => {
   if (!detail || typeof detail !== 'object') return;
@@ -162,13 +159,8 @@ const starDockApi = {
   }
 };
 
-try {
-  Object.defineProperty(window, 'StarDock', {
-    value: starDockApi, writable: false, configurable: false, enumerable: true
-  });
-} catch (e) {
-  window.StarDock = starDockApi;
-}
+try { contextBridge.exposeInMainWorld('StarDock', starDockApi); }
+catch (e) { try { window.StarDock = starDockApi; } catch (e2) {} }
 
 ipcRenderer.on('stardock-capability', (_event, detail) => {
   if (!detail || typeof detail.id !== 'number') return;

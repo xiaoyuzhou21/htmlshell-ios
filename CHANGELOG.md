@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.14.0 — 适配能力全面加深 (iOS 3.14.0 + Android 1.12.0 + 桌面 1.6.0)
+
+- 桌面 sdock:// 虚拟安全源服务层：现代构建产物（ES module/fetch/Worker/WASM/绝对路径/SPA 路由）不再白屏；guest 桥改 contextBridge，StarDockLAN/StarDock 页面可见；ZIP 中文名 GB18030 嗅探
+- Android：自签证书确认框 + BasicAuth、剪贴板桥常开、window.open 外链不顶掉应用、SW 假 registration、旧 WebView 内核分级提示（<105）+厂商版本名 UA 兜底、入口评分与 xhtml 识别、目录 301/SPA 导航回退/大小写回退
+- iOS：canShare、Notification/vibrate/SW 守卫、window.open 外链桥、剪贴板桥常开、MIME 补齐、本地资源 no-cache 防重导入吃旧版
+- 兼容实验室 examples/compat-lab 33 项自测；机型矩阵与残余限制见 docs/compat-deepening-2026-12-25.md
+- 未验证：真机矩阵（各厂商 WebView/iOS 多版本）待兼容实验室回传
+
 ## v3.13.0 — 主屏幕快捷方式直达配置 (iOS 3.13.0 + Android 1.11.0 + 桌面 1.5.0)
 
 - 新增直达深链 `stardock://open?profile=<配置ID>`：点开直接进该配置的 HTML（冷启动直达、数据隔离保持），配置已删除时明确提示快捷方式失效

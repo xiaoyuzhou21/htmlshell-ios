@@ -25,6 +25,16 @@ const CRC_TABLE = (() => {
   }
   return table;
 })();
+/* ZIP filename decode: UTF-8 flag -> utf8; else valid-UTF8 sniff,
+ * else GB18030 (Windows Chinese zips), mirroring iOS unzip_min. */
+function decodeZipName(nameBuf, flags) {
+  if (flags & 0x800) return nameBuf.toString('utf8');
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(nameBuf); }
+  catch (e) {
+    try { return new TextDecoder('gb18030').decode(nameBuf); }
+    catch (e2) { return nameBuf.toString('latin1'); }
+  }
+}
 function crc32(buf, prev) {
   // prev 为上一次 crc32 的返回值（已异或收尾），支持增量计算大文件
   let c = prev == null ? 0xffffffff : (prev ^ 0xffffffff) >>> 0;
@@ -78,7 +88,7 @@ function listEntries(buf) {
     const externalAttrs = buf.readUInt32LE(p + 38);
     const localOffset = buf.readUInt32LE(p + 42);
     const nameBuf = buf.subarray(p + 46, p + 46 + nameLen);
-    const name = (flags & 0x800) ? nameBuf.toString('utf8') : nameBuf.toString('latin1');
+    const name = decodeZipName(nameBuf, flags);
     entries.push({
       name, method, flags, crc, compressedSize, size, externalAttrs, localOffset,
       isDir: name.endsWith('/') || name.endsWith('\\')
@@ -229,7 +239,7 @@ function listEntriesFromFile(filePath) {
       const localOffset = cd.readUInt32LE(p + 42);
       if (p + 46 + nameLen > cd.length) throw new Error('ZIP 中央目录损坏（第 ' + i + ' 条）');
       const nameBuf = cd.subarray(p + 46, p + 46 + nameLen);
-      const name = (flags & 0x800) ? nameBuf.toString('utf8') : nameBuf.toString('latin1');
+      const name = decodeZipName(nameBuf, flags);
       entries.push({
         name, method, flags, crc, compressedSize, size: entrySize,
         externalAttrs, localOffset,

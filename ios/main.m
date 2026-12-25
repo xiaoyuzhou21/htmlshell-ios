@@ -1493,6 +1493,19 @@ static NSString *MIMETypeForPath(NSString *path) {
             @"glb": @"model/gltf-binary", @"gltf": @"model/gltf+json",
             @"zip": @"application/zip", @"gz": @"application/gzip",
             @"webmanifest": @"application/manifest+json",
+            @"cjs": @"text/javascript", @"jfif": @"image/jpeg",
+            @"tif": @"image/tiff", @"ogv": @"video/ogg",
+            @"oga": @"audio/ogg", @"mid": @"audio/midi",
+            @"midi": @"audio/midi", @"aif": @"audio/aiff",
+            @"caf": @"audio/x-caf", @"3gp": @"video/3gpp",
+            @"yaml": @"application/yaml", @"yml": @"application/yaml",
+            @"ics": @"text/calendar", @"vcf": @"text/vcard",
+            @"epub": @"application/epub+zip",
+            @"usdz": @"model/vnd.usdz+zip", @"shtml": @"text/html",
+            @"ktx2": @"image/ktx2",
+            @"docx": @"application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            @"xlsx": @"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            @"pptx": @"application/vnd.openxmlformats-officedocument.presentationml.presentation",
         };
     });
     return map[ext] ?: @"application/octet-stream";
@@ -1798,7 +1811,7 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
         @"Accept-Ranges": @"bytes",
         @"ETag": etag,
         @"Access-Control-Allow-Origin": @"*",
-        @"Cache-Control": isHTML ? @"no-cache" : @"public, max-age=3600",
+        @"Cache-Control": @"no-cache",
     } mutableCopy];
     if (modified) {
         static NSDateFormatter *rfc;
@@ -4348,8 +4361,27 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "try{if(!navigator.share){navigator.share=function(d){d=d||{};"
     "post({action:'share',title:d.title||document.title,text:d.text||'',"
     "url:d.url||location.href});return Promise.resolve();};}}catch(e){}"
+    "try{if(!navigator.canShare){navigator.canShare=function(d){"
+    "return !!(d&&(d.title||d.text||d.url||d.files));};}}catch(e){}"
+    // Notification/vibrate/SW guards: silent degradation, no crash
+    "try{if(!('Notification' in window)){window.Notification={"
+    "permission:'denied',requestPermission:function(){"
+    "return Promise.resolve('denied');}};}}catch(e){}"
+    "try{if(!navigator.vibrate){navigator.vibrate=function(p){"
+    "post({action:'sdVibrate',pattern:p});return true;};}}catch(e){}"
+    "try{if('serviceWorker' in navigator){"
+    "var __sdReg=navigator.serviceWorker.register.bind(navigator.serviceWorker);"
+    "navigator.serviceWorker.register=function(){"
+    "return __sdReg.apply(null,arguments).catch(function(){return{"
+    "scope:location.href,update:function(){return Promise.resolve();},"
+    "unregister:function(){return Promise.resolve(true);},"
+    "addEventListener:function(){},removeEventListener:function(){}};});};}}catch(e){}"
+    // window.open/_blank: external http(s) via native, local in-page
+    "try{window.open=function(u){try{var url=u?new URL(u,location.href):null;"
+    "if(url&&/^https?:$/.test(url.protocol)){post({action:'sdOpenExternal',url:url.href});return null;}"
+    "if(url){location.href=url.href;return window;}}catch(e){}return null;};}catch(e){}"
     // clipboard polyfill (custom scheme may not be a secure context)
-    "try{if(!navigator.clipboard||!navigator.clipboard.writeText){"
+    "try{if(true){/* bridge clipboard always */"
     // v3.4: writeText/readText wait for the native receipt (by id,
     // so concurrent calls do not clobber each other); a failed or
     // unanswered write now rejects instead of silently resolving.
@@ -4408,7 +4440,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "?navigator.geolocation.clearWatch.bind(navigator.geolocation):function(){};"
     "window.__shellWatches={};window.__shellWatchSeq=0;"
     "navigator.geolocation.watchPosition=function(ok,err,opts){"
-    "var pid=++window.__shellWatchSeq;"
+    "var pid=1000000000+(++window.__shellWatchSeq);"
     "var entry={real:null,cancelled:false};"
     "window.__shellWatches[pid]=entry;"
     "gate(function(){var rid=origWatch(ok,err,opts);entry.real=rid;"

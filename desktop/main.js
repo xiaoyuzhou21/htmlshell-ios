@@ -11,7 +11,30 @@
  *   profiles/<id>/site/      该配置的站点文件（独立目录）
  *   会话存储：session partition `persist:stardock-<id>`（独立存储）
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker } = require('electron');
+const siteProtocol = require('./site-protocol.js');
+/* Virtual secure origin for imported sites (file:// breaks modules/
+ * fetch/workers). sdock://p-<profileId>/... per partition session. */
+try { protocol.registerSchemesAsPrivileged([{ scheme: 'sdock', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]); } catch (e) {}
+const sdockSessions = new Set();
+function ensureSiteProtocol(partition) {
+  if (!partition || sdockSessions.has(partition)) return;
+  sdockSessions.add(partition);
+  try {
+    session.fromPartition(partition).protocol.handle('sdock', async (request) => {
+      try {
+        const u = new URL(request.url);
+        const id = decodeURIComponent(u.hostname.replace(/^p-/, ''));
+        const prof = findProfile(id);
+        if (!prof) return new Response('unknown profile', { status: 404 });
+        const headers = {}; request.headers.forEach((v, k) => { headers[k] = v; });
+        const r = siteProtocol.serveSiteFile(siteDir(id), prof.entry, u.pathname, headers);
+        const body = r.body !== undefined ? r.body : fs.createReadStream(r.file, { start: r.start, end: r.end });
+        return new Response(body, { status: r.status, headers: r.headers });
+      } catch (e) { return new Response('500', { status: 500 }); }
+    });
+  } catch (e) { logCrash('siteProtocol', e); }
+}
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -217,7 +240,7 @@ function publicProfile(p) {
     encrypted: p.encrypted === true, keyId: p.keyId || null,
     createdAt: p.createdAt, updatedAt: p.updatedAt,
     partition: 'persist:stardock-' + p.id,
-    entryUrl: 'file://' + path.join(siteDir(p.id), ...p.entry.split('/')).split(path.sep).join('/')
+    entryUrl: 'sdock://p-' + p.id + '/' + p.entry.split('/').map(encodeURIComponent).join('/')
   };
 }
 
@@ -620,7 +643,7 @@ function createWindow() {
     webPreferences.preload = path.join(__dirname, 'guest-preload.js');
     if (!/^persist:stardock-/.test(params.partition || '')) {
       event.preventDefault();
-    }
+    } else ensureSiteProtocol(params.partition);
   });
 }
 
@@ -631,7 +654,7 @@ app.on('web-contents-created', (event, contents) => {
   if (contents.getType() === 'webview') {
     contents.setWindowOpenHandler(({ url }) => {
       if (/^https?:\/\//i.test(url)) safeOpenExternal(url);
-      else if (/^file:\/\//i.test(url)) {
+      else if (/^(file|sdock):\/\//i.test(url)) {
         try {
           const r = contents.loadURL(url);
           if (r && r.catch) r.catch((e) => logCrash('guestLoadURL', e));
@@ -640,7 +663,7 @@ app.on('web-contents-created', (event, contents) => {
       return { action: 'deny' };
     });
     contents.on('will-navigate', (e, url) => {
-      if (!/^(file|https?|about|data|blob):/i.test(url)) e.preventDefault();
+      if (!/^(sdock|file|https?|about|data|blob):/i.test(url)) e.preventDefault();
     });
     // guest 崩溃留痕（渲染层窗格内另有错误态+一键重载）
     contents.on('render-process-gone', (_e, details) => {
@@ -739,7 +762,7 @@ const handlers = {
     platform: process.platform,
     systemLocale: app.getLocale(),
     systemDark: nativeTheme.shouldUseDarkColors,
-    guestPreloadUrl: 'file://' + path.join(__dirname, 'guest-preload.js').split(path.sep).join('/'),
+    guestPreloadUrl: require('url').pathToFileURL(path.join(__dirname, 'guest-preload.js')).href,
     deviceFingerprint: deviceFingerprint(),
     lanAvailable: lanAvailable()
   }),
