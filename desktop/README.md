@@ -3,13 +3,20 @@
 HTML 空壳 App 的桌面版：导入 HTML / ZIP 整站 / 文件夹 / 粘贴代码，多开配置各自独立
 目录 + 独立 session partition 存储，冷启动进主界面，挂起快照预览卡片展开/收起，
 中文默认双语跟随系统，液态玻璃 UI（深蓝 + 奶油黄 + 薄荷，对齐仓库
-`docs/design-system.zh-CN.md`）。
+`docs/design-system.zh-CN.md`）。当前版本：iOS 3.14.1 / Android 1.12.1 / 电脑版 1.6.0（Release `v3.14.1`）。
 
 电脑特色：模拟手机界面（机型预设含 iPhone 17 Pro Max 灵动岛、刘海、挖孔，
 横竖屏、安全区模拟 + `--stardock-safe-*` CSS 变量注入）、多尺寸并排对比、
 文件变化自动刷新（watch 导入目录）、控制台日志面板、截图导出 PNG、DevTools。
 
-局域网联机（试验性，对齐 `docs/lan-protocol.md`）：建房显示 4 位配对码、
+App 内「星坞精选」精选库：逛精选、搜索筛选、一键导入（镜像兜底、
+SHA256 校验、权限确认）；官方精选包加密+水印溯源，普通包不设限。
+深链 `stardock://import?url=` 承接导入（来源明示+权限确认，绝不静默
+安装）；手机端分享/打开导入默认新建配置、主屏幕快捷方式直达配置
+为手机端功能（见 `docs/quick-import.md`），桌面端以深链/拖放导入为主。
+
+局域网联机（试验性，LAN v2 加密分级：扫码已验证 / 手动码未验证 /
+旧端明文标注，房主可开「仅加密」；对齐 `docs/lan-protocol.md`）：建房显示 4 位配对码、
 发现房间列表、手动 IP:端口加入、成员列表；页面注入 `window.StarDockLAN`
 （send/broadcast/onMessage/peers/state + `stardock-lan` 事件）。
 传输层由同目录 `lan.js` 提供（接口 `createLan({deviceName, deviceId})` →
@@ -43,13 +50,14 @@ npm run dist:win   # Windows NSIS 安装包 + portable 单文件（未签名）
 ```
 
 - appId：`com.mystar.stardock`，productName：星坞 StarDock。
-- 未签名说明：mac 首次打开会被 Gatekeeper 拦，右键 App →「打开」即可；
-  Windows SmartScreen 选「仍要运行」。正式签名后再改 `build.mac.identity` /
-  Windows 证书配置。
+- 未签名说明：电脑版未签名/未公证（与 Android 正式签名 APK、iOS
+  未签名 IPA 需自签是三套不同口径，勿混）。mac 首次打开会被
+  Gatekeeper 拦，右键 App →「打开」即可；Windows SmartScreen 选
+  「仍要运行」。正式签名后再改 `build.mac.identity` / Windows 证书配置。
 - 数据位置：Electron `userData` 下 `profiles.json` / `settings.json` /
   `profiles/<id>/site/`，会话存储走 `persist:stardock-<id>` partition。
 
-## 性能（1.3.1）
+## 性能（1.3.1 起的历史优化记录，非当前版本说明）
 
 - 启动：lan/devpush/skill/provenance/updates 懒加载（首用才解析），
   窗口 ready-to-show 再显示，文件监听延后到首帧后；渲染层四路 IPC
@@ -59,3 +67,9 @@ npm run dist:win   # Windows NSIS 安装包 + portable 单文件（未签名）
 - 列表：配置 >36 时虚拟化渲染（只渲染视口附近卡片）+ 事件委托；
   卡片/按钮去 backdrop-filter（父级大面保留玻璃），光晕改径向渐变，
   挂起快照图 async 解码 + content-visibility。
+
+## 许可证
+
+源码开放（source-available，非 OSI 开源）非商业许可：PolyForm
+Noncommercial License 1.0.0 — 个人自用免费，商业使用需联系作者
+xiaoyuzhou21 书面授权。见仓库根 `LICENSE`。

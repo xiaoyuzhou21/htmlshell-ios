@@ -1,5 +1,8 @@
 # 星坞 StarDock 内容生态方向探索（探索组 1）
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 范围：只探索研讨 + 可行性验证，不改代码、不发版。基线为 v3.9.1（iOS 3.9.1 / Android 1.7.1 / 桌面 1.2.1），`.stardock` 包格式 v1 定版，LAN 联机试验性，非商业许可（自用免费、商用需书面授权）。依据：本地仓库 `~/workspace/htmlshell-repo` 的 README、`docs/stardock-package.md`、`docs/moat-strategy.md`、`docs/community.md`、`docs/roadmap.md`、`docs/commercial-licensing.md`、`docs/distribution.md`、`examples/`、`tools/pack-stardock` 实测。日期：2026-12-25。
 
 ## 0. 一句话结论

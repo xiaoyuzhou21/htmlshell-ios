@@ -1,4 +1,4 @@
-# 星坞 StarDock v3.8 — 源码
+# 星坞 StarDock v3.14.1 — 源码
 
 **星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
@@ -7,9 +7,24 @@
 iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.8（build 380），
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，当前版本：iOS 3.14.1 / Android 1.12.1 / 电脑版 1.6.0（Release `v3.14.1`），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
+
+当前功能口径：App 内「星坞精选」精选库（搜索筛选、一键导入、官方精选包
+加密+水印，普通包不设限）；局域网联机为 LAN v2 加密分级（试验性，扫码
+已验证 / 手动码未验证 / 旧端明文标注，房主可开「仅加密」）；从其他 App
+分享/打开/深链导入**默认新建配置**（预填名称、不覆盖当前配置，确认页可
+改选覆盖；App 内导入仍进当前配置）；配置可生成**主屏幕快捷方式**直达
+（长按配置「添加到主屏幕」，按引导用「快捷指令」打开直达链接）。
+签名口径：iOS 为未签名 IPA 需自签；Android 为正式签名 APK；电脑版
+未签名/未公证。本项目为源码开放（source-available）非商业许可，
+非 OSI 开源（见文末许可证段）。
+
+## 历史更新记录（当时版本，非当前）
+
+以下为各历史版本的更新说明，版本号为当时版本，不代表当前版本；
+当前版本以上方版本行与仓库根 `version.json` 为准。
 
 v3.8 更新：**快捷导入 + 多种连接方式**。注册 URL Scheme
 `stardock://`（克隆包为 `stardock<N>://`）：`stardock://import?url=
@@ -182,7 +197,7 @@ v3.1 修复与升级：
 # 1) 准备 SDK（示例：theos 的 sdks 仓库，体积较大，只取需要的版本）
 git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
 # 2) 构建主包（未签名 arm64 IPA）
-SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.3-unsigned.ipa
+SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-<版本>-unsigned.ipa
 # 可选：克隆包（桌面多图标，不同 Bundle ID / 独立沙盒）
 SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build_all.sh outdir
 ```
@@ -257,21 +272,42 @@ Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock）：个人自用免费，
 
 <a id="english"></a>
 
-# 星坞 StarDock v3.3 — Source
+# 星坞 StarDock v3.14.1 — Source
 
 **星坞 StarDock · HTML runner shell**（HTML 运行空壳）
 
-[简体中文](#星坞-stardock-v323--源码) | English
+[简体中文](#星坞-stardock-v3141--源码) | English
 
 An iOS HTML runner shell: StarDock ships empty, nothing pre-packed. Import HTML /
 ZIP / folders / links / clipboard / pasted code inside the app and the
 whole site loads fully parsed; multiple in-app profiles, each with
 separate storage. Produces an **unsigned IPA** that you sign on-device
 with your own p12 certificate (e.g. via a sideloading signer) — no
-computer needed. Bundle ID `com.mystar.htmlshell`, version 3.3 (build 330);
+computer needed. Bundle ID `com.mystar.htmlshell`. Current version: iOS 3.14.1 / Android 1.12.1 / Desktop 1.6.0 (Release `v3.14.1`);
 installing over the old version upgrades in place and keeps all
 profiles and data. Minimum iOS 15; per-profile `WKWebsiteDataStore`
 needs iOS 17+ (older versions isolate by separate origin).
+
+Current feature set: in-app StarDock Curated library (search/filter,
+one-tap import; official curated packages are encrypted + watermarked,
+ordinary packages unrestricted); LAN multiplayer is LAN v2 tiered
+encryption (experimental: QR verified / manual-code unverified /
+old-peer labelled plaintext, host can require encryption-only);
+share/open/deep-link imports **create a new profile by default**
+(name prefilled, current profile untouched; switchable in the
+confirmation; in-app import still goes to the current profile);
+profiles can get a **home-screen shortcut** straight to their HTML
+(long-press a profile → "Add to Home Screen", via a Shortcuts
+"Open URL" action). Signing: iOS is an unsigned IPA you self-sign;
+Android is a release-signed APK; desktop builds are unsigned /
+not notarized. This project is source-available under a
+noncommercial license, not OSI open source (see license section).
+
+## Historical release notes (versions at the time, not current)
+
+The notes below describe historical releases; their version numbers
+are the versions at the time, not the current version. For the
+current version see the version line above and `version.json`.
 
 ## Bilingual UI (Simplified Chinese + English)
 
@@ -387,7 +423,7 @@ commit it — see `.gitignore`).
 
 ```bash
 git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
-SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.3-unsigned.ipa
+SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-<版本>-unsigned.ipa
 # Optional clone IPAs (separate bundle IDs / sandboxes):
 SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build_all.sh outdir
 ```

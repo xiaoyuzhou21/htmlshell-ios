@@ -310,7 +310,7 @@ Protocol-version axis: any v1/v1.1/v2 combination MUST interoperate (wire `v=1` 
 > negotiated via the `caps` intersection (§0/§4.4). Old peers ignore unknown caps
 > and fields and keep interoperating in plaintext v1. The host may enable
 > encryption-only mode (encOnly) to reject plaintext joiners.
-> Implemented in iOS 3.10.0 / Android 1.8.0 / Desktop 1.3.0 (v3.10.0).
+> First implemented in iOS 3.10.0 / Android 1.8.0 / Desktop 1.3.0 (v3.10.0, historical, not current); for the current version see `version.json` in the repo root.
 
 ### 12.1 Caps and parameters (MUST)
 

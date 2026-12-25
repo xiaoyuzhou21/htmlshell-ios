@@ -4,7 +4,7 @@
 >
 > *English summary: Install StarDock, import an `.html` or a whole-site `.zip` inside the app, and it just runs — offline, no repackaging. iOS needs self-signing, Android is experimental, desktop builds are unsigned. Then try multi-profiles, suspend/resume, and experimental LAN rooms.*
 
-星坞默认是空的：装好之后，把你的 HTML 导入进来就能跑。下面按平台走，装好后三平台操作基本一致。
+星坞默认是空的：装好之后，把你的 HTML 导入进来就能跑。下面按平台走，装好后三平台操作基本一致。当前版本：iOS 3.14.1 / Android 1.12.1 / 电脑版 1.6.0（Release `v3.14.1`）。
 
 **先准备一个练手文件**（没有现成 HTML 也能试）：新建文本文件 `hello.html`，粘贴下面内容保存，传到手机/电脑上：
 
@@ -38,9 +38,9 @@
 
 > ⚠️ 实验版：仅经模拟器轻度验证（及少量真机反馈），可能存在潜在问题。欢迎真机测试反馈。
 
-1. **下载 APK**：[安装页](https://xiaoyuzhou21.github.io/htmlshell-ios/) 或 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新 APK，直接安装（系统询问时允许「安装未知应用」）。
+1. **下载 APK**：[安装页](https://xiaoyuzhou21.github.io/htmlshell-ios/) 或 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新 APK（正式签名），直接安装（系统询问时允许「安装未知应用」；旧 debug 签名版需卸载重装一次）。
 2. **首次打开**：看到引导页与实验版横幅即正常；界面语言跟随系统（中文默认，其他语言回退中文）。
-3. **导入**：点导入，选 `hello.html` 或整站 `.zip`（中文文件名、index.html 在子目录均可），或粘贴代码 / 链接导入；也可以从其他 App 把 `.html` / `.zip` 分享进星坞。
+3. **导入**：点导入，选 `hello.html` 或整站 `.zip`（中文文件名、index.html 在子目录均可），或粘贴代码 / 链接导入；也可以从其他 App 把 `.html` / `.zip` 分享进星坞（分享/打开导入默认新建配置，不覆盖当前配置）。装好后还可在 App 内「星坞精选」精选库一键导入现成内容，配置可加主屏幕快捷方式直达。
 4. **试多开**：新建第二个配置，导入另一个站点，来回切换确认站点与 localStorage 互不串。
 
 出问题请按 [testing-android.md](testing-android.md) 记录机型 / Android 版本 / 步骤，提「Android 测试反馈」Issue。

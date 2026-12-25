@@ -308,7 +308,7 @@ window.addEventListener('stardock-lan', (e) => {
 
 > v2 不是新的 wire 大版本：`v` 仍为 `1`，三项能力经 `caps` 交集协商（§0/§4.4），
 > 旧端忽略未知 cap 与字段、继续明文 v1 互通。房主可开启「仅加密」（encOnly）
-> 拒绝明文加入。实现：iOS 3.10.0 / Android 1.8.0 / 桌面 1.3.0（v3.10.0）。
+> 拒绝明文加入。首次实现于 iOS 3.10.0 / Android 1.8.0 / 桌面 1.3.0（v3.10.0，历史版本，非当前）；当前版本以仓库根 `version.json` 为准。
 
 ### 12.1 caps 与参数（MUST）
 

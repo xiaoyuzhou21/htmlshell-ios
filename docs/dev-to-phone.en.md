@@ -2,8 +2,11 @@
 
 [简体中文](dev-to-phone.md) · [English](dev-to-phone.en.md)
 
-> ⚠️ **Experimental**: ships with iOS 3.7 / Android 1.6 / Desktop 1.1.0
-> (Release v3.8.0). Transfer is **plaintext on the local network** — use it
+> ⚠️ **Experimental**: available since iOS 3.7 / Android 1.6 / Desktop 1.1.0
+> (Release v3.8.0) and still in the current release (Current version: iOS 3.14.1 / Android 1.12.1 / Desktop 1.6.0 (Release `v3.14.1`)).
+> Note DevPush is a separate channel from LAN multiplayer: multiplayer
+> is LAN v2 tiered encryption, while DevPush transfer is still
+> **plaintext on the local network** — use it
 > only on trusted home/office Wi-Fi, and never push sensitive files on
 > public Wi-Fi.
 
@@ -28,7 +31,7 @@ Later: file changes hot-sync (opt in per sender+project) → update + refresh
   turn VPN off).
 - StarDock installed on the phone and **in the foreground** (the receiver
   only runs in the foreground), with "receive pushes" not disabled in settings.
-- Versions: iOS 3.7+ / Android 1.6+, Desktop 1.1.0+ (Mac / Windows).
+- Minimum versions: iOS 3.7+ / Android 1.6+, Desktop 1.1.0+ (Mac / Windows); current version at the top.
 
 ## Channel A: LAN push
 

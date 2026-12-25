@@ -1,5 +1,8 @@
 # 星坞 StarDock 组网进化方向 · 探索组2研讨报告
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 范围：只探索研讨 + 可行性验证，不改代码、不发版。依据：`docs/lan-protocol.md`（协议 v1 + v1.1 caps/resume）、`docs/roadmap.md`、本地三端实现结构（iOS Objective-C `HSLAN.m`、Android Java `LanManager/LanProtocol`、桌面 Electron/Node `lan.js`，桌面零依赖）。开源参照的许可证于 2026-12-25 检索核实，链接见各处与文末表。
 > 仓库：https://github.com/xiaoyuzhou21/htmlshell-ios
 

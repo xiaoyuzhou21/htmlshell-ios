@@ -1,5 +1,8 @@
 # 星坞 StarDock 商业化方向探索（探索组 5）
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 日期：2026-12-25（CST）｜性质：只探索研讨，不改代码、不发版、不构成法律/税务意见
 > 仓库：https://github.com/xiaoyuzhou21/htmlshell-ios ｜本地：`~/workspace/htmlshell-repo`
 > 前提（已定，不重议）：PolyForm Noncommercial 1.0.0，自用免费，商用联系作者交涉取得书面授权；零成本优先；不公开私人邮箱/电话，商业授权只走 GitHub Issue 模板（见仓库 `docs/commercial-licensing.md`）。

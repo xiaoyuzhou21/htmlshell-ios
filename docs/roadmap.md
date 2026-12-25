@@ -1,9 +1,9 @@
-<!-- 草稿：拟入仓为 docs/roadmap.md（中文默认）。发布前核对：①LICENSE/README 许可口径对齐（见文末注）；②版本号与最新 Release 一致。 -->
 # 星坞 StarDock 路线图
 
 > 给你的 HTML，在手机上一个停靠的坞。
 > 本页记录已交付、进行中与下一阶段候选。候选不等于承诺；标注「需拍板」的大件在维护者确认前不启动。
 > English summary at the bottom. 更新日志见 [更新日志页](changelog-page.md) / [CHANGELOG.md](../CHANGELOG.md)。
+> 当前版本：iOS 3.14.1 / Android 1.12.1 / 电脑版 1.6.0（Release `v3.14.1`）。
 
 ## 已完成：五版路线（2026-12-25）
 
@@ -30,7 +30,7 @@
 
 ## 进行中
 
-- **`.stardock` 包格式**：为整站分发定义专属包（在 ZIP 之上加清单：名称/图标/版本/入口/权限声明/最低壳版本），双击/导入即装、升级可识别。设计原则：向后兼容普通 ZIP、无清单也能导入；不做 DRM 式锁死。
+- ~~**`.stardock` 包格式**~~ ✅ 已落地（清单/权限确认/官方精选加密包，见 `docs/stardock-package.md`）；后续为生态与工具打磨。
 - **版权与许可加码**：已采用非商业许可（PolyForm Noncommercial）（个人使用免费，商业使用需联系维护者取得书面授权；属 source-available，非 OSI 开源）。已按 MIT 发布的历史副本不追溯撤销。同步项：LICENSE、README 徽章与许可证段、Issue 商业授权模板、包内版权声明。
 - **真机验证补强**：Android 真机矩阵、折叠屏铰链避让实机验证、局域网跨品牌路由器兼容。
 
@@ -43,8 +43,8 @@
 
 ### P1 — 体验补齐
 4. `.stardock` 包导入/导出 + 清单校验 + 图标/名称呈现（承接进行中项）。
-5. 局域网协议 v2 评估：传输加密、断线重连、房主迁移（当前 v1 明文、房主离开即散房，页面已明示）。
-6. 导入体验：拖拽/分享扩展导入、最近导入、导入失败原因人话化。
+5. ~~局域网协议 v2~~ ✅ 已落地 LAN v2 加密分级 + 断线补发（v3.10.0 起，旧端明文标注）；后续候选：房主迁移（当前房主离开即散房，页面已明示）。
+6. 导入体验：分享/打开/深链导入已落地且默认新建配置、主屏幕快捷方式已落地；后续候选：最近导入、导入失败原因人话化。
 7. 电脑版：自动更新提示对齐手机端、窗口状态记忆、多窗口并排预览打磨。
 
 ### P2 — 生态与分发
@@ -69,8 +69,5 @@
 
 ## English summary
 
-StarDock's five-version roadmap shipped on 2026-12-25: (1) liquid-glass polish, (2) performance/compatibility + suspended-page previews, (3) screen adaptation (Dynamic Island/notch, display modes, fine margins), (4) experimental LAN multiplayer, (5) desktop DMG/EXE with phone simulation. Distribution is zero-cost first: AltStore/SideStore source, GitHub Pages install page, PWA lite, in-app update check. In progress: the `.stardock` package format and a noncommercial license (PolyForm Noncommercial) (personal use free; commercial use by written permission; previously MIT-released copies are not retroactively revoked). Next candidates are prioritized above; items marked 需拍板 need the maintainer's decision before work starts.
+StarDock's five-version roadmap shipped on 2026-12-25: (1) liquid-glass polish, (2) performance/compatibility + suspended-page previews, (3) screen adaptation (Dynamic Island/notch, display modes, fine margins), (4) experimental LAN multiplayer, (5) desktop DMG/EXE with phone simulation. Distribution is zero-cost first: AltStore/SideStore source, GitHub Pages install page, PWA lite, in-app update check. Since then: the `.stardock` package format, LAN v2 tiered encryption, the in-app StarDock Curated library, release-signed Android APKs, home-screen profile shortcuts, and share imports creating a new profile by default have shipped; the license is source-available noncommercial (PolyForm Noncommercial; personal use free, commercial use by written permission; previously MIT-released copies are not retroactively revoked). Next candidates are prioritized above; items marked 需拍板 need the maintainer's decision before work starts.
 
-<!-- 发布前注（入仓时删除本注）：
-2. apps.json 中出现 v3.6.1 / iOS 3.6.1 条目，CHANGELOG 无对应记录，发布前请确认是否补记或为源生成中间态。
--->

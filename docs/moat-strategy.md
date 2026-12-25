@@ -1,5 +1,8 @@
 # 星坞 StarDock 护城河战略研讨草稿
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 状态：**已入仓（2026-12-25）**。六角色研讨（产品 / 生态 / 技术 / 分发 / 社区 / 商业化）逐角色观点 + 投票汇总。
 > 背景快照（2026-12-25）：星坞是 HTML 空壳运行器，iOS 3.6.1 / Android 1.5.1 / 桌面 1.0.0（DMG+EXE）；LAN 局域网组网（mDNS `_stardock._tcp` + TCP newline-JSON + 4 位配对码，`window.StarDockLAN` JS API）；AltStore 源 `apps.json` 自动更新 + GitHub Pages 安装页 + PWA 轻量版；非商业许可方向（自用免费，商用需作者 xiaoyuzhou21 书面授权，经 GitHub Issue 模板联系，不公开私人联系方式）；`.stardock` 包格式（ZIP + `manifest.json`：名称/图标/入口/权限/联机标记）由另一团队落地中。
 > 仓库：https://github.com/xiaoyuzhou21/htmlshell-ios

@@ -5,7 +5,7 @@
 > https://github.com/xiaoyuzhou21/htmlshell-ios
 
 空壳 App：默认是空的，HTML 全部在 **App 内导入**，不用电脑、不用重新
-打包。与 iOS 版 HTML空壳 功能对齐的 Android 同步版。
+打包。与 iOS 版功能对齐的 Android 同步版。当前版本：iOS 3.14.1 / Android 1.12.1 / 电脑版 1.6.0（Release `v3.14.1`）。
 
 **语言策略：中文是默认语言。** App 跟随系统语言——系统中文→中文，
 系统英文→英文，中英之外的系统语言回退中文（默认 `values/` 为中文，
@@ -75,6 +75,16 @@
   快捷方式。局域网面板一处五选一：NSD 自动发现 / 扫码·配对链接 /
   手动 IP+配对码 / 热点直连引导 / USB·文件兜底，记住上次选择，
   失败推荐下一种。房主可复制配对链接（可用任意工具生成二维码）。
+- **星坞精选（App 内精选库）** — App 内逛精选库、搜索筛选、一键导入
+  （镜像兜底、SHA256 校验、权限确认）；官方精选包加密+水印溯源，
+  普通自用/分享包不加密、不设限。
+- **分享导入默认新建配置** — 从其他 App 分享/打开/深链导入时预选
+  「新建配置导入」并预填名称，不再默认覆盖当前配置（确认页可改选
+  覆盖；App 内导入仍进当前配置）；微信等转发丢扩展名时按内容嗅探
+  识别 HTML / ZIP / `.stardock`。
+- **主屏幕快捷方式直达配置** — 配置菜单「添加到主屏幕」一键固定
+  快捷方式（包图标+配置名），点开直达该配置；桌面不支持固定时
+  降级动态快捷方式引导拖出，删配置自动失效对应图标。
 
 ## 安装
 
@@ -93,12 +103,18 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.7-debug.apk
+./build.sh                              # -> build/StarDock-android-<version>-debug.apk (local builds are debug-signed; Releases are release-signed)
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
-可在云端自动构建 debug APK。纯逻辑单测在 `tests/ProfileLogicTest.java`
+可在云端自动构建 APK（Release 构建注入正式签名，本地自建为 debug 签名）。纯逻辑单测在 `tests/ProfileLogicTest.java`
 （运行方式见文件头注释）。
+
+## 历史更新记录（当时版本，非当前）
+
+以下为各历史版本的更新说明，版本号与签名口径为当时状态（如早期
+debug 签名），不代表当前版本；当前版本与口径以上方版本行、功能与
+安装段为准（当前 APK 为正式签名）。
 
 ## 返回、主页与数据安全（1.1）
 
@@ -369,7 +385,7 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
 
 ## 许可证
 
-PolyForm Noncommercial License 1.0.0 — 个人自用免费，商业使用需联系作者 xiaoyuzhou21 书面授权。见 `LICENSE`。第三方声明见 `THIRD_PARTY_NOTICES.md`。
+源码开放（source-available，非 OSI 开源）非商业许可：PolyForm Noncommercial License 1.0.0 — 个人自用免费，商业使用需联系作者 xiaoyuzhou21 书面授权。见 `LICENSE`。第三方声明见 `THIRD_PARTY_NOTICES.md`。
 
 ---
 
@@ -383,7 +399,7 @@ PolyForm Noncommercial License 1.0.0 — 个人自用免费，商业使用需联
 
 An empty-shell app: it starts empty, and you import your HTML **inside
 the app** — no computer, no repackaging. Android counterpart of the iOS
-HTMLShell, feature-aligned with the iOS core.
+app, feature-aligned with the iOS core. Current version: iOS 3.14.1 / Android 1.12.1 / Desktop 1.6.0 (Release `v3.14.1`).
 
 **Language policy: Chinese is the default language.** The app follows
 the system language — Chinese system → Chinese, English system →
@@ -463,13 +479,33 @@ English, any other system language falls back to Chinese (default
   manual IP + code / hotspot guide / USB & file fallback — remembers
   the last choice, and recommends the next method after a failure.
   The host can copy a pairing link (make a QR code with any tool).
+- **StarDock Curated (in-app library)** — browse/search/filter the
+  curated library in-app and import in one tap (mirror fallback,
+  SHA256 check, permission confirmation); official curated packages
+  are encrypted + watermarked, ordinary packages unrestricted.
+- **Share imports create a new profile by default** — files shared /
+  opened / deep-linked from other apps pre-select "import as new
+  profile" with a prefilled name instead of overwriting the current
+  profile (switchable in the confirmation; in-app import still goes
+  to the current profile); extension-less forwards (e.g. WeChat) are
+  sniffed by content as HTML / ZIP / `.stardock`.
+- **Home-screen shortcut to a profile** — profile menu → "Add to Home
+  Screen" pins a shortcut (package icon + profile name) straight to
+  that profile; falls back to dynamic shortcuts where pinning is
+  unsupported, and deleting the profile invalidates its icon.
+- **LAN v2 tiered encryption (experimental)** — QR join is
+  verified-encrypted, manual 4-digit code is unverified-encrypted,
+  old peers fall back to labelled plaintext; host can require
+  encryption-only.
 
 ## Install
 
-`StarDock-android-1.7-debug.apk` is signed with a **debug key** so
-it can be installed directly for testing (allow "install unknown
-apps" for your file manager / browser). It is not a store release
-signature. Requires **Android 9 (API 28) or newer**.
+The current `StarDock-android-*-release.apk` is **release-signed**
+(formal signing key) and installs directly (allow "install unknown
+apps" for your file manager / browser); old debug-signed builds need
+one uninstall/reinstall, after which overlay upgrades keep data. It
+is not a store release signature. Requires **Android 9 (API 28) or
+newer**.
 
 ## Build from source
 
@@ -483,12 +519,21 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.7-debug.apk
+./build.sh                              # -> build/StarDock-android-<version>-debug.apk (local builds are debug-signed; Releases are release-signed)
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
-builds the debug APK in the cloud. Pure-logic unit tests live in
+builds the APK in the cloud (Release builds inject the formal
+signing key; local builds are debug-signed). Pure-logic unit tests live in
 `tests/ProfileLogicTest.java` (see its header for how to run them).
+
+## Historical release notes (versions at the time, not current)
+
+The notes below describe historical releases; their version numbers
+and signing state (e.g. early debug signing) are as of that time, not
+current. For the current version and signing state see the version
+line, Features and Install sections above (current APKs are
+release-signed).
 
 ## Back, home & data safety (1.1)
 
@@ -870,4 +915,4 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
 
 ## License
 
-PolyForm Noncommercial License 1.0.0 — free for personal use; commercial use requires the author’s written permission (contact xiaoyuzhou21). See `LICENSE`. Third-party notices in `THIRD_PARTY_NOTICES.md`.
+Source-available (not OSI open source) noncommercial license: PolyForm Noncommercial License 1.0.0 — free for personal use; commercial use requires the author’s written permission (contact xiaoyuzhou21). See `LICENSE`. Third-party notices in `THIRD_PARTY_NOTICES.md`.

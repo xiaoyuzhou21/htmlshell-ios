@@ -1,5 +1,8 @@
 # 星坞 StarDock 平台扩展方向探索（探索组 4）
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 范围：只探索研讨 + 可行性验证，不改代码、不发版。基于本地仓库 `~/workspace/htmlshell-repo` 现状（2026-12-25）与公开资料核查。
 > 现状基线：iOS 未签名 IPA（自签）/ Android APK（debug 签名，实验版）/ 桌面 Electron DMG+EXE（未签名未公证，`desktop/package.json` 中 mac `identity:null, hardenedRuntime:false`，win `signAndEditExecutable:false`）/ PWA 轻量版（`docs/pwa/`，单文件 HTML + localStorage）/ AltStore·SideStore 源 + GitHub Pages 安装页。许可：PolyForm Noncommercial 1.0.0（source-available，非 OSI 开源，商业使用需书面授权）——**这一条是多个「免费签名计划」的资格分水岭，见 §5**。
 

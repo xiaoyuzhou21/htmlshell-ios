@@ -1,5 +1,8 @@
 # 星坞 StarDock LAN 组网可靠性审计（核心地基线）
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 审计日期：2026-12-25 · 范围：仓库本地快照 `~/workspace/htmlshell-repo`（只读，未改仓库；审计时仓库有其他线未提交改动，结论以当时工作区代码为准）
 > 基线：协议 v1 = mDNS/Bonjour+NSD 发现 `_stardock._tcp`、TCP newline-JSON 星型主机中继、4 位配对码、`window.StarDockLAN` JS API、试验性明文；iOS 3.7 / Android 1.6 / 桌面 1.0 三端。
 > 审计对象：`docs/lan-protocol.md`（协议正文）、`ios/HSLAN.m`+`ios/main.m` 桥、`android/.../LanManager.java`+`LanProtocol.java`+`MainActivity.java` 桥、`desktop/lan.js`+`guest-preload.js`、`examples/lan-party.html`、三端测试。

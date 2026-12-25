@@ -1,5 +1,8 @@
 # 星坞 StarDock 第五版电脑版选型报告
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 调研日期：2026-12-25 · 范围：Mac DMG + Windows EXE、局域网组网（`docs/lan-protocol.md` v1：mDNS `_stardock._tcp` + TCP newline-JSON + 4 位配对码）、导入 HTML/ZIP、多开配置（存储隔离）、模拟手机界面预览。
 > 约束：本机 Linux 有 Node 24 / Python 3.12，无 Rust/Go/Swift/.NET 工具链；出包靠 GitHub Actions macos/windows runner；项目源码开放（source-available，非商业许可 PolyForm Noncommercial，自用免费、商用需授权）、中文默认双语。
 > 本报告只做选型，不写应用代码。版本/许可证/价格经 web 检索核实（来源见文末），包体积为各项目官方口径或公开空应用基准，非星坞实测，落地时须以 CI 实测为准。

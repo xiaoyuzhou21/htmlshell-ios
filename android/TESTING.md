@@ -1,5 +1,8 @@
 # 社区测试说明 / Community testing
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > ⚠️ **实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。**
 > 请在 https://github.com/xiaoyuzhou21/htmlshell-ios 提 Issue，
 > 写明**机型、Android 版本**、出问题的步骤，

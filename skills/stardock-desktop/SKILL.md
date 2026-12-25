@@ -138,7 +138,7 @@ sharedAt, packageSha256, parentSha256}`。`source` 枚举
 
 ## 6. 电脑开发 → 手机直接导入一条龙（试验性，DevPush 协议 v1）
 
-随 iOS 3.7 / Android 1.6 / 电脑版 1.1.0 提供。完整说明：
+自 iOS 3.7 / Android 1.6 / 电脑版 1.1.0 起提供（当前版本仍可用，版本以仓库 `version.json` 为准）。完整说明：
 仓库 `docs/dev-to-phone.md`。⚠️ DevPush 推送通道仍为局域网明文传输（LAN 联机已 v2 加密分级），只在可信 Wi-Fi 用，
 公共 Wi-Fi 不推敏感内容；不要声称已加密或可跨网推送。
 

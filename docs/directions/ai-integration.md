@@ -1,5 +1,8 @@
 # 星坞 StarDock × AI 结合方向探索（探索组 3）
 
+> 📌 **历史快照（非当前状态）**：本文记录当时（2026-12-25 前后）的基线、调研与结论，其中版本 / 签名 / 加密口径均为当时状态，不代表当前；当前版本与口径以仓库根 `version.json`、README 与 `CHANGELOG.md` 为准。
+
+
 > 状态：**只探索研讨 + 可行性验证，不改代码、不发版。**
 > 依据：本地仓库 `~/workspace/htmlshell-repo`（README、docs、examples、tools、skills）与现有手机/电脑两份 Skill 的只读核查，2026-12-25。
 > 仓库：https://github.com/xiaoyuzhou21/htmlshell-ios
