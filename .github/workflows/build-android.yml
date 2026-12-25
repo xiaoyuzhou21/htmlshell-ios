@@ -20,8 +20,8 @@ jobs:
             "platforms;android-34" "build-tools;34.0.0" >/dev/null
       - name: Build debug APK
         working-directory: android
-        run: ./build.sh
+        run: bash ./build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: HTMLShell-android-debug-apk
-          path: android/build/HTMLShell-android-1.0-debug.apk
+          name: StarDock-android-debug-apk
+          path: android/build/*.apk
