@@ -500,4 +500,8 @@
     <string name="ssl_continue">继续访问</string>
     <string name="auth_user">用户名</string>
     <string name="auth_pass">密码</string>
+    <string name="widget_name">星坞小组件</string>
+    <string name="widget_description">显示星坞内容页推送的标题与文字，点按直达对应配置</string>
+    <string name="widget_default_title">星坞 StarDock</string>
+    <string name="widget_default_text">打开星坞，内容页推送后这里会更新</string>
 </resources>

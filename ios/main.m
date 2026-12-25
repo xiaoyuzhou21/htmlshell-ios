@@ -102,6 +102,9 @@
 #import <CoreLocation/CoreLocation.h>
 #import <UserNotifications/UserNotifications.h>
 #import <CoreBluetooth/CoreBluetooth.h>
+#import <BackgroundTasks/BackgroundTasks.h>
+#import <CoreNFC/CoreNFC.h>
+#import <Intents/Intents.h>
 #import <PhotosUI/PhotosUI.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
@@ -2420,7 +2423,8 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
     WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
     UIDocumentPickerDelegate, WKScriptMessageHandler,
     DockHandleDelegate, DockEdgeDelegate, CLLocationManagerDelegate,
-    CBCentralManagerDelegate, UIImagePickerControllerDelegate,
+    CBCentralManagerDelegate, NFCNDEFReaderSessionDelegate,
+    UIImagePickerControllerDelegate,
     UINavigationControllerDelegate, PHPickerViewControllerDelegate,
     UIGestureRecognizerDelegate>
 @property (nonatomic, strong) WKWebView *webView;
@@ -2521,6 +2525,8 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (NSString *)homeScreenShortcutURLStringForProfileID:(NSString *)pid;
 - (void)presentHomeScreenShortcutGuideForProfile:(NSDictionary *)profile
                               fromViewController:(UIViewController *)presenter;
+// Quick-action / donated-activity target (addShortcut).
+- (BOOL)handleShortcutUserInfo:(NSDictionary *)userInfo;
 // v3.12 share card + window.StarDock capability API support.
 - (void)presentShareCardForProfile:(NSDictionary *)profile
                 fromViewController:(UIViewController *)presenter;
@@ -3057,6 +3063,303 @@ static NSArray<NSString *> *HSProfileEffectivePermissions(
     }
     return out;
 }
+
+// ---- StarDock API v2: widget / NFC / background sync host ----
+// Entitlements are read from the embedded provisioning profile
+// (the unsigned IPA carries none; the user's signing profile
+// decides). capabilities() therefore reports widget/NFC true
+// only when the signed build can actually do them — never
+// optimistically.
+static NSDictionary *HSEntitlements(void) {
+    static NSDictionary *cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cached = @{};
+        NSString *path = [NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:
+                @"embedded.mobileprovision"];
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data.length) return;
+        // The profile is a CMS blob wrapping an XML plist.
+        NSString *text = [[NSString alloc] initWithData:data
+            encoding:NSISOLatin1StringEncoding];
+        NSRange start = [text rangeOfString:@"<?xml"];
+        NSRange end = [text rangeOfString:@"</plist>"];
+        if (start.location == NSNotFound ||
+            end.location == NSNotFound ||
+            end.location <= start.location) return;
+        NSString *xml = [text substringWithRange:NSMakeRange(
+            start.location,
+            end.location + end.length - start.location)];
+        id plist = [NSPropertyListSerialization
+            propertyListWithData:
+                [xml dataUsingEncoding:NSUTF8StringEncoding]
+            options:0 format:nil error:nil];
+        id ent = [plist isKindOfClass:NSDictionary.class]
+            ? plist[@"Entitlements"] : nil;
+        if ([ent isKindOfClass:NSDictionary.class]) cached = ent;
+    });
+    return cached;
+}
+static NSString *HSAppGroupID(void) {
+    NSString *bundleID = NSBundle.mainBundle.bundleIdentifier
+        ?: @"com.mystar.htmlshell";
+    return [@"group." stringByAppendingString:bundleID];
+}
+static BOOL HSHasAppGroup(void) {
+    id groups = HSEntitlements()
+        [@"com.apple.security.application-groups"];
+    return [groups isKindOfClass:NSArray.class] &&
+        [groups containsObject:HSAppGroupID()];
+}
+static BOOL HSWidgetExtensionPresent(void) {
+    NSString *plugIns = [NSBundle.mainBundle.bundlePath
+        stringByAppendingPathComponent:@"PlugIns"];
+    NSArray *items = [NSFileManager.defaultManager
+        contentsOfDirectoryAtPath:plugIns error:nil];
+    for (NSString *item in items) {
+        if ([item hasSuffix:@".appex"]) return YES;
+    }
+    return NO;
+}
+// WidgetKit needs both the Swift extension (only the macOS/
+// Xcode build path embeds it; the Linux ObjC chain cannot
+// compile SwiftUI) and an App Group to share pushed data.
+static BOOL HSWidgetAvailable(void) {
+    return HSWidgetExtensionPresent() && HSHasAppGroup();
+}
+static BOOL HSNFCEntitled(void) {
+    id formats = HSEntitlements()
+        [@"com.apple.developer.nfc.readersession.formats"];
+    return [formats isKindOfClass:NSArray.class] &&
+        [formats containsObject:@"NDEF"];
+}
+static BOOL HSNFCavailable(void) {
+    return NFCNDEFReaderSession.readingAvailable && HSNFCEntitled();
+}
+
+// Background sync registrations: defaults dict keyed
+// "profileID:tag" -> {profileId, tag, url, minIntervalMinutes,
+// requiresNetwork, requiresCharging, registeredAt, nextAt,
+// lastFiredAt, lastStatus}. Pending fired events queue under
+// shell.syncPending for backgroundSync.onSync() to pull.
+static NSString * const kHSSyncRefreshTaskID =
+    @"com.mystar.htmlshell.sync.refresh";
+static NSString * const kHSSyncProcessingTaskID =
+    @"com.mystar.htmlshell.sync.processing";
+static NSMutableDictionary *HSSyncRegistrations(void) {
+    NSDictionary *stored = [NSUserDefaults.standardUserDefaults
+        dictionaryForKey:@"shell.syncRegistrations"];
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *key in stored) {
+        id reg = stored[key];
+        if ([reg isKindOfClass:NSDictionary.class]) {
+            out[key] = [reg mutableCopy];
+        }
+    }
+    return out;
+}
+static void HSSaveSyncRegistrations(NSDictionary *regs) {
+    [NSUserDefaults.standardUserDefaults
+        setObject:regs forKey:@"shell.syncRegistrations"];
+}
+static void HSRecordSyncFired(NSString *profileID, NSString *tag,
+                              NSString *status) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableArray *pending = [[defaults
+        arrayForKey:@"shell.syncPending"] mutableCopy]
+        ?: [NSMutableArray array];
+    [pending addObject:@{
+        @"profileId": profileID ?: @"?",
+        @"tag": tag ?: @"",
+        @"firedAt": @(NSDate.date.timeIntervalSince1970 * 1000),
+        @"source": @"bg-task-scheduler",
+        @"status": status ?: @"fired",
+    }];
+    while (pending.count > 64) [pending removeObjectAtIndex:0];
+    [defaults setObject:pending forKey:@"shell.syncPending"];
+}
+// Hand the schedule to the OS. BGAppRefreshTask for plain
+// periodic wake-ups, BGProcessingTask when charging/network
+// constraints are asked for. The system decides the actual
+// moment (earliestBeginDate is a floor, not a promise).
+static BOOL HSSubmitSyncTasks(void) {
+    NSDictionary *regs = HSSyncRegistrations();
+    if (!regs.count) {
+        [BGTaskScheduler.sharedScheduler
+            cancelTaskRequestWithIdentifier:kHSSyncRefreshTaskID];
+        [BGTaskScheduler.sharedScheduler
+            cancelTaskRequestWithIdentifier:kHSSyncProcessingTaskID];
+        return YES;
+    }
+    NSTimeInterval earliest = 0;
+    BOOL needsProcessing = NO;
+    BOOL needsNetwork = NO;
+    BOOL needsCharging = NO;
+    for (NSString *key in regs) {
+        NSDictionary *reg = regs[key];
+        NSTimeInterval nextAt = [reg[@"nextAt"] doubleValue];
+        if (nextAt > 0 && (earliest == 0 || nextAt < earliest)) {
+            earliest = nextAt;
+        }
+        if ([reg[@"requiresCharging"] boolValue]) {
+            needsProcessing = YES;
+            needsCharging = YES;
+        }
+        if ([reg[@"requiresNetwork"] boolValue]) needsNetwork = YES;
+    }
+    NSDate *begin = earliest > 0
+        ? [NSDate dateWithTimeIntervalSince1970:earliest]
+        : [NSDate dateWithTimeIntervalSinceNow:15 * 60];
+    if ([begin timeIntervalSinceNow] < 60) {
+        begin = [NSDate dateWithTimeIntervalSinceNow:60];
+    }
+    NSError *error = nil;
+    if (needsProcessing) {
+        BGProcessingTaskRequest *request =
+            [[BGProcessingTaskRequest alloc]
+                initWithIdentifier:kHSSyncProcessingTaskID];
+        request.earliestBeginDate = begin;
+        request.requiresNetworkConnectivity = needsNetwork;
+        request.requiresExternalPower = needsCharging;
+        return [BGTaskScheduler.sharedScheduler
+            submitTaskRequest:request error:&error];
+    }
+    BGAppRefreshTaskRequest *request =
+        [[BGAppRefreshTaskRequest alloc]
+            initWithIdentifier:kHSSyncRefreshTaskID];
+    request.earliestBeginDate = begin;
+    return [BGTaskScheduler.sharedScheduler
+        submitTaskRequest:request error:&error];
+}
+// Re-check network permission + allowlist at fire time from
+// profiles.json, so a revocation after registration stops
+// the host-side GET even though the page is not running.
+static BOOL HSSyncNetworkAllowed(NSString *profileID, NSURL *url) {
+    NSString *path = [[DocumentsDirectory()
+        stringByAppendingPathComponent:@"Profiles"]
+        stringByAppendingPathComponent:@"profiles.json"];
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    id parsed = data ? [NSJSONSerialization
+        JSONObjectWithData:data options:0 error:nil] : nil;
+    NSArray *profiles = [parsed isKindOfClass:NSArray.class]
+        ? parsed : parsed[@"profiles"];
+    if (![profiles isKindOfClass:NSArray.class]) return NO;
+    for (NSDictionary *profile in profiles) {
+        if (![profile isKindOfClass:NSDictionary.class] ||
+            ![profile[@"id"] isEqual:profileID]) continue;
+        NSArray *effective = HSProfileEffectivePermissions(profile);
+        if (![effective containsObject:@"network"] ||
+            ![effective containsObject:@"backgroundSync"]) {
+            return NO;
+        }
+        NSArray *allowlist =
+            [profile[@"pkgNetworkAllowlist"]
+                isKindOfClass:NSArray.class]
+                ? profile[@"pkgNetworkAllowlist"] : nil;
+        if (!allowlist) return YES;
+        if (HSHostMatchesAllowlist(url.host, allowlist)) return YES;
+        NSArray *userAllow =
+            [profile[@"pkgUserAllowlist"]
+                isKindOfClass:NSArray.class]
+                ? profile[@"pkgUserAllowlist"] : nil;
+        return userAllow &&
+            HSHostMatchesAllowlist(url.host, userAllow);
+    }
+    return NO;
+}
+// System wake-up handler: fetch due registrations' https
+// endpoints host-side, queue fired events, reschedule.
+// Page JS never runs here.
+static void HSHandleSyncTask(BGTask *task) {
+    HSSubmitSyncTasks(); // schedule the next wake-up first
+    NSMutableDictionary *regs = HSSyncRegistrations();
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSMutableArray *due = [NSMutableArray array];
+    for (NSString *key in regs) {
+        NSDictionary *reg = regs[key];
+        if ([reg[@"nextAt"] doubleValue] <= now + 60) {
+            [due addObject:key];
+        }
+    }
+    if (!due.count) {
+        [task setTaskCompletedWithSuccess:YES];
+        return;
+    }
+    __block NSInteger remaining = due.count;
+    __block BOOL completed = NO;
+    NSLock *lock = [[NSLock alloc] init];
+    void (^complete)(BOOL) = ^(BOOL success) {
+        [lock lock];
+        BOOL first = !completed;
+        completed = YES;
+        [lock unlock];
+        if (first) [task setTaskCompletedWithSuccess:success];
+    };
+    void (^finishOne)(void) = ^{
+        [lock lock];
+        BOOL last = --remaining <= 0;
+        [lock unlock];
+        if (last) complete(YES);
+    };
+    __weak BGTask *weakTask = task;
+    task.expirationHandler = ^{
+        (void)weakTask;
+        complete(NO);
+    };
+    for (NSString *key in due) {
+        NSMutableDictionary *reg = regs[key];
+        NSString *profileID = reg[@"profileId"] ?: @"?";
+        NSString *tag = reg[@"tag"] ?: @"";
+        NSInteger interval = MAX(15, MIN(1440,
+            [reg[@"minIntervalMinutes"] integerValue] ?: 60));
+        reg[@"nextAt"] = @(now + interval * 60);
+        reg[@"lastFiredAt"] = @(now * 1000);
+        NSString *urlString = reg[@"url"];
+        NSURL *url = urlString.length
+            ? [NSURL URLWithString:urlString] : nil;
+        if (!url) {
+            reg[@"lastStatus"] = @"fired";
+            HSRecordSyncFired(profileID, tag, @"fired");
+            finishOne();
+            continue;
+        }
+        if (![url.scheme.lowercaseString isEqualToString:@"https"] ||
+            !HSSyncNetworkAllowed(profileID, url)) {
+            reg[@"lastStatus"] = @"denied";
+            HSRecordSyncFired(profileID, tag, @"denied");
+            finishOne();
+            continue;
+        }
+        NSMutableURLRequest *request =
+            [NSMutableURLRequest requestWithURL:url];
+        request.timeoutInterval = 20;
+        [request setValue:@"StarDock-Sync"
+            forHTTPHeaderField:@"User-Agent"];
+        NSURLSessionDataTask *dataTask =
+            [NSURLSession.sharedSession
+                dataTaskWithRequest:request
+                completionHandler:^(NSData *data,
+                                    NSURLResponse *response,
+                                    NSError *error) {
+            NSString *status = error ? @"error"
+                : [NSString stringWithFormat:@"http-%ld",
+                    (long)[(NSHTTPURLResponse *)response
+                        statusCode]];
+            NSMutableDictionary *latest = HSSyncRegistrations();
+            NSMutableDictionary *entry = latest[key];
+            if (entry) {
+                entry[@"lastStatus"] = status;
+                HSSaveSyncRegistrations(latest);
+            }
+            HSRecordSyncFired(profileID, tag, status);
+            finishOne();
+        }];
+        [dataTask resume];
+    }
+    HSSaveSyncRegistrations(regs);
+}
+
 static NSString *HSProfileTier(NSDictionary *profile, NSString *perm) {
     NSDictionary *tiers =
         [profile[@"pkgTiers"] isKindOfClass:NSDictionary.class]
@@ -3545,6 +3848,11 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     CBCentralManager *_sdCentral;
     NSNumber *_sdBluetoothID;
     NSNumber *_sdLocationID;
+    NSNumber *_sdNFCID;
+    NFCNDEFReaderSession *_sdNFCSession;
+    NSArray *_sdNFCWriteRecords;
+    NSTimeInterval _sdLastShortcutGuide;
+    NSUserActivity *_sdDonatedActivity;
     NSString *_sdPendingKind;
 }
 
@@ -4743,6 +5051,19 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 - (void)appDidBecomeActive {
     [NSUserDefaults.standardUserDefaults setBool:YES
                                           forKey:@"shell.sessionRunning"];
+    // App Intents (Xcode/Swift builds) park the target profile
+    // here; consume once. Absent in the ObjC build, no-op.
+    {
+        NSUserDefaults *defaults =
+            NSUserDefaults.standardUserDefaults;
+        NSString *intentProfile =
+            [defaults stringForKey:@"shell.intentOpenProfile"];
+        if (intentProfile.length) {
+            [defaults removeObjectForKey:@"shell.intentOpenProfile"];
+            [self handleShortcutUserInfo:
+                @{@"profileId": intentProfile, @"url": @""}];
+        }
+    }
     // Foreground restore: re-broadcast DevPush (Wi-Fi/address may
     // have changed while backgrounded) before anything can early-out.
     [HSDevPushManager.sharedManager refreshBroadcast];
@@ -5173,9 +5494,11 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // StarDock API v2: shared layer (www/stardock-api.js, same
     // file on Android/desktop/PWA) + this host adapter. Native
     // actions post {action:'sdCall', sdAction, payload, id} and
-    // reply via __sdDone(id, result). shortcut/widget/nfc have no
-    // host implementation on iOS (no public API / entitlement):
-    // capabilities() reports them false, calls resolve false.
+    // reply via __sdDone(id, result). shortcut is implemented
+    // (dynamic quick action + NSUserActivity donation + guide);
+    // widget/NFC report true only when this signed build
+    // actually carries the extension/App Group or the NFC
+    // entitlement (see HSWidgetAvailable/HSNFCavailable).
     "try{if(!window.StarDock&&window.StarDockAPI){"
     "window.__sdPending={};window.__sdSeq=0;"
     "window.__sdDone=function(id,result){var p=window.__sdPending[id];"
@@ -5189,7 +5512,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "permissions:null,"
     "hostCaps:{haptics:true,vibrate:true,keepAwake:true,share:true,"
     "openExternal:true,notifications:true,secureStore:true,files:true,"
-    "photos:true,camera:true,location:true,clipboard:true,"
+    "photos:true,camera:true,location:true,clipboard:true,shortcut:true,"
+    "widget:__SD_WIDGET__,nfc:__SD_NFC__,"
     "bluetooth:true,lan:true,backgroundSync:true,permissionState:true},"
     "call:function(action,payload){"
     "if(action==='keepAwake')return sdCall('keepAwake',payload);"
@@ -5236,6 +5560,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                                                withString:model];
     script = [script stringByReplacingOccurrencesOfString:@"__SD_OS__"
                                                withString:os];
+    script = [script stringByReplacingOccurrencesOfString:@"__SD_WIDGET__"
+        withString:HSWidgetAvailable() ? @"true" : @"false"];
+    script = [script stringByReplacingOccurrencesOfString:@"__SD_NFC__"
+        withString:HSNFCavailable() ? @"true" : @"false"];
     // Shared StarDock API v2 layer (bundled www/stardock-api.js,
     // byte-identical across platforms; tools/sync-stardock-api.py).
     static NSString *apiJs;
@@ -11478,6 +11806,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         @"requestBluetooth": @"bluetooth",
         @"discoverLAN": @"lan",
         @"backgroundSyncRegister": @"backgroundSync",
+        @"backgroundSyncUnregister": @"backgroundSync",
+        @"backgroundSyncList": @"backgroundSync",
+        @"backgroundSyncPending": @"backgroundSync",
+        @"nfcRead": @"nfc", @"nfcWrite": @"nfc",
     };
     return map[action];
 }
@@ -11610,21 +11942,124 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             @"peers": HSLANManager.sharedManager.peers ?: @[],
         }];
     } else if ([sdAction isEqualToString:@"backgroundSyncRegister"]) {
-        // No BGTaskScheduler entitlement in this build: the tag is
-        // registered persistently and surfaced on next launch via
-        // a stardock-sync event; not a system schedule.
+        // System-scheduled wake-up via BGTaskScheduler (no
+        // entitlement needed; identifiers declared in
+        // Info.plist). The OS picks the actual moment.
         NSString *tag = HSStringValue(payload[@"tag"], 64);
         if (!tag.length) {
             [self replyStarDockID:sdID ok:NO];
             return;
         }
+        NSString *urlString = HSStringValue(payload[@"url"], 2048);
+        if (urlString.length) {
+            NSURL *url = [NSURL URLWithString:urlString];
+            if (![url.scheme.lowercaseString
+                    isEqualToString:@"https"] ||
+                ![self networkHostAllowed:url.host]) {
+                [self replyStarDockID:sdID ok:NO];
+                return;
+            }
+        }
+        NSInteger interval = [payload[@"minIntervalMinutes"]
+            isKindOfClass:NSNumber.class]
+            ? [payload[@"minIntervalMinutes"] integerValue] : 60;
+        interval = MAX(15, MIN(1440, interval));
+        NSString *profileID = self.currentProfileID ?: @"?";
+        NSMutableDictionary *regs = HSSyncRegistrations();
+        regs[[NSString stringWithFormat:@"%@:%@", profileID, tag]] = [@{
+            @"profileId": profileID,
+            @"tag": tag,
+            @"url": urlString ?: @"",
+            @"minIntervalMinutes": @(interval),
+            @"requiresNetwork":
+                @(![payload[@"requiresNetwork"]
+                    isKindOfClass:NSNumber.class] ||
+                  [payload[@"requiresNetwork"] boolValue]),
+            @"requiresCharging":
+                @([payload[@"requiresCharging"] boolValue]),
+            @"registeredAt": @(NSDate.date.timeIntervalSince1970),
+            @"nextAt": @(NSDate.date.timeIntervalSince1970 +
+                         interval * 60),
+            @"lastFiredAt": @0,
+            @"lastStatus": @"",
+        } mutableCopy];
+        HSSaveSyncRegistrations(regs);
+        [self replyStarDockID:sdID ok:HSSubmitSyncTasks()];
+    } else if ([sdAction isEqualToString:@"backgroundSyncUnregister"]) {
+        NSString *tag = HSStringValue(payload[@"tag"], 64);
+        NSString *key = [NSString stringWithFormat:@"%@:%@",
+            self.currentProfileID ?: @"?", tag ?: @""];
+        NSMutableDictionary *regs = HSSyncRegistrations();
+        BOOL existed = regs[key] != nil;
+        [regs removeObjectForKey:key];
+        HSSaveSyncRegistrations(regs);
+        HSSubmitSyncTasks();
+        [self replyStarDockID:sdID ok:existed];
+    } else if ([sdAction isEqualToString:@"backgroundSyncList"]) {
+        NSMutableArray *out = [NSMutableArray array];
+        NSDictionary *regs = HSSyncRegistrations();
+        for (NSString *key in regs) {
+            NSDictionary *reg = regs[key];
+            if ([reg[@"profileId"]
+                    isEqual:self.currentProfileID ?: @"?"]) {
+                [out addObject:reg];
+            }
+        }
+        [self replyStarDockID:sdID result:out];
+    } else if ([sdAction isEqualToString:@"backgroundSyncPending"]) {
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-        NSMutableSet *tags = [NSMutableSet setWithArray:
-            [defaults arrayForKey:@"shell.syncTags"] ?: @[]];
-        [tags addObject:[NSString stringWithFormat:@"%@:%@",
-            self.currentProfileID ?: @"?", tag]];
-        [defaults setObject:tags.allObjects forKey:@"shell.syncTags"];
+        NSArray *pending = [defaults arrayForKey:@"shell.syncPending"]
+            ?: @[];
+        NSMutableArray *mine = [NSMutableArray array];
+        NSMutableArray *keep = [NSMutableArray array];
+        for (NSDictionary *event in pending) {
+            if (![event isKindOfClass:NSDictionary.class]) continue;
+            if ([event[@"profileId"]
+                    isEqual:self.currentProfileID ?: @"?"]) {
+                NSMutableDictionary *copy = [event mutableCopy];
+                [copy removeObjectForKey:@"profileId"];
+                [mine addObject:copy];
+            } else {
+                [keep addObject:event];
+            }
+        }
+        [defaults setObject:keep forKey:@"shell.syncPending"];
+        [self replyStarDockID:sdID result:mine];
+    } else if ([sdAction isEqualToString:@"updateWidget"]) {
+        // Real only with the WidgetKit extension + App Group
+        // (macOS/Xcode build); the Linux-built IPA honestly
+        // reports widget:false and this resolves false.
+        if (!HSWidgetAvailable()) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        NSString *title = HSStringValue(payload[@"title"], 60);
+        NSString *text = HSStringValue(payload[@"text"], 200);
+        if (!title.length && !text.length) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        NSUserDefaults *shared = [[NSUserDefaults alloc]
+            initWithSuiteName:HSAppGroupID()];
+        [shared setObject:title ?: @"" forKey:@"widget.title"];
+        [shared setObject:text ?: @"" forKey:@"widget.text"];
+        [shared setObject:HSStringValue(payload[@"url"], 2048) ?: @""
+                   forKey:@"widget.url"];
+        [shared setObject:self.currentProfileID ?: @""
+                   forKey:@"widget.profileId"];
+        [shared setDouble:NSDate.date.timeIntervalSince1970
+                   forKey:@"widget.updatedAt"];
+        [shared synchronize];
+        // WidgetCenter is Swift-only; the timeline refreshes
+        // on its policy (<=15 min) — documented, not hidden.
         [self replyStarDockID:sdID ok:YES];
+    } else if ([sdAction isEqualToString:@"addShortcut"]) {
+        [self sdAddShortcutPayload:payload id:sdID];
+    } else if ([sdAction isEqualToString:@"nfcRead"] ||
+               [sdAction isEqualToString:@"nfcWrite"]) {
+        [self sdNFCPayload:payload
+                     write:[sdAction isEqualToString:@"nfcWrite"]
+                        id:sdID];
     } else if ([sdAction isEqualToString:@"clipboardRead"]) {
         [self replyStarDockID:sdID
             result:UIPasteboard.generalPasteboard.string ?: @""];
@@ -11807,6 +12242,266 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         @"rssi": RSSI ?: @0,
     }];
 }
+
+// addShortcut on iOS: no API pins a home-screen icon, so do
+// everything the system does allow — dynamic quick action
+// (long-press the app icon), NSUserActivity donation (Siri /
+// Shortcuts suggestion the user can add), and the existing
+// Shortcuts guide for a real home-screen icon. True means
+// registered + guide shown, not "icon placed".
+- (void)sdAddShortcutPayload:(NSDictionary *)payload
+                          id:(NSNumber *)sdID {
+    NSString *title = HSStringValue(payload[@"title"], 60);
+    if (!title.length) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    NSString *urlString = HSStringValue(payload[@"url"], 2048);
+    NSURL *url = urlString.length
+        ? [NSURL URLWithString:urlString] : nil;
+    if (url && ![url.scheme.lowercaseString isEqualToString:@"http"] &&
+        ![url.scheme.lowercaseString isEqualToString:@"https"]) {
+        url = nil;
+    }
+    NSString *profileID = self.currentProfileID ?: @"";
+    NSDictionary *userInfo = @{
+        @"profileId": profileID,
+        @"url": url.absoluteString ?: @"",
+        @"title": title,
+    };
+    NSString *type = [NSString stringWithFormat:@"%@.open-profile",
+        NSBundle.mainBundle.bundleIdentifier
+            ?: @"com.mystar.htmlshell"];
+    UIApplicationShortcutItem *item =
+        [[UIApplicationShortcutItem alloc]
+            initWithType:type
+            localizedTitle:title
+            localizedSubtitle:nil
+            icon:[UIApplicationShortcutIcon
+                iconWithType:UIApplicationShortcutIconTypeFavorite]
+            userInfo:userInfo];
+    NSMutableArray *items = [NSMutableArray arrayWithObject:item];
+    for (UIApplicationShortcutItem *existing in
+         UIApplication.sharedApplication.shortcutItems) {
+        if (![(id)existing.userInfo[@"profileId"] isEqual:profileID] &&
+            items.count < 4) {
+            [items addObject:existing];
+        }
+    }
+    UIApplication.sharedApplication.shortcutItems = items;
+    NSUserActivity *activity = [[NSUserActivity alloc]
+        initWithActivityType:@"com.mystar.htmlshell.open-profile"];
+    activity.title = title;
+    activity.userInfo = userInfo;
+    activity.eligibleForSearch = YES;
+    activity.eligibleForPrediction = YES;
+    activity.suggestedInvocationPhrase = title;
+    activity.keywords = [NSSet setWithObjects:title, @"StarDock", nil];
+    _sdDonatedActivity = activity;
+    [activity becomeCurrent];
+    BOOL guide = ![payload[@"guide"] isKindOfClass:NSNumber.class] ||
+        [payload[@"guide"] boolValue];
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (guide && now - _sdLastShortcutGuide >= 30 &&
+        self.currentProfile) {
+        _sdLastShortcutGuide = now;
+        [self presentHomeScreenShortcutGuideForProfile:
+            self.currentProfile fromViewController:self];
+    }
+    [self replyStarDockID:sdID ok:YES];
+}
+- (BOOL)handleShortcutUserInfo:(NSDictionary *)userInfo {
+    NSString *urlString = [userInfo[@"url"]
+        isKindOfClass:NSString.class] ? userInfo[@"url"] : @"";
+    NSURL *url = urlString.length
+        ? [NSURL URLWithString:urlString] : nil;
+    if (url && ([url.scheme.lowercaseString
+                    isEqualToString:@"http"] ||
+                [url.scheme.lowercaseString
+                    isEqualToString:@"https"])) {
+        [UIApplication.sharedApplication openURL:url options:@{}
+            completionHandler:nil];
+        return YES;
+    }
+    NSString *profileID = [userInfo[@"profileId"]
+        isKindOfClass:NSString.class] ? userInfo[@"profileId"] : @"";
+    if (!profileID.length) return NO;
+    NSString *link = [self homeScreenShortcutURLStringForProfileID:
+        profileID];
+    return [self handleDeepLinkURL:[NSURL URLWithString:link]];
+}
+
+// CoreNFC NDEF read/write. Requires the
+// com.apple.developer.nfc.readersession.formats entitlement
+// in the signing profile; without it HSNFCavailable() is NO,
+// capabilities().nfc is false and this resolves false.
+- (void)sdNFCPayload:(NSDictionary *)payload
+               write:(BOOL)write
+                  id:(NSNumber *)sdID {
+    if (!HSNFCavailable() || _sdNFCID) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    if (write) {
+        NSArray *records = [payload[@"records"]
+            isKindOfClass:NSArray.class] ? payload[@"records"] : nil;
+        NSMutableArray *payloads = [NSMutableArray array];
+        for (NSDictionary *record in records) {
+            if (![record isKindOfClass:NSDictionary.class]) continue;
+            NSString *type = HSStringValue(record[@"recordType"], 32);
+            NSString *data = HSStringValue(record[@"data"], 1024);
+            if (!data.length) continue;
+            NFCNDEFPayload *ndef = nil;
+            if ([type isEqualToString:@"uri"] ||
+                [type isEqualToString:@"url"]) {
+                ndef = [NFCNDEFPayload
+                    wellKnownTypeURIPayloadWithString:data];
+            } else {
+                ndef = [NFCNDEFPayload
+                    wellKnownTypeTextPayloadWithString:data
+                    locale:NSLocale.currentLocale];
+            }
+            if (ndef) [payloads addObject:ndef];
+            if (payloads.count >= 16) break;
+        }
+        if (!payloads.count) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        _sdNFCWriteRecords = payloads;
+    } else {
+        _sdNFCWriteRecords = nil;
+    }
+    _sdNFCID = sdID;
+    _sdNFCSession = [[NFCNDEFReaderSession alloc]
+        initWithDelegate:self
+        queue:dispatch_get_main_queue()
+        invalidateAfterFirstRead:NO];
+    _sdNFCSession.alertMessage = NSLocalizedString(@"把 iPhone 靠近 NFC 标签", nil);
+    [_sdNFCSession beginSession];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(90 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if ([_sdNFCID isEqualToNumber:sdID]) {
+            [_sdNFCSession invalidateSession];
+        }
+    });
+}
+- (void)sdNFCFinishWithResult:(id)result {
+    NSNumber *sdID = _sdNFCID;
+    _sdNFCID = nil;
+    _sdNFCWriteRecords = nil;
+    NFCNDEFReaderSession *session = _sdNFCSession;
+    _sdNFCSession = nil;
+    [session invalidateSession];
+    if (sdID) [self replyStarDockID:sdID result:result ?: @NO];
+}
+- (void)readerSession:(NFCNDEFReaderSession *)session
+        didDetectTags:(NSArray<__kindof id<NFCNDEFTag>> *)tags {
+    id<NFCNDEFTag> tag = tags.firstObject;
+    if (!tag) {
+        [self sdNFCFinishWithResult:@NO];
+        return;
+    }
+    if (_sdNFCWriteRecords.count) {
+        NFCNDEFMessage *message = [[NFCNDEFMessage alloc]
+            initWithNDEFRecords:_sdNFCWriteRecords];
+        [tag queryNDEFStatusWithCompletionHandler:^(
+                NFCNDEFStatus status, NSUInteger capacity,
+                NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (error || status != NFCNDEFStatusReadWrite) {
+                    [self sdNFCFinishWithResult:@NO];
+                    return;
+                }
+                [tag writeNDEF:message completionHandler:^(
+                        NSError *writeError) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self sdNFCFinishWithResult:
+                            writeError ? @NO : @YES];
+                    });
+                }];
+            });
+        }];
+        return;
+    }
+    [tag readNDEFWithCompletionHandler:^(
+            NFCNDEFMessage *message, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error || !message) {
+                [self sdNFCFinishWithResult:@NO];
+                return;
+            }
+            NSMutableArray *records = [NSMutableArray array];
+            for (NFCNDEFPayload *record in message.records) {
+                NSString *type = [[NSString alloc]
+                    initWithData:record.type
+                    encoding:NSUTF8StringEncoding] ?: @"";
+                NSString *recordType = type;
+                if (record.typeNameFormat ==
+                        NFCTypeNameFormatNFCWellKnown) {
+                    if ([type isEqualToString:@"T"]) {
+                        recordType = @"text";
+                    } else if ([type isEqualToString:@"U"]) {
+                        recordType = @"uri";
+                    }
+                }
+                NSMutableArray *bytes = [NSMutableArray array];
+                const unsigned char *raw = record.payload.bytes;
+                for (NSUInteger i = 0; i < record.payload.length;
+                     i++) {
+                    [bytes addObject:@(raw[i])];
+                }
+                [records addObject:@{
+                    @"recordType": recordType,
+                    @"mediaType": @"",
+                    @"data": bytes,
+                }];
+            }
+            [self sdNFCFinishWithResult:@{
+                @"serialNumber": @"",
+                @"records": records,
+            }];
+        });
+    }];
+}
+- (void)readerSession:(NFCNDEFReaderSession *)session
+    didInvalidateWithError:(NSError *)error {
+    // Includes missing-entitlement (SecurityViolation) and
+    // user cancel: pending call resolves false, honestly.
+    if (_sdNFCID) {
+        NSNumber *sdID = _sdNFCID;
+        _sdNFCID = nil;
+        _sdNFCWriteRecords = nil;
+        _sdNFCSession = nil;
+        [self replyStarDockID:sdID ok:NO];
+    }
+}
+- (void)readerSessionDidBecomeActive:
+    (NFCNDEFReaderSession *)session {
+}
+- (void)readerSession:(NFCNDEFReaderSession *)session
+        didDetectNDEFs:(NSArray<NFCNDEFMessage *> *)messages {
+    // Read-write sessions deliver via didDetectTags; this
+    // required method covers a plain read delivery.
+    NSMutableArray *records = [NSMutableArray array];
+    for (NFCNDEFMessage *message in messages) {
+        for (NFCNDEFPayload *record in message.records) {
+            NSString *type = [[NSString alloc]
+                initWithData:record.type
+                encoding:NSUTF8StringEncoding] ?: @"";
+            NSMutableArray *bytes = [NSMutableArray array];
+            const unsigned char *raw = record.payload.bytes;
+            for (NSUInteger i = 0; i < record.payload.length; i++) {
+                [bytes addObject:@(raw[i])];
+            }
+            [records addObject:@{@"recordType": type,
+                @"mediaType": @"", @"data": bytes}];
+        }
+    }
+    [self sdNFCFinishWithResult:@{@"serialNumber": @"",
+        @"records": records}];
+}
+
 - (void)locationManager:(CLLocationManager *)manager
      didUpdateLocations:(NSArray<CLLocation *> *)locations {
     if (!_sdLocationID) return;
@@ -16102,10 +16797,69 @@ static UILabel *HSSectionTitle(NSString *title) {
 @implementation AppDelegate
 - (BOOL)application:(UIApplication *)application
     didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    // BGTaskScheduler handlers must register before launch
+    // finishes, including background launches by the system.
+    [BGTaskScheduler.sharedScheduler
+        registerForTaskWithIdentifier:kHSSyncRefreshTaskID
+        usingQueue:nil
+        launchHandler:^(__kindof BGTask *task) {
+            HSHandleSyncTask(task);
+        }];
+    [BGTaskScheduler.sharedScheduler
+        registerForTaskWithIdentifier:kHSSyncProcessingTaskID
+        usingQueue:nil
+        launchHandler:^(__kindof BGTask *task) {
+            HSHandleSyncTask(task);
+        }];
+    // Legacy register-and-dispatch tags become real
+    // system-scheduled registrations once.
+    {
+        NSUserDefaults *defaults =
+            NSUserDefaults.standardUserDefaults;
+        NSArray *legacy = [defaults arrayForKey:@"shell.syncTags"];
+        if (legacy.count) {
+            NSMutableDictionary *regs = HSSyncRegistrations();
+            for (NSString *entry in legacy) {
+                NSRange colon = [entry rangeOfString:@":"];
+                if (colon.location == NSNotFound) continue;
+                NSString *profileID =
+                    [entry substringToIndex:colon.location];
+                NSString *tag =
+                    [entry substringFromIndex:colon.location + 1];
+                NSString *key = [NSString stringWithFormat:
+                    @"%@:%@", profileID, tag];
+                if (!regs[key]) {
+                    regs[key] = [@{
+                        @"profileId": profileID, @"tag": tag,
+                        @"url": @"", @"minIntervalMinutes": @60,
+                        @"requiresNetwork": @YES,
+                        @"requiresCharging": @NO,
+                        @"registeredAt":
+                            @(NSDate.date.timeIntervalSince1970),
+                        @"nextAt": @(NSDate.date
+                            .timeIntervalSince1970 + 3600),
+                        @"lastFiredAt": @0, @"lastStatus": @"",
+                    } mutableCopy];
+                }
+            }
+            HSSaveSyncRegistrations(regs);
+            [defaults removeObjectForKey:@"shell.syncTags"];
+        }
+        HSSubmitSyncTasks();
+    }
     self.window = [[UIWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
     self.rootViewController = [[ShellViewController alloc] init];
     self.window.rootViewController = self.rootViewController;
     [self.window makeKeyAndVisible];
+    UIApplicationShortcutItem *shortcut =
+        launchOptions[UIApplicationLaunchOptionsShortcutItemKey];
+    if (shortcut) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.rootViewController
+                handleShortcutUserInfo:shortcut.userInfo];
+        });
+        return NO; // handled; skip performActionForShortcutItem
+    }
     NSURL *url = launchOptions[UIApplicationLaunchOptionsURLKey];
     if (url) {
         // Cold start from 打开方式 (file) or a stardock:// deep
@@ -16131,6 +16885,24 @@ static UILabel *HSSectionTitle(NSString *title) {
             openURL:(NSURL *)url
             options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
     return [self handleIncomingURL:url];
+}
+- (void)application:(UIApplication *)application
+    performActionForShortcutItem:(UIApplicationShortcutItem *)item
+    completionHandler:(void (^)(BOOL))completionHandler {
+    BOOL ok = [self.rootViewController
+        handleShortcutUserInfo:item.userInfo];
+    if (completionHandler) completionHandler(ok);
+}
+- (BOOL)application:(UIApplication *)application
+    continueUserActivity:(NSUserActivity *)activity
+    restorationHandler:(void (^)(NSArray<id<UIUserActivityRestoring>> *))
+        restorationHandler {
+    if ([activity.activityType
+            isEqualToString:@"com.mystar.htmlshell.open-profile"]) {
+        return [self.rootViewController
+            handleShortcutUserInfo:activity.userInfo];
+    }
+    return NO;
 }
 - (UIInterfaceOrientationMask)application:(UIApplication *)application
     supportedInterfaceOrientationsForWindow:(UIWindow *)window {

@@ -1197,6 +1197,19 @@
       if (state.settings) applyTheme();
     });
     api.on('quick-imported', async (prof) => { await refreshProfiles(); if (prof && prof.id) openProfile(prof.id); });
+    api.on('evt:open-profile', async ({ profileId }) => {
+      if (!profileId) return;
+      await refreshProfiles();
+      if (profileById(profileId)) openProfile(profileId);
+    });
+    api.on('evt:sync', (detail) => {
+      if (!detail || !detail.profileId) return;
+      const rec = state.running.get(detail.profileId);
+      if (!rec) return; // 页面没开：事件已排队，onSync 订阅时拉取
+      rec.panes.forEach((pane) => {
+        try { pane.webview.send('stardock-sync', detail); } catch (e) {}
+      });
+    });
     api.on('quick-join', async (j) => { if (j && j.host) await lanJoin({ host: j.host, port: Number(j.port)||0, code: j.code||'' }); });
     api.on('evt:files-changed', ({ profileId }) => {
       if (state.settings.autoReload && state.running.has(profileId)) {

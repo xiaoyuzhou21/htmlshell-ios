@@ -11,7 +11,7 @@
  *   profiles/<id>/site/      该配置的站点文件（独立目录）
  *   会话存储：session partition `persist:stardock-<id>`（独立存储）
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker, Notification, Tray, Menu, powerMonitor, net } = require('electron');
 const siteProtocol = require('./site-protocol.js');
 /* Virtual secure origin for imported sites (file:// breaks modules/
  * fetch/workers). sdock://p-<profileId>/... per partition session. */
@@ -75,6 +75,7 @@ const shared = require('./shared.js');
 const guards = require('./guards.js');
 const cryptoPkg = require('./crypto-package.js');
 const profileSnapshots = require('./profile-snapshots.js');
+const bgSync = require('./background-sync.js');
 /* 非核心模块懒加载：启动只解析 shared/guards/crypto-package，
  * lan/devpush/skill/provenance/updates 首次用到才 require（冷启动
  * 少解析约 4000 行）；损坏时降级而不是主进程起不来（UI 经 IPC 报错明示）。 */
@@ -1452,7 +1453,10 @@ const CAP_ACTION_PERM = {
   secureSet: 'secureStore', secureRemove: 'secureStore',
   pickFile: 'files', saveFile: 'files', pickMedia: 'photos',
   clipboardRead: 'clipboard', clipboardWrite: 'clipboard',
-  discoverLAN: 'lan', backgroundSyncRegister: 'backgroundSync'
+  discoverLAN: 'lan', backgroundSyncRegister: 'backgroundSync',
+  backgroundSyncUnregister: 'backgroundSync',
+  backgroundSyncList: 'backgroundSync',
+  backgroundSyncPending: 'backgroundSync'
 };
 function secureStoreFile() {
   return path.join(dataDir(), 'secure-store.json');
@@ -1474,6 +1478,220 @@ function safeStorageUsable() {
     return true;
   } catch (e) { return false; }
 }
+
+/* ---- 后台同步（主进程常驻调度）+ 小组件小窗 ----
+ * 桌面无系统级周期任务 API 给普通应用：调度在主进程跑，
+ * 关主窗口后托盘常驻继续触发；可选登录时隐藏启动
+ * （register 的 runAtLogin，用户显式要求才设置）。从托盘
+ * 退出后不再触发，下次启动逾期补跑一次。状态落
+ * userData/background-sync.json。 */
+let bgState = { registrations: [], pending: [], widget: null };
+let bgTimer = null;
+let tray = null;
+let widgetWindow = null;
+let quitting = false;
+function bgStateFile() {
+  return path.join(dataDir(), 'background-sync.json');
+}
+function loadBgState() {
+  try {
+    bgState = bgSync.sanitizeState(
+      JSON.parse(fs.readFileSync(bgStateFile(), 'utf8')));
+  } catch (e) {
+    bgState = { registrations: [], pending: [], widget: null };
+  }
+}
+function saveBgState() {
+  try { guards.writeJsonAtomic(bgStateFile(), bgState); }
+  catch (e) { logCrash('saveBgState', e); }
+}
+function backgroundActive() {
+  return bgState.registrations.length > 0 ||
+    !!(bgState.widget && bgState.widget.open);
+}
+function ensureTray() {
+  if (tray || !backgroundActive()) return;
+  try {
+    tray = new Tray(path.join(__dirname, 'assets', 'icon.png'));
+    tray.setToolTip(APP_NAME);
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开星坞', click: () => openMainWindow(null) },
+      { label: '关闭小组件小窗', click: () => closeWidgetWindow() },
+      { type: 'separator' },
+      { label: '退出星坞（后台同步随之停止）',
+        click: () => { quitting = true; app.quit(); } }
+    ]));
+    tray.on('click', () => openMainWindow(null));
+  } catch (e) { logCrash('tray', e); tray = null; }
+}
+function maybeDestroyTray() {
+  if (tray && !backgroundActive()) {
+    try { tray.destroy(); } catch (e) {}
+    tray = null;
+  }
+}
+function openMainWindow(profileId) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    if (profileId) {
+      mainWindow.webContents.once('did-finish-load', () => {
+        sendToRenderer('evt:open-profile', { profileId });
+      });
+    }
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+  if (profileId) sendToRenderer('evt:open-profile', { profileId });
+}
+async function fireSyncRegistration(reg, now) {
+  let status = 'fired';
+  if (reg.url) {
+    const profile = findProfile(reg.profileId);
+    const allowed = profile && guards.permCore.networkAllowed(
+      profile, reg.url, profile.userAllowlist);
+    if (!allowed) {
+      status = 'denied';
+    } else {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 10000);
+      try {
+        const res = await fetch(reg.url, {
+          method: 'GET', redirect: 'manual', signal: ctrl.signal,
+          headers: { 'User-Agent': 'StarDock-Sync' }
+        });
+        status = 'http-' + res.status;
+        try { await res.arrayBuffer(); } catch (e) {}
+      } catch (e) { status = 'error'; }
+      finally { clearTimeout(timer); }
+    }
+  }
+  bgSync.advance(reg, now, status);
+  const event = { profileId: reg.profileId, tag: reg.tag,
+    firedAt: now, source: 'desktop', status };
+  bgState.pending.push(event);
+  if (bgState.pending.length > 64) {
+    bgState.pending = bgState.pending.slice(-64);
+  }
+  saveBgState();
+  sendToRenderer('evt:sync', event);
+}
+let bgFiring = false;
+async function checkDueSync() {
+  if (bgFiring) return;
+  const online = (() => {
+    try { return net.isOnline(); } catch (e) { return true; }
+  })();
+  const due = bgSync.dueRegistrations(
+    bgState.registrations, Date.now(), online);
+  if (!due.length) return;
+  bgFiring = true;
+  try {
+    for (const reg of due) await fireSyncRegistration(reg, Date.now());
+  } finally { bgFiring = false; }
+}
+function startBackgroundSync() {
+  loadBgState();
+  // 旧版 profile.syncTags（登记派发）迁移为常驻调度注册。
+  let migrated = false;
+  for (const profile of profiles) {
+    for (const tag of profile.syncTags || []) {
+      const exists = bgState.registrations.some((r) =>
+        r.profileId === profile.id && r.tag === tag);
+      if (!exists) {
+        const reg = bgSync.sanitizeRegistration(
+          { tag }, profile.id, Date.now());
+        if (reg) { bgState.registrations.push(reg); migrated = true; }
+      }
+    }
+    if (profile.syncTags && profile.syncTags.length) {
+      profile.syncTags = [];
+      migrated = true;
+    }
+  }
+  if (migrated) {
+    saveBgState();
+    try { saveProfiles(); } catch (e) {}
+  }
+  ensureTray();
+  if (bgState.widget && bgState.widget.open) showWidgetWindow();
+  if (!bgTimer) {
+    bgTimer = setInterval(() => {
+      checkDueSync().catch((e) => logCrash('checkDueSync', e));
+    }, 30000);
+  }
+  try {
+    powerMonitor.on('resume', () => {
+      checkDueSync().catch((e) => logCrash('checkDueSync', e));
+    });
+  } catch (e) {}
+  // 启动即补查逾期任务（关机/退出期间错过的只补跑一次）。
+  checkDueSync().catch((e) => logCrash('checkDueSync', e));
+}
+function showWidgetWindow() {
+  const widget = bgState.widget;
+  if (!widget) return false;
+  const html = bgSync.widgetHtml(widget);
+  if (widgetWindow && !widgetWindow.isDestroyed()) {
+    widgetWindow.loadURL('data:text/html;charset=utf-8,' +
+      encodeURIComponent(html)).catch(() => {});
+    widgetWindow.show();
+    return true;
+  }
+  widgetWindow = new BrowserWindow({
+    width: 320, height: 150, frame: false, resizable: false,
+    alwaysOnTop: true, skipTaskbar: true, title: '星坞小组件',
+    x: widget.x == null ? undefined : widget.x,
+    y: widget.y == null ? undefined : widget.y,
+    backgroundColor: '#0A0F24',
+    icon: path.join(__dirname, 'assets', 'icon.png'),
+    webPreferences: {
+      contextIsolation: true, nodeIntegration: false, sandbox: true
+    }
+  });
+  const win = widgetWindow;
+  win.setAlwaysOnTop(true, 'floating');
+  win.loadURL('data:text/html;charset=utf-8,' +
+    encodeURIComponent(html)).catch(() => {});
+  win.webContents.on('will-navigate', (event, url) => {
+    event.preventDefault();
+    if (url.startsWith('stardock-widget://close')) {
+      closeWidgetWindow();
+    } else if (url.startsWith('stardock-widget://open')) {
+      const w = bgState.widget;
+      if (w && /^https?:\/\//i.test(w.url || '')) {
+        safeOpenExternal(w.url);
+      } else if (w) {
+        openMainWindow(w.profileId || null);
+      }
+    }
+  });
+  win.on('moved', () => {
+    if (win.isDestroyed() || !bgState.widget) return;
+    const [x, y] = win.getPosition();
+    bgState.widget.x = x;
+    bgState.widget.y = y;
+    saveBgState();
+  });
+  win.on('closed', () => {
+    if (widgetWindow === win) widgetWindow = null;
+  });
+  ensureTray();
+  return true;
+}
+function closeWidgetWindow() {
+  if (bgState.widget) {
+    bgState.widget.open = false;
+    saveBgState();
+  }
+  if (widgetWindow && !widgetWindow.isDestroyed()) {
+    widgetWindow.close();
+  }
+  widgetWindow = null;
+  maybeDestroyTray();
+}
+
 handlers['capability:action'] = async (arg) => {
   const a = asObj(arg);
   const payload = asObj(a.payload);
@@ -1680,15 +1898,79 @@ handlers['capability:action'] = async (arg) => {
       return done(snap || { state: null, peers: [] });
     } catch (e) { return fail; }
   }
+  if (a.action === 'updateWidget') {
+    /* 桌面小组件 = 置顶小窗：内容页推送标题/文字，点「打开」
+     * 直达推送配置（或推送的 http(s) 链接），位置记住。 */
+    if (!profile) return fail;
+    const title = String(payload.title || '').slice(0, 60);
+    const text = String(payload.text || '').slice(0, 200);
+    if (!title && !text) return fail;
+    const url = String(payload.url || '');
+    if (url && !/^https?:\/\//i.test(url)) return fail;
+    const prev = bgState.widget || {};
+    bgState.widget = { profileId: profile.id, title, text,
+      url: url.slice(0, 2048),
+      x: prev.x == null ? null : prev.x,
+      y: prev.y == null ? null : prev.y, open: true };
+    saveBgState();
+    return done(showWidgetWindow());
+  }
   if (a.action === 'backgroundSyncRegister') {
-    /* 桌面无系统级后台同步：登记 tag，下次启动/联网时由宿主在
-     * 权限区可见并派发（渲染层 evt），不假装系统已排期。 */
-    const tag = String(payload.tag || '').slice(0, 64);
-    if (!tag || !profile) return fail;
-    profile.syncTags = Array.from(new Set(
-      (profile.syncTags || []).concat(tag))).slice(0, 32);
-    try { saveProfiles(); } catch (e) { return fail; }
+    if (!profile) return fail;
+    const reg = bgSync.sanitizeRegistration(payload, profile.id,
+      Date.now());
+    if (!reg) return fail;
+    if (reg.url && !guards.permCore.networkAllowed(
+        profile, reg.url, profile.userAllowlist)) return fail;
+    bgState.registrations = bgState.registrations.filter((r) =>
+      !(r.profileId === reg.profileId && r.tag === reg.tag));
+    bgState.registrations.push(reg);
+    saveBgState();
+    if (reg.runAtLogin &&
+        (process.platform === 'darwin' ||
+         process.platform === 'win32')) {
+      try {
+        app.setLoginItemSettings(
+          { openAtLogin: true, openAsHidden: true });
+      } catch (e) { logCrash('setLoginItemSettings', e); }
+    }
+    ensureTray();
+    if (!bgTimer) startBackgroundSync();
     return done(true);
+  }
+  if (a.action === 'backgroundSyncUnregister') {
+    if (!profile) return fail;
+    const tag = bgSync.cleanTag(payload.tag);
+    const before = bgState.registrations.length;
+    bgState.registrations = bgState.registrations.filter((r) =>
+      !(r.profileId === profile.id && r.tag === tag));
+    if (bgState.registrations.length === before) return fail;
+    saveBgState();
+    maybeDestroyTray();
+    return done(true);
+  }
+  if (a.action === 'backgroundSyncList') {
+    if (!profile) return fail;
+    return done(bgState.registrations
+      .filter((r) => r.profileId === profile.id)
+      .map((r) => Object.assign({}, r, {
+        runAtLoginEffective: !!r.runAtLogin &&
+          (process.platform === 'darwin' ||
+           process.platform === 'win32')
+      })));
+  }
+  if (a.action === 'backgroundSyncPending') {
+    if (!profile) return fail;
+    const mine = bgState.pending.filter(
+      (e) => e.profileId === profile.id);
+    bgState.pending = bgState.pending.filter(
+      (e) => e.profileId !== profile.id);
+    saveBgState();
+    return done(mine.map((e) => {
+      const copy = Object.assign({}, e);
+      delete copy.profileId;
+      return copy;
+    }));
   }
   return fail;
 };
@@ -1993,6 +2275,8 @@ if (!gotLock) {
     }
     registerIpc();
     createWindow();
+    try { startBackgroundSync(); }
+    catch (e) { logCrash('startBackgroundSync', e); }
     // auto 主题跟随系统变化（日落切换等），推给渲染层即时重绘
     nativeTheme.on('updated', () => {
       sendToRenderer('evt:theme', { systemDark: nativeTheme.shouldUseDarkColors });
@@ -2041,10 +2325,14 @@ if (!gotLock) {
     app.quit();
   });
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') app.quit();
+    // 后台同步/小窗活跃时托盘常驻，不随主窗口关闭退出；
+    // 从托盘「退出」或无后台任务时才真正退出。
+    if (process.platform !== 'darwin' &&
+        (quitting || !backgroundActive())) app.quit();
   });
   app.on('will-quit', () => { try { globalShortcut.unregisterAll(); } catch (e) {} });
   app.on('before-quit', (event) => {
+    quitting = true;
     if (quitCleanupDone) return;
     event.preventDefault();
     runQuitCleanup().finally(() => {

@@ -83,8 +83,11 @@ async function injectAPI(html,appKey,manifest){
     +'parent.postMessage(Object.assign({sd:type,id:id},data||{}),"*");'
     +'setTimeout(function(){if(pending[id]){delete pending[id];res(false);}},120000);});}'
     +'window.StarDock=StarDockAPI.createStarDock({platform:"pwa",appVersion:"pwa",env:window,'
-    +'permissions:'+JSON.stringify(eff)+',hostCaps:{},'
+    +'permissions:'+JSON.stringify(eff)+',hostCaps:{widget:'+(await sdWidgetSupported())+',shortcut:true,backgroundSync:'+('serviceWorker' in navigator)+'},'
+    +'call:function(action,payload){return ask("hostCall",{action:action,payload:payload||{}});},'
     +'authorize:function(perm){return ask("authorize",{perm:perm});}});'
+    +'window.addEventListener("message",function(e){var d=e.data||{};'
+    +'if(d.sdSyncEvent){try{window.dispatchEvent(new CustomEvent("stardock-sync",{detail:d.sdSyncEvent}));}catch(err){}}});'
     +'var allow='+JSON.stringify(rec.networkAllowlist||null)+',netOn='+JSON.stringify(eff.indexOf('network')>=0)+';'
     +'function hostOk(u){try{var h=new URL(u,location.href).hostname;'
     +'if(!h)return true;if(!netOn)return false;if(!allow)return true;'
@@ -152,6 +155,16 @@ window.addEventListener('message',function(e){
   var frame=document.getElementById('frame');
   function reply(v){if(frame.contentWindow)frame.contentWindow.postMessage({sdReply:true,id:d.id,value:v},'*');}
   if(d.sd==='log'){updatePerm(currentAppKey,function(rec){rec.accessLog=StarDockPermissions.appendLog(rec.accessLog,{type:'use',perm:d.perm,host:d.host,result:d.result});});return;}
+  if(d.sd==='hostCall'){
+    var action=d.action,payload=d.payload||{};
+    if(action.indexOf('backgroundSync')===0){
+      var rec0=permRecord(currentAppKey,null);
+      var eff0=StarDockPermissions.effectivePermissions(rec0);
+      if(eff0.indexOf('backgroundSync')<0){reply(false);return;}
+    }
+    sdHostAction(action,payload).then(reply,function(){reply(false);});
+    return;
+  }
   if(d.sd!=='authorize')return;
   var rec=permRecord(currentAppKey,null);
   var decision=StarDockPermissions.decide(rec,d.perm,sessionApproved[currentAppKey]||[]);
@@ -200,9 +213,172 @@ function showPermPanel(appKey,manifest){
   card.hidden=false;card.scrollIntoView({behavior:'smooth'});
 }
 document.getElementById('permClose').onclick=function(){document.getElementById('permCard').hidden=true;};
-/* 外壳自身也暴露 StarDock（Web 标准实现；不支持如实 false）。 */
-if(window.StarDockAPI)window.StarDock=StarDockAPI.createStarDock({platform:'pwa',appVersion:'pwa',env:window,permissions:null,hostCaps:{}});
+/* 宿主通道：内容页在沙箱 iframe 里调不了 Service Worker /
+ * 安装提示 / 小组件，由外壳代行（widget 仅 Edge/Windows
+ * Widgets 支持，其余浏览器 capabilities().widget=false；
+ * backgroundSync 走 SW sync/periodic sync；addShortcut 走
+ * 安装提示或手动添加引导）。 */
+var sdInstallPrompt=null;
+window.addEventListener('beforeinstallprompt',function(e){
+  e.preventDefault();sdInstallPrompt=e;
+});
+var sdWidgetSupportCache=null;
+function sdWidgetSupported(){
+  if(sdWidgetSupportCache!==null)return Promise.resolve(sdWidgetSupportCache);
+  if(!('serviceWorker' in navigator)){sdWidgetSupportCache=false;return Promise.resolve(false);}
+  return Promise.race([
+    navigator.serviceWorker.ready.then(function(reg){
+      return !!(reg.widgets&&reg.widgets.updateByTag);
+    }).catch(function(){return false;}),
+    new Promise(function(res){setTimeout(function(){res(false);},1500);})
+  ]).then(function(ok){sdWidgetSupportCache=ok;return ok;});
+}
+function sdWidgetCard(title,text){
+  return {type:'AdaptiveCard',
+    $schema:'http://adaptivecards.io/schemas/adaptive-card.json',
+    version:'1.5',
+    body:[
+      {type:'TextBlock',text:'${title}',weight:'Bolder',size:'Medium',wrap:true,maxLines:1},
+      {type:'TextBlock',text:'${text}',wrap:true,maxLines:3,isSubtle:true}],
+    actions:[{type:'Action.OpenUrl',title:'打开星坞',
+      url:new URL('./',location.href).href}]};
+}
+async function sdHostAction(action,payload){
+  payload=payload||{};
+  if(action==='updateWidget'){
+    if(!(await sdWidgetSupported()))return false;
+    var reg=await navigator.serviceWorker.ready;
+    await reg.widgets.updateByTag('stardock-widget',{
+      template:JSON.stringify(sdWidgetCard()),
+      data:JSON.stringify({title:String(payload.title||'星坞 StarDock').slice(0,60),
+        text:String(payload.text||'').slice(0,200)})});
+    return true;
+  }
+  if(action==='addShortcut'){
+    if(sdInstallPrompt){
+      sdInstallPrompt.prompt();
+      var choice=await sdInstallPrompt.userChoice.catch(function(){return null;});
+      sdInstallPrompt=null;
+      return !!(choice&&choice.outcome==='accepted');
+    }
+    /* 无安装提示（iOS Safari 等）：给出手动添加引导。
+     * 返回 true 表示引导已展示，不表示图标已生成——
+     * 系统不给网页静默放图标的 API。 */
+    alert('把「'+String(payload.title||'星坞').slice(0,60)+'」放到主屏幕：\n'
+      +'iPhone/iPad：点 Safari 分享按钮 → 添加到主屏幕\n'
+      +'Android Chrome：点右上角菜单 → 添加到主屏幕/安装应用\n'
+      +'电脑 Edge/Chrome：地址栏右侧安装图标');
+    return true;
+  }
+  if(action.indexOf('backgroundSync')===0){
+    if(!('serviceWorker' in navigator))return false;
+    var swReg=await navigator.serviceWorker.ready;
+    var tag=String(payload.tag||'stardock-sync').slice(0,64);
+    if(action==='backgroundSyncRegister'){
+      if(payload.url){
+        var cache=await caches.open('stardock-sync-regs');
+        await cache.put('sync-reg/'+encodeURIComponent(tag),
+          new Response(JSON.stringify({url:payload.url}),
+            {headers:{'Content-Type':'application/json'}}));
+      }
+      var periodic=false;
+      if(swReg.periodicSync&&swReg.periodicSync.register){
+        try{
+          var perm=await navigator.permissions.query(
+            {name:'periodic-background-sync'});
+          if(perm.state==='granted'){
+            await swReg.periodicSync.register(tag,
+              {minInterval:(payload.minIntervalMinutes||60)*60000});
+            periodic=true;
+          }
+        }catch(e){}
+      }
+      if(!periodic){
+        if(!swReg.sync)return false;
+        await swReg.sync.register(tag);
+      }
+      return true;
+    }
+    if(action==='backgroundSyncUnregister'){
+      var regsCache=await caches.open('stardock-sync-regs');
+      await regsCache.delete('sync-reg/'+encodeURIComponent(tag));
+      if(swReg.periodicSync&&swReg.periodicSync.unregister){
+        await swReg.periodicSync.unregister(tag);
+        return true;
+      }
+      /* 一次性 sync 浏览器不给注销：如实 false（已删注册
+       * 记录，SW 触发时不会再请求 url）。 */
+      return false;
+    }
+    if(action==='backgroundSyncList'){
+      var tags={};
+      if(swReg.sync&&swReg.sync.getTags){
+        (await swReg.sync.getTags()).forEach(function(t){tags[t]=true;});
+      }
+      if(swReg.periodicSync&&swReg.periodicSync.getTags){
+        (await swReg.periodicSync.getTags()).forEach(function(t){tags[t]=true;});
+      }
+      return Object.keys(tags).map(function(t){return {tag:t};});
+    }
+    if(action==='backgroundSyncPending'){
+      var out=[];
+      try{
+        var parked=JSON.parse(localStorage.getItem('stardock-sync-pending')||'[]');
+        out=out.concat(parked);
+        localStorage.removeItem('stardock-sync-pending');
+      }catch(e){}
+      var tagCache=await caches.open('stardock-sync-tags');
+      var keys=await tagCache.keys();
+      for(var i=0;i<keys.length;i++){
+        var hit=await tagCache.match(keys[i]);
+        if(hit){
+          var parsed=await hit.clone().json().catch(function(){return null;});
+          if(parsed&&parsed.tag)out.push(parsed);
+          else out.push({tag:decodeURIComponent(
+            keys[i].url.split('sync-tag/')[1]||''),
+            firedAt:0,source:'service-worker',status:'fired'});
+        }
+        await tagCache.delete(keys[i]);
+      }
+      return out;
+    }
+  }
+  return false;
+}
+/* SW 唤醒事件：转发给打开的内容页；没开就排队等 onSync 拉取。 */
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.addEventListener('message',function(e){
+    var d=e.data||{};
+    if(!d.sdSync)return;
+    var detail=typeof d.sdSync==='object'?d.sdSync
+      :{tag:d.sdSync,firedAt:Date.now(),source:'service-worker',status:'fired'};
+    var frame=document.getElementById('frame');
+    if(frame&&frame.contentWindow&&
+       document.getElementById('viewer').style.display==='block'){
+      frame.contentWindow.postMessage({sdSyncEvent:detail},'*');
+    }else{
+      try{
+        var parked=JSON.parse(localStorage.getItem('stardock-sync-pending')||'[]');
+        parked.push(detail);
+        localStorage.setItem('stardock-sync-pending',
+          JSON.stringify(parked.slice(-64)));
+      }catch(err){}
+    }
+  });
+}
+/* 外壳自身也暴露 StarDock（Web 标准 + 上面的宿主通道）。 */
+if(window.StarDockAPI){
+  sdWidgetSupported().then(function(widgetOk){
+    window.StarDock=StarDockAPI.createStarDock({platform:'pwa',
+      appVersion:'pwa',env:window,permissions:null,
+      hostCaps:{widget:widgetOk,shortcut:true,backgroundSync:('serviceWorker' in navigator)},
+      call:function(action,payload){return sdHostAction(action,payload);}});
+  });
+}
 render();
+if(new URLSearchParams(location.search).get('action')==='import'){
+  setStatus('点「导入 HTML / .stardock / .zip 文件」选择要导入的文件，或在下方粘贴代码。');
+}
 /* 分享直达：?id=<精选id> 打开即玩；?url=<https直链> 看清来源后手动试玩。
  * 两者都给深链按钮：装了星坞导入保存进度（App 内确认，不静默安装）。 */
 function addDeepLink(downloadUrl,name){

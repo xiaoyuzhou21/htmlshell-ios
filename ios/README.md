@@ -17,6 +17,11 @@ iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导�
 分享/打开/深链导入**默认新建配置**（预填名称、不覆盖当前配置，确认页可
 改选覆盖；App 内导入仍进当前配置）；配置可生成**主屏幕快捷方式**直达
 （长按配置「添加到主屏幕」，按引导用「快捷指令」打开直达链接）。
+StarDock API v2 残余补齐：后台同步走 BGTaskScheduler 系统排期；
+`addShortcut` 注册动态长按菜单 + NSUserActivity 捐赠 + 引导；
+CoreNFC 与 WidgetKit 扩展为真实现但受签名 entitlement / Xcode
+Swift 构建链限制，无条件时 `capabilities()` 如实 false
+（见 `docs/capability-api.md`、`Widget/`、`AppIntents/`）。
 签名口径：iOS 为未签名 IPA 需自签；Android 为正式签名 APK；电脑版
 未签名/未公证。本项目为源码开放（source-available）非商业许可，
 非 OSI 开源（见文末许可证段）。

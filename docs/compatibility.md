@@ -103,7 +103,7 @@ This asymmetry explains most compatibility differences:
 | alert/confirm/prompt | ✅ Native dialogs (~L5170) | ✅ Native dialogs (~L650) | — |
 | External app links (tel:/sms:/custom schemes) | ✅ Intercepted with confirmation showing the full target (~L4895) | ✅ `promptExternal` confirmation, then Intent (~L813) | — |
 | Wake Lock | ⚠️🔍 Engine support varies by iOS version; StarDock has a native keep-awake setting (`kKeepAwake`) as a substitute | ❌🔍 Unhandled; usually unavailable in WebView | Long-reading/display pages: point users at StarDock's keep-awake setting |
-| Bluetooth/USB/Serial/NFC, WebAuthn, Payment Request | ❌ Not provided by WKWebView (WebAuthn only under specific conditions 🔍) | ❌ Not provided by WebView | Don't expect hardware/payment pages to work inside StarDock |
+| Bluetooth/USB/Serial/NFC, WebAuthn, Payment Request | ❌ Not provided by WKWebView (WebAuthn only under specific conditions 🔍); Bluetooth/NFC via StarDock API (NFC needs the signing entitlement) | ❌ Not provided by WebView; Bluetooth/NFC via StarDock API | Use `window.StarDock` for hardware (see capability-api.md); web-standard entry points are unavailable |
 
 ## 7. CSS
 

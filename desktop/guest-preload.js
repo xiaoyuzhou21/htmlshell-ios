@@ -91,8 +91,9 @@ ipcRenderer.sendToHost('stardock-lan-ready', {});
  * 桌面宿主实现：keepAwake(powerSaveBlocker)/share(剪贴板降级)/
  * openExternal/notify(系统通知)/secureStore(safeStorage)/
  * addShortcut(桌面快捷方式)/files·photos(系统对话框)/clipboard/
- * lan(发现)/backgroundSync(登记 tag)/permissionState；
- * haptics/vibrate 无硬件如实 false；widget/nfc 无宿主实现 false；
+ * lan(发现)/backgroundSync(主进程常驻调度+托盘)/widget(桌面小窗)/
+ * permissionState；haptics/vibrate 无硬件如实 false；nfc 无宿主实现
+ * false（Web NFC 视引擎）；
  * camera/microphone/location/sensors/bluetooth 走 Web 标准，
  * 主进程 session 权限闸按配置有效权限放行。
  * 通道：sendToHost('stardock-capability', {id,action,payload})，
@@ -131,7 +132,7 @@ const starDockApi = createStarDock({
     keepAwake: true, share: true, openExternal: true,
     notifications: true, secureStore: true, shortcut: true,
     files: true, photos: true, clipboard: true, lan: true,
-    backgroundSync: true, permissionState: true
+    backgroundSync: true, widget: true, permissionState: true
   },
   call: (action, payload) => capRequest(action, payload),
   authorize: async (perm) => !!(await capRequest('authorize', { perm })),
@@ -156,6 +157,11 @@ ipcRenderer.on('stardock-capability', (_event, detail) => {
   if (!detail || typeof detail.id !== 'number') return;
   const done = capPending.get(detail.id);
   if (done) { capPending.delete(detail.id); done(detail); }
+});
+ipcRenderer.on('stardock-sync', (_event, detail) => {
+  try {
+    window.dispatchEvent(new CustomEvent('stardock-sync', { detail }));
+  } catch (e) { /* 页面环境异常时不拖垮注入层 */ }
 });
 ipcRenderer.on('stardock-permissions', (_event, detail) => {
   if (detail && Array.isArray(detail.permissions)) {

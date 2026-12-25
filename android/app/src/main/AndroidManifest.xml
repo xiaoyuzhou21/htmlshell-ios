@@ -32,6 +32,10 @@
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.NFC" />
+    <!-- StarDock API v2 backgroundSync: persisted JobScheduler
+         jobs are re-armed by the system after reboot. -->
+    <uses-permission
+        android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
@@ -187,6 +191,29 @@
             android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode|fontScale|locale|layoutDirection|keyboard|navigation|touchscreen|mcc|mnc"
             android:theme="@style/StarDockTheme" />
+
+        <!-- StarDock API v2 home-screen widget (updateWidget):
+             RemoteViews face, content pushed by pages. -->
+        <receiver
+            android:name=".StarDockWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_name">
+            <intent-filter>
+                <action
+                    android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_stardock_info" />
+        </receiver>
+
+        <!-- StarDock API v2 backgroundSync: system-scheduled
+             periodic job (JobScheduler, the platform service
+             WorkManager delegates to). -->
+        <service
+            android:name=".SyncJobService"
+            android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <!-- Camera-capture upload URIs (1.3): not exported, serves
              only cache/capture/ via per-URI grants. -->

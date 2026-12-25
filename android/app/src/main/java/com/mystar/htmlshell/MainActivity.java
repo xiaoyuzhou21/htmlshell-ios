@@ -590,6 +590,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         prefs = getSharedPreferences(ShellApp.PREFS, MODE_PRIVATE);
+        // API v2 backgroundSync: fold legacy register-and-dispatch
+        // tags into system-scheduled jobs and re-arm all jobs
+        // (persisted periodic jobs survive reboot; this covers
+        // force-stop / OEM cleanup).
+        try {
+            SyncScheduler.migrateLegacyTags(this);
+            SyncScheduler.rescheduleAll(this);
+        } catch (Throwable ignored) {
+        }
         suspendedExpanded = prefBool(KEY_SUSPENDED_EXPANDED, true);
         initLan();
         initDevPush();
@@ -9636,6 +9645,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             case "nfcWrite": return PackageManifest.PERM_NFC;
             case "discoverLAN": return PackageManifest.PERM_LAN;
             case "backgroundSyncRegister":
+            case "backgroundSyncUnregister":
+            case "backgroundSyncList":
+            case "backgroundSyncPending":
                 return PackageManifest.PERM_BACKGROUND_SYNC;
             default: return null;
         }
@@ -9764,25 +9776,109 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 sdReply(callbackId, out.toString());
                 break;
             }
+            case "updateWidget": {
+                // Real AppWidget: store the push and refresh every
+                // placed widget; pin=true additionally asks the
+                // launcher to pin it (system dialog, user decides).
+                String title = payload.optString("title");
+                String text = payload.optString("text");
+                if (title.isEmpty() && text.isEmpty()) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                String url = payload.optString("url");
+                if (!url.isEmpty() && !ShellBridge.isHttpUrl(url)) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                StarDockWidgetProvider.push(this,
+                        current == null ? "" : current.id,
+                        title, text, url);
+                if (payload.optBoolean("pin")) {
+                    boolean pinned = false;
+                    try {
+                        android.appwidget.AppWidgetManager awm =
+                                android.appwidget.AppWidgetManager
+                                        .getInstance(this);
+                        if (awm.isRequestPinAppWidgetSupported()) {
+                            pinned = awm.requestPinAppWidget(
+                                    new android.content.ComponentName(
+                                            this,
+                                            StarDockWidgetProvider.class),
+                                    null, null);
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    sdReply(callbackId, pinned ? "true" : "false");
+                } else {
+                    sdReply(callbackId, "true");
+                }
+                break;
+            }
             case "backgroundSyncRegister": {
-                // No WorkManager dependency: the tag is registered
-                // persistently and surfaced on next launch/online
-                // via a stardock-sync event; not a system schedule.
+                // System-scheduled periodic job (JobScheduler —
+                // the platform service WorkManager delegates to;
+                // no AndroidX in this build chain). The OS wakes
+                // the process on its own schedule; see
+                // SyncScheduler / docs/capability-api.md.
                 String tag = payload.optString("tag");
                 if (tag.isEmpty()) {
                     sdReply(callbackId, "false");
                     break;
                 }
-                SharedPreferences prefs = getSharedPreferences(
-                        "stardock-sync", MODE_PRIVATE);
-                java.util.Set<String> tags = new java.util.HashSet<>(
-                        prefs.getStringSet("tags",
-                                new java.util.HashSet<>()));
-                tags.add((current == null ? "?" : current.id)
-                        + ":" + tag.substring(0,
-                                Math.min(64, tag.length())));
-                prefs.edit().putStringSet("tags", tags).apply();
-                sdReply(callbackId, "true");
+                String url = payload.optString("url");
+                if (!url.isEmpty()) {
+                    // Host-side background GET must pass the same
+                    // network permission + allowlist as the page.
+                    String host = null;
+                    try {
+                        java.net.URL u = new java.net.URL(url);
+                        if ("https".equalsIgnoreCase(u.getProtocol())) {
+                            host = u.getHost();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    if (host == null || !networkHostAllowed(host)) {
+                        sdReply(callbackId, "false");
+                        break;
+                    }
+                }
+                SyncScheduler.Registration reg =
+                        new SyncScheduler.Registration();
+                reg.profileId = current == null ? "?" : current.id;
+                reg.tag = tag.substring(0, Math.min(64, tag.length()));
+                reg.url = url;
+                reg.intervalMinutes = payload.optInt(
+                        "minIntervalMinutes", 60);
+                reg.requiresNetwork =
+                        payload.optBoolean("requiresNetwork", true);
+                reg.requiresCharging =
+                        payload.optBoolean("requiresCharging", false);
+                sdReply(callbackId, SyncScheduler.register(this, reg)
+                        ? "true" : "false");
+                break;
+            }
+            case "backgroundSyncUnregister": {
+                String tag = payload.optString("tag");
+                sdReply(callbackId, !tag.isEmpty()
+                        && SyncScheduler.unregister(this,
+                                current == null ? "?" : current.id, tag)
+                        ? "true" : "false");
+                break;
+            }
+            case "backgroundSyncList": {
+                org.json.JSONArray out = new org.json.JSONArray();
+                String pid = current == null ? "?" : current.id;
+                for (SyncScheduler.Registration r
+                        : SyncScheduler.registrations(this)) {
+                    if (pid.equals(r.profileId)) out.put(r.toJson());
+                }
+                sdReply(callbackId, out.toString());
+                break;
+            }
+            case "backgroundSyncPending": {
+                sdReply(callbackId, SyncScheduler.drainPending(this,
+                        current == null ? "?" : current.id).toString());
                 break;
             }
             case "clipboardRead": {
@@ -13255,7 +13351,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "hostCaps:{haptics:true,vibrate:true,keepAwake:true,share:true,"
             + "openExternal:true,notifications:true,secureStore:true,shortcut:true,"
             + "files:true,photos:true,camera:true,location:true,clipboard:true,"
-            + "bluetooth:true,nfc:true,lan:true,backgroundSync:true,permissionState:true},"
+            + "bluetooth:true,nfc:true,lan:true,backgroundSync:true,widget:true,permissionState:true},"
             + "call:function(action,payload){"
             + "if(action==='keepAwake'){try{return Promise.resolve(!!bridge().keepAwake(!!payload.on));}catch(e){return Promise.resolve(false);}}"
             + "if(action==='share'){try{bridge().share(payload.title||'',payload.text||'',payload.url||'');return Promise.resolve(true);}catch(e){return Promise.resolve(false);}}"

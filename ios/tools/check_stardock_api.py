@@ -31,6 +31,18 @@ catalog = (ROOT / 'www/catalog.html').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 check(info['CFBundleShortVersionString'] == '3.16.0',
       'version 3.16.0')
+check(info.get('BGTaskSchedulerPermittedIdentifiers') == [
+    'com.mystar.htmlshell.sync.refresh',
+    'com.mystar.htmlshell.sync.processing'],
+    'BGTask identifiers declared')
+check('fetch' in info.get('UIBackgroundModes', []) and
+      'processing' in info.get('UIBackgroundModes', []),
+      'background modes fetch+processing')
+check(bool(info.get('NFCReaderUsageDescription')),
+      'NFC usage description')
+check(info.get('NSUserActivityTypes') ==
+      ['com.mystar.htmlshell.open-profile'],
+      'user activity type declared')
 
 for needle, msg in [
     ('createStarDock', 'StarDock v2 shared layer injected'),
@@ -58,6 +70,15 @@ for needle, msg in [
     ('?id=%@", kHSSharePageURL, cleanID', 'catalog card carries catalog id'),
     ('presentShareCardForProfile', 'profile share-card entry'),
     ('share-card', 'catalog share-card route'),
+    ('BGTaskScheduler', 'background sync via BGTaskScheduler'),
+    ('kHSSyncRefreshTaskID', 'BG refresh task identifier'),
+    ('HSHandleSyncTask', 'BG task handler'),
+    ('NFCNDEFReaderSession', 'CoreNFC NDEF session'),
+    ('HSNFCavailable', 'NFC gated on entitlement'),
+    ('HSWidgetAvailable', 'widget gated on extension+App Group'),
+    ('UIApplicationShortcutItem', 'dynamic quick action'),
+    ('eligibleForPrediction', 'NSUserActivity donation'),
+    ('backgroundSyncPending', 'pending sync pull'),
     ('exportProfile:p fromViewController:self',
      'existing share-packaging entry untouched'),
 ]:
@@ -84,7 +105,9 @@ if node and segment:
            .replace('\\\\', '\\') for lit in literals)
     bridge_js = (bridge_js.replace('__SD_VERSION__', '3.16.0')
                           .replace('__SD_MODEL__', 'iPhone')
-                          .replace('__SD_OS__', '18.0'))
+                          .replace('__SD_OS__', '18.0')
+                          .replace('__SD_WIDGET__', 'false')
+                          .replace('__SD_NFC__', 'false'))
     api_js = (ROOT / 'www/stardock-api.js').read_text(encoding='utf-8')
     harness = """
 var __posts = [];
@@ -117,6 +140,8 @@ assert(SD && SD.available === true && SD.platform === 'ios' &&
        SD.capabilities().device === true &&
        SD.capabilities().widget === false &&
        SD.capabilities().nfc === false &&
+       SD.capabilities().shortcut === true &&
+       SD.capabilities().backgroundSync === true &&
        SD.capabilities().notifications === true,
        'available/platform/version/caps v2');
 assert(SD.haptics('heavy') === true &&

@@ -103,7 +103,7 @@
 | alert/confirm/prompt | ✅ 原生弹窗（约 L5170 起） | ✅ 原生弹窗（约 L650 起） | — |
 | 外部 App 链接（tel:/sms:/自定义 scheme） | ✅ 拦截并弹确认，显示完整目标（约 L4895） | ✅ `promptExternal` 弹确认后 Intent 打开（约 L813） | — |
 | Wake Lock（屏幕常亮） | ⚠️🔍 引擎支持随 iOS 版本；星坞设置有原生「保持常亮」类开关可替代（`kKeepAwake`） | ❌🔍 无处理，WebView 中通常不可用 | 长阅读/展示页提示用户开星坞常亮设置 |
-| 蓝牙/USB/串口/NFC、WebAuthn、支付（Payment Request） | ❌ WKWebView 不提供（WebAuthn 仅特定条件 🔍） | ❌ WebView 不提供 | 硬件与支付类页面不要指望星坞内可用 |
+| 蓝牙/USB/串口/NFC、WebAuthn、支付（Payment Request） | ❌ WKWebView 不提供（WebAuthn 仅特定条件 🔍）；蓝牙/NFC 可走 StarDock API（NFC 需签名带 entitlement） | ❌ WebView 不提供；蓝牙/NFC 可走 StarDock API | 硬件与支付类页面走 `window.StarDock`（见 capability-api.md），Web 标准入口不可用 |
 
 ## 7. CSS
 

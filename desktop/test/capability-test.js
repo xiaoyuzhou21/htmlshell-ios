@@ -64,9 +64,9 @@ const caps = sd.capabilities();
 ok(caps.haptics === false && caps.vibrate === false && caps.keepAwake === true &&
   caps.share === true && caps.openExternal === true && caps.device === true &&
   caps.notifications === true && caps.secureStore === true &&
-  caps.widget === false && caps.nfc === false && caps.files === true &&
+  caps.widget === true && caps.nfc === false && caps.files === true &&
   caps.photos === true && caps.shortcut === true,
-  'capabilities desktop v2 downgrade');
+  'capabilities desktop v2 (widget small window host)');
 ok(sd.haptics('success') === false, 'haptics no-op false');
 ok(sd.vibrate([100, 50]) === false, 'vibrate no-op false');
 const dev = sd.device();

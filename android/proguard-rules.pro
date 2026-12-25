@@ -5,6 +5,8 @@
 -keep class com.mystar.htmlshell.RestartActivity { *; }
 -keep class com.mystar.htmlshell.ShellApp { *; }
 -keep class com.mystar.htmlshell.CaptureProvider { *; }
+-keep class com.mystar.htmlshell.StarDockWidgetProvider { *; }
+-keep class com.mystar.htmlshell.SyncJobService { *; }
 -keepclassmembers class com.mystar.htmlshell.ShellBridge {
     @android.webkit.JavascriptInterface <methods>;
 }

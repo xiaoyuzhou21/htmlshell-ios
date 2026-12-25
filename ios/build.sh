@@ -54,6 +54,7 @@ echo "==> link"
     -framework AVFoundation -framework CoreLocation -framework Security \
     -framework UserNotifications -framework CoreBluetooth -framework PhotosUI \
     -framework CoreImage -framework ImageIO \
+    -framework BackgroundTasks -framework CoreNFC -framework Intents \
     -lSystem -lobjc -lz -liconv
 chmod +x "$APP/HTMLShell"
 # Strip local symbols (crash backtraces lose local names; the in-app
@@ -105,6 +106,53 @@ for lang, name, base in (('zh-Hans', zh, '星坞'), ('en', en, 'StarDock')):
     open(path, 'w', encoding='utf-8').write(text)
 PYEOF
 python3 make_icons.py "$APP" "$BADGE" "$PALETTE"
+# WidgetKit extension (SwiftUI): only the macOS/Xcode Swift
+# toolchain can build it. BUILD_WIDGET=1 forces it (fails
+# without swiftc), =0 skips, unset builds it when swiftc +
+# xcrun are present and skips with a note otherwise (Linux
+# CI). Without the extension capabilities().widget is false.
+BUILD_WIDGET="${BUILD_WIDGET:-auto}"
+if [ "$BUILD_WIDGET" = "auto" ]; then
+  if command -v xcrun >/dev/null 2>&1 && xcrun --find swiftc >/dev/null 2>&1; then
+    BUILD_WIDGET=1
+  else
+    BUILD_WIDGET=0
+    echo "note: no Xcode Swift toolchain; skipping WidgetKit extension (widget capability will report false)"
+  fi
+fi
+if [ "$BUILD_WIDGET" = "1" ]; then
+  echo "==> build WidgetKit extension"
+  WIDGET_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+  APPEX="$APP/PlugIns/StarDockWidget.appex"
+  mkdir -p "$APPEX"
+  xcrun swiftc -target arm64-apple-ios15.0 -sdk "$WIDGET_SDK" \
+      -parse-as-library -O \
+      -o "$APPEX/StarDockWidget" Widget/StarDockWidget.swift \
+      -framework WidgetKit -framework SwiftUI
+  chmod +x "$APPEX/StarDockWidget"
+  BUNDLE_ID="$BUNDLE_ID" APPEX="$APPEX" python3 - <<'PYEOF'
+import os, plistlib
+bundle_id = os.environ['BUNDLE_ID']
+info = {
+    'CFBundleDevelopmentRegion': 'zh-Hans',
+    'CFBundleDisplayName': '星坞小组件',
+    'CFBundleExecutable': 'StarDockWidget',
+    'CFBundleIdentifier': bundle_id + '.widget',
+    'CFBundleInfoDictionaryVersion': '6.0',
+    'CFBundleName': 'StarDockWidget',
+    'CFBundlePackageType': 'XPC!',
+    'CFBundleShortVersionString': '3.16.0',
+    'CFBundleVersion': '3160',
+    'MinimumOSVersion': '15.0',
+    'NSExtension': {
+        'NSExtensionPointIdentifier':
+            'com.apple.widgetkit-extension',
+    },
+}
+plistlib.dump(info, open(os.path.join(
+    os.environ['APPEX'], 'Info.plist'), 'wb'))
+PYEOF
+fi
 printf 'APPL????' > "$APP/PkgInfo"
 echo "==> package IPA"
 mkdir -p "$(dirname "$OUT")"

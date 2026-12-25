@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Entitlements the signing profile must carry for the
+     widget (App Group) and CoreNFC paths. The unsigned IPA
+     ships without entitlements; whoever signs decides.
+     Free personal-team profiles generally cannot carry the
+     NFC entitlement; App Groups depend on the signer.
+     capabilities() reads the embedded profile at runtime
+     and reports widget/NFC false when these are absent. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.mystar.htmlshell</string>
+	</array>
+	<key>com.apple.developer.nfc.readersession.formats</key>
+	<array>
+		<string>NDEF</string>
+	</array>
+</dict>
+</plist>
