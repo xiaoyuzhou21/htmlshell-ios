@@ -34,7 +34,7 @@ echo "==> compile $BUNDLE_ID ($DISPLAY_NAME)"
 "$CLANG" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -Os \
     -ffunction-sections -fdata-sections \
     -Wall -Wextra -Wno-unused-parameter \
-    -c HSSkillCenter.m -o "$BUILD/HSSkillCenter.o" "$BUILD/HSPackageCrypto.o"
+    -c HSSkillCenter.m -o "$BUILD/HSSkillCenter.o"
 "$CLANG" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -Os \
     -ffunction-sections -fdata-sections \
     -Wall -Wextra -Wno-unused-parameter \
@@ -48,7 +48,7 @@ echo "==> compile $BUNDLE_ID ($DISPLAY_NAME)"
 echo "==> link"
 "$LD64" -dynamic -arch arm64 -dead_strip -platform_version ios 15.0 16.5 \
     -syslibroot "$SDK" \
-    -o "$APP/HTMLShell" "$BUILD/main.o" "$BUILD/HSLAN.o" "$BUILD/HSDevPush.o" "$BUILD/HSSkillCenter.o" "$BUILD/unzip_min.o" "$BUILD/zip_min.o" \
+    -o "$APP/HTMLShell" "$BUILD/main.o" "$BUILD/HSLAN.o" "$BUILD/HSDevPush.o" "$BUILD/HSSkillCenter.o" "$BUILD/HSPackageCrypto.o" "$BUILD/unzip_min.o" "$BUILD/zip_min.o" \
     -framework UIKit -framework WebKit -framework Foundation \
     -framework UniformTypeIdentifiers -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework CoreLocation -framework Security \
