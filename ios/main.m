@@ -1,5 +1,13 @@
-// 星坞 StarDock v3.7 — HTML runner shell
+// 星坞 StarDock v3.8 — HTML runner shell
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
+// v3.8 快捷导入 + 多种连接方式：stardock:// 深链（import?url= /
+// import?text= / import?html=，可带 name= 预选新建配置；join?host=&
+// port=&code= 联机邀请）一键进导入/加入确认页，绝不静默安装——
+// .stardock 包的权限确认弹窗照常在导入管线内弹出；文档类型关联
+// .stardock/.html/.zip/.htmlshell/文件夹「用星坞打开」走同一确认页。
+// LAN 界面新增连接方式选择（自动发现/扫码/手动 IP+配对码/热点
+// 直连引导/USB 传文件兜底），记住上次方式、失败推荐下一种；房主
+// 显示 IP:端口 + 联机二维码。实现见 HSLAN.h/.m 与 handleDeepLinkURL。
 // v3.7 .stardock 包格式：ZIP + 根目录 manifest.json（formatVersion=1，
 // name/version/author/description/icon/entry/permissions/lan/
 // minAppVersion/themeColor）；导入前弹窗确认（图标/名称/版本/作者/
@@ -1873,6 +1881,12 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 @property (nonatomic, weak) ShellViewController *shell;
 @property (nonatomic, copy) NSString *initialAction;
 @property (nonatomic, strong) NSURL *externalURL;
+// v3.8 deep-link sources (stardock://import?...). Exactly one of
+// externalURL / deepLinkRemoteURL / deepLinkText is set; all three
+// land on the same confirm-first sheet, never a silent install.
+@property (nonatomic, strong) NSURL *deepLinkRemoteURL; // http(s) download
+@property (nonatomic, copy) NSString *deepLinkText;     // inline HTML
+@property (nonatomic, copy) NSString *deepLinkName;     // name= suggestion
 @end
 @interface SettingsViewController : UIViewController
 @property (nonatomic, weak) ShellViewController *shell;
@@ -1997,6 +2011,9 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)restoreBackupForProfile:(NSDictionary *)profile;
 - (void)presentImportSheet;
 - (void)presentImportSheetWithExternalURL:(NSURL *)url;
+// v3.8 stardock:// deep links (import / join). Returns YES when the
+// link was recognised (including a shown error); NO for other URLs.
+- (BOOL)handleDeepLinkURL:(NSURL *)url;
 - (void)presentProfileManager;
 - (void)presentSettings;
 - (void)presentTools;
@@ -8432,6 +8449,159 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     importVC.externalURL = url;
     [self presentSheet:importVC];
 }
+#pragma mark Deep links (v3.8, stardock://)
+
+// Supported forms (all confirm-first, nothing installs or joins
+// silently):
+//   stardock://import?url=<https://.../site.zip|.stardock|.html>
+//   stardock://import?text=<HTML code or an http(s) link>
+//   stardock://import?html=<HTML code>        (alias of text=)
+//   ...&name=<suggested new-profile name>     (optional, import only)
+//   stardock://join?host=<ip>&port=<n>&code=<4 digits>&room=<name>
+// A deep link can never name a local file path: files arrive via
+// 打开方式 / share sheet (document types), not via URL parameters.
+- (BOOL)handleDeepLinkURL:(NSURL *)url {
+    // stardock:// (main app) or stardock<N>:// (clone builds).
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    BOOL schemeOK = [scheme isEqualToString:@"stardock"] ||
+        ([scheme hasPrefix:@"stardock"] && scheme.length > 8 &&
+         [scheme substringFromIndex:8].integerValue > 0);
+    if (!schemeOK) return NO;
+    NSString *host = url.host.lowercaseString ?: @"";
+    // Log the action only: query values may carry tokens or code.
+    HSLog(NSLocalizedString(@"收到深链 stardock://%@", nil), host);
+    if ([host isEqualToString:@"join"]) {
+        [self handleJoinDeepLinkURL:url];
+        return YES;
+    }
+    if (![host isEqualToString:@"import"]) {
+        [self showAlertWithTitle:NSLocalizedString(@"这个深链不支持", nil)
+            message:NSLocalizedString(@"星坞深链只有两种：stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间。", nil)];
+        return YES;
+    }
+    NSURLComponents *components =
+        [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSMutableDictionary<NSString *, NSString *> *params =
+        [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in components.queryItems) {
+        if (item.name.length && item.value && !params[item.name])
+            params[item.name] = item.value;
+    }
+    if (params[@"file"] || params[@"path"]) {
+        [self showAlertWithTitle:NSLocalizedString(@"深链不能指定本机文件", nil)
+            message:NSLocalizedString(@"出于安全，深链不读取本机文件路径。请在文件 App 里对 .stardock / .zip / .html 文件选「用星坞打开」，或用 stardock://import?url=下载链接。", nil)];
+        return YES;
+    }
+    ImportViewController *importVC = [[ImportViewController alloc] init];
+    importVC.shell = self;
+    NSString *name = [params[@"name"]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (name.length > 40) name = [name substringToIndex:40];
+    importVC.deepLinkName = name.length ? name : nil;
+    NSString *urlParam = [params[@"url"]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *textParam = params[@"text"] ?: params[@"html"];
+    if (urlParam.length) {
+        NSURL *remote = urlParam.length <= 4096
+            ? [NSURL URLWithString:urlParam] : nil;
+        BOOL okScheme = [remote.scheme.lowercaseString
+                             isEqualToString:@"http"] ||
+                        [remote.scheme.lowercaseString
+                             isEqualToString:@"https"];
+        if (!remote || !okScheme || !remote.host.length) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                message:NSLocalizedString(@"stardock://import?url= 后面要跟 http/https 开头的 .zip、.stardock 或 .html 下载链接（记得对链接做 URL 编码）。", nil)];
+            return YES;
+        }
+        importVC.deepLinkRemoteURL = remote;
+    } else if (textParam.length) {
+        NSString *trimmed = [textParam
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (([trimmed hasPrefix:@"http://"] ||
+             [trimmed hasPrefix:@"https://"]) &&
+            ![trimmed containsString:@" "] &&
+            ![trimmed containsString:@"\n"]) {
+            NSURL *remote = [NSURL URLWithString:trimmed];
+            if (!remote.host.length) {
+                [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                    message:NSLocalizedString(@"text= 里的链接打不开，请检查后重试，或改用 url= 参数。", nil)];
+                return YES;
+            }
+            importVC.deepLinkRemoteURL = remote;
+        } else if (trimmed.length > 2000000) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链内容太长", nil)
+                message:NSLocalizedString(@"text= 里的 HTML 超过 200 万字符，深链装不下。请把站点打成 .zip / .stardock 后用 url= 下载链接导入。", nil)];
+            return YES;
+        } else if (![trimmed containsString:@"<"]) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链内容看不懂", nil)
+                message:NSLocalizedString(@"text= 里既不是 http/https 链接，也不像 HTML 代码。请检查深链，或在星坞里点导入手动粘贴。", nil)];
+            return YES;
+        } else {
+            importVC.deepLinkText = trimmed;
+        }
+    } else {
+        [self showAlertWithTitle:NSLocalizedString(@"深链缺少内容", nil)
+            message:NSLocalizedString(@"用法：stardock://import?url=下载链接，或 stardock://import?text=HTML代码（参数值要做 URL 编码）。", nil)];
+        return YES;
+    }
+    [self flushPageDataWithReason:NSLocalizedString(@"导入", nil)
+              blurActiveElement:NO completion:nil];
+    [self presentSheet:importVC];
+    return YES;
+}
+- (void)handleJoinDeepLinkURL:(NSURL *)url {
+    NSDictionary *params =
+        [HSLANManager joinParametersFromURLString:url.absoluteString];
+    if (!params) {
+        [self showAlertWithTitle:NSLocalizedString(@"联机深链无效", nil)
+            message:NSLocalizedString(@"stardock://join 需要 host、port 和 code 三个参数（房主联机页的二维码/加入链接里都有）。也可以打开局域网联机，扫码或手动输入。", nil)];
+        return;
+    }
+    if (![self checkPackagePermissionWithAlert:@"lan"]) return;
+    HSLANManager *manager = HSLANManager.sharedManager;
+    if (![manager.state isEqualToString:@"idle"]) {
+        [self showAlertWithTitle:NSLocalizedString(@"已经在联机中", nil)
+            message:NSLocalizedString(@"先在局域网联机页断开当前房间，再点加入链接加入别的房间。", nil)];
+        return;
+    }
+    NSString *room = [params[@"room"] length]
+        ? params[@"room"] : params[@"host"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"加入「%@」？", nil), room]
+        message:[NSString stringWithFormat:
+            NSLocalizedString(@"地址 %@:%ld，配对码已自动填好。确认是房主发给你的链接再加入。", nil),
+            params[@"host"], (long)[params[@"port"] integerValue]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+                  style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"加入", nil)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+        [NSUserDefaults.standardUserDefaults
+            setObject:@"qr" forKey:@"lan.connectMethod"];
+        [HSLANManager.sharedManager joinHost:params[@"host"]
+                                        port:[params[@"port"] integerValue]
+                                        code:params[@"code"]
+                                    roomName:params[@"room"]];
+        // Let the alert finish dismissing before presenting the
+        // LAN sheet, or UIKit drops the presentation.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf presentLAN];
+        });
+    }]];
+    [[self topmostViewController] presentViewController:alert
+                                               animated:YES
+                                             completion:nil];
+}
 - (void)sheetDidDismiss {
     if (_pendingTeachLight) {
         _pendingTeachLight = NO;
@@ -9250,7 +9420,9 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.view.backgroundColor = HSBgBase();
     HSInstallGradientBackground(self.view); // v3.3 design gradient
     HSApplyMaxContentSize(self.view);
-    self.title = self.externalURL ? NSLocalizedString(@"确认导入", nil) : NSLocalizedString(@"导入到当前配置", nil);
+    BOOL hasExternalSource = self.externalURL || self.deepLinkRemoteURL ||
+                             self.deepLinkText.length;
+    self.title = hasExternalSource ? NSLocalizedString(@"确认导入", nil) : NSLocalizedString(@"导入到当前配置", nil);
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:NSLocalizedString(@"关闭", nil) style:UIBarButtonItemStylePlain
                target:self action:@selector(closeTapped)];
@@ -9262,8 +9434,15 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self buildProgressView];
     [self buildResultView];
     [self showState:self.optionsView];
-    if (self.externalURL) {
+    if (hasExternalSource) {
         [self updateTargetLabel];
+        if (self.deepLinkName.length) {
+            // name= suggestion: pre-select 新建配置 with the name
+            // filled in; the user can still switch back to overwrite.
+            self.nameFieldForNew.text = self.deepLinkName;
+            self.targetModeSeg.selectedSegmentIndex = 1;
+            [self targetModeChanged];
+        }
     } else if (self.initialAction) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -9328,18 +9507,46 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.nameFieldForNew.hidden = YES;
     [self.optionsView addSubview:self.nameFieldForNew];
     y += 0; // height added when shown via relayout
-    if (self.externalURL) {
+    if (self.externalURL || self.deepLinkRemoteURL ||
+        self.deepLinkText.length) {
+        // Confirm-first source card for 打开方式 files and for
+        // stardock://import deep links alike: nothing downloads or
+        // installs until 确认导入 is tapped, and a .stardock package
+        // still gets its permission dialog inside the pipeline.
         UIView *fileCard = HSCardView();
         fileCard.frame = CGRectMake(0, y + 12, w, 76);
-        UILabel *fileName = HSLabel(self.externalURL.lastPathComponent,
+        NSString *sourceTitle;
+        NSString *sourceDetail;
+        if (self.externalURL) {
+            sourceTitle = self.externalURL.lastPathComponent;
+            BOOL scoped = [self.externalURL
+                startAccessingSecurityScopedResource];
+            NSDictionary *attrs = [NSFileManager.defaultManager
+                attributesOfItemAtPath:self.externalURL.path error:nil];
+            if (scoped)
+                [self.externalURL stopAccessingSecurityScopedResource];
+            sourceDetail = [NSString stringWithFormat:
+                NSLocalizedString(@"%@ · 导入会整包替换目标配置的站点（保留上一版可恢复）", nil),
+                HSByteString([attrs[NSFileSize] unsignedLongLongValue])];
+        } else if (self.deepLinkRemoteURL) {
+            sourceTitle = self.deepLinkRemoteURL.lastPathComponent.length
+                ? self.deepLinkRemoteURL.lastPathComponent
+                : self.deepLinkRemoteURL.host;
+            sourceDetail = [NSString stringWithFormat:
+                NSLocalizedString(@"来自深链：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装", nil),
+                self.deepLinkRemoteURL.host ?: @""];
+        } else {
+            sourceTitle = NSLocalizedString(@"深链里的 HTML 代码", nil);
+            sourceDetail = [NSString stringWithFormat:
+                NSLocalizedString(@"共 %lu 个字符 · 点确认后存为目标配置的 index.html 并可打开", nil),
+                (unsigned long)self.deepLinkText.length];
+        }
+        UILabel *fileName = HSLabel(sourceTitle,
                                     16, UIFontWeightSemibold, HSTextPrimary());
+        fileName.numberOfLines = 1;
         fileName.frame = CGRectMake(16, 12, w - 32, 22);
         [fileCard addSubview:fileName];
-        NSDictionary *attrs = [NSFileManager.defaultManager
-            attributesOfItemAtPath:self.externalURL.path error:nil];
-        UILabel *fileDetail = HSLabel([NSString stringWithFormat:
-            NSLocalizedString(@"%@ · 导入会整包替换目标配置的站点（保留上一版可恢复）", nil),
-            HSByteString([attrs[NSFileSize] unsignedLongLongValue])],
+        UILabel *fileDetail = HSLabel(sourceDetail,
             13, UIFontWeightRegular, HSTextSecondary());
         fileDetail.frame = CGRectMake(16, 38, w - 32, 32);
         [fileCard addSubview:fileDetail];
@@ -9424,7 +9631,7 @@ static UILabel *HSSectionTitle(NSString *title) {
         y += 52 + 8;
     }
     UILabel *footnote = HSLabel(
-        NSLocalizedString(@"ZIP/.stardock/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 分享 .html/.zip/.stardock 进来（会先确认）。", nil),
+        NSLocalizedString(@"ZIP/.stardock/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 用星坞打开 .html/.zip/.stardock，或点 stardock://import 深链进来（都会先确认，不静默安装）。", nil),
         12, UIFontWeightRegular, HSTextSecondary());
     footnote.frame = CGRectMake(0, y, w, 54);
     [self.optionsView addSubview:footnote];
@@ -9556,7 +9763,11 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.optionsView.frame = f;
     self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width,
                                              f.size.height + 24);
-    if (newProfile) [self.nameFieldForNew becomeFirstResponder];
+    // Only grab focus on a user tap (view on screen); the deep-link
+    // name= pre-selection runs in viewDidLoad and must not pop the
+    // keyboard over the confirmation sheet.
+    if (newProfile && self.view.window)
+        [self.nameFieldForNew becomeFirstResponder];
 }
 - (void)closeTapped {
     [self dismissViewControllerAnimated:YES completion:^{
@@ -9748,8 +9959,20 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)confirmExternalTapped {
-    self.pendingKind = @"external";
-    [self startImportWithURL:self.externalURL];
+    // The tap on 确认导入 is the consent step for files and deep
+    // links alike; package permissions are confirmed again inside
+    // the import pipeline before anything is swapped in.
+    if (self.deepLinkRemoteURL) {
+        self.pendingKind = @"deeplink-url";
+        [self startDownloadImport:self.deepLinkRemoteURL];
+    } else if (self.deepLinkText.length) {
+        self.pendingKind = @"deeplink-text";
+        [self startInlineImport:
+            [self.deepLinkText dataUsingEncoding:NSUTF8StringEncoding]];
+    } else {
+        self.pendingKind = @"external";
+        [self startImportWithURL:self.externalURL];
+    }
 }
 - (void)promptURLImport {
     NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
@@ -11344,22 +11567,30 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.window.rootViewController = self.rootViewController;
     [self.window makeKeyAndVisible];
     NSURL *url = launchOptions[UIApplicationLaunchOptionsURLKey];
-    if (url && url.isFileURL) {
+    if (url) {
+        // Cold start from 打开方式 (file) or a stardock:// deep
+        // link: both land on a confirmation sheet, never a silent
+        // install/join. Deferred so the window is on screen first.
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self.rootViewController presentImportSheetWithExternalURL:url];
+            [self handleIncomingURL:url];
         });
     }
     return YES;
 }
-- (BOOL)application:(UIApplication *)app
-            openURL:(NSURL *)url
-            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+- (BOOL)handleIncomingURL:(NSURL *)url {
     if (url.isFileURL) {
         // Never silently overwrite: always confirm target first.
+        // Covers .stardock / .html / .zip / .htmlshell / folders
+        // via the document types declared in Info.plist.
         [self.rootViewController presentImportSheetWithExternalURL:url];
         return YES;
     }
-    return NO;
+    return [self.rootViewController handleDeepLinkURL:url];
+}
+- (BOOL)application:(UIApplication *)app
+            openURL:(NSURL *)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    return [self handleIncomingURL:url];
 }
 - (UIInterfaceOrientationMask)application:(UIApplication *)application
     supportedInterfaceOrientationsForWindow:(UIWindow *)window {

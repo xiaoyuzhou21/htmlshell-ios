@@ -1,8 +1,10 @@
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
 // 星坞 StarDock v3.6 — experimental LAN multiplayer (protocol v1).
 // See HSLAN.h for the wire format. Implementation notes:
-//  * BSD sockets + NSNetService/NSNetServiceBrowser (Foundation only,
-//    no extra framework to link; theos/Linux build stays reliable).
+//  * BSD sockets + NSNetService/NSNetServiceBrowser for discovery;
+//    v3.8 direct join (manual IP / QR / stardock://join) reuses the
+//    same socket + hello path. QR scan uses AVFoundation and QR
+//    rendering CoreImage (both linked in build.sh).
 //  * All state mutation happens on the main queue. Socket reader
 //    threads only split lines and hop to main, preserving per-
 //    connection order. Writes happen on main only.
@@ -12,10 +14,15 @@
 //    heartbeat ping/pong with stale-peer eviction, bye + full
 //    cleanup on disconnect. No data leaves the local network.
 #import "HSLAN.h"
+#import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
+#include <netdb.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
@@ -134,6 +141,10 @@ static NSData *HSLANJSONLine(NSDictionary *dict) {
 @property (nonatomic, copy, readwrite) NSArray<NSDictionary *> *peers;
 @property (nonatomic, copy, readwrite) NSArray<NSDictionary *> *discoveredRooms;
 @property (nonatomic, assign, readwrite) BOOL browsing;
+@property (nonatomic, assign, readwrite) NSInteger hostPort;
+- (NSString *)shortID;
+- (int)connectToAddress:(NSData *)address timeout:(NSTimeInterval)timeout;
+- (void)finishJoinWithFD:(int)fd;
 @end
 
 @implementation HSLANManager {
@@ -146,6 +157,7 @@ static NSData *HSLANJSONLine(NSDictionary *dict) {
     NSTimer *_heartbeat;
     NSString *_joinCode;
     NSString *_pendingRoomName;
+    BOOL _joinViaDirect; // v3.8: manual/QR/deep-link dial, for errors
 }
 
 + (instancetype)sharedManager {
@@ -240,6 +252,7 @@ static NSData *HSLANJSONLine(NSDictionary *dict) {
     getsockname(fd, (struct sockaddr *)&addr, &len);
     int port = ntohs(addr.sin_port);
     _listenFD = fd;
+    self.hostPort = port; // v3.8: shown for manual/QR direct join
     self.isHost = YES;
     self.pairingCode = [NSString stringWithFormat:@"%04u",
         (unsigned)arc4random_uniform(10000)];
@@ -415,6 +428,7 @@ static NSData *HSLANJSONLine(NSDictionary *dict) {
     }
     self.lastError = nil;
     self.isHost = NO;
+    _joinViaDirect = NO;
     self.roomName = self.discoveredRooms[index][@"room"];
     _pendingRoomName = name;
     _joinCode = HSLANSanitized(code, 8);
@@ -432,6 +446,143 @@ static NSData *HSLANJSONLine(NSDictionary *dict) {
                 fd = [weakSelf connectToAddress:data timeout:5.0];
                 if (fd >= 0) break;
             }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf finishJoinWithFD:fd];
+        });
+    });
+}
+#pragma mark Direct join (v3.8: manual IP / QR / deep link)
+
+// Best LAN IPv4 for peers to dial: Wi-Fi (en0) first, then the
+// personal-hotspot bridge (bridge100), then any other non-loopback
+// IPv4. nil when no LAN interface is up (e.g. Wi-Fi off).
+- (NSString *)hostAddress {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) return nil;
+    NSString *wifi = nil, *hotspot = nil, *other = nil;
+    for (struct ifaddrs *ifa = list; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET)
+            continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK))
+            continue;
+        char buf[INET_ADDRSTRLEN] = {0};
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        if (!inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)))
+            continue;
+        NSString *ip = [NSString stringWithUTF8String:buf];
+        NSString *name = [NSString stringWithUTF8String:ifa->ifa_name];
+        if ([name isEqualToString:@"en0"] && !wifi) wifi = ip;
+        else if ([name hasPrefix:@"bridge"] && !hotspot) hotspot = ip;
+        else if (!other) other = ip;
+    }
+    freeifaddrs(list);
+    return wifi ?: (hotspot ?: other);
+}
+- (NSString *)joinURLString {
+    if (!self.isHost || self.hostPort <= 0 || !self.pairingCode)
+        return nil;
+    NSString *ip = self.hostAddress;
+    if (!ip.length) return nil;
+    NSMutableCharacterSet *allowed =
+        [NSCharacterSet.URLQueryAllowedCharacterSet mutableCopy];
+    [allowed removeCharactersInString:@"&=+"];
+    NSString *room = [HSLANSanitized(self.roomName, 48)
+        stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+    // Clone builds register stardock<N>:// so the invite opens the
+    // same clone that hosts the room (see build.sh).
+    NSString *scheme = @"stardock";
+    NSArray *urlTypes = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
+    NSDictionary *firstType = urlTypes.firstObject;
+    NSArray *schemes = firstType[@"CFBundleURLSchemes"];
+    NSString *declared = schemes.firstObject;
+    if (declared.length) scheme = declared;
+    return [NSString stringWithFormat:
+        @"%@://join?host=%@&port=%ld&code=%@&room=%@",
+        scheme, ip, (long)self.hostPort, self.pairingCode, room ?: @""];
+}
++ (NSDictionary *)joinParametersFromURLString:(NSString *)string {
+    NSString *trimmed = [string
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length || trimmed.length > 2048) return nil;
+    NSURLComponents *components =
+        [NSURLComponents componentsWithString:trimmed];
+    // stardock:// for the main app, stardock<N>:// for clones; the
+    // in-app scanner accepts either so codes cross between builds.
+    NSString *scheme = components.scheme.lowercaseString ?: @"";
+    BOOL schemeOK = [scheme isEqualToString:@"stardock"] ||
+        ([scheme hasPrefix:@"stardock"] && scheme.length > 8 &&
+         [scheme substringFromIndex:8].integerValue > 0);
+    if (!schemeOK ||
+        ![components.host.lowercaseString isEqualToString:@"join"])
+        return nil;
+    NSMutableDictionary *params = [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in components.queryItems) {
+        if (item.name.length && item.value && !params[item.name])
+            params[item.name] = item.value;
+    }
+    NSString *host = HSLANSanitized(params[@"host"], 253);
+    NSInteger port = [params[@"port"] integerValue];
+    NSString *code = HSLANSanitized(params[@"code"], 8);
+    if (!host.length || port < 1 || port > 65535 || !code.length)
+        return nil;
+    // Host must look like an IP literal or a plain hostname; reject
+    // anything carrying path/credential characters.
+    NSCharacterSet *bad = [NSCharacterSet
+        characterSetWithCharactersInString:@"/\\@:?#[]% \t"];
+    if ([host rangeOfCharacterFromSet:bad].location != NSNotFound)
+        return nil;
+    return @{@"host": host, @"port": @(port), @"code": code,
+             @"room": HSLANSanitized(params[@"room"], 48)};
+}
+- (void)joinHost:(NSString *)host
+            port:(NSInteger)port
+            code:(NSString *)code
+        roomName:(NSString *)roomName {
+    if (![self.state isEqualToString:@"idle"]) return;
+    NSString *cleanHost = HSLANSanitized(host, 253);
+    NSString *cleanCode = HSLANSanitized(code, 8);
+    NSCharacterSet *bad = [NSCharacterSet
+        characterSetWithCharactersInString:@"/\\@:?#[]% \t"];
+    if (!cleanHost.length || port < 1 || port > 65535 ||
+        !cleanCode.length ||
+        [cleanHost rangeOfCharacterFromSet:bad].location != NSNotFound) {
+        [self failWith:L(@"地址或配对码无效，请核对房主显示的 IP、端口和 4 位配对码")];
+        [self notifyState];
+        return;
+    }
+    self.lastError = nil;
+    self.isHost = NO;
+    _joinViaDirect = YES;
+    self.roomName = HSLANSanitized(roomName, 48).length
+        ? HSLANSanitized(roomName, 48) : cleanHost;
+    _pendingRoomName = self.roomName;
+    _joinCode = cleanCode;
+    [self setStateAndNotify:@"joining"];
+    NSString *portString = [NSString stringWithFormat:@"%ld", (long)port];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int fd = -1;
+        struct addrinfo hints;
+        memset(&hints, 0, sizeof(hints));
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        struct addrinfo *results = NULL;
+        if (getaddrinfo(cleanHost.UTF8String, portString.UTF8String,
+                        &hints, &results) == 0) {
+            // Prefer IPv4 like the Bonjour path, then IPv6.
+            for (int pass = 0; pass < 2 && fd < 0; pass++) {
+                for (struct addrinfo *ai = results; ai; ai = ai->ai_next) {
+                    BOOL isV4 = ai->ai_family == AF_INET;
+                    if ((pass == 0) != isV4) continue;
+                    NSData *data = [NSData dataWithBytes:ai->ai_addr
+                                                  length:ai->ai_addrlen];
+                    fd = [weakSelf connectToAddress:data timeout:5.0];
+                    if (fd >= 0) break;
+                }
+            }
+            freeaddrinfo(results);
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf finishJoinWithFD:fd];
@@ -469,7 +620,9 @@ static NSData *HSLANJSONLine(NSDictionary *dict) {
         return;
     }
     if (fd < 0) {
-        [self failWith:L(@"连接房间失败，请确认在同一 Wi-Fi 下")];
+        [self failWith:_joinViaDirect
+            ? L(@"直连失败：请核对 IP、端口和配对码，并确认两台设备在同一 Wi-Fi / 热点下、房主房间还开着")
+            : L(@"连接房间失败，请确认在同一 Wi-Fi 下")];
         self.state = @"idle";
         [self notifyState];
         return;
@@ -791,6 +944,8 @@ static NSData *HSLANJSONLine(NSDictionary *dict) {
         _hostConnection = nil;
     }
     self.isHost = NO;
+    self.hostPort = 0;
+    _joinViaDirect = NO;
     self.pairingCode = nil;
     self.roomName = nil;
     self.peers = @[];
@@ -892,6 +1047,155 @@ static UIButton *HSLANButton(NSString *title, NSString *symbol,
     button.titleLabel.adjustsFontForContentSizeCategory = YES;
     return button;
 }
+
+// QR rendering for the host invite link (CoreImage, system only).
+static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    if (!filter || !data) return nil;
+    [filter setValue:data forKey:@"inputMessage"];
+    [filter setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *image = filter.outputImage;
+    if (!image) return nil;
+    CGFloat scale = side / image.extent.size.width;
+    CIImage *scaled = [image imageByApplyingTransform:
+        CGAffineTransformMakeScale(scale, scale)];
+    CIContext *context = [CIContext contextWithOptions:nil];
+    CGImageRef cg = [context createCGImage:scaled fromRect:scaled.extent];
+    if (!cg) return nil;
+    UIImage *result = [UIImage imageWithCGImage:cg];
+    CGImageRelease(cg);
+    return result;
+}
+
+#pragma mark QR scanner (v3.8, AVFoundation, no third-party library)
+
+// Basic QR scanner for the host's stardock://join invite code.
+// Reports the first decoded string once, then dismisses itself;
+// the caller validates + confirms before joining anything.
+@interface HSLANQRScannerViewController : UIViewController
+    <AVCaptureMetadataOutputObjectsDelegate>
+@property (nonatomic, copy) void (^onScanned)(NSString *text);
+@end
+@implementation HSLANQRScannerViewController {
+    AVCaptureSession *_session;
+    BOOL _reported;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = L(@"扫码加入");
+    self.view.backgroundColor = UIColor.blackColor;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
+        initWithTitle:L(@"取消") style:UIBarButtonItemStylePlain
+               target:self action:@selector(cancelTapped)];
+    UILabel *hint = HSLANLabel(
+        L(@"把房主屏幕上的联机二维码放进框里"), 15,
+        UIFontWeightSemibold, UIColor.whiteColor);
+    hint.textAlignment = NSTextAlignmentCenter;
+    hint.frame = CGRectMake(24, 24, self.view.bounds.size.width - 48, 44);
+    hint.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.view addSubview:hint];
+    AVAuthorizationStatus status =
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (status == AVAuthorizationStatusNotDetermined) {
+        __weak typeof(self) weakSelf = self;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                                 completionHandler:^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (granted) [weakSelf startSession];
+                else [weakSelf showCameraDenied];
+            });
+        }];
+    } else if (status == AVAuthorizationStatusAuthorized) {
+        [self startSession];
+    } else {
+        [self showCameraDenied];
+    }
+}
+- (void)startSession {
+    AVCaptureDevice *device = [AVCaptureDevice
+        defaultDeviceWithMediaType:AVMediaTypeVideo];
+    NSError *error = nil;
+    AVCaptureDeviceInput *input = device
+        ? [AVCaptureDeviceInput deviceInputWithDevice:device error:&error]
+        : nil;
+    if (!input) {
+        [self showMessage:L(@"打不开摄像头，请改用手动输入 IP 和配对码。")];
+        return;
+    }
+    _session = [[AVCaptureSession alloc] init];
+    if ([_session canAddInput:input]) [_session addInput:input];
+    AVCaptureMetadataOutput *output = [[AVCaptureMetadataOutput alloc] init];
+    if ([_session canAddOutput:output]) {
+        [_session addOutput:output];
+        [output setMetadataObjectsDelegate:self
+                                     queue:dispatch_get_main_queue()];
+        if ([output.availableMetadataObjectTypes
+                containsObject:AVMetadataObjectTypeQRCode]) {
+            output.metadataObjectTypes = @[AVMetadataObjectTypeQRCode];
+        }
+    }
+    AVCaptureVideoPreviewLayer *preview =
+        [AVCaptureVideoPreviewLayer layerWithSession:_session];
+    preview.frame = self.view.bounds;
+    preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
+    [self.view.layer insertSublayer:preview atIndex:0];
+    // Centre scan frame (visual guide only; decoding is full-frame).
+    CGFloat side = MIN(self.view.bounds.size.width,
+                       self.view.bounds.size.height) * 0.62;
+    UIView *frame = [[UIView alloc] initWithFrame:CGRectMake(
+        (self.view.bounds.size.width - side) / 2,
+        (self.view.bounds.size.height - side) / 2, side, side)];
+    frame.layer.borderColor = UIColor.whiteColor.CGColor;
+    frame.layer.borderWidth = 2;
+    frame.layer.cornerRadius = 18;
+    frame.userInteractionEnabled = NO;
+    [self.view addSubview:frame];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [self->_session startRunning];
+    });
+}
+- (void)showCameraDenied {
+    [self showMessage:L(@"没有摄像头权限，扫不了码。可到系统设置里允许星坞使用摄像头，或改用手动输入 IP 和配对码。")];
+}
+- (void)showMessage:(NSString *)message {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:L(@"扫码加入") message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"知道了")
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) { [weakSelf cancelTapped]; }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)captureOutput:(AVCaptureOutput *)output
+    didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)objects
+              fromConnection:(AVCaptureConnection *)connection {
+    if (_reported) return;
+    for (AVMetadataObject *object in objects) {
+        if (![object isKindOfClass:AVMetadataMachineReadableCodeObject.class])
+            continue;
+        NSString *text =
+            [(AVMetadataMachineReadableCodeObject *)object stringValue];
+        if (!text.length) continue;
+        _reported = YES;
+        [_session stopRunning];
+        void (^callback)(NSString *) = self.onScanned;
+        [self dismissViewControllerAnimated:YES completion:^{
+            if (callback) callback(text);
+        }];
+        return;
+    }
+}
+- (void)cancelTapped {
+    [_session stopRunning];
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [_session stopRunning];
+}
+@end
 
 @interface HSLANViewController ()
 @property (nonatomic, strong) UIScrollView *scrollView;
@@ -1031,6 +1335,58 @@ static UIButton *HSLANButton(NSString *title, NSString *symbol,
         codeHint.frame = CGRectMake(16, cy, width - 32, hintSize.height);
         [statusCard addSubview:codeHint];
         cy += hintSize.height + 10;
+        // v3.8 direct-join invite: IP:port for manual entry plus a
+        // QR code (stardock://join?...) the other device can scan
+        // in-app or with the system camera.
+        NSString *joinURL = manager.joinURLString;
+        if (joinURL) {
+            UILabel *addrLabel = HSLANLabel(
+                [NSString stringWithFormat:L(@"本机地址：%@:%ld"),
+                    manager.hostAddress, (long)manager.hostPort],
+                15, UIFontWeightSemibold, HSLANText());
+            addrLabel.textAlignment = NSTextAlignmentCenter;
+            addrLabel.frame = CGRectMake(16, cy, width - 32, 22);
+            [statusCard addSubview:addrLabel];
+            cy += 22 + 8;
+            UIImage *qr = HSLANQRImage(joinURL, 176);
+            if (qr) {
+                UIImageView *qrView = [[UIImageView alloc] initWithImage:qr];
+                qrView.frame = CGRectMake((width - 176) / 2, cy, 176, 176);
+                qrView.backgroundColor = UIColor.whiteColor;
+                qrView.layer.cornerRadius = 12;
+                qrView.clipsToBounds = YES;
+                qrView.isAccessibilityElement = YES;
+                qrView.accessibilityLabel =
+                    L(@"联机二维码，对方扫码后确认即可加入");
+                [statusCard addSubview:qrView];
+                cy += 176 + 8;
+            }
+            UILabel *qrHint = HSLANLabel(
+                L(@"对方在星坞「局域网联机 → 扫码加入」扫这个码，或用系统相机扫码打开星坞；确认后自动填好地址和配对码。"),
+                13, UIFontWeightRegular, HSLANSecondary());
+            qrHint.textAlignment = NSTextAlignmentCenter;
+            CGSize qrHintSize = [qrHint sizeThatFits:
+                CGSizeMake(width - 32, CGFLOAT_MAX)];
+            qrHint.frame = CGRectMake(16, cy, width - 32, qrHintSize.height);
+            [statusCard addSubview:qrHint];
+            cy += qrHintSize.height + 10;
+            UIButton *copyButton = HSLANButton(L(@"复制加入链接"),
+                @"doc.on.doc", NO);
+            copyButton.frame = CGRectMake(14, cy, width - 28, 46);
+            [copyButton addTarget:self action:@selector(copyJoinLinkTapped)
+                forControlEvents:UIControlEventTouchUpInside];
+            [statusCard addSubview:copyButton];
+            cy += 46 + 10;
+        } else {
+            UILabel *noIP = HSLANLabel(
+                L(@"还没检测到局域网 IP（Wi-Fi 可能没连上）：扫码/手动直连暂时用不了，先连上同一 Wi-Fi 或开个人热点再试。"),
+                13, UIFontWeightRegular, UIColor.systemOrangeColor);
+            CGSize noIPSize = [noIP sizeThatFits:
+                CGSizeMake(width - 32, CGFLOAT_MAX)];
+            noIP.frame = CGRectMake(16, cy, width - 32, noIPSize.height);
+            [statusCard addSubview:noIP];
+            cy += noIPSize.height + 10;
+        }
     }
     if (manager.peers.count) {
         UILabel *peersTitle = HSLANLabel(L(@"成员"), 13,
@@ -1075,6 +1431,100 @@ static UIButton *HSLANButton(NSString *title, NSString *symbol,
         cy += 6;
     }
     statusCard.frame = CGRectMake(0, y, width, cy);
+    y += cy + 22;
+
+    // Connect-method picker (v3.8): one place to choose how to join.
+    // Order is the fallback ladder: mDNS -> QR -> manual -> hotspot
+    // -> USB file transfer. The last-used method is remembered and
+    // marked; after a failure the next rung is recommended.
+    UILabel *methodTitle = HSLANLabel(L(@"连接方式"), 13,
+        UIFontWeightSemibold, HSLANSecondary());
+    methodTitle.frame = CGRectMake(4, y, width - 8, 18);
+    [content addSubview:methodTitle];
+    y += 24;
+    UIView *methodCard = HSLANCard();
+    [content addSubview:methodCard];
+    cy = 12;
+    UILabel *methodHint = HSLANLabel(
+        L(@"加入房间有五种办法，从上往下试；上次用的会记住。创建房间在下面，建好后把二维码或地址给对方。"),
+        13, UIFontWeightRegular, HSLANSecondary());
+    CGSize methodHintSize = [methodHint sizeThatFits:
+        CGSizeMake(width - 32, CGFLOAT_MAX)];
+    methodHint.frame = CGRectMake(16, cy, width - 32, methodHintSize.height);
+    [methodCard addSubview:methodHint];
+    cy += methodHintSize.height + 12;
+    if (manager.lastError.length &&
+        [manager.state isEqualToString:@"idle"]) {
+        UILabel *recommend = HSLANLabel(
+            [NSString stringWithFormat:
+                L(@"上次连接没成功，建议换下一种：%@"),
+                [self nextConnectMethodTitle]],
+            13, UIFontWeightSemibold, UIColor.systemOrangeColor);
+        CGSize recommendSize = [recommend sizeThatFits:
+            CGSizeMake(width - 32, CGFLOAT_MAX)];
+        recommend.frame = CGRectMake(16, cy, width - 32,
+                                     recommendSize.height);
+        [methodCard addSubview:recommend];
+        cy += recommendSize.height + 12;
+    }
+    NSArray<NSDictionary *> *methods = [self connectMethods];
+    NSString *lastMethod = [self lastConnectMethod];
+    for (NSInteger i = 0; i < (NSInteger)methods.count; i++) {
+        NSDictionary *method = methods[i];
+        UIButton *row = [UIButton buttonWithType:UIButtonTypeSystem];
+        row.frame = CGRectMake(14, cy, width - 28, 66);
+        row.backgroundColor = HSLANDynamic(
+            [UIColor colorWithWhite:1 alpha:0.65],
+            [UIColor colorWithWhite:1 alpha:0.14]);
+        row.layer.cornerRadius = 18;
+        row.layer.cornerCurve = kCACornerCurveContinuous;
+        row.tag = i;
+        BOOL isLast = [method[@"id"] isEqualToString:lastMethod];
+        if (isLast) {
+            row.layer.borderWidth = 1.5;
+            row.layer.borderColor = UIColor.systemOrangeColor.CGColor;
+        }
+        UIImageView *icon = [[UIImageView alloc] initWithImage:
+            [UIImage systemImageNamed:method[@"symbol"]
+                withConfiguration:[UIImageSymbolConfiguration
+                    configurationWithPointSize:20
+                                        weight:UIImageSymbolWeightMedium]]];
+        icon.tintColor = HSLANText();
+        icon.contentMode = UIViewContentModeCenter;
+        icon.frame = CGRectMake(10, 13, 40, 40);
+        icon.userInteractionEnabled = NO;
+        [row addSubview:icon];
+        UILabel *title = HSLANLabel(method[@"title"], 16,
+            UIFontWeightSemibold, HSLANText());
+        title.numberOfLines = 1;
+        title.frame = CGRectMake(58, 10, width - 28 - 58 - 76, 22);
+        title.userInteractionEnabled = NO;
+        [row addSubview:title];
+        UILabel *sub = HSLANLabel(method[@"sub"], 12,
+            UIFontWeightRegular, HSLANSecondary());
+        sub.numberOfLines = 2;
+        sub.frame = CGRectMake(58, 34, width - 28 - 58 - 16, 28);
+        sub.userInteractionEnabled = NO;
+        [row addSubview:sub];
+        if (isLast) {
+            UILabel *badge = HSLANLabel(L(@"上次使用"), 11,
+                UIFontWeightSemibold, UIColor.systemOrangeColor);
+            badge.textAlignment = NSTextAlignmentRight;
+            badge.numberOfLines = 1;
+            badge.frame = CGRectMake(width - 28 - 76, 10, 62, 18);
+            badge.userInteractionEnabled = NO;
+            [row addSubview:badge];
+        }
+        row.accessibilityLabel = [NSString stringWithFormat:@"%@，%@%@",
+            method[@"title"], method[@"sub"],
+            isLast ? L(@"，上次使用") : @""];
+        [row addTarget:self action:@selector(connectMethodTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [methodCard addSubview:row];
+        cy += 66 + 10;
+    }
+    cy += 4;
+    methodCard.frame = CGRectMake(0, y, width, cy);
     y += cy + 22;
 
     // Host card.
@@ -1203,9 +1653,222 @@ static UIButton *HSLANButton(NSString *title, NSString *symbol,
         style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
             NSString *code = alert.textFields.firstObject.text ?: @"";
-            (void)weakSelf;
+            [weakSelf rememberConnectMethod:@"mdns"];
             [HSLANManager.sharedManager joinRoomAtIndex:index code:code];
         }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark Connect methods (v3.8)
+
+- (NSArray<NSDictionary *> *)connectMethods {
+    return @[
+        @{@"id": @"mdns", @"symbol": @"wifi",
+          @"title": L(@"自动发现（同一 Wi-Fi）"),
+          @"sub": L(@"自动搜索同一 Wi-Fi 下的房间，点房间输配对码")},
+        @{@"id": @"qr", @"symbol": @"qrcode.viewfinder",
+          @"title": L(@"扫码加入"),
+          @"sub": L(@"扫房主屏幕上的联机二维码，地址和配对码自动填好")},
+        @{@"id": @"manual", @"symbol": @"keyboard",
+          @"title": L(@"手动输入 IP + 配对码"),
+          @"sub": L(@"自动发现不到时用：填房主显示的 IP、端口和配对码")},
+        @{@"id": @"hotspot", @"symbol": @"personalhotspot",
+          @"title": L(@"热点直连（无 Wi-Fi 时）"),
+          @"sub": L(@"一台开个人热点，另一台连上后扫码或手动直连")},
+        @{@"id": @"usb", @"symbol": @"cable.connector",
+          @"title": L(@"USB 传文件兜底"),
+          @"sub": L(@"网络全不通时，用数据线把站点包传进星坞再导入")},
+    ];
+}
+- (NSString *)lastConnectMethod {
+    NSString *stored = [NSUserDefaults.standardUserDefaults
+        stringForKey:@"lan.connectMethod"];
+    for (NSDictionary *method in [self connectMethods]) {
+        if ([method[@"id"] isEqualToString:stored]) return stored;
+    }
+    return @"mdns";
+}
+- (void)rememberConnectMethod:(NSString *)methodID {
+    [NSUserDefaults.standardUserDefaults setObject:methodID
+                                            forKey:@"lan.connectMethod"];
+}
+- (NSString *)nextConnectMethodTitle {
+    NSArray<NSDictionary *> *methods = [self connectMethods];
+    NSString *last = [self lastConnectMethod];
+    for (NSInteger i = 0; i < (NSInteger)methods.count; i++) {
+        if ([methods[i][@"id"] isEqualToString:last]) {
+            return methods[(i + 1) % (NSInteger)methods.count][@"title"];
+        }
+    }
+    return methods.firstObject[@"title"];
+}
+- (void)connectMethodTapped:(UIButton *)button {
+    NSArray<NSDictionary *> *methods = [self connectMethods];
+    if (button.tag < 0 || button.tag >= (NSInteger)methods.count) return;
+    NSString *methodID = methods[button.tag][@"id"];
+    [self rememberConnectMethod:methodID];
+    if ([methodID isEqualToString:@"mdns"]) {
+        [HSLANManager.sharedManager startBrowsing];
+        [self rebuild];
+        // Rooms list is the join card below; scroll it into view.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CGFloat maxY = MAX(0, self.scrollView.contentSize.height -
+                               self.scrollView.bounds.size.height);
+            [self.scrollView setContentOffset:CGPointMake(0, maxY)
+                                     animated:YES];
+        });
+    } else if ([methodID isEqualToString:@"qr"]) {
+        [self presentQRScanner];
+    } else if ([methodID isEqualToString:@"manual"]) {
+        [self presentManualJoin];
+    } else if ([methodID isEqualToString:@"hotspot"]) {
+        [self presentHotspotGuide];
+    } else if ([methodID isEqualToString:@"usb"]) {
+        [self presentUSBGuide];
+    }
+}
+- (void)copyJoinLinkTapped {
+    NSString *joinURL = HSLANManager.sharedManager.joinURLString;
+    if (!joinURL) return;
+    UIPasteboard.generalPasteboard.string = joinURL;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:L(@"加入链接已复制")
+        message:L(@"把链接发给对方，对方点开就会打开星坞并弹出加入确认（链接里含配对码，别发到公开场合）。")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"知道了")
+        style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)presentQRScanner {
+    if (![HSLANManager.sharedManager.state isEqualToString:@"idle"]) {
+        [self showGuideAlertWithTitle:L(@"扫码加入")
+            message:L(@"已经在房间里了，先断开联机再扫码加入别的房间。")];
+        return;
+    }
+    HSLANQRScannerViewController *scanner =
+        [[HSLANQRScannerViewController alloc] init];
+    __weak typeof(self) weakSelf = self;
+    scanner.onScanned = ^(NSString *text) {
+        [weakSelf handleScannedJoinText:text];
+    };
+    UINavigationController *nav = [[UINavigationController alloc]
+        initWithRootViewController:scanner];
+    nav.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentViewController:nav animated:YES completion:nil];
+}
+- (void)handleScannedJoinText:(NSString *)text {
+    NSDictionary *params =
+        [HSLANManager joinParametersFromURLString:text];
+    if (!params) {
+        // Failure ladder: scanning produced something unusable, so
+        // point at the next method instead of dead-ending.
+        [self showGuideAlertWithTitle:L(@"这个码不是星坞联机码")
+            message:L(@"请扫房主在星坞联机页显示的二维码。扫不出来也可以改用「手动输入 IP + 配对码」。")];
+        return;
+    }
+    [self confirmJoinWithParameters:params];
+}
+- (void)confirmJoinWithParameters:(NSDictionary *)params {
+    NSString *room = [params[@"room"] length]
+        ? params[@"room"] : params[@"host"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            L(@"加入「%@」？"), room]
+        message:[NSString stringWithFormat:
+            L(@"地址 %@:%ld，配对码已自动填好。确认是房主给你的码再加入。"),
+            params[@"host"], (long)[params[@"port"] integerValue]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"取消")
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"加入")
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [HSLANManager.sharedManager
+                joinHost:params[@"host"]
+                    port:[params[@"port"] integerValue]
+                    code:params[@"code"]
+                roomName:params[@"room"]];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)presentManualJoin {
+    if (![HSLANManager.sharedManager.state isEqualToString:@"idle"]) {
+        [self showGuideAlertWithTitle:L(@"手动输入 IP + 配对码")
+            message:L(@"已经在房间里了，先断开联机再加入别的房间。")];
+        return;
+    }
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:L(@"手动输入 IP + 配对码")
+        message:L(@"填房主联机页显示的本机地址、端口和 4 位配对码（例如 192.168.1.8 和 52341）。")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = L(@"房主 IP，如 192.168.1.8");
+        tf.keyboardType = UIKeyboardTypeDecimalPad;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.text = [defaults stringForKey:@"lan.manualHost"];
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = L(@"端口，如 52341");
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.text = [defaults stringForKey:@"lan.manualPort"];
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = L(@"4 位配对码");
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"取消")
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"加入")
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            NSString *host = [weakAlert.textFields[0].text
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceCharacterSet];
+            NSString *port = [weakAlert.textFields[1].text
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceCharacterSet];
+            NSString *code = [weakAlert.textFields[2].text
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceCharacterSet];
+            [defaults setObject:host ?: @"" forKey:@"lan.manualHost"];
+            [defaults setObject:port ?: @"" forKey:@"lan.manualPort"];
+            [HSLANManager.sharedManager joinHost:host
+                                            port:port.integerValue
+                                            code:code
+                                        roomName:nil];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)presentHotspotGuide {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:L(@"热点直连（无 Wi-Fi 时）")
+        message:L(@"1. 房主：系统设置 → 个人热点 → 打开「允许其他人加入」。\n2. 加入方：连上房主的热点 Wi-Fi。\n3. 房主在星坞创建房间；加入方回来用「扫码加入」或「手动输入 IP + 配对码」（热点下房主地址常是 172.20.10.1，以房主屏幕显示为准）。\n\n热点下自动发现常常搜不到房间，扫码/手动才是正路。")
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"知道了")
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"打开系统设置")
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            NSURL *url = [NSURL URLWithString:
+                UIApplicationOpenSettingsURLString];
+            [UIApplication.sharedApplication openURL:url options:@{}
+                                   completionHandler:nil];
+        }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)presentUSBGuide {
+    [self showGuideAlertWithTitle:L(@"USB 传文件兜底")
+        message:L(@"iOS 不给 App 开 USB 联机通道，数据线只能传文件、不能直接联机。网络全不通时这样兜底：\n\n1. 数据线连电脑，访达（Finder）/ iTunes → 选中这台 iPhone → 文件共享 → 星坞。\n2. 把 .stardock / .zip 站点包拖进星坞的文件夹。\n3. 回星坞点导入 → ZIP / 星坞包，在文件选择器里选刚传进来的包（会先弹权限确认）。\n\n也可以用隔空投送把包发到这台手机，选「用星坞打开」。")];
+}
+- (void)showGuideAlertWithTitle:(NSString *)title
+                        message:(NSString *)message {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:L(@"知道了")
+        style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 @end

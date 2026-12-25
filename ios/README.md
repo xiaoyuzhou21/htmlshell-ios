@@ -1,4 +1,4 @@
-# 星坞 StarDock v3.7 — 源码
+# 星坞 StarDock v3.8 — 源码
 
 **星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
@@ -7,9 +7,21 @@
 iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.7（build 370），
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.8（build 380），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
+
+v3.8 更新：**快捷导入 + 多种连接方式**。注册 URL Scheme
+`stardock://`（克隆包为 `stardock<N>://`）：`stardock://import?url=
+<下载链接>` / `?text=<HTML代码或链接>`（别名 `html=`，可带 `name=`
+预选新建配置）一键进导入确认页，`stardock://join?host=&port=&code=`
+为联机邀请；深链绝不静默安装/加入，.stardock 包权限确认照常弹出，
+深链也不能指定本机文件路径。.stardock/.html/.zip/.htmlshell/文件夹
+在其他 App 里「用星坞打开」走同一确认页。局域网联机界面新增
+「连接方式」选择：自动发现（mDNS）/ 扫码加入（系统 AVFoundation
+扫房主二维码）/ 手动输入 IP+端口+配对码 / 热点直连引导 / USB
+传文件兜底说明；记住上次方式，连接失败推荐下一种。房主建房后
+显示本机 IP:端口、联机二维码与可复制的加入链接。
 
 v3.7 更新：**.stardock 星坞包格式**（ZIP + 根目录 `manifest.json`，
 `formatVersion=1`，字段 name/version/author/description/icon/entry/

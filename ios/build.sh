@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.7 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.8 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.7-unsigned.ipa}"
+OUT="${1:-StarDock-3.8-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -40,6 +40,7 @@ echo "==> link"
     -framework UIKit -framework WebKit -framework Foundation \
     -framework UniformTypeIdentifiers -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework CoreLocation -framework Security \
+    -framework CoreImage \
     -lSystem -lobjc -lz -liconv
 chmod +x "$APP/HTMLShell"
 # Strip local symbols (crash backtraces lose local names; the in-app
@@ -53,6 +54,13 @@ d = plistlib.load(open('Info.plist','rb'))
 d['CFBundleIdentifier'] = os.environ['BUNDLE_ID']
 d['CFBundleDisplayName'] = os.environ['DISPLAY_NAME']
 d['CFBundleName'] = os.environ['DISPLAY_NAME']
+# Clone builds (com.mystar.htmlshell<N>) register stardock<N>:// so
+# deep links / join QR codes open the same clone, not the main app.
+suffix = os.environ['BUNDLE_ID'].removeprefix('com.mystar.htmlshell')
+if suffix:
+    d['CFBundleURLTypes'][0]['CFBundleURLSchemes'] = ['stardock' + suffix]
+    d['CFBundleURLTypes'][0]['CFBundleURLName'] = \
+        'com.mystar.htmlshell' + suffix + '.deeplink'
 plistlib.dump(d, open(os.path.join(os.environ['APP'],'Info.plist'),'wb'))
 PY
 cp www/index.html "$APP/www/index.html"

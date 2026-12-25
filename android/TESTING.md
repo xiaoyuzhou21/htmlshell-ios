@@ -240,7 +240,7 @@ Please tick off what you tried / 请逐项试并反馈结果：
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.6 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.6.1 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:
@@ -371,3 +371,46 @@ Self-check log screenshot / 自检日志截图:
 - [ ] (1.6 回归) 1.6 覆盖安装 1.5.1 数据保留；导入/多开/挂起/
   屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps data;
   no regressions
+
+## 1.6.1 快捷导入与多种连接方式 / Quick import & connection methods checklist
+
+- [ ] (1.6.1) 从文件管理器/聊天 App 分享或打开 .stardock / .html /
+  .zip：星坞出现在分享/打开列表，先弹确认（明示覆盖哪个配置），
+  取消不导入；.stardock 再弹权限清单；标成 octet-stream 或无扩展名
+  的包也能识别 / Share/open .stardock/.html/.zip from Files or a chat
+  app: StarDock is listed, asks first (naming the profile), cancel
+  imports nothing, .stardock shows permissions again, octet-stream /
+  extension-less packages are sniffed
+- [ ] (1.6.1) 分享文本：http(s) 链接弹确认后下载导入；HTML 代码弹
+  确认后导入；stardock:// 配对链接弹确认后加入；普通文本进粘贴框
+  待检查，不静默导入 / Shared text: link and HTML ask then import,
+  pairing link asks then joins, plain text parks in the paste box
+- [ ] (1.6.1) 深链：浏览器/相机打开 stardock://import?url=…、
+  join?host=&port=&code=、lan?method=scan、paste/file/scan 均先确认
+  或打开对应面板；坏链接有提示不崩 / Deep links ask first or open
+  the matching panel; malformed links toast, never crash
+- [ ] (1.6.1) 长按桌面图标：导入文件 / 粘贴导入 / 扫码连接三个
+  快捷方式中英随系统、中文默认，点击直达对应流程 / Long-press
+  shortcuts (import file / paste import / scan to connect), bilingual
+  with Chinese default, land in the right flow
+- [ ] (1.6.1) 局域网面板五种方式一处选择（自动发现/扫码·配对链接/
+  手动 IP/热点直连/USB·文件兜底），选中只显示该方式详情；重开面板
+  记住上次选择并标「上次使用」/ Five methods in one panel, only the
+  selected detail shows, last choice remembered with a badge
+- [ ] (1.6.1) 失败推荐：搜不到/发现失败、配对码错误、连接失败时
+  面板横幅与 Toast 推荐下一种方式，一键切换 / Failures recommend
+  the next method (banner + toast) with one-tap switching
+- [ ] (1.6.1) 扫码：有 ZXing 兼容扫码 App 时「打开扫码」能扫配对
+  二维码并弹加入确认；没有时有明确标注提示，可改粘贴配对链接/
+  手动 IP；系统相机扫 stardock:// 二维码直达确认。房主可复制配对
+  链接 / Scanning via an installed ZXing-compatible app, labelled
+  fallback otherwise, system-camera QR deep link, host copies the
+  pairing link
+- [ ] (1.6.1) 热点直连：引导文案清楚，跳系统热点/Wi-Fi 设置成功
+  （或有失败提示），连上后手动加入可用；USB 兜底能选文件导入 /
+  Hotspot guide + settings jumps, manual join after connecting,
+  USB/file fallback imports
+- [ ] (1.6.1 回归) 1.6.1 覆盖安装 1.6 数据保留；导入/多开/挂起/
+  屏幕适配/局域网联机/悬浮坞无回归；实验版「仅经模拟器轻度验证」
+  标注仍在 / Overlay install keeps data; no regressions; the
+  emulator-lightly-verified labelling remains

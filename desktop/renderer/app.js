@@ -683,6 +683,8 @@
     window.addEventListener('resize', layoutPanes);
 
     /* 主进程事件 */
+    api.on('quick-imported', async (prof) => { await refreshProfiles(); if (prof && prof.id) openProfile(prof.id); });
+    api.on('quick-join', async (j) => { if (j && j.host) await lanJoin({ host: j.host, port: Number(j.port)||0, code: j.code||'' }); });
     api.on('evt:files-changed', ({ profileId }) => {
       if (state.settings.autoReload && state.running.has(profileId)) {
         reloadProfile(profileId);

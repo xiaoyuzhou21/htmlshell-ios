@@ -11,7 +11,7 @@
  *   profiles/<id>/site/      该配置的站点文件（独立目录）
  *   会话存储：session partition `persist:stardock-<id>`（独立存储）
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, globalShortcut, clipboard } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -324,9 +324,9 @@ const handlers = {
     if (typeof filePath !== 'string' || !fs.existsSync(filePath)) throw new Error('文件不存在');
     const st = fs.statSync(filePath);
     if (st.isDirectory()) return createProfile(guessNameFromPath(filePath), { kind: 'folder', path: filePath });
-    if (/\.zip$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'zip', path: filePath });
+    if (/\.(zip|stardock)$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'zip', path: filePath });
     if (/\.html?$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'html', path: filePath });
-    throw new Error('只支持 HTML / ZIP 文件或文件夹');
+    throw new Error('只支持 HTML / ZIP / .stardock 文件或文件夹');
   },
   'profiles:import-code': ({ name, code }) => {
     if (!code || !String(code).trim()) throw new Error('代码为空');
@@ -437,16 +437,38 @@ function registerIpc() {
   }
 }
 
+
+/* 快捷导入：深链/打开方式/全局快捷键，导入前确认，不静默安装 */
+async function confirmImportPath(filePath){
+  if(!filePath||!fs.existsSync(filePath)) return;
+  const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入到星坞？',detail:String(filePath)});
+  if(r.response!==0) return;
+  try{ const prof=handlers['profiles:import-path'](filePath); if(mainWindow) mainWindow.webContents.send('quick-imported',prof); }catch(e){ dialog.showErrorBox('导入失败',String(e.message||e)); }
+}
+async function handleDeepLink(raw){
+  try{ const u=new URL(String(raw)); if(u.protocol!=='stardock:') return;
+    const text=u.searchParams.get('text')||u.searchParams.get('html');
+    if(u.hostname==='import'&&text){ const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入深链中的 HTML？'}); if(r.response===0){ const prof=handlers['profiles:import-code']({name:u.searchParams.get('name')||'快捷导入',code:text}); if(mainWindow) mainWindow.webContents.send('quick-imported',prof);} return; }
+    if(u.hostname==='join'&&mainWindow) mainWindow.webContents.send('quick-join',{host:u.searchParams.get('host')||'',port:u.searchParams.get('port')||'',code:u.searchParams.get('code')||'',room:u.searchParams.get('room')||''});
+  }catch(e){}
+}
+function scanArgv(argv){ for(const a of argv||[]){ if(/^stardock:\/\//i.test(a)) handleDeepLink(a); else if(/\.(stardock|zip|html?)$/i.test(a)&&fs.existsSync(a)) confirmImportPath(a); } }
+
 /* ---------------- 生命周期 ---------------- */
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_e, argv) => { scanArgv(argv);
     if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.focus(); }
   });
+  app.on('open-file',(e,p)=>{e.preventDefault();confirmImportPath(p);});
+  app.on('open-url',(e,u)=>{e.preventDefault();handleDeepLink(u);});
+  if(process.defaultApp){ if(process.argv.length>=2) app.setAsDefaultProtocolClient('stardock',process.execPath,[path.resolve(process.argv[1])]); } else app.setAsDefaultProtocolClient('stardock');
   app.whenReady().then(() => {
     loadState();
+    try{ globalShortcut.register('CommandOrControl+Shift+I', async()=>{ const t=clipboard.readText().trim(); if(!t) return; if(fs.existsSync(t)) return confirmImportPath(t); const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入剪贴板 HTML','取消'],defaultId:0,cancelId:1,message:'导入剪贴板内容？'}); if(r.response===0){ const prof=handlers['profiles:import-code']({name:'剪贴板导入',code:t}); if(mainWindow) mainWindow.webContents.send('quick-imported',prof);} }); }catch(e){}
+    scanArgv(process.argv.slice(1));
     registerIpc();
     createWindow();
     profiles.forEach(startWatch);
@@ -457,6 +479,7 @@ if (!gotLock) {
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
+  app.on('will-quit',()=>{ try{globalShortcut.unregisterAll();}catch(e){} });
   app.on('before-quit', () => {
     for (const id of Array.from(watchers.keys())) stopWatch(id);
     if (lan && typeof lan.leave === 'function') { try { lan.leave(); } catch (e) {} }

@@ -16,7 +16,7 @@ const INVOKE_CHANNELS = new Set([
   'update:check', 'shell:open-github', 'shell:open-url',
   'lan:snapshot', 'lan:host', 'lan:discover', 'lan:join', 'lan:leave', 'lan:send'
 ]);
-const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan']);
+const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan', 'quick-imported', 'quick-join']);
 
 contextBridge.exposeInMainWorld('stardock', {
   invoke(channel, arg) {

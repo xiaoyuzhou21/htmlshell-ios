@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 1.6.1 app shortcuts (long-press the launcher icon). Each one
+     only opens the matching in-app flow; imports still confirm. -->
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="import_file"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_import"
+        android:shortcutShortLabel="@string/shortcut_import_short"
+        android:shortcutLongLabel="@string/shortcut_import_long">
+        <intent
+            android:action="com.mystar.htmlshell.action.IMPORT_FILE"
+            android:targetPackage="com.mystar.htmlshell"
+            android:targetClass="com.mystar.htmlshell.MainActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="paste_import"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_paste"
+        android:shortcutShortLabel="@string/shortcut_paste_short"
+        android:shortcutLongLabel="@string/shortcut_paste_long">
+        <intent
+            android:action="com.mystar.htmlshell.action.PASTE_IMPORT"
+            android:targetPackage="com.mystar.htmlshell"
+            android:targetClass="com.mystar.htmlshell.MainActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="scan_connect"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_scan"
+        android:shortcutShortLabel="@string/shortcut_scan_short"
+        android:shortcutLongLabel="@string/shortcut_scan_long">
+        <intent
+            android:action="com.mystar.htmlshell.action.SCAN_CONNECT"
+            android:targetPackage="com.mystar.htmlshell"
+            android:targetClass="com.mystar.htmlshell.MainActivity" />
+        <categories android:name="android.shortcut.conversation" />
+    </shortcut>
+</shortcuts>
