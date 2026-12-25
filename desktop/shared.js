@@ -1,0 +1,210 @@
+'use strict';
+/*
+ * shared.js — 纯函数层（无 Electron / 无 DOM 依赖）
+ * 同时被渲染层（<script> 全局 StarDockShared）与 Node 自测（require）使用。
+ * 内容：i18n 字典、机型预设、安全区计算、ZIP 条目路径校验、杂项格式化。
+ */
+(function (global) {
+  /* ---------------- i18n：中文默认，英文跟随 ---------------- */
+  var STRINGS = {
+    zh: {
+      appName: '星坞', appNameEn: 'STARDOCK',
+      myDock: '我的星坞', profiles: '多开配置', importHtml: '导入 HTML', importZip: '导入 ZIP 整站',
+      importFolder: '导入文件夹', pasteCode: '粘贴代码', dropHint: '把 HTML / ZIP 文件拖到窗口里也能导入',
+      emptyTitle: '星坞还空着', emptyBody: '导入一个 HTML 文件或 ZIP 整站，它就会停靠在这里，随时打开。',
+      open: '打开', suspend: '挂起', resume: '恢复', close: '关闭', rename: '重命名', delete: '删除',
+      clearData: '清除存储', openFolder: '打开目录', updateSite: '更新站点文件',
+      running: '运行中', suspended: '已挂起', docked: '已停靠',
+      suspendedDock: '挂起预览', expand: '展开', collapse: '收起',
+      device: '机型', rotate: '横竖屏', compare: '多尺寸对比', addPane: '加一屏', removePane: '移除此屏',
+      screenshot: '截图 PNG', console: '控制台', devtools: '开发者工具', reload: '刷新',
+      back: '后退', forward: '前进', safeArea: '安全区', cutout: '挖孔/灵动岛', statusBar: '状态栏',
+      fit: '适应窗口', actualSize: '实际尺寸',
+      settings: '设置', language: '语言', langAuto: '跟随系统', langZh: '中文', langEn: 'English',
+      theme: '外观', themeDark: '深色', themeLight: '浅色', themeAuto: '跟随系统',
+      autoReload: '文件变化自动刷新', autoReloadHint: '监听导入目录，文件保存后自动刷新页面',
+      deviceName: '本机名称（局域网显示）', defaultDevice: '默认机型',
+      lan: '局域网联机', lanExperimental: '试验性 · 局域网明文传输，请勿发送敏感信息',
+      lanHost: '建房', lanRoomName: '房间名', lanCode: '配对码', lanCodeHint: '让加入者在自己的设备上输入这 4 位数字',
+      lanDiscover: '发现房间', lanRescan: '重新搜索', lanNoRooms: '暂未发现房间。确认同一 Wi-Fi，避开访客网络 / AP 隔离。',
+      lanManual: '手动加入', lanManualHint: 'IP:端口（发现失败时的兜底）', lanJoin: '加入',
+      lanLeave: '离开房间', lanCloseRoom: '关闭房间', lanMembers: '成员', lanHostTag: '主机', lanSelfTag: '我',
+      lanUnavailable: '局域网模块（lan.js）尚未就绪，联机功能暂不可用。页面里的 window.StarDockLAN 已注入，状态为未连接。',
+      lanNotConnected: '未连接', lanConnectedHost: '已建房，等待加入', lanConnectedPeer: '已加入房间',
+      lanEnterCode: '输入主机屏幕上的 4 位配对码', lanBadCode: '配对码不对，再看一眼主机屏幕',
+      consoleEmpty: '页面 console 输出会显示在这里', consoleClear: '清空',
+      confirmDelete: '删除这个配置？它的站点文件和独立存储都会被删掉。',
+      confirmClear: '清除这个配置的全部存储（localStorage / Cookie / 缓存）？',
+      imported: '已导入', importFailed: '导入失败', savedShot: '截图已保存',
+      filesChanged: '文件已变化，已自动刷新', cancel: '取消', ok: '确定', save: '保存',
+      pasteTitle: '粘贴 HTML 代码', pasteName: '配置名称', pastePlaceholder: '把完整的 HTML 代码粘贴到这里…',
+      newProfileName: '新配置', entryFile: '入口', updatedAt: '更新于',
+      zoom: '缩放', orientationPortrait: '竖屏', orientationLandscape: '横屏',
+      safeTop: '上', safeBottom: '下', safeLeft: '左', safeRight: '右',
+      version: '版本', about: '星坞 StarDock 电脑版 · HTML 空壳 · 多开 · 手机界面模拟 · 局域网联机（试验性）'
+    },
+    en: {
+      appName: 'StarDock', appNameEn: 'STARDOCK',
+      myDock: 'My StarDock', profiles: 'Profiles', importHtml: 'Import HTML', importZip: 'Import ZIP site',
+      importFolder: 'Import folder', pasteCode: 'Paste code', dropHint: 'You can also drag HTML / ZIP files into the window',
+      emptyTitle: 'Your dock is empty', emptyBody: 'Import an HTML file or a ZIP site and it will dock here, ready to open anytime.',
+      open: 'Open', suspend: 'Suspend', resume: 'Resume', close: 'Close', rename: 'Rename', delete: 'Delete',
+      clearData: 'Clear storage', openFolder: 'Open folder', updateSite: 'Update site files',
+      running: 'Running', suspended: 'Suspended', docked: 'Docked',
+      suspendedDock: 'Suspended previews', expand: 'Expand', collapse: 'Collapse',
+      device: 'Device', rotate: 'Rotate', compare: 'Compare sizes', addPane: 'Add screen', removePane: 'Remove screen',
+      screenshot: 'Screenshot PNG', console: 'Console', devtools: 'DevTools', reload: 'Reload',
+      back: 'Back', forward: 'Forward', safeArea: 'Safe area', cutout: 'Cutout / Dynamic Island', statusBar: 'Status bar',
+      fit: 'Fit window', actualSize: 'Actual size',
+      settings: 'Settings', language: 'Language', langAuto: 'Follow system', langZh: '中文', langEn: 'English',
+      theme: 'Appearance', themeDark: 'Dark', themeLight: 'Light', themeAuto: 'Follow system',
+      autoReload: 'Auto-reload on file change', autoReloadHint: 'Watches the imported folder and reloads the page after you save',
+      deviceName: 'This device name (shown on LAN)', defaultDevice: 'Default device',
+      lan: 'LAN multiplayer', lanExperimental: 'Experimental · plaintext on your LAN, do not send sensitive data',
+      lanHost: 'Create room', lanRoomName: 'Room name', lanCode: 'Pairing code', lanCodeHint: 'Ask joiners to enter these 4 digits on their device',
+      lanDiscover: 'Discover rooms', lanRescan: 'Rescan', lanNoRooms: 'No rooms found. Check you are on the same Wi-Fi; avoid guest networks / AP isolation.',
+      lanManual: 'Join manually', lanManualHint: 'IP:port (fallback when discovery fails)', lanJoin: 'Join',
+      lanLeave: 'Leave room', lanCloseRoom: 'Close room', lanMembers: 'Members', lanHostTag: 'Host', lanSelfTag: 'Me',
+      lanUnavailable: 'The LAN module (lan.js) is not ready yet, so multiplayer is unavailable. window.StarDockLAN is still injected into pages, reporting not-connected.',
+      lanNotConnected: 'Not connected', lanConnectedHost: 'Room created, waiting for joiners', lanConnectedPeer: 'Joined room',
+      lanEnterCode: 'Enter the 4-digit code shown on the host screen', lanBadCode: 'Wrong code — check the host screen again',
+      consoleEmpty: 'Page console output will appear here', consoleClear: 'Clear',
+      confirmDelete: 'Delete this profile? Its site files and isolated storage will be removed.',
+      confirmClear: 'Clear all storage for this profile (localStorage / cookies / cache)?',
+      imported: 'Imported', importFailed: 'Import failed', savedShot: 'Screenshot saved',
+      filesChanged: 'Files changed — page auto-reloaded', cancel: 'Cancel', ok: 'OK', save: 'Save',
+      pasteTitle: 'Paste HTML code', pasteName: 'Profile name', pastePlaceholder: 'Paste the complete HTML code here…',
+      newProfileName: 'New profile', entryFile: 'Entry', updatedAt: 'Updated',
+      zoom: 'Zoom', orientationPortrait: 'Portrait', orientationLandscape: 'Landscape',
+      safeTop: 'T', safeBottom: 'B', safeLeft: 'L', safeRight: 'R',
+      version: 'Version', about: 'StarDock Desktop · HTML shell · multi-profile · phone simulation · LAN multiplayer (experimental)'
+    }
+  };
+
+  /** 解析语言：显式 zh/en 优先；auto 跟随系统，中文系统→zh，其余→en（中文默认产品口径下未知→zh 由调用方决定）。 */
+  function resolveLang(setting, systemLocale) {
+    if (setting === 'zh' || setting === 'en') return setting;
+    var loc = String(systemLocale || '').toLowerCase();
+    if (loc.indexOf('zh') === 0) return 'zh';
+    if (loc) return 'en';
+    return 'zh'; // 无系统信息时中文默认
+  }
+
+  function t(lang, key) {
+    var dict = STRINGS[lang] || STRINGS.zh;
+    if (Object.prototype.hasOwnProperty.call(dict, key)) return dict[key];
+    if (Object.prototype.hasOwnProperty.call(STRINGS.zh, key)) return STRINGS.zh[key];
+    return key;
+  }
+
+  /* ---------------- 机型预设 ----------------
+   * width/height 为 CSS 逻辑像素（竖屏）；cutout: island|notch|punch|none；
+   * safe 为竖屏安全区内边距（逻辑像素，近似真机 env(safe-area-inset-*)）。
+   */
+  var DEVICES = [
+    { id: 'iphone-17-pro-max', name: 'iPhone 17 Pro Max', width: 440, height: 956, dpr: 3, cutout: 'island', radius: 55, safe: { top: 59, bottom: 34, left: 0, right: 0 } },
+    { id: 'iphone-16-pro', name: 'iPhone 16 Pro', width: 402, height: 874, dpr: 3, cutout: 'island', radius: 55, safe: { top: 59, bottom: 34, left: 0, right: 0 } },
+    { id: 'iphone-14', name: 'iPhone 14 / 13', width: 390, height: 844, dpr: 3, cutout: 'notch', radius: 47, safe: { top: 47, bottom: 34, left: 0, right: 0 } },
+    { id: 'iphone-se', name: 'iPhone SE', width: 375, height: 667, dpr: 2, cutout: 'none', radius: 0, safe: { top: 20, bottom: 0, left: 0, right: 0 } },
+    { id: 'pixel-9', name: 'Pixel 9', width: 412, height: 915, dpr: 2.625, cutout: 'punch', radius: 36, safe: { top: 36, bottom: 24, left: 0, right: 0 } },
+    { id: 'galaxy-s24', name: 'Galaxy S24', width: 360, height: 780, dpr: 3, cutout: 'punch', radius: 28, safe: { top: 32, bottom: 20, left: 0, right: 0 } },
+    { id: 'ipad-11', name: 'iPad 11″', width: 820, height: 1180, dpr: 2, cutout: 'none', radius: 24, safe: { top: 24, bottom: 20, left: 0, right: 0 } },
+    { id: 'desktop', name: 'Desktop / 桌面', width: 1280, height: 800, dpr: 1, cutout: 'none', radius: 0, safe: { top: 0, bottom: 0, left: 0, right: 0 } }
+  ];
+
+  function deviceById(id) {
+    for (var i = 0; i < DEVICES.length; i++) if (DEVICES[i].id === id) return DEVICES[i];
+    return DEVICES[0];
+  }
+
+  /** 给定机型与方向，算出舞台尺寸、安全区、挖孔几何（纯函数，可自测）。 */
+  function frameGeometry(device, landscape) {
+    var w = landscape ? device.height : device.width;
+    var h = landscape ? device.width : device.height;
+    var safe;
+    if (!landscape) {
+      safe = { top: device.safe.top, bottom: device.safe.bottom, left: device.safe.left, right: device.safe.right };
+    } else if (device.cutout === 'island' || device.cutout === 'notch') {
+      // 横屏：挖孔转到左侧，左右各留安全区，底部 home indicator 仍在
+      var side = Math.max(device.safe.top, 44);
+      safe = { top: 0, bottom: Math.min(device.safe.bottom, 21), left: side, right: side };
+    } else if (device.cutout === 'punch') {
+      safe = { top: 0, bottom: Math.min(device.safe.bottom, 20), left: device.safe.top, right: 0 };
+    } else {
+      safe = { top: 0, bottom: Math.min(device.safe.bottom, 20), left: 0, right: 0 };
+    }
+    var cutout = null;
+    if (device.cutout === 'island') {
+      cutout = landscape
+        ? { kind: 'island', x: 11, y: Math.round(h / 2 - 63), w: 37, h: 126, r: 19 }
+        : { kind: 'island', x: Math.round(w / 2 - 63), y: 11, w: 126, h: 37, r: 19 };
+    } else if (device.cutout === 'notch') {
+      cutout = landscape
+        ? { kind: 'notch', x: 0, y: Math.round(h / 2 - 75), w: 30, h: 150, r: 18 }
+        : { kind: 'notch', x: Math.round(w / 2 - 75), y: 0, w: 150, h: 30, r: 18 };
+    } else if (device.cutout === 'punch') {
+      cutout = landscape
+        ? { kind: 'punch', x: 12, y: Math.round(h / 2 - 11), w: 22, h: 22, r: 11 }
+        : { kind: 'punch', x: Math.round(w / 2 - 11), y: 12, w: 22, h: 22, r: 11 };
+    }
+    return { width: w, height: h, safe: safe, cutout: cutout, radius: device.radius };
+  }
+
+  /* ---------------- ZIP 条目路径校验（防路径穿越） ---------------- */
+  /**
+   * 校验并规范化 ZIP 内条目名。合法返回相对 POSIX 路径，非法返回 null。
+   * 拒绝：绝对路径、盘符、.. 段、空名、NUL、反斜杠穿越。
+   */
+  function sanitizeEntryPath(name) {
+    if (typeof name !== 'string' || !name) return null;
+    if (name.indexOf('\0') !== -1) return null;
+    var p = name.replace(/\\/g, '/');
+    if (p.charAt(0) === '/') return null;
+    if (/^[a-zA-Z]:/.test(p)) return null;
+    var parts = p.split('/');
+    var out = [];
+    for (var i = 0; i < parts.length; i++) {
+      var seg = parts[i];
+      if (seg === '' || seg === '.') continue;
+      if (seg === '..') return null;
+      out.push(seg);
+    }
+    if (!out.length) return null;
+    return out.join('/');
+  }
+
+  /** 在文件清单里挑入口 HTML：根 index.html > 最浅 index.html > 最浅任意 .html。 */
+  function pickEntryFile(files) {
+    var htmls = files.filter(function (f) { return /\.html?$/i.test(f); });
+    if (!htmls.length) return null;
+    function depth(f) { return f.split('/').length; }
+    var indexes = htmls.filter(function (f) { return /(^|\/)index\.html?$/i.test(f); });
+    var pool = indexes.length ? indexes : htmls;
+    pool.sort(function (a, b) { return depth(a) - depth(b) || a.length - b.length; });
+    return pool[0];
+  }
+
+  /** 手动 IP:端口解析（LAN 兜底）。合法返回 {host, port}，否则 null。 */
+  function parseHostPort(text) {
+    var m = String(text || '').trim().match(/^([a-zA-Z0-9.\-]+|\[[0-9a-fA-F:]+\])(?::(\d{1,5}))?$/);
+    if (!m) return null;
+    var port = m[2] ? parseInt(m[2], 10) : null;
+    if (port !== null && (port < 1 || port > 65535)) return null;
+    return { host: m[1].replace(/^\[|\]$/g, ''), port: port };
+  }
+
+  function formatTime(ts, lang) {
+    try {
+      return new Date(ts).toLocaleString(lang === 'en' ? 'en-US' : 'zh-CN', { hour12: false });
+    } catch (e) { return new Date(ts).toISOString(); }
+  }
+
+  var api = {
+    STRINGS: STRINGS, resolveLang: resolveLang, t: t,
+    DEVICES: DEVICES, deviceById: deviceById, frameGeometry: frameGeometry,
+    sanitizeEntryPath: sanitizeEntryPath, pickEntryFile: pickEntryFile,
+    parseHostPort: parseHostPort, formatTime: formatTime
+  };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+  global.StarDockShared = api;
+})(typeof window !== 'undefined' ? window : globalThis);

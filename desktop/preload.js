@@ -1,0 +1,33 @@
+'use strict';
+/*
+ * preload.js — 主窗口预加载（contextIsolation 下唯一桥）
+ * 只暴露白名单 IPC 的具名方法，渲染层拿不到 ipcRenderer 本体。
+ */
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+const INVOKE_CHANNELS = new Set([
+  'app:info', 'settings:get', 'settings:set',
+  'profiles:list', 'profiles:import-dialog', 'profiles:import-path',
+  'profiles:import-code', 'profiles:update-site', 'profiles:rename',
+  'profiles:delete', 'profiles:clear-data', 'profiles:open-folder',
+  'screenshot:save',
+  'lan:snapshot', 'lan:host', 'lan:discover', 'lan:join', 'lan:leave', 'lan:send'
+]);
+const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan']);
+
+contextBridge.exposeInMainWorld('stardock', {
+  invoke(channel, arg) {
+    if (!INVOKE_CHANNELS.has(channel)) return Promise.reject(new Error('IPC channel not allowed: ' + channel));
+    return ipcRenderer.invoke(channel, arg);
+  },
+  on(channel, cb) {
+    if (!EVENT_CHANNELS.has(channel) || typeof cb !== 'function') return () => {};
+    const listener = (_event, payload) => cb(payload);
+    ipcRenderer.on(channel, listener);
+    return () => ipcRenderer.removeListener(channel, listener);
+  },
+  /** 拖放文件取本地路径（Electron 32+ 用 webUtils，File.path 已移除） */
+  pathForFile(file) {
+    try { return webUtils.getPathForFile(file); } catch (e) { return ''; }
+  }
+});

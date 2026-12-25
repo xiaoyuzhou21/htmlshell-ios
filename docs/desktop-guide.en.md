@@ -1,0 +1,235 @@
+# StarDock Desktop User Guide
+
+> [简体中文（默认）](使用说明.md) · **English**
+>
+> ⚠️ **The desktop builds are unsigned** (both the macOS DMG and the
+> Windows EXE): this project holds no Apple Developer ID and no Windows
+> code-signing certificate, so your OS will warn on first launch
+> ("developer cannot be verified" / "Windows protected your PC").
+> That is normal for unsigned software and does not by itself mean the
+> file is malicious — but only download from the official
+> [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
+> page, and follow the steps below before letting it through. Never
+> wave through a file from an unknown source this way.
+
+<!-- Integration TODO: once desktop/ lands, verify the actual app name
+     (.app / .exe), minimum OS versions, and the phone-preview device
+     list / entry point, then remove this comment. -->
+
+## Download
+
+Get the latest desktop build from
+[Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases):
+
+| Platform | File | Notes |
+| --- | --- | --- |
+| macOS | `StarDock-<version>-mac.dmg` (exact name per the Release page) | Unsigned, not notarized; see first-launch steps below |
+| Windows | `StarDock-<version>-win-setup.exe` (NSIS installer) | Unsigned; see SmartScreen steps below |
+| Windows | `StarDock-<version>-win-portable.exe` (portable, no install) | Unsigned; runs directly, still goes through SmartScreen |
+
+Download only from that official repository's Releases page — not from
+file-sharing links, chat attachments, email, or third-party download
+sites. Unsigned software cannot prove its origin by signature, so the
+download source is your only basis for trust. If the Release lists a
+SHA-256 checksum, verify your download matches before opening it.
+
+## macOS: opening the unsigned app
+
+1. Open the downloaded `.dmg`, drag StarDock into **Applications**,
+   then eject the disk image. Do not run it from inside the DMG.
+2. Double-click StarDock in Applications. macOS blocks it, saying the
+   developer cannot be verified / Apple could not check it for
+   malicious software. Click **Done** — **not** "Move to Trash".
+3. Open **System Settings → Privacy & Security**, scroll down to the
+   **Security** section, and click **Open Anyway** next to the note
+   about StarDock being blocked. (That button appears only after a
+   blocked launch attempt and disappears after about an hour; if you
+   don't see it, repeat step 2 first.)
+4. Authenticate with your login password or Touch ID, then confirm
+   **Open Anyway** in the dialog. After that, it launches with a
+   normal double-click.
+
+> **About right-click → Open**: on macOS 14 Sonoma and earlier you can
+> Control-click (or right-click) the app → **Open** → **Open** again
+> to confirm. **macOS 15 Sequoia and later removed that shortcut** —
+> right-click → Open is blocked just like a double-click, and the
+> Privacy & Security route above is the way.
+
+### "The app is damaged and can't be opened" (the `xattr` command — use with care)
+
+Occasionally macOS claims the app "is damaged" and offers no
+**Open Anyway** button. Usually the file is not actually damaged;
+the quarantine flag macOS puts on downloads is responsible. In order:
+
+1. Re-download once to rule out an incomplete download, and compare
+   the checksum if the Release provides one.
+2. Only after confirming the file came from the official Releases
+   page, clear the quarantine flag from **this one app** in Terminal
+   (adjust the path to the actual app name on your machine):
+
+   ```bash
+   xattr -dr com.apple.quarantine "/Applications/StarDock.app"
+   ```
+
+   Then double-click the app again (on macOS 15+ you may still need
+   the **Open Anyway** step above).
+
+**Risk**: this bypasses Gatekeeper's first-launch check for that one
+app. It affects only the app you name, not the rest of your system,
+but that app will no longer pass through the "is this source
+trusted?" gate. So: use it only for files from the official source
+that you are sure about, never for software of unknown origin, and
+never run the `sudo spctl --master-disable` style commands floating
+around the internet to switch Gatekeeper off globally — that strips
+the protection from the whole machine, and this project will never
+ask you to do it.
+
+## Windows: getting past SmartScreen
+
+1. Double-click the downloaded `.exe` (installer or portable). If the
+   blue **"Windows protected your PC"** window appears ("Microsoft
+   Defender SmartScreen prevented an unrecognized app from
+   starting"), pause and confirm this is the file you just downloaded
+   from the official Releases page.
+2. Click **More info**.
+3. Check what it shows: the app name should match the file you
+   downloaded; **"Unknown publisher"** is the expected result for an
+   unsigned build (an unfamiliar company name, by contrast, is a
+   reason to stop and re-check the source).
+4. Click **Run anyway**. The installer (or the portable app itself)
+   starts; follow the prompts to finish.
+
+Notes: SmartScreen judges by signature and download reputation, and
+an unsigned new version starts from zero every time, so **each new
+release may warn again on first run** — just repeat the steps. Some
+Windows 11 machines run the stricter **Smart App Control**, which can
+block the app with no **Run anyway** button at all, and
+work/school-managed PCs may forbid unsigned software by policy. In
+either case, talk to whoever manages the device rather than turning
+off system security features to install one app.
+
+## Features
+
+The desktop edition follows the same idea as the phone apps: StarDock
+starts empty, ships with no bundled web pages, and runs your HTML
+after you import it inside the app.
+
+- **Import and run**: a single `.html` / `.htm`, or a whole site as
+  `.zip` (css / js / images included). `index.html` is found
+  automatically; relative paths, localStorage, cookies, fetch, and
+  media playback run as-is.
+- **Multiple profiles**: create / switch / rename / delete profiles
+  inside one app; each profile's files and web data are fully
+  isolated from the others.
+- **Phone-interface preview**: preview your pages at phone size on
+  the desktop for development — switch common phone sizes and
+  portrait/landscape, and check safe-area (Dynamic Island / notch /
+  punch-hole) avoidance and layout before verifying on a real phone.
+  The exact device list and entry point are whatever the app shows.
+  A preview is only a preview: performance, real-browser differences,
+  and touch feel still need on-device testing.
+- **LAN multiplayer (experimental)**: interoperates with the phone
+  apps; see the next section.
+- **Bilingual UI**: Simplified Chinese by default + English, following
+  the system language, falling back to Chinese for other languages.
+
+## LAN multiplayer (experimental)
+
+The desktop edition can host or join rooms with the iPhone / Android
+apps on the same local network, speaking
+[LAN protocol v1](lan-protocol.en.md): synced state across devices
+and a message channel for multiplayer mini-games, exposed to pages
+as the `window.StarDockLAN` API.
+
+> ⚠️ **Experimental, plaintext**: protocol v1 sends plaintext on the
+> local network, so others on that network could in principle see the
+> traffic. Use it only on a home/personal Wi-Fi you trust, and
+> **never send sensitive data over public Wi-Fi** (cafés, hotels,
+> airports). No cloud server is involved; when the host leaves, the
+> room ends.
+
+Steps (desktop hosts, phone joins — the reverse works too):
+
+1. **Same Wi-Fi**: put the computer and the phone on the same router
+   network (same Wi-Fi name; not one on the guest network and the
+   other on the main one, and turn VPNs off — a VPN takes the device
+   "off" this LAN).
+2. In the desktop app, open the LAN entry → **Create room**. The
+   screen shows the room name and a **4-digit pairing code**; keep
+   that screen open.
+3. In the phone app, open the LAN entry → tap the computer's room in
+   the list → enter the 4-digit code shown on the computer. The code
+   only proves "you can see the host's screen" — don't send it to
+   anyone who isn't there.
+4. Once joined, both sides see each other in the member list; open a
+   LAN-aware page (e.g. the bundled `lan-party.html` example) to
+   sync or play.
+5. When the host closes the room or quits the app, the room ends and
+   other members get a disconnect notice. A new room gets a new code.
+
+The first time you host, the OS may ask about the firewall (see FAQ):
+allow it, and only on private/home networks, not public ones.
+
+## FAQ
+
+**No rooms found / the room list is empty**
+
+Work through these in order:
+
+1. Are both devices really on the same Wi-Fi? Compare the Wi-Fi
+   name; make sure the phone isn't on a carrier hotspot or a
+   neighbour's network, and the computer isn't on a different wired
+   network. Turn off VPNs/proxies and retry.
+2. Is the host still on the room screen? Backgrounding, locking, or
+   quitting withdraws the room announcement. Bring the host back to
+   the room screen, then reopen/refresh the room list on the joiner.
+3. Does the router have **AP/client isolation** on, or are you on a
+   guest network? Those forbid device-to-device traffic and block
+   the mDNS multicast used for discovery — move to the main network
+   or turn isolation off in the router settings (if unsure, test on
+   another home Wi-Fi first).
+4. Is the firewall blocking StarDock? See the next item.
+5. A wrong pairing code says so explicitly; after several failures
+   the host cools down or refreshes the code — re-enter whatever the
+   host screen currently shows.
+
+**Letting it through the firewall**
+
+- **Windows**: if "Windows Defender Firewall has blocked some
+  features of this app" appears on first host/join, tick **Private
+  networks** (home/work), **not Public**, and click **Allow access**.
+  If you already clicked Cancel: **Windows Security → Firewall &
+  network protection → Allow an app through firewall**, find
+  StarDock, and tick only the **Private** column.
+- **macOS**: if asked whether to allow incoming network connections
+  for StarDock, click **Allow**. If you refused earlier: **System
+  Settings → Network → Firewall → Options**, set StarDock to
+  **Allow incoming connections**. No prompt at all just means the
+  macOS firewall is off — that's normal.
+- Private/home network access is all it needs; never switch the
+  firewall off entirely just for LAN play.
+
+**Blank page / import fails**
+
+Make sure the `.zip` contains an `index.html` (or import a single
+`.html` file). Chinese filenames are generally handled fine. A failed
+import does not damage existing profiles; retry with a fixed package,
+and if it still fails, report it via
+[Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
+(OS version / desktop version / file layout / error screenshot).
+
+**The unsigned warning came back after updating**
+
+Expected: every new version is a new file, and unsigned software has
+no reputation to inherit, so macOS and Windows may each block it once
+again. Repeat the matching steps above. Installing over the old
+version keeps existing profiles and data (per the Release notes).
+
+**Why unsigned?**
+
+An Apple Developer ID and a Windows code-signing certificate both
+require paid developer accounts/certificates, which this project
+does not currently have. So, like the unsigned iOS IPA, the desktop
+builds are labelled unsigned as-is and the decision to let them run
+is yours. If certificates are obtained later, the Release notes will
+say so explicitly and the steps above will no longer be needed.

@@ -1,0 +1,107 @@
+# Build the UNSIGNED desktop app (macOS DMG + Windows EXE) on GitHub Actions.
+#
+# Signing is intentionally NOT done here — same policy as the iOS unsigned
+# IPA: no Apple Developer ID / Windows code-signing certificate is held by
+# this project, and no signing material may ever be committed to the repo.
+# Users open the unsigned builds via the steps in the desktop user guide
+# (macOS: Privacy & Security -> Open Anyway; Windows: SmartScreen ->
+# More info -> Run anyway).
+#
+# Placement: copy to .github/workflows/build-desktop.yml once desktop/
+# lands. This workflow only uploads build artifacts; attaching them to a
+# GitHub Release is a separate, manual step (hence read-only permissions).
+#
+# Contract with desktop/package.json (assumed, verify on integration):
+#   - electron-builder is a devDependency and package-lock.json is committed
+#     (npm ci + the npm cache below both need the lockfile).
+#   - scripts: "dist:mac" builds the DMG, "dist:win" builds NSIS + portable
+#     EXE, both writing to desktop/dist/.
+#   - The dist scripts must NOT publish (add `--publish never` to the
+#     electron-builder invocation, or keep no `publish` config): CI must
+#     never create/overwrite a Release on a tag push by itself.
+#   - macOS target arch (arm64 / x64 / universal) is decided by the
+#     electron-builder config in package.json; macos-latest runners are
+#     Apple Silicon, so an x64/universal DMG must be requested there.
+name: Build desktop (unsigned DMG / EXE)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+# Least privilege: checkout + artifact upload need nothing more.
+# (If this workflow ever attaches assets to a Release, that job — and only
+# that job — would need `contents: write`.)
+permissions:
+  contents: read
+
+# A re-pushed tag should not race itself; manual runs queue behind it
+# rather than cancelling a release build halfway.
+concurrency:
+  group: build-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }} (unsigned)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      # A macOS failure must not cancel the Windows build (and vice versa):
+      # each platform's artifact is independently shippable.
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS DMG
+            script: dist:mac
+            artifact: StarDock-desktop-macos-dmg
+            files: desktop/dist/*.dmg
+          - os: windows-latest
+            label: Windows EXE
+            script: dist:win
+            artifact: StarDock-desktop-windows-exe
+            # NSIS installer + portable build are both .exe.
+            files: desktop/dist/*.exe
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build unsigned ${{ matrix.label }}
+        # Unsigned on purpose (see header):
+        # - macOS: CSC_IDENTITY_AUTO_DISCOVERY=false stops electron-builder
+        #   from picking up any identity from the runner keychain; with no
+        #   CSC_LINK/CSC_NAME set, the DMG is built unsigned/unnotarized.
+        # - Windows: no CSC_LINK / WIN_CSC_LINK certificate is provided, so
+        #   electron-builder skips Authenticode signing; the same env var
+        #   keeps identity auto-discovery off there too.
+        # Do NOT add signing secrets here without updating the user guide's
+        # unsigned-opening instructions in the same change.
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: npm run ${{ matrix.script }}
+
+      - name: List build output
+        # bash is available on both runner images; keeps one command for
+        # the whole matrix. Fails the job early if dist/ is empty/missing.
+        shell: bash
+        run: ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+          retention-days: 14

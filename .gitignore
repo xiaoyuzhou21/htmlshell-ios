@@ -36,3 +36,9 @@ __pycache__/
 .idea/
 .vscode/
 *.iml
+
+# Desktop (Electron)
+node_modules/
+desktop/dist/
+*.dmg
+*.exe

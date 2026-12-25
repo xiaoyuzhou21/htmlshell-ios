@@ -3,6 +3,26 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [v3.7.0] - 2026-12-25
+
+Desktop release (fifth version). Desktop app version 1.0,
+iOS 3.6 / Android 1.5 unchanged.
+
+- **Desktop (Mac DMG + Windows EXE)**: Electron app in `desktop/` —
+  import HTML/ZIP/folder, multi-profile isolated storage, cold start
+  to home, suspended-page snapshot preview with expand/collapse,
+  Chinese-default bilingual UI, liquid-glass styling.
+- Developer phone simulation: device presets with Dynamic Island /
+  notch / punch-hole, portrait/landscape, safe-area simulation,
+  side-by-side sizes, file-watch auto reload, console panel,
+  screenshot export.
+- **Experimental LAN**: desktop implements protocol v1
+  (mDNS `_stardock._tcp` + TCP newline-JSON + 4-digit pairing code,
+  manual IP fallback), interoperable with phone builds by protocol;
+  plaintext on LAN, do not send sensitive data on public Wi-Fi.
+- Packages are unsigned / not notarized; see
+  docs/desktop-guide.zh-CN.md for first-open steps.
+
 ## [v3.6.0] - 2026-12-25
 
 Experimental LAN multiplayer release. iOS app version 3.6,

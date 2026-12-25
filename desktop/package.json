@@ -1,0 +1,68 @@
+{
+  "author": "xiaoyuzhou21",
+  "build": {
+    "appId": "com.mystar.stardock",
+    "artifactName": "StarDock-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "dist"
+    },
+    "dmg": {
+      "title": "星坞 StarDock ${version}"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "guest-preload.js",
+      "shared.js",
+      "zip.js",
+      "lan.js",
+      "renderer/**",
+      "assets/icon.png",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "gatekeeperAssess": false,
+      "hardenedRuntime": false,
+      "icon": "assets/icon.png",
+      "identity": null,
+      "target": [
+        "dmg"
+      ]
+    },
+    "nsis": {
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "oneClick": false,
+      "shortcutName": "星坞 StarDock"
+    },
+    "portable": {
+      "artifactName": "StarDock-${version}-win-portable.exe"
+    },
+    "productName": "星坞 StarDock",
+    "win": {
+      "icon": "assets/icon.png",
+      "signAndEditExecutable": false,
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    }
+  },
+  "description": "星坞 StarDock 电脑版 — HTML 空壳 · 多开配置 · 手机界面模拟 · 局域网联机（试验性）",
+  "devDependencies": {
+    "electron": "^33.2.0",
+    "electron-builder": "^25.1.8"
+  },
+  "license": "MIT",
+  "main": "main.js",
+  "name": "stardock-desktop",
+  "scripts": {
+    "dist:mac": "electron-builder --mac dmg --publish never",
+    "dist:win": "electron-builder --win nsis portable --publish never",
+    "start": "electron .",
+    "test": "node test/selftest.js && node test/lan-test.js"
+  },
+  "version": "1.0.0"
+}

@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'">
+<title>星坞 StarDock</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="bg" aria-hidden="true"><span class="glow glow-blue"></span><span class="glow glow-mint"></span></div>
+
+<div id="app">
+  <!-- 左侧：配置列表 + 导入 -->
+  <aside id="sidebar" class="glass-soft">
+    <header class="brand">
+      <img class="brand-icon" src="../assets/icon.png" alt="">
+      <div>
+        <div class="eyebrow">STARDOCK</div>
+        <h1 data-i18n="myDock">我的星坞</h1>
+      </div>
+      <button id="btn-settings" class="icon-btn" data-i18n-title="settings" title="设置">⚙</button>
+    </header>
+
+    <div class="import-grid">
+      <button id="btn-import-html" class="btn btn-primary" data-i18n="importHtml">导入 HTML</button>
+      <button id="btn-import-zip" class="btn btn-glass" data-i18n="importZip">导入 ZIP 整站</button>
+      <button id="btn-import-folder" class="btn btn-glass" data-i18n="importFolder">导入文件夹</button>
+      <button id="btn-paste" class="btn btn-glass" data-i18n="pasteCode">粘贴代码</button>
+    </div>
+    <p class="hint" data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</p>
+
+    <div class="section-head">
+      <span data-i18n="profiles">多开配置</span>
+      <span id="profile-count" class="count-pill">0</span>
+    </div>
+    <div id="profile-list" class="profile-list"></div>
+    <div id="empty-state" class="empty-state" hidden>
+      <img src="../assets/icon.png" alt="" class="empty-star">
+      <h2 data-i18n="emptyTitle">星坞还空着</h2>
+      <p data-i18n="emptyBody">导入一个 HTML 文件或 ZIP 整站，它就会停靠在这里，随时打开。</p>
+    </div>
+
+    <button id="btn-lan" class="btn btn-glass lan-entry">
+      <span class="lan-dot" id="lan-dot"></span><span data-i18n="lan">局域网联机</span>
+      <span id="lan-entry-state" class="lan-entry-state"></span>
+    </button>
+  </aside>
+
+  <!-- 右侧：工具栏 + 舞台 + 控制台 + 挂起坞 -->
+  <main id="main">
+    <div id="toolbar" class="glass-soft">
+      <div class="tool-group">
+        <button id="btn-back" class="icon-btn" data-i18n-title="back" title="后退">‹</button>
+        <button id="btn-forward" class="icon-btn" data-i18n-title="forward" title="前进">›</button>
+        <button id="btn-reload" class="icon-btn" data-i18n-title="reload" title="刷新">↻</button>
+        <span id="current-name" class="current-name"></span>
+      </div>
+      <div class="tool-group">
+        <label class="tool-label" data-i18n="device">机型</label>
+        <select id="device-select" class="select"></select>
+        <button id="btn-rotate" class="btn btn-glass btn-sm" data-i18n="rotate">横竖屏</button>
+        <button id="btn-add-pane" class="btn btn-glass btn-sm" data-i18n="addPane">加一屏</button>
+      </div>
+      <div class="tool-group">
+        <label class="check"><input type="checkbox" id="opt-cutout" checked><span data-i18n="cutout">挖孔/灵动岛</span></label>
+        <label class="check"><input type="checkbox" id="opt-statusbar" checked><span data-i18n="statusBar">状态栏</span></label>
+        <label class="check"><input type="checkbox" id="opt-safearea"><span data-i18n="safeArea">安全区</span></label>
+      </div>
+      <div class="tool-group">
+        <label class="tool-label" data-i18n="zoom">缩放</label>
+        <select id="zoom-select" class="select">
+          <option value="fit" data-i18n="fit">适应窗口</option>
+          <option value="1">100%</option>
+          <option value="0.75">75%</option>
+          <option value="0.5">50%</option>
+        </select>
+        <button id="btn-screenshot" class="btn btn-glass btn-sm" data-i18n="screenshot">截图 PNG</button>
+        <button id="btn-devtools" class="btn btn-glass btn-sm" data-i18n="devtools">开发者工具</button>
+        <button id="btn-console" class="btn btn-glass btn-sm" data-i18n="console">控制台</button>
+        <button id="btn-suspend" class="btn btn-primary btn-sm" data-i18n="suspend">挂起</button>
+      </div>
+    </div>
+
+    <section id="stage-wrap">
+      <div id="stage"></div>
+      <div id="stage-empty" class="stage-empty">
+        <img src="../assets/icon.png" alt="" class="empty-star">
+        <p data-i18n="emptyBody">导入一个 HTML 文件或 ZIP 整站，它就会停靠在这里，随时打开。</p>
+      </div>
+    </section>
+
+    <section id="console-panel" class="glass-soft" hidden>
+      <header>
+        <span data-i18n="console">控制台</span>
+        <button id="btn-console-clear" class="btn btn-glass btn-sm" data-i18n="consoleClear">清空</button>
+      </header>
+      <div id="console-log"></div>
+    </section>
+
+    <section id="suspended-dock" class="glass-strong" hidden>
+      <header>
+        <span data-i18n="suspendedDock">挂起预览</span>
+        <span id="suspended-count" class="count-pill">0</span>
+        <button id="btn-dock-toggle" class="btn btn-glass btn-sm" data-i18n="collapse">收起</button>
+      </header>
+      <div id="suspended-cards"></div>
+    </section>
+  </main>
+</div>
+
+<!-- 设置弹窗 -->
+<div id="settings-modal" class="modal-backdrop" hidden>
+  <div class="modal glass-strong">
+    <div class="eyebrow">SETTINGS</div>
+    <h2 data-i18n="settings">设置</h2>
+    <label class="field"><span data-i18n="language">语言</span>
+      <select id="set-language" class="select">
+        <option value="auto" data-i18n="langAuto">跟随系统</option>
+        <option value="zh" data-i18n="langZh">中文</option>
+        <option value="en" data-i18n="langEn">English</option>
+      </select>
+    </label>
+    <label class="field"><span data-i18n="theme">外观</span>
+      <select id="set-theme" class="select">
+        <option value="dark" data-i18n="themeDark">深色</option>
+        <option value="light" data-i18n="themeLight">浅色</option>
+        <option value="auto" data-i18n="themeAuto">跟随系统</option>
+      </select>
+    </label>
+    <label class="field"><span data-i18n="defaultDevice">默认机型</span>
+      <select id="set-device" class="select"></select>
+    </label>
+    <label class="field"><span data-i18n="deviceName">本机名称（局域网显示）</span>
+      <input id="set-device-name" class="input" type="text" maxlength="40">
+    </label>
+    <label class="check field-check"><input type="checkbox" id="set-autoreload">
+      <span><span data-i18n="autoReload">文件变化自动刷新</span>
+      <small data-i18n="autoReloadHint">监听导入目录，文件保存后自动刷新页面</small></span>
+    </label>
+    <p class="about" id="about-line"></p>
+    <div class="modal-actions">
+      <button id="btn-settings-close" class="btn btn-primary" data-i18n="ok">确定</button>
+    </div>
+  </div>
+</div>
+
+<!-- 粘贴代码弹窗 -->
+<div id="paste-modal" class="modal-backdrop" hidden>
+  <div class="modal glass-strong">
+    <h2 data-i18n="pasteTitle">粘贴 HTML 代码</h2>
+    <label class="field"><span data-i18n="pasteName">配置名称</span>
+      <input id="paste-name" class="input" type="text" maxlength="80">
+    </label>
+    <textarea id="paste-code" class="textarea" rows="12" spellcheck="false"></textarea>
+    <div class="modal-actions">
+      <button id="btn-paste-cancel" class="btn btn-glass" data-i18n="cancel">取消</button>
+      <button id="btn-paste-ok" class="btn btn-primary" data-i18n="importHtml">导入 HTML</button>
+    </div>
+  </div>
+</div>
+
+<!-- LAN 面板 -->
+<div id="lan-modal" class="modal-backdrop" hidden>
+  <div class="modal glass-strong modal-wide">
+    <div class="eyebrow">LAN · EXPERIMENTAL</div>
+    <h2 data-i18n="lan">局域网联机</h2>
+    <p class="warn" data-i18n="lanExperimental">试验性 · 局域网明文传输，请勿发送敏感信息</p>
+    <p id="lan-unavailable" class="warn" hidden></p>
+    <p id="lan-status" class="lan-status"></p>
+
+    <div id="lan-code-box" class="lan-code-box" hidden>
+      <span data-i18n="lanCode">配对码</span>
+      <strong id="lan-code"></strong>
+      <small data-i18n="lanCodeHint">让加入者在自己的设备上输入这 4 位数字</small>
+    </div>
+
+    <div class="lan-columns">
+      <section>
+        <h3 data-i18n="lanHost">建房</h3>
+        <label class="field"><span data-i18n="lanRoomName">房间名</span>
+          <input id="lan-room-name" class="input" type="text" maxlength="40">
+        </label>
+        <button id="btn-lan-host" class="btn btn-primary" data-i18n="lanHost">建房</button>
+      </section>
+      <section>
+        <h3 data-i18n="lanDiscover">发现房间</h3>
+        <div id="lan-rooms" class="lan-rooms"></div>
+        <button id="btn-lan-rescan" class="btn btn-glass btn-sm" data-i18n="lanRescan">重新搜索</button>
+        <h3 data-i18n="lanManual">手动加入</h3>
+        <div class="lan-manual-row">
+          <input id="lan-manual-addr" class="input" type="text" placeholder="192.168.1.10:12345">
+          <input id="lan-manual-code" class="input input-code" type="text" inputmode="numeric" maxlength="4" placeholder="0000">
+          <button id="btn-lan-manual-join" class="btn btn-glass btn-sm" data-i18n="lanJoin">加入</button>
+        </div>
+        <small class="hint" data-i18n="lanManualHint">IP:端口（发现失败时的兜底）</small>
+      </section>
+    </div>
+
+    <section>
+      <h3><span data-i18n="lanMembers">成员</span> <span id="lan-peer-count" class="count-pill">0</span></h3>
+      <ul id="lan-members" class="lan-members"></ul>
+    </section>
+
+    <div class="modal-actions">
+      <button id="btn-lan-leave" class="btn btn-danger" data-i18n="lanLeave">离开房间</button>
+      <button id="btn-lan-close" class="btn btn-primary" data-i18n="ok">确定</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" hidden></div>
+<div id="drop-overlay" hidden><span data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</span></div>
+
+<script src="../shared.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

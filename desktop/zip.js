@@ -1,0 +1,152 @@
+'use strict';
+/*
+ * zip.js — 零依赖 ZIP 解压（Node 内置 zlib）
+ * 支持：store(0) / deflate(8)、UTF-8 文件名、目录条目、CRC32 校验。
+ * 防护：路径穿越（../、绝对路径、盘符）、符号链接条目、加密条目、
+ *       条目数/解压总量/单文件大小上限（zip bomb 基础防护）。
+ * 不支持：ZIP64、bzip2/lzma 等压缩方法、加密 —— 明确抛错，不静默失败。
+ */
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
+const { sanitizeEntryPath } = require('./shared.js');
+
+const LIMITS = { maxEntries: 10000, maxTotalBytes: 512 * 1024 * 1024, maxFileBytes: 256 * 1024 * 1024 };
+
+/* CRC32（IEEE） */
+const CRC_TABLE = (() => {
+  const table = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** 找 End Of Central Directory 记录（从尾部回扫，容忍注释）。 */
+function findEOCD(buf) {
+  const min = 22;
+  if (buf.length < min) throw new Error('文件太小，不是 ZIP');
+  const scan = Math.min(buf.length, min + 65536);
+  for (let i = buf.length - min; i >= buf.length - scan; i--) {
+    if (buf.readUInt32LE(i) === 0x06054b50) {
+      const commentLen = buf.readUInt16LE(i + 20);
+      if (i + min + commentLen === buf.length) return i;
+    }
+  }
+  throw new Error('找不到 ZIP 中央目录（EOCD），文件可能已损坏');
+}
+
+/**
+ * 解析中央目录，返回条目清单（不解压）。
+ * entry: {name, method, compressedSize, size, crc, localOffset, isDir, externalAttrs, flags}
+ */
+function listEntries(buf) {
+  const eocd = findEOCD(buf);
+  const total = buf.readUInt16LE(eocd + 10);
+  const cdSize = buf.readUInt32LE(eocd + 12);
+  const cdOffset = buf.readUInt32LE(eocd + 16);
+  if (total === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
+    throw new Error('暂不支持 ZIP64 格式，请重新打包为普通 ZIP');
+  }
+  if (total > LIMITS.maxEntries) throw new Error('ZIP 条目过多（>' + LIMITS.maxEntries + '）');
+  if (cdOffset + cdSize > buf.length) throw new Error('ZIP 中央目录越界，文件已损坏');
+
+  const entries = [];
+  let p = cdOffset;
+  for (let i = 0; i < total; i++) {
+    if (p + 46 > buf.length || buf.readUInt32LE(p) !== 0x02014b50) {
+      throw new Error('ZIP 中央目录损坏（第 ' + i + ' 条）');
+    }
+    const flags = buf.readUInt16LE(p + 8);
+    const method = buf.readUInt16LE(p + 10);
+    const crc = buf.readUInt32LE(p + 16);
+    const compressedSize = buf.readUInt32LE(p + 20);
+    const size = buf.readUInt32LE(p + 24);
+    const nameLen = buf.readUInt16LE(p + 28);
+    const extraLen = buf.readUInt16LE(p + 30);
+    const commentLen = buf.readUInt16LE(p + 32);
+    const externalAttrs = buf.readUInt32LE(p + 38);
+    const localOffset = buf.readUInt32LE(p + 42);
+    const nameBuf = buf.subarray(p + 46, p + 46 + nameLen);
+    const name = (flags & 0x800) ? nameBuf.toString('utf8') : nameBuf.toString('latin1');
+    entries.push({
+      name, method, flags, crc, compressedSize, size, externalAttrs, localOffset,
+      isDir: name.endsWith('/') || name.endsWith('\\')
+    });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+
+/** 解出单个条目内容 Buffer（含 CRC 校验）。 */
+function extractEntry(buf, entry) {
+  const p = entry.localOffset;
+  if (p + 30 > buf.length || buf.readUInt32LE(p) !== 0x04034b50) {
+    throw new Error('ZIP 本地文件头损坏：' + entry.name);
+  }
+  const nameLen = buf.readUInt16LE(p + 26);
+  const extraLen = buf.readUInt16LE(p + 28);
+  const dataStart = p + 30 + nameLen + extraLen;
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > buf.length) throw new Error('ZIP 数据越界：' + entry.name);
+  const raw = buf.subarray(dataStart, dataEnd);
+  let out;
+  if (entry.method === 0) out = Buffer.from(raw);
+  else if (entry.method === 8) out = zlib.inflateRawSync(raw, { maxOutputLength: LIMITS.maxFileBytes });
+  else throw new Error('不支持的 ZIP 压缩方法 ' + entry.method + '（仅 store/deflate）：' + entry.name);
+  if (out.length !== entry.size) throw new Error('ZIP 解压大小不符：' + entry.name);
+  if (crc32(out) !== entry.crc) throw new Error('ZIP CRC 校验失败：' + entry.name);
+  return out;
+}
+
+/**
+ * 把 ZIP Buffer 解压到 destDir。
+ * 返回 {files: [相对POSIX路径...], skipped: [被拒条目名...], totalBytes}
+ * 任一路径穿越/符号链接/加密条目直接抛错（整包拒绝，不部分落盘后装没事）。
+ * 先全量校验再写盘，避免写一半。
+ */
+function extractZip(buf, destDir) {
+  const entries = listEntries(buf);
+  const plan = [];
+  let totalBytes = 0;
+  for (const e of entries) {
+    if (e.flags & 0x1) throw new Error('ZIP 含加密条目，无法导入：' + e.name);
+    // Unix 符号链接：externalAttrs 高 16 位为 mode，文件类型 0o120000
+    const mode = (e.externalAttrs >>> 16) & 0xffff;
+    if ((mode & 0o170000) === 0o120000) throw new Error('ZIP 含符号链接条目，已拒绝：' + e.name);
+    if (e.isDir) {
+      if (sanitizeEntryPath(e.name) === null && e.name.replace(/[/\\]/g, '') !== '') {
+        throw new Error('ZIP 含非法目录路径，已拒绝：' + e.name);
+      }
+      continue;
+    }
+    const rel = sanitizeEntryPath(e.name);
+    if (rel === null) throw new Error('ZIP 含路径穿越/非法路径条目，已拒绝：' + e.name);
+    if (e.size > LIMITS.maxFileBytes) throw new Error('ZIP 单文件过大：' + e.name);
+    totalBytes += e.size;
+    if (totalBytes > LIMITS.maxTotalBytes) throw new Error('ZIP 解压总量过大（>' + (LIMITS.maxTotalBytes / 1048576) + 'MB）');
+    plan.push({ entry: e, rel });
+  }
+  const destRoot = path.resolve(destDir);
+  const files = [];
+  for (const { entry, rel } of plan) {
+    const target = path.resolve(destRoot, ...rel.split('/'));
+    if (target !== destRoot && !target.startsWith(destRoot + path.sep)) {
+      throw new Error('ZIP 路径穿越已拦截：' + entry.name);
+    }
+    const data = extractEntry(buf, entry);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, data);
+    files.push(rel);
+  }
+  return { files, totalBytes };
+}
+
+module.exports = { listEntries, extractEntry, extractZip, crc32, LIMITS };
