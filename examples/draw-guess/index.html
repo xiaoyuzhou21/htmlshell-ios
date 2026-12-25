@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星坞你画我猜 · StarDock Draw &amp; Guess</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Segoe UI,Roboto,sans-serif;color:#16233f;min-height:100dvh;
+ padding:calc(14px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(36px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+ background:linear-gradient(160deg,#dbeafe,#e0e7ff 38%,#fce7f3 72%,#fef3c7);overflow-x:hidden;position:relative}
+.blob{position:fixed;border-radius:50%;filter:blur(64px);opacity:.5;pointer-events:none;z-index:0}
+.blob.a{width:340px;height:340px;background:#7dd3fc;top:-100px;left:-90px}.blob.b{width:300px;height:300px;background:#f9a8d4;bottom:-80px;right:-70px}
+.wrap{position:relative;z-index:1;max-width:780px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.glass{background:rgba(255,255,255,.44);-webkit-backdrop-filter:blur(22px) saturate(160%);backdrop-filter:blur(22px) saturate(160%);
+ border:1px solid rgba(255,255,255,.66);border-radius:24px;box-shadow:0 12px 36px rgba(31,41,90,.14),inset 0 1px 0 rgba(255,255,255,.85);padding:18px}
+header.glass{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 10px}
+.sub{font-size:13px;color:#475569;margin-top:4px;line-height:1.55}
+.badge{display:inline-block;font-size:11px;font-weight:700;color:#92400e;background:rgba(253,224,171,.8);border:1px solid rgba(217,164,65,.55);padding:3px 9px;border-radius:999px;margin-left:6px;vertical-align:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{font:inherit;font-size:14px;font-weight:600;color:#1e3a5f;cursor:pointer;background:rgba(255,255,255,.58);border:1px solid rgba(255,255,255,.78);
+ border-radius:14px;padding:9px 15px;box-shadow:0 4px 14px rgba(31,41,90,.10),inset 0 1px 0 rgba(255,255,255,.9);transition:transform .08s}
+button:active{transform:scale(.96)}button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:linear-gradient(135deg,rgba(56,189,248,.9),rgba(129,140,248,.9));color:#fff;border-color:rgba(255,255,255,.5)}
+.pill{font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.58);border:1px solid rgba(255,255,255,.72)}
+.pill.ok{color:#166534}.pill.warn{color:#92400e}.pill.off{color:#9f1239}
+#banner{display:none;font-size:14px;line-height:1.65;color:#7c2d12;background:rgba(255,237,213,.75);border:1px solid rgba(251,146,60,.55)}
+#banner.show{display:block}
+#peers{display:flex;gap:6px;flex-wrap:wrap}
+.peer{font-size:12.5px;padding:5px 11px;border-radius:999px;background:rgba(255,255,255,.62);border:1px solid rgba(255,255,255,.78)}
+.peer.host{font-weight:700}.peer.drawer{outline:2px solid rgba(56,189,248,.8)}
+#stage{text-align:center}
+#wordLine{font-size:20px;font-weight:800;letter-spacing:.14em;min-height:30px}
+#hintLine{font-size:13px;color:#475569;margin-top:2px;min-height:18px}
+#timerBar{height:8px;border-radius:99px;background:rgba(255,255,255,.55);overflow:hidden;margin:12px 0 4px}
+#timerFill{height:100%;width:100%;background:linear-gradient(90deg,#38bdf8,#818cf8);border-radius:99px;transition:width .25s linear}
+#board{width:100%;height:min(52dvh,420px);display:block;border-radius:18px;touch-action:none;cursor:crosshair;background:rgba(255,255,255,.88);border:1px solid rgba(255,255,255,.9)}
+.sw{width:30px;height:30px;border-radius:50%;padding:0;border:2px solid rgba(255,255,255,.95);box-shadow:0 3px 9px rgba(31,41,90,.18)}
+.sw.sel{outline:3px solid rgba(56,189,248,.8);outline-offset:2px}
+#feed{height:150px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding:4px 2px}
+.msg{max-width:86%;padding:8px 12px;border-radius:16px;font-size:14px;line-height:1.45;word-break:break-word;background:rgba(255,255,255,.7);border:1px solid rgba(255,255,255,.82);align-self:flex-start}
+.msg.me{align-self:flex-end;background:linear-gradient(135deg,rgba(56,189,248,.8),rgba(129,140,248,.8));color:#fff}
+.msg.sys{align-self:center;font-size:12.5px;color:#475569;background:transparent;border:none;box-shadow:none;text-align:center}
+.msg .who{display:block;font-size:11px;opacity:.75;margin-bottom:2px;font-weight:700}
+.inputRow{display:flex;gap:8px;margin-top:10px}
+input[type=text]{flex:1;font:inherit;font-size:15px;padding:11px 14px;border-radius:14px;color:#16233f;background:rgba(255,255,255,.68);border:1px solid rgba(255,255,255,.82);outline:none;min-width:0}
+input[type=text]:focus{border-color:#38bdf8}
+#scores{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+#scores li{display:flex;justify-content:space-between;font-size:14px;padding:8px 13px;border-radius:13px;background:rgba(255,255,255,.58);border:1px solid rgba(255,255,255,.72)}
+footer{font-size:12px;color:#64748b;text-align:center;line-height:1.7}
+.confetti{position:fixed;top:-10px;width:9px;height:14px;z-index:5;pointer-events:none;animation:fall 2.4s ease-in forwards}
+@keyframes fall{to{transform:translateY(105dvh) rotate(720deg);opacity:.15}}
+@media (prefers-reduced-motion:reduce){.confetti{display:none}*{transition:none!important}}
+@media (prefers-color-scheme:dark){
+ body{color:#e8edf7;background:linear-gradient(160deg,#0b1226,#131a38 42%,#2a1530 76%,#2b2110)}
+ .glass{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.22);box-shadow:0 12px 36px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.25)}
+ .sub,#hintLine{color:#b6c0d8}button{color:#e8edf7;background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.3)}
+ .pill,.peer,#scores li{background:rgba(255,255,255,.13);border-color:rgba(255,255,255,.25)}
+ .pill.ok{color:#86efac}.pill.warn{color:#fcd34d}.pill.off{color:#fda4af}
+ .msg{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.25)}.msg.sys{color:#b6c0d8;background:transparent}
+ input[type=text]{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.3);color:#e8edf7}
+ #banner{background:rgba(124,45,18,.45);color:#fed7aa;border-color:rgba(251,146,60,.6)}footer{color:#94a3b8}
+}
+</style>
+</head>
+<body>
+<div class="blob a"></div><div class="blob b"></div>
+<div class="wrap">
+ <header class="glass">
+  <div><h1>星坞你画我猜<span class="badge">联机 · 试验性</span></h1>
+  <div class="sub">同一 Wi-Fi 多人轮流作画猜词，房主权威裁判。局域网明文传输，请勿发送敏感信息。</div></div>
+  <div class="row"><span class="pill off" id="statusPill">…</span><button id="langBtn" type="button">EN</button></div>
+ </header>
+ <div class="glass" id="banner" role="alert"></div>
+ <section class="glass"><h2>房间成员</h2><div id="peers"></div></section>
+ <section class="glass" id="stage">
+  <div id="wordLine">等待开始</div><div id="hintLine">房主点「开始一局」，画手轮流上场；猜对越快分越高。</div>
+  <div id="timerBar"><div id="timerFill"></div></div>
+  <canvas id="board"></canvas>
+  <div class="row" style="margin-top:12px;justify-content:space-between">
+   <div class="row" id="swatches"></div>
+   <div class="row"><button id="undoBtn" type="button">撤销一笔</button><button id="clearBtn" type="button">清空</button></div>
+  </div>
+  <div class="row" style="margin-top:12px;justify-content:center">
+   <button class="primary" id="startBtn" type="button">开始一局</button>
+   <button id="soloBtn" type="button">单机练习</button>
+  </div>
+ </section>
+ <section class="glass"><h2>猜词</h2><div id="feed"></div>
+  <div class="inputRow"><input type="text" id="guessInput" maxlength="30" placeholder="输入你猜的词，回车发送">
+  <button class="primary" id="guessBtn" type="button">猜！</button></div>
+ </section>
+ <section class="glass"><h2>计分板</h2><ul id="scores"></ul></section>
+ <footer>星坞 StarDock 联机精品示例 · 协议 v1（试验性明文）· 建房/加入在 App 原生界面完成，本页只负责玩。<br>
+ 演示：房主权威裁判、定向发词（猜词者收不到答案）、笔迹批量打包、分片 snapshot 迟到加入/重连恢复。</footer>
+</div>
+<script>
+(function(){
+"use strict";
+/* ================================================================
+   StarDockLAN 方言归一化垫片（可整段复用到任何联机页面）
+   背景：协议 §6 形状只有桌面完整实现；iOS state()={state,isHost,
+   selfId,peers[]}，Android state()={state,role:'client',id,peers:人数}
+   且 onMessage 收到原始信封 {t:...}、事件 detail 用 t 而非 kind。
+   本垫片把三端统一成 {connected,role,room,selfId,peerCount} +
+   onMessage({data,from,to}) + onStateChange，页面只写一份逻辑。
+   原生层收敛后垫片可无痛删除。详见 lan-reliability-audit.md P0-2。
+   ================================================================ */
+var LAN=(window.StarDockLAN&&window.StarDockLAN.available)?window.StarDockLAN:null;
+function normState(){
+ if(!LAN)return{connected:false,role:"none",room:"",selfId:"local",peerCount:0};
+ var s={};try{s=LAN.state()||{}}catch(e){}
+ var connected=(typeof s.connected==="boolean")?s.connected:(s.state==="hosting"||s.state==="connected");
+ var role="none";
+ if(s.role==="host"||s.isHost===true||s.state==="hosting")role="host";
+ else if(connected)role="peer";
+ return{connected:connected,role:role,room:s.room||"",selfId:s.selfId||s.id||"local",
+  peerCount:(typeof s.peerCount==="number")?s.peerCount:(Array.isArray(s.peers)?s.peers.length:(typeof s.peers==="number"?s.peers:0))};
+}
+function normPeers(){
+ if(!LAN)return[];
+ var ps=[];try{ps=LAN.peers()||[]}catch(e){}
+ var me=normState().selfId;
+ return ps.filter(function(p){return p&&p.id}).map(function(p){
+  return{id:String(p.id),name:String(p.name||p.id).slice(0,32),host:!!p.host,self:p.id===me||!!p.self};});
+}
+function hostId(){var ps=normPeers();for(var i=0;i<ps.length;i++)if(ps[i].host)return ps[i].id;return null;}
+function lanSend(data,to){
+ if(!LAN||!normState().connected)return false;
+ try{var j=JSON.stringify(data);if(j.length>200*1024)return false;
+  var r=to?LAN.send(data,to):LAN.broadcast(data);return r!==false;}catch(e){return false;}
+}
+var msgCbs=[],stateCbs=[];
+function emitMsg(data,from,to){msgCbs.slice().forEach(function(cb){try{cb(data,from,to)}catch(e){}});}
+if(LAN&&typeof LAN.onMessage==="function"){
+ LAN.onMessage(function(m){
+  if(!m||typeof m!=="object")return;
+  if(m.t&&m.t!=="msg"){refreshAll();return;} /* Android 信封：peers/state 不当应用消息 */
+  emitMsg(m.data,m.from,m.to);
+ });
+}
+window.addEventListener("stardock-lan",function(e){
+ var d=e.detail||{};
+ if(d.kind==="message"&&!(LAN&&typeof LAN.onMessage==="function"))emitMsg(d.data,d.from,d.to);
+ if(d.kind==="peers"||d.kind==="state"||d.t==="peers"||d.t==="state")refreshAll();
+ if(d.kind==="error")addSys("发送失败（"+String(d.reason||"error")+"），内容可能过大。");
+});
+window.addEventListener("stardock-lan-state",function(){refreshAll();});
+
+/* ---------- 词库 ---------- */
+var WORDS=[["动物","熊猫"],["动物","企鹅"],["动物","长颈鹿"],["动物","章鱼"],["动物","蝴蝶"],["动物","乌龟"],["动物","兔子"],["动物","鲸鱼"],
+["食物","西瓜"],["食物","冰淇淋"],["食物","汉堡"],["食物","饺子"],["食物","葡萄"],["食物","蛋糕"],["食物","辣椒"],["食物","蘑菇"],
+["物品","雨伞"],["物品","眼镜"],["物品","吉他"],["物品","自行车"],["物品","钥匙"],["物品","灯泡"],["物品","书包"],["物品","望远镜"],
+["自然","彩虹"],["自然","雪人"],["自然","火山"],["自然","月亮"],["自然","向日葵"],["自然","闪电"],["自然","海浪"],["自然","星星"],
+["交通","火箭"],["交通","帆船"],["交通","火车"],["交通","热气球"],["交通","直升机"],["交通","潜水艇"],
+["建筑","城堡"],["建筑","灯塔"],["建筑","桥"],["建筑","帐篷"],["建筑","摩天轮"],["建筑","风车"]];
+
+/* ---------- 游戏状态 ---------- */
+var APP="draw-guess",ROUND_MS=75000;
+var G={phase:"idle",round:0,drawerId:null,category:"",wordLen:0,myWord:null,endsAt:0,
+ scores:{},guessed:{},strokes:[],solo:false,soloWord:null};
+var seq=0;
+function isHost(){return normState().role==="host";}
+function selfId(){return normState().selfId;}
+function peerName(id){var ps=normPeers();for(var i=0;i<ps.length;i++)if(ps[i].id===id)return ps[i].name;
+ return id===selfId()?"我":String(id||"?").slice(0,8);}
+function send(kind,obj,to){obj=obj||{};obj.app=APP;obj.v=1;obj.kind=kind;obj.seq=++seq;return lanSend(obj,to);}
+
+/* 房主权威状态（仅房主页面持有答案与裁判权） */
+var H={word:null,drawerOrder:[],drawerIdx:-1,timer:null};
+function hostStartRound(){
+ var ps=normPeers();if(ps.length<2){addSys("至少需要 2 人才能开始，把配对码告诉朋友吧。");return;}
+ H.drawerOrder=ps.map(function(p){return p.id;});
+ H.drawerIdx=(H.drawerIdx+1)%H.drawerOrder.length;
+ var drawer=H.drawerOrder[H.drawerIdx];
+ var pick=WORDS[Math.floor(Math.random()*WORDS.length)];
+ H.word=pick[1];
+ G.phase="drawing";G.round=Date.now();G.drawerId=drawer;G.category=pick[0];
+ G.wordLen=pick[1].length;G.guessed={};G.strokes=[];G.endsAt=Date.now()+ROUND_MS;
+ G.myWord=(drawer===selfId())?H.word:null;
+ send("round",{round:G.round,drawerId:drawer,category:G.category,wordLen:G.wordLen,endsAt:G.endsAt,scores:G.scores});
+ if(drawer!==selfId())send("your-word",{round:G.round,word:H.word},drawer); /* 定向发词，猜词者收不到 */
+ clearBoard();renderAll();
+ addSys("第 "+new Date(G.round).toLocaleTimeString()+" 局开始，画手是 "+peerName(drawer)+"。");
+ clearInterval(H.timer);
+ H.timer=setInterval(function(){
+  if(G.phase!=="drawing"){clearInterval(H.timer);return;}
+  if(Date.now()>=G.endsAt)hostEndRound("时间到");
+ },500);
+}
+function hostEndRound(why){
+ if(G.phase!=="drawing")return;
+ G.phase="reveal";clearInterval(H.timer);
+ send("reveal",{round:G.round,word:H.word,scores:G.scores,why:why});
+ addSys(why+"！答案是「"+H.word+"」。房主可开始下一局。");renderAll();
+}
+function hostJudgeGuess(from,text){
+ if(G.phase!=="drawing"||from===G.drawerId||G.guessed[from])return;
+ if(text.trim()===H.word){
+  var left=Math.max(0,G.endsAt-Date.now());
+  var pts=100+Math.round(100*left/ROUND_MS);
+  G.guessed[from]=pts;G.scores[from]=(G.scores[from]||0)+pts;
+  G.scores[G.drawerId]=(G.scores[G.drawerId]||0)+30;
+  send("correct",{round:G.round,peerId:from,points:pts,scores:G.scores});
+  addSys("🎉 "+peerName(from)+" 猜对了！+"+pts+" 分（画手 +30）");confetti();renderAll();
+  var ps=normPeers(),need=ps.filter(function(p){return p.id!==G.drawerId;}).length;
+  if(Object.keys(G.guessed).length>=need)hostEndRound("全员猜对");
+ }
+}
+/* snapshot：迟到加入/重连恢复。笔迹可能超 256KB，分片定向发送。 */
+function hostSendSnapshot(to){
+ send("snap",{round:G.round,phase:G.phase,drawerId:G.drawerId,category:G.category,
+  wordLen:G.wordLen,endsAt:G.endsAt,scores:G.scores,guessed:Object.keys(G.guessed)},to);
+ if(to===G.drawerId&&H.word)send("your-word",{round:G.round,word:H.word},to);
+ var chunks=[],cur=[],size=0;
+ G.strokes.forEach(function(st){var s=JSON.stringify(st).length;
+  if(size+s>120*1024&&cur.length){chunks.push(cur);cur=[];size=0;}cur.push(st);size+=s;});
+ if(cur.length||!chunks.length)chunks.push(cur);
+ chunks.forEach(function(c,i){send("snap-strokes",{round:G.round,part:i,total:chunks.length,strokes:c},to);});
+}
+
+/* ---------- 画板 ---------- */
+var canvas=document.getElementById("board"),ctx=canvas.getContext("2d");
+var COLORS=["#111827","#0ea5e9","#6366f1","#ec4899","#f59e0b","#10b981","#ef4444","#ffffff"];
+var myColor=COLORS[1],drawing=false,curStroke=null,pendingPts=[],lastFlush=0;
+var swBox=document.getElementById("swatches");
+COLORS.forEach(function(c,i){var b=document.createElement("button");b.type="button";b.className="sw"+(i===1?" sel":"");
+ b.style.background=c;b.setAttribute("aria-label",i===COLORS.length-1?"橡皮（白色）":c);
+ b.addEventListener("click",function(){myColor=c;swBox.querySelectorAll(".sw").forEach(function(x){x.classList.remove("sel");});b.classList.add("sel");});
+ swBox.appendChild(b);});
+function fitCanvas(){var r=canvas.getBoundingClientRect(),dpr=window.devicePixelRatio||1;
+ canvas.width=Math.round(r.width*dpr);canvas.height=Math.round(r.height*dpr);redraw();}
+window.addEventListener("resize",fitCanvas);
+function drawStroke(st){if(!st.pts.length)return;ctx.strokeStyle=st.color;ctx.lineCap="round";ctx.lineJoin="round";
+ ctx.lineWidth=st.w*(window.devicePixelRatio||1);ctx.beginPath();
+ ctx.moveTo(st.pts[0][0]*canvas.width,st.pts[0][1]*canvas.height);
+ if(st.pts.length===1)ctx.lineTo(st.pts[0][0]*canvas.width+0.1,st.pts[0][1]*canvas.height+0.1);
+ for(var i=1;i<st.pts.length;i++)ctx.lineTo(st.pts[i][0]*canvas.width,st.pts[i][1]*canvas.height);
+ ctx.stroke();}
+function redraw(){ctx.clearRect(0,0,canvas.width,canvas.height);G.strokes.forEach(drawStroke);}
+function clearBoard(){G.strokes=[];redraw();}
+function canDraw(){return G.solo||(G.phase==="drawing"&&G.drawerId===selfId());}
+function posOf(e){var r=canvas.getBoundingClientRect();
+ return[Math.min(1,Math.max(0,(e.clientX-r.left)/r.width)),Math.min(1,Math.max(0,(e.clientY-r.top)/r.height))];}
+function flushPts(force){
+ if(!curStroke||!pendingPts.length)return;
+ var now=Date.now();if(!force&&now-lastFlush<40&&pendingPts.length<12)return; /* 40ms 批量打包，护住中继限流 */
+ lastFlush=now;
+ if(!G.solo)send("stroke",{round:G.round,sid:curStroke.sid,color:curStroke.color,w:curStroke.w,pts:pendingPts});
+ pendingPts=[];
+}
+canvas.addEventListener("pointerdown",function(e){
+ if(!canDraw()){addSys(G.phase==="drawing"?"现在是 "+peerName(G.drawerId)+" 作画，你来猜词。":"还没开始，房主点「开始一局」或先单机练习。");return;}
+ drawing=true;canvas.setPointerCapture(e.pointerId);
+ curStroke={sid:selfId().slice(0,6)+"-"+Date.now()+"-"+Math.floor(Math.random()*1e6),color:myColor,w:myColor==="#ffffff"?16:4,pts:[posOf(e)]};
+ G.strokes.push(curStroke);pendingPts=[curStroke.pts[0]];drawStroke(curStroke);flushPts(true);
+});
+canvas.addEventListener("pointermove",function(e){
+ if(!drawing||!curStroke)return;var p=posOf(e),last=curStroke.pts[curStroke.pts.length-1];
+ if(Math.abs(p[0]-last[0])+Math.abs(p[1]-last[1])<0.002)return;
+ curStroke.pts.push(p);pendingPts.push(p);
+ drawStroke({color:curStroke.color,w:curStroke.w,pts:[last,p]});flushPts(false);
+});
+["pointerup","pointercancel"].forEach(function(ev){canvas.addEventListener(ev,function(){
+ if(drawing)flushPts(true);drawing=false;curStroke=null;});});
+document.getElementById("undoBtn").addEventListener("click",function(){
+ if(!canDraw()||!G.strokes.length)return;var st=G.strokes.pop();redraw();
+ if(!G.solo)send("undo",{round:G.round,sid:st.sid});});
+document.getElementById("clearBtn").addEventListener("click",function(){
+ if(!canDraw())return;clearBoard();if(!G.solo)send("clear",{round:G.round});});
+
+/* ---------- 猜词 ---------- */
+var feed=document.getElementById("feed");
+function addMsg(who,text,mine){var d=document.createElement("div");d.className="msg"+(mine?" me":"");
+ var w=document.createElement("span");w.className="who";w.textContent=who;
+ var b=document.createElement("span");b.textContent=text;d.appendChild(w);d.appendChild(b);
+ feed.appendChild(d);feed.scrollTop=feed.scrollHeight;}
+function addSys(text){var d=document.createElement("div");d.className="msg sys";d.textContent=text;
+ feed.appendChild(d);feed.scrollTop=feed.scrollHeight;}
+function submitGuess(){
+ var input=document.getElementById("guessInput"),text=input.value.trim();if(!text)return;input.value="";
+ if(G.solo){addMsg("我",text,true);
+  addSys(text===G.soloWord?"🎉 练习猜对了！":"练习模式：答案是「"+G.soloWord+"」，再抽一词继续。");return;}
+ addMsg("我",text,true);
+ if(isHost())hostJudgeGuess(selfId(),text);
+ else send("guess",{round:G.round,text:text.slice(0,30)});
+}
+document.getElementById("guessBtn").addEventListener("click",submitGuess);
+document.getElementById("guessInput").addEventListener("keydown",function(e){if(e.key==="Enter")submitGuess();});
+document.getElementById("startBtn").addEventListener("click",function(){
+ G.solo=false;
+ if(!normState().connected){addSys("还没进房间：先在星坞 App 联机界面建房或加入，或点「单机练习」。");return;}
+ if(isHost())hostStartRound();
+ else{var h=hostId();if(h)send("start-req",{},h);addSys("已请房主开始一局…");}
+});
+document.getElementById("soloBtn").addEventListener("click",function(){
+ G.solo=true;G.phase="drawing";var pick=WORDS[Math.floor(Math.random()*WORDS.length)];
+ G.soloWord=pick[1];G.category=pick[0];G.wordLen=pick[1].length;G.drawerId=selfId();G.myWord=pick[1];
+ G.endsAt=Date.now()+ROUND_MS;clearBoard();renderAll();
+ addSys("单机练习：画「"+pick[1]+"」（"+pick[0]+"），或在猜词框自测。联机后点「开始一局」退出练习。");
+});
+
+/* ---------- 收消息 ---------- */
+msgCbs.push(function(data,from){
+ if(!data||data.app!==APP)return;
+ switch(data.kind){
+  case "round":G.phase="drawing";G.round=data.round;G.drawerId=data.drawerId;G.category=data.category;
+   G.wordLen=data.wordLen;G.endsAt=data.endsAt;G.scores=data.scores||G.scores;G.guessed={};G.myWord=null;G.solo=false;
+   clearBoard();addSys("新一局开始，画手是 "+peerName(G.drawerId)+"，类别「"+G.category+"」。");renderAll();break;
+  case "your-word":if(data.round===G.round){G.myWord=data.word;renderAll();}break;
+  case "stroke":if(data.round!==G.round)break;
+   var st=null;for(var i=0;i<G.strokes.length;i++)if(G.strokes[i].sid===data.sid)st=G.strokes[i];
+   if(!st){st={sid:data.sid,color:data.color,w:data.w,pts:[]};G.strokes.push(st);}
+   var seg={color:data.color,w:data.w,pts:(st.pts.length?[st.pts[st.pts.length-1]]:[]).concat(data.pts||[])};
+   st.pts=st.pts.concat(data.pts||[]);drawStroke(seg);break;
+  case "undo":G.strokes=G.strokes.filter(function(s){return s.sid!==data.sid;});redraw();break;
+  case "clear":clearBoard();break;
+  case "guess":addMsg(peerName(from),String(data.text||"").slice(0,30),false);
+   if(isHost())hostJudgeGuess(from,String(data.text||""));break;
+  case "correct":G.scores=data.scores||G.scores;G.guessed[data.peerId]=data.points;
+   addSys("🎉 "+peerName(data.peerId)+" 猜对了！+"+data.points+" 分");confetti();renderAll();break;
+  case "reveal":G.phase="reveal";G.scores=data.scores||G.scores;
+   addSys((data.why||"本局结束")+"！答案是「"+data.word+"」。");renderAll();break;
+  case "start-req":if(isHost()&&G.phase!=="drawing")hostStartRound();break;
+  case "snap-req":if(isHost())hostSendSnapshot(from);break;
+  case "snap":G.round=data.round;G.phase=data.phase;G.drawerId=data.drawerId;G.category=data.category;
+   G.wordLen=data.wordLen;G.endsAt=data.endsAt;G.scores=data.scores||{};G.guessed={};
+   (data.guessed||[]).forEach(function(id){G.guessed[id]=1;});G.strokes=[];redraw();renderAll();
+   addSys("已同步当前对局状态。");break;
+  case "snap-strokes":if(data.round!==G.round)break;
+   (data.strokes||[]).forEach(function(s){G.strokes.push(s);});redraw();break;
+ }
+});
+
+/* ---------- 渲染与状态 ---------- */
+function confetti(){var colors=["#38bdf8","#f9a8d4","#fde68a","#7fe7c4","#818cf8"];
+ for(var i=0;i<36;i++){var d=document.createElement("div");d.className="confetti";
+  d.style.left=(Math.random()*100)+"vw";d.style.background=colors[i%colors.length];
+  d.style.animationDelay=(Math.random()*0.5)+"s";document.body.appendChild(d);
+  setTimeout(function(el){el.remove();},3200,d);}}
+function renderAll(){
+ var st=normState(),pill=document.getElementById("statusPill"),banner=document.getElementById("banner");
+ if(!LAN){pill.textContent="单机模式";pill.className="pill off";
+  banner.textContent="⚠️ 未检测到星坞局域网联机能力（window.StarDockLAN）。请在星坞 App 内打开本页并先建房/加入房间；现在可单机练习作画。";
+  banner.className="glass show";}
+ else if(st.connected){pill.textContent=(st.role==="host"?"已连接 · 你是房主":"已连接 · 已加入房间")+(st.room?" · "+st.room:"");
+  pill.className="pill ok";banner.className="glass";banner.textContent="";}
+ else{pill.textContent="未连接";pill.className="pill warn";
+  banner.textContent="⚠️ 已在星坞 App 内，但还没进房间。请先在 App 联机界面建房（把 4 位配对码告诉朋友）或加入朋友的房间；等待时可单机练习。";
+  banner.className="glass show";}
+ var box=document.getElementById("peers");box.textContent="";
+ var ps=normPeers();
+ if(!ps.length){var sp=document.createElement("span");sp.className="peer";sp.textContent="尚未连接";box.appendChild(sp);}
+ ps.slice().sort(function(a,b){return(b.host?1:0)-(a.host?1:0);}).forEach(function(p){
+  var el=document.createElement("span");
+  el.className="peer"+(p.host?" host":"")+(p.id===G.drawerId&&G.phase==="drawing"?" drawer":"");
+  el.textContent=(p.host?"⭐ ":"")+(p.id===G.drawerId&&G.phase==="drawing"?"🎨 ":"")+p.name+(p.host?" · 房主":"")+(p.self?"（你）":"");
+  box.appendChild(el);});
+ var wl=document.getElementById("wordLine"),hl=document.getElementById("hintLine");
+ if(G.phase==="drawing"&&G.myWord){wl.textContent="请画："+G.myWord;hl.textContent="类别「"+G.category+"」· 你是画手，别在猜词框泄题哦。";}
+ else if(G.phase==="drawing"){wl.textContent="？".repeat(Math.max(1,G.wordLen));
+  hl.textContent="类别「"+G.category+"」· "+G.wordLen+" 个字 · 画手 "+peerName(G.drawerId)+(G.guessed[selfId()]?" · 你已猜对 ✓":"");}
+ else if(G.phase==="reveal"){wl.textContent="本局结束";hl.textContent="房主点「开始一局」继续，画手自动轮换。";}
+ else{wl.textContent="等待开始";hl.textContent="房主点「开始一局」，画手轮流上场；猜对越快分越高。";}
+ document.getElementById("startBtn").textContent=isHost()?"开始一局（房主）":"请房主开始";
+ var ul=document.getElementById("scores");ul.textContent="";
+ var rows=Object.keys(G.scores).map(function(id){return{id:id,n:G.scores[id]};}).sort(function(a,b){return b.n-a.n;});
+ if(!rows.length){var li=document.createElement("li");li.textContent="暂无得分，开一局吧";ul.appendChild(li);}
+ rows.forEach(function(r,i){var li=document.createElement("li");
+  var a=document.createElement("span");a.textContent=(i===0?"🏆 ":"")+peerName(r.id)+(r.id===selfId()?"（你）":"");
+  var b=document.createElement("b");b.textContent=r.n+" 分";li.appendChild(a);li.appendChild(b);ul.appendChild(li);});
+}
+var knownPeers={},wasConnected=false;
+function refreshAll(){
+ renderAll();
+ var st=normState(),ps=normPeers();
+ if(isHost()){ps.forEach(function(p){if(!knownPeers[p.id]&&!p.self&&G.phase!=="idle")hostSendSnapshot(p.id);});}
+ knownPeers={};ps.forEach(function(p){knownPeers[p.id]=1;});
+ if(st.connected&&!wasConnected&&st.role==="peer"){var h=hostId();if(h)send("snap-req",{},h);}
+ wasConnected=st.connected;
+}
+setInterval(function(){ /* 计时条 + 状态轮询兜底（事件形状不一时也不丢状态） */
+ var fill=document.getElementById("timerFill");
+ if(G.phase==="drawing"&&G.endsAt){var left=Math.max(0,G.endsAt-Date.now());
+  fill.style.width=(100*left/ROUND_MS)+"%";
+  if(left===0&&G.solo){G.phase="reveal";addSys("练习时间到，词是「"+G.soloWord+"」。");renderAll();}}
+ else fill.style.width="100%";
+ refreshAll();
+},1000);
+document.getElementById("langBtn").addEventListener("click",function(){
+ addSys("English UI is on the roadmap; this premium example ships Chinese-first. / 英文界面规划中，本示例中文优先。");});
+fitCanvas();refreshAll();
+addSys(LAN?"欢迎来到星坞你画我猜。建房/加入在 App 原生界面完成，进房后房主开始一局。":"单机演示模式：点「单机练习」抽词作画。");
+})();
+</script>
+</body>
+</html>

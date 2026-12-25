@@ -1,0 +1,19 @@
+{
+  "formatVersion": 1,
+  "name": "折星合成",
+  "version": "1.0.0",
+  "author": "星坞 StarDock 示例库",
+  "description": "滑动合成折纸星：从星尘一路折到终极星。完整计分、悔一步、进度与最高分本机保存，离线可玩。",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "permissions": [
+    "storage"
+  ],
+  "lan": {
+    "supported": false,
+    "required": false,
+    "protocol": "stardock-lan/1"
+  },
+  "id": "com.xiaoyuzhou21.star-merge",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

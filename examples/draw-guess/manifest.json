@@ -1,0 +1,21 @@
+{
+  "formatVersion": 1,
+  "name": "星坞你画我猜",
+  "version": "1.0.0",
+  "author": "xiaoyuzhou21",
+  "description": "同一 Wi-Fi 多人你画我猜：房主权威裁判、定向发词、笔迹同步、迟到加入自动同步对局。试验性局域网明文传输，请勿发送敏感信息。",
+  "icon": "icon.png",
+  "entry": "index.html",
+  "permissions": [
+    "lan",
+    "storage"
+  ],
+  "lan": {
+    "supported": true,
+    "required": false,
+    "protocol": "stardock-lan/1"
+  },
+  "themeColor": "#1b2a4a",
+  "id": "com.xiaoyuzhou21.draw-guess",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

@@ -1,0 +1,412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星坞同步节拍 · StarDock Sync Metronome</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Segoe UI,Roboto,sans-serif;color:#16233f;min-height:100dvh;
+ padding:calc(14px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(36px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+ background:linear-gradient(160deg,#dbeafe,#e0e7ff 38%,#fce7f3 72%,#fef3c7);overflow-x:hidden;position:relative}
+.blob{position:fixed;border-radius:50%;filter:blur(64px);opacity:.5;pointer-events:none;z-index:0}
+.blob.a{width:340px;height:340px;background:#7dd3fc;top:-100px;left:-90px}.blob.b{width:300px;height:300px;background:#f9a8d4;bottom:-80px;right:-70px}
+.wrap{position:relative;z-index:1;max-width:780px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+.glass{background:rgba(255,255,255,.44);-webkit-backdrop-filter:blur(22px) saturate(160%);backdrop-filter:blur(22px) saturate(160%);
+ border:1px solid rgba(255,255,255,.66);border-radius:24px;box-shadow:0 12px 36px rgba(31,41,90,.14),inset 0 1px 0 rgba(255,255,255,.85);padding:18px}
+header.glass{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0 0 10px}
+.sub{font-size:13px;color:#475569;margin-top:4px;line-height:1.55}
+.badge{display:inline-block;font-size:11px;font-weight:700;color:#92400e;background:rgba(253,224,171,.8);border:1px solid rgba(217,164,65,.55);padding:3px 9px;border-radius:999px;margin-left:6px;vertical-align:2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+button{font:inherit;font-size:14px;font-weight:600;color:#1e3a5f;cursor:pointer;background:rgba(255,255,255,.58);border:1px solid rgba(255,255,255,.78);
+ border-radius:14px;padding:9px 15px;box-shadow:0 4px 14px rgba(31,41,90,.10),inset 0 1px 0 rgba(255,255,255,.9);transition:transform .08s}
+button:active{transform:scale(.96)}button:disabled{opacity:.45;cursor:not-allowed}
+button.primary{background:linear-gradient(135deg,rgba(56,189,248,.9),rgba(129,140,248,.9));color:#fff;border-color:rgba(255,255,255,.5)}
+button.sel{outline:3px solid rgba(56,189,248,.75);outline-offset:1px}
+.pill{font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.58);border:1px solid rgba(255,255,255,.72)}
+.pill.ok{color:#166534}.pill.warn{color:#92400e}.pill.off{color:#9f1239}
+#banner{display:none;font-size:14px;line-height:1.65;color:#7c2d12;background:rgba(255,237,213,.75);border:1px solid rgba(251,146,60,.55)}
+#banner.show{display:block}
+#peers{display:flex;gap:6px;flex-wrap:wrap}
+.peer{font-size:12.5px;padding:5px 11px;border-radius:999px;background:rgba(255,255,255,.62);border:1px solid rgba(255,255,255,.78);transition:background .15s}
+.peer.host{font-weight:700}.peer.flash{background:rgba(127,231,196,.85)}
+#stage{text-align:center}
+#bpmNum{font-size:64px;font-weight:800;line-height:1;letter-spacing:-.02em}
+#bpmUnit{font-size:14px;color:#475569;font-weight:700}
+input[type=range]{width:min(420px,86%);accent-color:#38bdf8;height:34px}
+#beats{display:flex;gap:12px;justify-content:center;margin:16px 0 6px}
+.beat{width:26px;height:26px;border-radius:50%;background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.8);
+ box-shadow:inset 0 1px 0 rgba(255,255,255,.9);transition:transform .07s,background .07s}
+.beat.accent{width:32px;height:32px}
+.beat.on{background:linear-gradient(135deg,#38bdf8,#818cf8);transform:scale(1.28)}
+.beat.on.accent{background:linear-gradient(135deg,#f59e0b,#ec4899)}
+#pendulum{width:120px;height:120px;margin:4px auto 0;position:relative}
+#pendulum .rod{position:absolute;left:50%;top:8px;width:4px;height:96px;margin-left:-2px;border-radius:4px;
+ background:linear-gradient(#818cf8,#38bdf8);transform-origin:50% 0;transition:transform .12s ease-in-out}
+#pendulum .bob{position:absolute;left:50%;bottom:2px;width:34px;height:34px;margin-left:-17px;border-radius:50%;
+ background:radial-gradient(circle at 35% 30%,#fff8dc,#fde68a 55%,#f59e0b);box-shadow:0 6px 16px rgba(31,41,90,.25);transition:transform .12s ease-in-out}
+#syncInfo{font-size:13px;color:#475569;line-height:1.7;min-height:44px}
+#tapPad{width:100%;padding:30px 16px;font-size:20px;border-radius:22px;touch-action:manipulation}
+#tapInfo{text-align:center;font-size:15px;font-weight:700;min-height:24px;margin-top:10px}
+#feed{height:132px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding:4px 2px}
+.msg{max-width:86%;padding:8px 12px;border-radius:16px;font-size:14px;line-height:1.45;background:rgba(255,255,255,.7);border:1px solid rgba(255,255,255,.82);align-self:flex-start}
+.msg.sys{align-self:center;font-size:12.5px;color:#475569;background:transparent;border:none;box-shadow:none;text-align:center}
+#scores{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
+#scores li{display:flex;justify-content:space-between;font-size:14px;padding:8px 13px;border-radius:13px;background:rgba(255,255,255,.58);border:1px solid rgba(255,255,255,.72)}
+footer{font-size:12px;color:#64748b;text-align:center;line-height:1.7}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media (prefers-color-scheme:dark){
+ body{color:#e8edf7;background:linear-gradient(160deg,#0b1226,#131a38 42%,#2a1530 76%,#2b2110)}
+ .glass{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.22);box-shadow:0 12px 36px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.25)}
+ .sub,#bpmUnit,#syncInfo{color:#b6c0d8}button{color:#e8edf7;background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.3)}
+ .pill,.peer,#scores li{background:rgba(255,255,255,.13);border-color:rgba(255,255,255,.25)}
+ .pill.ok{color:#86efac}.pill.warn{color:#fcd34d}.pill.off{color:#fda4af}
+ .msg{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.25)}.msg.sys{color:#b6c0d8;background:transparent}
+ #banner{background:rgba(124,45,18,.45);color:#fed7aa;border-color:rgba(251,146,60,.6)}footer{color:#94a3b8}
+}
+</style>
+</head>
+<body>
+<div class="blob a"></div><div class="blob b"></div>
+<div class="wrap">
+ <header class="glass">
+  <div><h1>星坞同步节拍<span class="badge">联机 · 试验性</span></h1>
+  <div class="sub">房主是指挥：全员节拍器同一瞬间响起，还能比谁踩点最准。局域网明文传输，请勿发送敏感信息。</div></div>
+  <div class="row"><span class="pill off" id="statusPill">…</span><button id="langBtn" type="button">EN</button></div>
+ </header>
+ <div class="glass" id="banner" role="alert"></div>
+ <section class="glass"><h2>乐队成员</h2><div id="peers"></div></section>
+ <section class="glass" id="stage">
+  <div><span id="bpmNum">96</span> <span id="bpmUnit">BPM</span></div>
+  <div id="pendulum"><div class="rod" id="rod"></div><div class="bob" id="bob"></div></div>
+  <div id="beats"></div>
+  <div class="row" style="justify-content:center">
+   <button id="bpmDown" type="button">−</button>
+   <input type="range" id="bpmRange" min="40" max="208" value="96" aria-label="每分钟节拍数">
+   <button id="bpmUp" type="button">+</button>
+   <button id="tapTempo" type="button">敲击定速</button>
+  </div>
+  <div class="row" style="justify-content:center;margin-top:8px" id="sigRow">
+   <button type="button" data-bpb="2">2/4</button><button type="button" data-bpb="3">3/4</button>
+   <button type="button" data-bpb="4" class="sel">4/4</button><button type="button" data-bpb="6">6/8</button>
+  </div>
+  <div class="row" style="justify-content:center;margin-top:8px" id="instRow">
+   <span class="sub">我的音色：</span>
+   <button type="button" data-inst="click" class="sel">咔哒</button><button type="button" data-inst="wood">木鱼</button>
+   <button type="button" data-inst="shaker">沙锤</button><button type="button" data-inst="bass">低音</button>
+  </div>
+  <div class="row" style="justify-content:center;margin-top:14px">
+   <button class="primary" id="playBtn" type="button">▶ 开始合奏</button>
+   <button id="soundBtn" type="button">🔊 启用声音</button>
+  </div>
+  <div id="syncInfo">时钟同步：未连接时为单机节拍器；进房后自动与房主对时。</div>
+ </section>
+ <section class="glass"><h2>踩点挑战</h2>
+  <button class="primary" id="tapPad" type="button">跟着节拍点这里</button>
+  <div id="tapInfo">合奏开始后，在每一拍的瞬间点击，看看误差多少毫秒。</div>
+  <div id="feed"></div>
+ </section>
+ <section class="glass"><h2>踩点排行榜（平均绝对误差，越小越准）</h2><ul id="scores"></ul></section>
+ <footer>星坞 StarDock 联机精品示例 · 协议 v1（试验性明文）· 建房/加入在 App 原生界面完成，本页只负责玩。<br>
+ 演示：应用层时钟同步（定向 ping/pong 估偏移）、未来时刻调度、snapshot 迟到加入恢复——协议暂缺原语时的官方模式。</footer>
+</div>
+<script>
+(function(){
+"use strict";
+/* StarDockLAN 方言归一化垫片：与 draw-guess 示例同一份，说明见彼处注释。
+   把 iOS/Android/桌面三套 state/peers/事件形状统一成协议 §6 形状。 */
+var LAN=(window.StarDockLAN&&window.StarDockLAN.available)?window.StarDockLAN:null;
+function normState(){
+ if(!LAN)return{connected:false,role:"none",room:"",selfId:"local",peerCount:0};
+ var s={};try{s=LAN.state()||{}}catch(e){}
+ var connected=(typeof s.connected==="boolean")?s.connected:(s.state==="hosting"||s.state==="connected");
+ var role="none";
+ if(s.role==="host"||s.isHost===true||s.state==="hosting")role="host";
+ else if(connected)role="peer";
+ return{connected:connected,role:role,room:s.room||"",selfId:s.selfId||s.id||"local",
+  peerCount:(typeof s.peerCount==="number")?s.peerCount:(Array.isArray(s.peers)?s.peers.length:(typeof s.peers==="number"?s.peers:0))};
+}
+function normPeers(){
+ if(!LAN)return[];
+ var ps=[];try{ps=LAN.peers()||[]}catch(e){}
+ var me=normState().selfId;
+ return ps.filter(function(p){return p&&p.id}).map(function(p){
+  return{id:String(p.id),name:String(p.name||p.id).slice(0,32),host:!!p.host,self:p.id===me||!!p.self};});
+}
+function hostId(){var ps=normPeers();for(var i=0;i<ps.length;i++)if(ps[i].host)return ps[i].id;return null;}
+function lanSend(data,to){
+ if(!LAN||!normState().connected)return false;
+ try{var j=JSON.stringify(data);if(j.length>200*1024)return false;
+  var r=to?LAN.send(data,to):LAN.broadcast(data);return r!==false;}catch(e){return false;}
+}
+var msgCbs=[];
+function emitMsg(data,from,to){msgCbs.slice().forEach(function(cb){try{cb(data,from,to)}catch(e){}});}
+if(LAN&&typeof LAN.onMessage==="function"){
+ LAN.onMessage(function(m){
+  if(!m||typeof m!=="object")return;
+  if(m.t&&m.t!=="msg"){refreshAll();return;}
+  emitMsg(m.data,m.from,m.to);
+ });
+}
+window.addEventListener("stardock-lan",function(e){
+ var d=e.detail||{};
+ if(d.kind==="message"&&!(LAN&&typeof LAN.onMessage==="function"))emitMsg(d.data,d.from,d.to);
+ if(d.kind==="peers"||d.kind==="state"||d.t==="peers"||d.t==="state")refreshAll();
+ if(d.kind==="error")addSys("发送失败（"+String(d.reason||"error")+"）。");
+});
+window.addEventListener("stardock-lan-state",function(){refreshAll();});
+
+/* ---------- 节拍状态 ---------- */
+var APP="sync-metronome";
+var M={bpm:96,bpb:4,playing:false,startAtHost:0,inst:"click"};
+var clock={offset:0,rtt:null,samples:[]}; /* offset = 房主时钟 - 本机时钟（ms） */
+var seq=0;
+function isHost(){return normState().role==="host";}
+function selfId(){return normState().selfId;}
+function peerName(id){var ps=normPeers();for(var i=0;i<ps.length;i++)if(ps[i].id===id)return ps[i].name;
+ return id===selfId()?"我":String(id||"?").slice(0,8);}
+function send(kind,obj,to){obj=obj||{};obj.app=APP;obj.v=1;obj.kind=kind;obj.seq=++seq;return lanSend(obj,to);}
+function beatMs(){return 60000/M.bpm;}
+function startAtLocal(){return M.startAtHost-clock.offset;}
+
+/* ---------- 时钟同步：定向 ping/pong，取最小 RTT 样本估偏移 ---------- */
+function clockPing(){
+ if(!normState().connected||isHost())return;
+ var h=hostId();if(!h)return;
+ send("clock-ping",{t0:Date.now()},h);
+}
+function onClockPong(data){
+ var t1=Date.now(),rtt=t1-data.t0;
+ var offset=data.tHost-(data.t0+t1)/2;
+ clock.samples.push({rtt:rtt,offset:offset});
+ if(clock.samples.length>12)clock.samples.shift();
+ var best=clock.samples.slice().sort(function(a,b){return a.rtt-b.rtt;})[0];
+ clock.offset=best.offset;clock.rtt=best.rtt;
+ renderSync();
+}
+setInterval(function(){clockPing();},5000);
+
+/* ---------- WebAudio 本地调度（声音在各设备本地发，不经网络） ---------- */
+var AC=null;
+function ensureAudio(){
+ if(!AC){try{AC=new(window.AudioContext||window.webkitAudioContext)();}catch(e){}}
+ if(AC&&AC.state==="suspended")AC.resume();
+ document.getElementById("soundBtn").textContent=AC?"🔊 声音已启用":"🔇 此设备不支持 WebAudio";
+ return !!AC;
+}
+document.getElementById("soundBtn").addEventListener("click",ensureAudio);
+function playClick(whenMs,accent){
+ if(!AC)return;
+ var t=AC.currentTime+Math.max(0,(whenMs-Date.now())/1000);
+ var osc=AC.createOscillator(),gain=AC.createGain();
+ osc.connect(gain);gain.connect(AC.destination);
+ if(M.inst==="wood"){osc.type="sine";osc.frequency.value=accent?880:660;}
+ else if(M.inst==="bass"){osc.type="triangle";osc.frequency.value=accent?196:147;}
+ else if(M.inst==="shaker"){osc.type="square";osc.frequency.value=accent?5200:4200;}
+ else{osc.type="square";osc.frequency.value=accent?1568:1046;}
+ var peak=M.inst==="shaker"?0.05:0.22;
+ gain.gain.setValueAtTime(peak,t);
+ gain.gain.exponentialRampToValueAtTime(0.001,t+(M.inst==="bass"?0.22:0.07));
+ osc.start(t);osc.stop(t+0.25);
+}
+/* lookahead 调度器：提前 150ms 把拍子排进音频时钟，网络抖动不影响发声时刻 */
+var schedTimer=null,nextBeatIdx=0;
+function startScheduler(){
+ stopScheduler();
+ var start=startAtLocal(),bm=beatMs();
+ nextBeatIdx=Math.max(0,Math.ceil((Date.now()-start)/bm));
+ schedTimer=setInterval(function(){
+  if(!M.playing)return;
+  var s=startAtLocal(),b=beatMs();
+  while(s+nextBeatIdx*b<Date.now()+150){
+   var when=s+nextBeatIdx*b;
+   if(when>=Date.now()-30)playClick(when,nextBeatIdx%M.bpb===0);
+   nextBeatIdx++;
+  }
+ },25);
+}
+function stopScheduler(){if(schedTimer)clearInterval(schedTimer);schedTimer=null;}
+
+/* ---------- 视觉拍点 ---------- */
+var beatsBox=document.getElementById("beats");
+function renderBeats(){
+ beatsBox.textContent="";
+ for(var i=0;i<M.bpb;i++){var d=document.createElement("div");
+  d.className="beat"+(i===0?" accent":"");beatsBox.appendChild(d);}
+}
+var lastBeatShown=-1;
+setInterval(function(){
+ if(!M.playing)return;
+ var idx=Math.floor((Date.now()-startAtLocal())/beatMs());
+ if(idx===lastBeatShown||idx<0)return;lastBeatShown=idx;
+ var pos=idx%M.bpb,kids=beatsBox.children;
+ for(var i=0;i<kids.length;i++)kids[i].className="beat"+(i===0?" accent":"")+(i===pos?" on":"");
+ var swing=(idx%2===0)?-1:1;
+ document.getElementById("rod").style.transform="rotate("+(swing*16)+"deg)";
+ document.getElementById("bob").style.transform="translateX("+(swing*30)+"px)";
+},30);
+
+/* ---------- 指挥（房主）与跟随 ---------- */
+function applyMetro(data){
+ M.bpm=Math.min(208,Math.max(40,data.bpm||96));M.bpb=data.bpb||4;
+ M.playing=!!data.playing;M.startAtHost=data.startAtHost||0;
+ document.getElementById("bpmNum").textContent=M.bpm;
+ document.getElementById("bpmRange").value=M.bpm;
+ document.querySelectorAll("#sigRow button").forEach(function(b){
+  b.className=(+b.dataset.bpb===M.bpb)?"sel":"";});
+ document.getElementById("playBtn").textContent=M.playing?"⏸ 停止合奏":"▶ 开始合奏";
+ renderBeats();lastBeatShown=-1;
+ if(M.playing)startScheduler();else stopScheduler();
+ renderSync();
+}
+function hostBroadcastMetro(){
+ send("metro",{bpm:M.bpm,bpb:M.bpb,playing:M.playing,startAtHost:M.startAtHost});
+}
+function conductorSet(patch){
+ /* 只有房主能改节拍；未连接时单机自己指挥自己。改速时以未来 600ms 为新起点，全员同时切换。 */
+ var wasPlaying=M.playing;
+ Object.assign(M,patch);
+ if(M.playing)M.startAtHost=Date.now()+clock.offset+600;
+ applyMetro(M);
+ if(normState().connected&&isHost())hostBroadcastMetro();
+ else if(normState().connected&&!isHost()){
+  addSys("只有房主（指挥）能改节拍，已向房主发送请求。");
+  var h=hostId();if(h)send("metro-req",patch,h);
+  /* 本地先按旧状态恢复显示，等房主广播 */
+ }
+}
+document.getElementById("playBtn").addEventListener("click",function(){
+ ensureAudio();
+ if(normState().connected&&!isHost()){
+  var h=hostId();if(h)send("metro-req",{playing:!M.playing},h);
+  addSys("已请房主"+(M.playing?"停止":"开始")+"合奏…");return;
+ }
+ conductorSet({playing:!M.playing});
+ addSys(M.playing?"合奏开始！全员将在同一瞬间听到第一拍。":"合奏停止。");
+});
+var bpmRange=document.getElementById("bpmRange");
+bpmRange.addEventListener("change",function(){conductorSet({bpm:+bpmRange.value});});
+bpmRange.addEventListener("input",function(){document.getElementById("bpmNum").textContent=bpmRange.value;});
+document.getElementById("bpmDown").addEventListener("click",function(){conductorSet({bpm:Math.max(40,M.bpm-1)});});
+document.getElementById("bpmUp").addEventListener("click",function(){conductorSet({bpm:Math.min(208,M.bpm+1)});});
+document.querySelectorAll("#sigRow button").forEach(function(b){
+ b.addEventListener("click",function(){conductorSet({bpb:+b.dataset.bpb});});});
+document.querySelectorAll("#instRow button").forEach(function(b){
+ b.addEventListener("click",function(){M.inst=b.dataset.inst;
+  document.querySelectorAll("#instRow button").forEach(function(x){x.className=x===b?"sel":"";});
+  ensureAudio();playClick(Date.now()+30,true);});});
+var tapTimes=[];
+document.getElementById("tapTempo").addEventListener("click",function(){
+ var now=Date.now();tapTimes=tapTimes.filter(function(t){return now-t<3000;});tapTimes.push(now);
+ if(tapTimes.length>=3){
+  var gaps=[];for(var i=1;i<tapTimes.length;i++)gaps.push(tapTimes[i]-tapTimes[i-1]);
+  var avg=gaps.reduce(function(a,b){return a+b;},0)/gaps.length;
+  conductorSet({bpm:Math.min(208,Math.max(40,Math.round(60000/avg)))});
+ }else addSys("继续敲击定速（至少 3 下）…");
+});
+
+/* ---------- 踩点挑战 ---------- */
+var tapStats={}; /* id -> {n,sumAbs,best} */
+function recordTap(id,err){
+ var s=tapStats[id]||{n:0,sumAbs:0,best:1e9};s.n++;s.sumAbs+=Math.abs(err);
+ s.best=Math.min(s.best,Math.abs(err));tapStats[id]=s;renderScores();
+}
+document.getElementById("tapPad").addEventListener("pointerdown",function(){
+ ensureAudio();
+ if(!M.playing){addSys("先开始合奏，再跟着节拍踩点。");return;}
+ var now=Date.now(),start=startAtLocal(),bm=beatMs();
+ var idx=Math.round((now-start)/bm),err=Math.round(now-(start+idx*bm));
+ var verdict=Math.abs(err)<=30?"🎯 完美！":Math.abs(err)<=80?"👍 很准":err<0?"稍早了":"稍晚了";
+ document.getElementById("tapInfo").textContent=verdict+" 误差 "+(err>0?"+":"")+err+" ms";
+ recordTap(selfId(),err);
+ if(normState().connected)send("tap",{err:err,beat:idx});
+});
+
+/* ---------- 收消息 ---------- */
+msgCbs.push(function(data,from){
+ if(!data||data.app!==APP)return;
+ switch(data.kind){
+  case "metro":if(!isHost())applyMetro(data);break;
+  case "metro-req":if(isHost()){var p={};
+    if(typeof data.bpm==="number")p.bpm=data.bpm;
+    if(typeof data.bpb==="number")p.bpb=data.bpb;
+    if(typeof data.playing==="boolean")p.playing=data.playing;
+    conductorSet(p);addSys(peerName(from)+" 请求调整节拍，已由房主执行。");}break;
+  case "clock-ping":if(isHost())send("clock-pong",{t0:data.t0,tHost:Date.now()},from);break;
+  case "clock-pong":onClockPong(data);break;
+  case "tap":recordTap(from,data.err);flashPeer(from);
+   addMsg(peerName(from)+" 踩点误差 "+(data.err>0?"+":"")+data.err+" ms");break;
+  case "snap-req":if(isHost())send("metro",{bpm:M.bpm,bpb:M.bpb,playing:M.playing,startAtHost:M.startAtHost},from);break;
+ }
+});
+function flashPeer(id){
+ document.querySelectorAll(".peer").forEach(function(el){
+  if(el.dataset.pid===id){el.classList.add("flash");setTimeout(function(){el.classList.remove("flash");},260);}});
+}
+
+/* ---------- 渲染 ---------- */
+var feed=document.getElementById("feed");
+function addMsg(text){var d=document.createElement("div");d.className="msg";d.textContent=text;
+ feed.appendChild(d);feed.scrollTop=feed.scrollHeight;}
+function addSys(text){var d=document.createElement("div");d.className="msg sys";d.textContent=text;
+ feed.appendChild(d);feed.scrollTop=feed.scrollHeight;}
+function renderSync(){
+ var el=document.getElementById("syncInfo"),st=normState();
+ if(!st.connected)el.textContent="时钟同步：单机模式，本地节拍。进房后自动与房主对时。";
+ else if(st.role==="host")el.textContent="你是房主（指挥）：你的时钟是全团基准，改速/起停由你广播，成员在同一未来时刻切换。";
+ else el.textContent="时钟同步：与房主偏移约 "+Math.round(clock.offset)+" ms"+
+  (clock.rtt==null?"（对时中…）":"，往返延迟约 "+Math.round(clock.rtt)+" ms（取最小样本估算，每 5 秒校准）")+
+  "。声音在各设备本地按校准后的时刻发出。";
+}
+function renderScores(){
+ var ul=document.getElementById("scores");ul.textContent="";
+ var rows=Object.keys(tapStats).map(function(id){var s=tapStats[id];
+  return{id:id,avg:Math.round(s.sumAbs/s.n),best:s.best,n:s.n};}).sort(function(a,b){return a.avg-b.avg;});
+ if(!rows.length){var li=document.createElement("li");li.textContent="暂无踩点记录，合奏开始后点大按钮试试";ul.appendChild(li);}
+ rows.forEach(function(r,i){var li=document.createElement("li");
+  var a=document.createElement("span");a.textContent=(i===0?"🏆 ":"")+peerName(r.id)+(r.id===selfId()?"（你）":"");
+  var b=document.createElement("b");b.textContent="平均 ±"+r.avg+" ms · 最佳 ±"+r.best+" ms · "+r.n+" 次";
+  li.appendChild(a);li.appendChild(b);ul.appendChild(li);});
+}
+function renderAll(){
+ var st=normState(),pill=document.getElementById("statusPill"),banner=document.getElementById("banner");
+ if(!LAN){pill.textContent="单机模式";pill.className="pill off";
+  banner.textContent="⚠️ 未检测到星坞局域网联机能力（window.StarDockLAN）。请在星坞 App 内打开本页并先建房/加入房间；现在是功能完整的单机节拍器。";
+  banner.className="glass show";}
+ else if(st.connected){pill.textContent=(st.role==="host"?"已连接 · 你是指挥（房主）":"已连接 · 跟随房主节拍")+(st.room?" · "+st.room:"");
+  pill.className="pill ok";banner.className="glass";banner.textContent="";}
+ else{pill.textContent="未连接";pill.className="pill warn";
+  banner.textContent="⚠️ 已在星坞 App 内，但还没进房间。建房当指挥，或加入朋友的房间跟随节拍；等待时可单机使用。";
+  banner.className="glass show";}
+ var box=document.getElementById("peers");box.textContent="";
+ var ps=normPeers();
+ if(!ps.length){var sp=document.createElement("span");sp.className="peer";sp.textContent="尚未连接（单机节拍器）";box.appendChild(sp);}
+ ps.slice().sort(function(a,b){return(b.host?1:0)-(a.host?1:0);}).forEach(function(p){
+  var el=document.createElement("span");el.dataset.pid=p.id;
+  el.className="peer"+(p.host?" host":"");
+  el.textContent=(p.host?"⭐ ":"")+p.name+(p.host?" · 指挥":"")+(p.self?"（你）":"");
+  box.appendChild(el);});
+ renderSync();
+}
+var wasConnected=false;
+function refreshAll(){
+ renderAll();
+ var st=normState();
+ if(st.connected&&!wasConnected){
+  clock.samples=[];clock.offset=0;clock.rtt=null;
+  clockPing();setTimeout(clockPing,300);setTimeout(clockPing,700);
+  if(st.role==="peer"){var h=hostId();if(h)setTimeout(function(){send("snap-req",{},h);},150);}
+ }
+ wasConnected=st.connected;
+}
+setInterval(refreshAll,1000);
+document.getElementById("langBtn").addEventListener("click",function(){
+ addSys("English UI is on the roadmap; this premium example ships Chinese-first. / 英文界面规划中，本示例中文优先。");});
+renderBeats();renderScores();refreshAll();
+addSys(LAN?"欢迎来到星坞同步节拍。先点「启用声音」，进房后房主指挥、全员同拍。":"单机模式：完整的节拍器 + 踩点挑战，进星坞 App 联机后可多人合奏。");
+})();
+</script>
+</body>
+</html>

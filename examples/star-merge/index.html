@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>折星合成 · 星坞示例小游戏</title>
+<meta name="description" content="滑动合成折纸星：从星尘一路折到终极星。星坞 StarDock 单文件示例，离线可玩。">
+<style>
+  :root{
+    --ink:#f4f7ff; --muted:#b9c7e6; --cream:#ffe9a8; --cream2:#f7d774;
+    --mint:#7fe7c4; --blue:#7cc4ff; --card:rgba(255,255,255,.09);
+    --line:rgba(255,255,255,.22); --shadow:0 18px 44px rgba(0,0,0,.38);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif;
+    color:var(--ink);min-height:100vh;overflow-x:hidden;position:relative;
+    padding:calc(18px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right))
+            calc(36px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+    background:
+      radial-gradient(720px 460px at 12% -6%,rgba(127,231,196,.26),transparent 62%),
+      radial-gradient(680px 520px at 96% 8%,rgba(255,233,168,.20),transparent 60%),
+      linear-gradient(165deg,#07142e 0%,#0b2a52 52%,#0a1f42 100%);
+  }
+  .blob{position:fixed;border-radius:50%;filter:blur(64px);opacity:.5;pointer-events:none;z-index:0}
+  .blob.a{width:320px;height:320px;background:#1d6fb8;top:-110px;left:-90px}
+  .blob.b{width:260px;height:260px;background:#0f766e;bottom:-80px;right:-70px}
+  .wrap{position:relative;z-index:1;max-width:560px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+  .glass{
+    background:linear-gradient(150deg,rgba(255,255,255,.14),rgba(255,255,255,.06));
+    -webkit-backdrop-filter:blur(22px) saturate(160%);backdrop-filter:blur(22px) saturate(160%);
+    border:1px solid var(--line);border-radius:26px;box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.35);
+    padding:18px;
+  }
+  header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+  h1{font-size:26px;margin:0;letter-spacing:.02em}
+  h1 .star{color:var(--cream)}
+  .sub{font-size:13px;color:var(--muted);margin-top:6px;line-height:1.6}
+  .badge{display:inline-block;font-size:11px;font-weight:700;color:#123524;background:linear-gradient(135deg,var(--mint),#b8f4de);
+    padding:4px 10px;border-radius:999px;vertical-align:3px;margin-left:8px}
+  .scores{display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px}
+  .score{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:10px 12px;text-align:center}
+  .score .label{font-size:12px;color:var(--muted);font-weight:600}
+  .score .value{font-size:24px;font-weight:800;color:var(--cream);line-height:1.25;font-variant-numeric:tabular-nums}
+  .score .value.mint{color:var(--mint)}
+  .row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
+  button{
+    font:inherit;font-size:14.5px;font-weight:700;color:var(--ink);cursor:pointer;
+    background:rgba(255,255,255,.12);border:1px solid var(--line);border-radius:15px;
+    padding:11px 18px;box-shadow:0 6px 18px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.35);
+    transition:transform .08s ease,background .15s ease;min-height:44px;
+  }
+  button:active{transform:scale(.96)}
+  button.primary{background:linear-gradient(135deg,var(--cream),var(--cream2));color:#4a3205;border-color:rgba(255,255,255,.55)}
+  button.mint{background:linear-gradient(135deg,var(--mint),#4fd3ac);color:#0b3527;border-color:rgba(255,255,255,.5)}
+  button:disabled{opacity:.42;cursor:not-allowed}
+  button:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+  #boardWrap{padding:14px}
+  #board{
+    display:grid;grid-template-columns:repeat(4,1fr);gap:10px;touch-action:none;user-select:none;-webkit-user-select:none;
+    background:rgba(4,14,34,.42);border:1px solid rgba(255,255,255,.14);border-radius:20px;padding:10px;
+  }
+  .cell{
+    aspect-ratio:1/1;border-radius:16px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;
+    background:rgba(255,255,255,.07);border:1px solid rgba(255,255,255,.10);color:var(--ink);overflow:hidden;text-align:center;
+  }
+  .cell .glyph{font-size:clamp(20px,7vw,32px);line-height:1.05}
+  .cell .name{font-size:clamp(11px,3.4vw,14px);font-weight:800;letter-spacing:.04em}
+  .cell .num{font-size:11px;opacity:.75;font-variant-numeric:tabular-nums}
+  .cell.lv1{background:linear-gradient(145deg,rgba(124,196,255,.34),rgba(124,196,255,.16))}
+  .cell.lv2{background:linear-gradient(145deg,rgba(127,231,196,.38),rgba(127,231,196,.16))}
+  .cell.lv3{background:linear-gradient(145deg,rgba(94,234,212,.5),rgba(45,212,191,.22))}
+  .cell.lv4{background:linear-gradient(145deg,rgba(255,233,168,.72),rgba(247,215,116,.4));color:#4a3205}
+  .cell.lv5{background:linear-gradient(145deg,#ffe9a8,#f5b942);color:#4a3205;box-shadow:0 6px 20px rgba(245,185,66,.35)}
+  .cell.lv6{background:linear-gradient(145deg,#ffd166,#fb923c);color:#4a2405;box-shadow:0 6px 22px rgba(251,146,60,.4)}
+  .cell.lv7{background:linear-gradient(145deg,#fda4af,#f472b6);color:#4c0519;box-shadow:0 6px 22px rgba(244,114,182,.42)}
+  .cell.lv8{background:linear-gradient(145deg,#c4b5fd,#818cf8);color:#1e1b4b;box-shadow:0 6px 24px rgba(129,140,248,.5)}
+  .cell.lv9{background:linear-gradient(145deg,#7dd3fc,#38bdf8 55%,#818cf8);color:#082f49;box-shadow:0 6px 26px rgba(56,189,248,.55)}
+  .cell.lv10{background:linear-gradient(145deg,#a7f3d0,#34d399 55%,#0ea5e9);color:#052e22;box-shadow:0 6px 28px rgba(52,211,153,.55)}
+  .cell.lv11{background:linear-gradient(145deg,#fff7d6,#ffe9a8 45%,#f7d774);color:#4a3205;
+    box-shadow:0 0 0 2px rgba(255,233,168,.8),0 8px 34px rgba(255,217,102,.75)}
+  @keyframes pop{0%{transform:scale(.55)}60%{transform:scale(1.14)}100%{transform:scale(1)}}
+  @keyframes born{0%{transform:scale(.2);opacity:0}100%{transform:scale(1);opacity:1}}
+  .cell.merged{animation:pop .22s ease}
+  .cell.born{animation:born .2s ease}
+  #status{font-size:14.5px;font-weight:700;text-align:center;min-height:22px;color:var(--cream)}
+  .legend{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+  .legend span{font-size:12px;color:var(--muted);background:rgba(255,255,255,.08);
+    border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:4px 10px}
+  .legend b{color:var(--cream)}
+  footer{font-size:12px;color:var(--muted);text-align:center;line-height:1.8;padding:0 6px}
+  @media (prefers-reduced-motion:reduce){.cell.merged,.cell.born{animation:none}button{transition:none}}
+</style>
+</head>
+<body>
+<div class="blob a"></div><div class="blob b"></div>
+<div class="wrap">
+
+  <header class="glass">
+    <div>
+      <h1><span class="star">★</span> 折星合成<span class="badge">星坞示例 · 小游戏</span></h1>
+      <div class="sub">滑动棋盘，让两颗相同的星相撞折成更大的星。从「星尘」一路折到「终极星」，棋盘塞满且无路可走时本局结束。</div>
+    </div>
+    <button id="soundBtn" type="button" aria-pressed="true">🔊 音效开</button>
+  </header>
+
+  <section class="scores" aria-label="分数">
+    <div class="score"><div class="label">本局分数</div><div class="value" id="score">0</div></div>
+    <div class="score"><div class="label">历史最高</div><div class="value mint" id="best">0</div></div>
+    <div class="score"><div class="label">最大星</div><div class="value" id="maxStar">—</div></div>
+  </section>
+
+  <section class="glass" id="boardWrap">
+    <div id="board" role="grid" aria-label="折星合成棋盘，在棋盘上滑动移动"></div>
+    <div style="height:12px"></div>
+    <div id="status" role="status">在棋盘上上下左右滑动，或用方向键 / WASD。</div>
+    <div style="height:12px"></div>
+    <div class="row" style="justify-content:center">
+      <button class="primary" id="restartBtn" type="button">重新开始</button>
+      <button class="mint" id="undoBtn" type="button">悔一步</button>
+    </div>
+  </section>
+
+  <section class="glass">
+    <div class="legend" id="legend" aria-label="合成路线"></div>
+    <div class="sub" style="text-align:center;margin-top:12px">
+      玩法：每次滑动，所有星向同一方向靠拢；两颗同级星相撞合成下一级并得分（得分为合成星的分值）。
+      每次有效滑动后随机出现一颗新星（九成星尘、一成星屑）。进度与最高分保存在本机，关掉重开可继续。
+    </div>
+  </section>
+
+  <footer>星坞 StarDock 单文件示例 · 无外部依赖，离线可玩 · 仅使用本机 localStorage 保存分数与进度，不联网、不收集数据。</footer>
+</div>
+
+<script>
+(function(){
+"use strict";
+var SIZE = 4;
+var LEVELS = ["","星尘","星屑","小星","折星","幸运星","星灯","星河","星云","星系","宇宙星","终极星"];
+var GLYPHS = ["","✦","✧","☆","★","★","✪","✵","✹","✺","❋","★"];
+var KEY_BEST = "stardock-example-star-merge-best";
+var KEY_SAVE = "stardock-example-star-merge-save";
+
+var board, score, best, prev, won, over;
+var boardEl = document.getElementById("board");
+var scoreEl = document.getElementById("score");
+var bestEl  = document.getElementById("best");
+var maxEl   = document.getElementById("maxStar");
+var statusEl= document.getElementById("status");
+var undoBtn = document.getElementById("undoBtn");
+var restartBtn = document.getElementById("restartBtn");
+
+function emptyBoard(){ var b=[]; for(var i=0;i<SIZE*SIZE;i++) b.push(0); return b; }
+function idx(r,c){ return r*SIZE+c; }
+function store(k,v){ try{ localStorage.setItem(k,v); }catch(e){} }
+function read(k){ try{ return localStorage.getItem(k); }catch(e){ return null; } }
+
+function spawn(b){
+  var empty=[];
+  for(var i=0;i<b.length;i++) if(b[i]===0) empty.push(i);
+  if(!empty.length) return -1;
+  var at = empty[Math.floor(Math.random()*empty.length)];
+  b[at] = Math.random()<0.9 ? 1 : 2;
+  return at;
+}
+
+/* 把一行（4 格）向左压缩合并；返回 {line, gained, mergedAt:[下标]} */
+function mergeLine(line){
+  var vals = line.filter(function(v){ return v!==0; });
+  var out = [], gained = 0, mergedAt = [];
+  for(var i=0;i<vals.length;i++){
+    if(i+1<vals.length && vals[i]===vals[i+1] && vals[i]<LEVELS.length-1){
+      var lv = vals[i]+1;
+      out.push(lv); gained += Math.pow(2,lv); mergedAt.push(out.length-1); i++;
+    }else{
+      out.push(vals[i]);
+    }
+  }
+  while(out.length<SIZE) out.push(0);
+  return {line:out, gained:gained, mergedAt:mergedAt};
+}
+
+/* dir: 0左 1右 2上 3下。返回 {board, gained, changed, merged:[棋盘下标]} */
+function moveBoard(b, dir){
+  var next = emptyBoard(), gained = 0, merged = [];
+  for(var i=0;i<SIZE;i++){
+    var line=[], pos=[];
+    for(var j=0;j<SIZE;j++){
+      var r,c;
+      if(dir===0){ r=i; c=j; }            /* 左：行从左读 */
+      else if(dir===1){ r=i; c=SIZE-1-j; } /* 右：行从右读 */
+      else if(dir===2){ r=j; c=i; }        /* 上：列从上读 */
+      else { r=SIZE-1-j; c=i; }            /* 下：列从下读 */
+      line.push(b[idx(r,c)]); pos.push(idx(r,c));
+    }
+    var res = mergeLine(line);
+    gained += res.gained;
+    for(var k=0;k<SIZE;k++) next[pos[k]] = res.line[k];
+    res.mergedAt.forEach(function(k){ merged.push(pos[k]); });
+  }
+  var changed = false;
+  for(var m=0;m<b.length;m++) if(next[m]!==b[m]){ changed=true; break; }
+  return {board:next, gained:gained, changed:changed, merged:merged};
+}
+
+function hasMoves(b){
+  for(var i=0;i<b.length;i++) if(b[i]===0) return true;
+  for(var r=0;r<SIZE;r++) for(var c=0;c<SIZE;c++){
+    var v=b[idx(r,c)];
+    if(v>=LEVELS.length-1) continue; /* 终极星不能再合成，不算可走 */
+    if(c+1<SIZE && b[idx(r,c+1)]===v) return true;
+    if(r+1<SIZE && b[idx(r+1,c)]===v) return true;
+  }
+  return false;
+}
+function maxLevel(b){ var m=0; for(var i=0;i<b.length;i++) if(b[i]>m) m=b[i]; return m; }
+
+function save(){
+  store(KEY_BEST, String(best));
+  store(KEY_SAVE, JSON.stringify({board:board,score:score,won:won,over:over}));
+}
+function render(fx){
+  fx = fx || {};
+  boardEl.textContent = "";
+  for(var i=0;i<board.length;i++){
+    var lv = board[i];
+    var cell = document.createElement("div");
+    cell.className = "cell" + (lv? " lv"+lv : "");
+    if(fx.merged && fx.merged.indexOf(i)>=0) cell.className += " merged";
+    if(fx.born === i) cell.className += " born";
+    cell.setAttribute("role","gridcell");
+    if(lv){
+      var g=document.createElement("div"); g.className="glyph"; g.textContent=GLYPHS[lv];
+      var n=document.createElement("div"); n.className="name"; n.textContent=LEVELS[lv];
+      var num=document.createElement("div"); num.className="num"; num.textContent=String(Math.pow(2,lv));
+      cell.appendChild(g); cell.appendChild(n); cell.appendChild(num);
+      cell.setAttribute("aria-label", LEVELS[lv]+" "+Math.pow(2,lv)+" 分");
+    }
+    boardEl.appendChild(cell);
+  }
+  scoreEl.textContent = String(score);
+  bestEl.textContent = String(best);
+  var ml = maxLevel(board);
+  maxEl.textContent = ml ? LEVELS[ml] : "—";
+  undoBtn.disabled = !prev;
+}
+function setStatus(text){ statusEl.textContent = text; }
+
+/* 音效（可选，本机合成；合成等级越高音越高） */
+var soundOn=true, audioCtx=null;
+try{ soundOn=localStorage.getItem("stardock-example-star-merge-sound")!=="off"; }catch(e){}
+var soundBtn=document.getElementById("soundBtn");
+function paintSound(){
+  soundBtn.textContent=soundOn?"🔊 音效开":"🔇 音效关";
+  soundBtn.setAttribute("aria-pressed",soundOn?"true":"false");
+}
+soundBtn.addEventListener("click",function(){
+  soundOn=!soundOn; paintSound();
+  store("stardock-example-star-merge-sound",soundOn?"on":"off");
+  if(soundOn) tone(880,0);
+});
+function tone(freq,delay){
+  if(!soundOn) return;
+  try{
+    if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    if(audioCtx.state==="suspended") audioCtx.resume();
+    var osc=audioCtx.createOscillator(), gain=audioCtx.createGain();
+    var t0=audioCtx.currentTime+(delay||0);
+    osc.type="sine"; osc.frequency.value=freq;
+    gain.gain.setValueAtTime(0.0001,t0);
+    gain.gain.exponentialRampToValueAtTime(0.18,t0+0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001,t0+0.4);
+    osc.connect(gain); gain.connect(audioCtx.destination);
+    osc.start(t0); osc.stop(t0+0.45);
+  }catch(e){}
+}
+paintSound();
+
+function doMove(dir){
+  if(over){ setStatus("本局已结束，点「重新开始」再折一局。"); return; }
+  var res = moveBoard(board, dir);
+  if(!res.changed){ setStatus("这个方向动不了，换个方向试试。"); return; }
+  prev = {board:board.slice(), score:score, won:won};
+  board = res.board;
+  score += res.gained;
+  if(score>best) best = score;
+  var born = spawn(board);
+  var ml = maxLevel(board);
+  if(res.merged.length){
+    var topMerged=0;
+    res.merged.forEach(function(i){ if(board[i]>topMerged) topMerged=board[i]; });
+    tone(440*Math.pow(2,(topMerged-1)/6),0);
+    if(res.merged.length>1) tone(440*Math.pow(2,(topMerged-1)/6)*1.335,0.07);
+    if(navigator.vibrate){ try{ navigator.vibrate(25); }catch(e){} }
+  }else{
+    tone(330,0);
+  }
+  if(ml>=LEVELS.length-1 && !won){
+    won = true;
+    [880,1174.66,1567.98].forEach(function(f,i){ tone(f,i*0.14); });
+    setStatus("★ 你折出了终极星！可以继续挑战更高分，或重新开始。");
+  }else if(!hasMoves(board)){
+    over = true;
+    setStatus("棋盘塞满啦，本局得分 "+score+"，最大星是「"+LEVELS[ml]+"」。点重新开始再来一局。");
+  }else if(res.gained>0){
+    setStatus("合成成功 +"+res.gained+" 分，继续！");
+  }else{
+    setStatus("在棋盘上上下左右滑动，或用方向键 / WASD。");
+  }
+  save(); render({merged:res.merged, born:born});
+}
+
+function newGame(){
+  board = emptyBoard(); score = 0; prev = null; won = false; over = false;
+  spawn(board); spawn(board);
+  save(); render();
+  setStatus("新局开始：在棋盘上上下左右滑动，或用方向键 / WASD。");
+}
+
+var restartArmed = false, restartTimer = null;
+restartBtn.addEventListener("click", function(){
+  if(score>0 && !over && !restartArmed){
+    restartArmed = true;
+    restartBtn.textContent = "确认重开？再点一次";
+    clearTimeout(restartTimer);
+    restartTimer = setTimeout(function(){
+      restartArmed=false; restartBtn.textContent="重新开始";
+    },3000);
+    return;
+  }
+  restartArmed=false; restartBtn.textContent="重新开始";
+  newGame();
+});
+undoBtn.addEventListener("click", function(){
+  if(!prev) return;
+  board = prev.board; score = prev.score; won = prev.won; over = false; prev = null;
+  save(); render();
+  setStatus("已悔一步，重新想想往哪折。");
+});
+
+/* 键盘 */
+document.addEventListener("keydown", function(e){
+  var map = {ArrowLeft:0,ArrowRight:1,ArrowUp:2,ArrowDown:3,
+             a:0,d:1,w:2,s:3,A:0,D:1,W:2,S:3};
+  if(e.key in map){ e.preventDefault(); doMove(map[e.key]); }
+});
+
+/* 触摸 / 鼠标滑动 */
+var startX=0, startY=0, tracking=false;
+boardEl.addEventListener("pointerdown", function(e){
+  tracking=true; startX=e.clientX; startY=e.clientY;
+});
+boardEl.addEventListener("pointerup", function(e){
+  if(!tracking) return; tracking=false;
+  var dx=e.clientX-startX, dy=e.clientY-startY;
+  if(Math.max(Math.abs(dx),Math.abs(dy))<24) return;
+  if(Math.abs(dx)>Math.abs(dy)) doMove(dx>0?1:0);
+  else doMove(dy>0?3:2);
+});
+boardEl.addEventListener("pointercancel", function(){ tracking=false; });
+
+/* 合成路线图例 */
+(function(){
+  var legend=document.getElementById("legend");
+  for(var lv=1;lv<LEVELS.length;lv++){
+    var s=document.createElement("span");
+    var b=document.createElement("b"); b.textContent=GLYPHS[lv]+" "+LEVELS[lv];
+    s.appendChild(b);
+    s.appendChild(document.createTextNode(" "+Math.pow(2,lv)+(lv<LEVELS.length-1?" →":"")));
+    legend.appendChild(s);
+  }
+})();
+
+/* 启动：恢复进度或开新局 */
+best = parseInt(read(KEY_BEST)||"0",10) || 0;
+(function(){
+  var raw = read(KEY_SAVE), restored=false;
+  if(raw){
+    try{
+      var data = JSON.parse(raw);
+      if(data && Array.isArray(data.board) && data.board.length===SIZE*SIZE &&
+         data.board.every(function(v){ return Number.isInteger(v)&&v>=0&&v<LEVELS.length; })){
+        board=data.board; score=+data.score||0; won=!!data.won; over=!!data.over;
+        prev=null; restored=true;
+        render();
+        setStatus(over ? "上局已结束，点「重新开始」再折一局。"
+                       : "已恢复上次进度，继续折星吧。");
+      }
+    }catch(e){}
+  }
+  if(!restored) newGame();
+})();
+})();
+</script>
+</body>
+</html>

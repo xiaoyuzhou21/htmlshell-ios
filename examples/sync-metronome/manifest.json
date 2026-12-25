@@ -1,0 +1,21 @@
+{
+  "formatVersion": 1,
+  "name": "星坞同步节拍",
+  "version": "1.0.0",
+  "author": "xiaoyuzhou21",
+  "description": "同一 Wi-Fi 多人同步节拍器：房主指挥、全员同拍、踩点误差排行榜。试验性局域网明文传输，请勿发送敏感信息。",
+  "icon": "icon.png",
+  "entry": "index.html",
+  "permissions": [
+    "lan",
+    "storage"
+  ],
+  "lan": {
+    "supported": true,
+    "required": false,
+    "protocol": "stardock-lan/1"
+  },
+  "themeColor": "#0b2a4a",
+  "id": "com.xiaoyuzhou21.sync-metronome",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

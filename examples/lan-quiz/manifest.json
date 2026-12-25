@@ -1,0 +1,20 @@
+{
+  "formatVersion": 1,
+  "name": "星光抢答王",
+  "version": "1.0.0",
+  "author": "星坞 StarDock 示例库",
+  "description": "同一 Wi-Fi 多人抢答：出题、15 秒抢答、速度计分与排行榜全同步；无联机时自动单机模式。局域网明文传输，勿传敏感信息。",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "permissions": [
+    "lan",
+    "storage"
+  ],
+  "lan": {
+    "supported": true,
+    "required": false,
+    "protocol": "stardock-lan/1"
+  },
+  "id": "com.xiaoyuzhou21.lan-quiz",
+  "license": "PolyForm-Noncommercial-1.0.0"
+}

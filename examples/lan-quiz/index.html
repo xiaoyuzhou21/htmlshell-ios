@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星光抢答王 · 星坞联机示例</title>
+<meta name="description" content="同一 Wi-Fi 多人抢答：出题、抢答、计分、排行榜全同步。星坞 StarDock 局域网联机示例，单机也能玩。">
+<style>
+  :root{
+    --ink:#f4f7ff; --muted:#b9c7e6; --cream:#ffe9a8; --cream2:#f7d774;
+    --mint:#7fe7c4; --blue:#7cc4ff; --rose:#fda4af; --card:rgba(255,255,255,.09);
+    --line:rgba(255,255,255,.22); --shadow:0 18px 44px rgba(0,0,0,.38);
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei","Segoe UI",Roboto,sans-serif;
+    color:var(--ink);min-height:100vh;overflow-x:hidden;position:relative;
+    padding:calc(18px + env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right))
+            calc(36px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left));
+    background:
+      radial-gradient(720px 460px at 12% -6%,rgba(127,231,196,.26),transparent 62%),
+      radial-gradient(680px 520px at 96% 8%,rgba(255,233,168,.20),transparent 60%),
+      linear-gradient(165deg,#07142e 0%,#0b2a52 52%,#0a1f42 100%);
+  }
+  .blob{position:fixed;border-radius:50%;filter:blur(64px);opacity:.5;pointer-events:none;z-index:0}
+  .blob.a{width:320px;height:320px;background:#1d6fb8;top:-110px;left:-90px}
+  .blob.b{width:260px;height:260px;background:#0f766e;bottom:-80px;right:-70px}
+  .wrap{position:relative;z-index:1;max-width:620px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+  .glass{
+    background:linear-gradient(150deg,rgba(255,255,255,.14),rgba(255,255,255,.06));
+    -webkit-backdrop-filter:blur(22px) saturate(160%);backdrop-filter:blur(22px) saturate(160%);
+    border:1px solid var(--line);border-radius:26px;box-shadow:var(--shadow),inset 0 1px 0 rgba(255,255,255,.35);
+    padding:18px;
+  }
+  header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap}
+  h1{font-size:26px;margin:0;letter-spacing:.02em}
+  h1 .star{color:var(--cream)}
+  h2{font-size:16px;margin:0 0 12px}
+  .sub{font-size:13px;color:var(--muted);margin-top:6px;line-height:1.6}
+  .badge{display:inline-block;font-size:11px;font-weight:700;color:#4a3205;background:linear-gradient(135deg,var(--cream),var(--cream2));
+    padding:4px 10px;border-radius:999px;vertical-align:3px;margin-left:8px}
+  .row{display:flex;gap:9px;flex-wrap:wrap;align-items:center}
+  button{
+    font:inherit;font-size:14.5px;font-weight:700;color:var(--ink);cursor:pointer;
+    background:rgba(255,255,255,.12);border:1px solid var(--line);border-radius:15px;
+    padding:11px 18px;box-shadow:0 6px 18px rgba(0,0,0,.22),inset 0 1px 0 rgba(255,255,255,.35);
+    transition:transform .08s ease,background .15s ease;min-height:44px;
+  }
+  button:active{transform:scale(.96)}
+  button.primary{background:linear-gradient(135deg,var(--cream),var(--cream2));color:#4a3205;border-color:rgba(255,255,255,.55)}
+  button.mint{background:linear-gradient(135deg,var(--mint),#4fd3ac);color:#0b3527;border-color:rgba(255,255,255,.5)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+  .pill{font-size:12.5px;font-weight:700;padding:7px 13px;border-radius:999px;
+    background:rgba(255,255,255,.12);border:1px solid var(--line);white-space:nowrap}
+  .pill.ok{color:var(--mint)} .pill.warn{color:var(--cream)} .pill.off{color:var(--rose)}
+  #banner{display:none;font-size:14px;line-height:1.7;color:#ffe4c7;
+    background:linear-gradient(150deg,rgba(251,146,60,.28),rgba(251,146,60,.12));
+    border-color:rgba(251,146,60,.55)}
+  #banner.show{display:block}
+  #peers{display:flex;gap:8px;flex-wrap:wrap}
+  .peer{font-size:13px;font-weight:600;padding:8px 14px;border-radius:999px;min-height:38px}
+  .peer.host{border-color:rgba(255,233,168,.8);color:var(--cream)}
+  .peer.me{background:rgba(127,231,196,.18)}
+  .peer.answered{box-shadow:0 0 0 2px rgba(127,231,196,.65)}
+  #toast{min-height:22px;text-align:center;font-size:14px;font-weight:700;color:var(--mint)}
+  #roundInfo{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  #roundLabel{font-size:13px;font-weight:800;color:var(--muted);letter-spacing:.08em}
+  #myScore{font-size:14px;font-weight:800;color:var(--cream)}
+  #timerBarWrap{height:12px;border-radius:999px;background:rgba(255,255,255,.12);
+    border:1px solid rgba(255,255,255,.16);overflow:hidden;margin:12px 0 16px}
+  #timerBar{height:100%;width:100%;border-radius:999px;
+    background:linear-gradient(90deg,var(--mint),var(--cream2),#fb923c);
+    transition:width .12s linear}
+  #question{font-size:clamp(19px,5.4vw,24px);font-weight:800;line-height:1.5;min-height:72px;
+    display:flex;align-items:center}
+  #options{display:grid;grid-template-columns:1fr;gap:10px;margin-top:14px}
+  @media (min-width:560px){#options{grid-template-columns:1fr 1fr}}
+  .opt{text-align:left;font-size:16px;padding:16px;border-radius:18px;line-height:1.45;min-height:60px}
+  .opt .letter{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;
+    border-radius:50%;background:rgba(255,255,255,.16);border:1px solid var(--line);
+    font-size:13px;font-weight:800;margin-right:10px;vertical-align:-7px}
+  .opt.picked{border-color:var(--blue);box-shadow:0 0 0 2px rgba(124,196,255,.6)}
+  .opt.correct{background:linear-gradient(135deg,rgba(127,231,196,.85),rgba(79,211,172,.7));color:#0b3527;border-color:rgba(255,255,255,.6)}
+  .opt.wrong{background:linear-gradient(135deg,rgba(253,164,175,.85),rgba(244,114,182,.65));color:#4c0519;border-color:rgba(255,255,255,.6)}
+  @keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+  .opt.wrong{animation:shake .3s ease}
+  #status{text-align:center;font-size:14.5px;font-weight:700;color:var(--cream);min-height:44px;
+    display:flex;align-items:center;justify-content:center;line-height:1.55;margin-top:14px}
+  #startBtn{width:100%;font-size:17px;padding:15px;border-radius:18px}
+  ul#board{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+  ul#board li{display:flex;align-items:center;gap:11px;background:var(--card);
+    border:1px solid var(--line);border-radius:16px;padding:11px 14px;font-size:15px}
+  ul#board li.first{border-color:rgba(255,233,168,.8);background:rgba(255,233,168,.14)}
+  .rank{font-size:17px;width:30px;text-align:center;flex:none}
+  .who{flex:1;min-width:0;word-break:break-word;font-weight:700}
+  .detail{font-size:12.5px;color:var(--muted);font-weight:600}
+  .pts{font-size:17px;font-weight:800;color:var(--cream);font-variant-numeric:tabular-nums}
+  .gain{font-size:12.5px;font-weight:800;color:var(--mint);min-width:52px;text-align:right}
+  footer{font-size:12px;color:var(--muted);text-align:center;line-height:1.8;padding:0 6px}
+  @media (prefers-reduced-motion:reduce){.opt.wrong{animation:none}#timerBar,button{transition:none}}
+</style>
+</head>
+<body>
+<div class="blob a"></div><div class="blob b"></div>
+<div class="wrap">
+
+  <header class="glass">
+    <div>
+      <h1><span class="star">★</span> 星光抢答王<span class="badge">联机试验性</span></h1>
+      <div class="sub">同一 Wi-Fi 多人抢答：任意一人出题，全员 15 秒内作答，答对得分、越快分越高，排行榜实时同步。局域网明文传输，请勿发送敏感信息。</div>
+    </div>
+    <div class="row">
+      <span class="pill off" id="statusPill">检测联机中…</span>
+      <button id="soundBtn" type="button" aria-pressed="true">🔊 音效开</button>
+    </div>
+  </header>
+
+  <div class="glass" id="banner" role="alert"></div>
+
+  <section class="glass">
+    <h2>👥 房间成员 <span class="sub" style="margin:0">（点其他成员可定向发一个「加油」）</span></h2>
+    <div id="peers"></div>
+    <div id="toast" role="status"></div>
+  </section>
+
+  <section class="glass" aria-label="抢答区">
+    <div id="roundInfo">
+      <span id="roundLabel">尚未开始</span>
+      <span id="myScore">我的分数 0</span>
+    </div>
+    <div id="timerBarWrap" aria-hidden="true"><div id="timerBar"></div></div>
+    <div id="question">准备好了吗？任意一人点「开始抢答」，题目会同步到所有人屏幕。</div>
+    <div id="options"></div>
+    <div id="status" role="status"></div>
+    <button class="primary" id="startBtn" type="button">开始抢答</button>
+  </section>
+
+  <section class="glass" aria-label="排行榜">
+    <h2>🏆 排行榜</h2>
+    <ul id="board"></ul>
+    <div class="sub" id="boardEmpty">还没有分数。开一局抢答，排行榜就会动起来。</div>
+  </section>
+
+  <footer>星坞 StarDock 局域网联机示例 · 建房/加入在 App 原生界面完成，本页只负责玩 · 题目与计分都在本机运行，无外部依赖。</footer>
+</div>
+
+<script>
+(function(){
+"use strict";
+/* 题库：answer 为 options 中的正确下标；出题时按 round 种子打乱选项顺序，各机一致 */
+var QUESTIONS = [
+  {q:"地球绕太阳公转一周大约需要多久？", options:["365 天","30 天","7 天","24 小时"], answer:0},
+  {q:"水的化学式是？", options:["CO₂","H₂O","O₂","NaCl"], answer:1},
+  {q:"中国最长的河流是？", options:["黄河","珠江","长江","黑龙江"], answer:2},
+  {q:"「一打」等于多少个？", options:["10 个","12 个","20 个","6 个"], answer:1},
+  {q:"光在真空中的速度大约是每秒多少公里？", options:["3 万公里","30 万公里","300 公里","1000 公里"], answer:1},
+  {q:"大熊猫主要以什么为食？", options:["竹子","鱼","蜂蜜","树叶"], answer:0},
+  {q:"传统说法中，彩虹有几种颜色？", options:["5 种","6 种","7 种","9 种"], answer:2},
+  {q:"平面三角形的内角和是多少度？", options:["90°","180°","270°","360°"], answer:1},
+  {q:"月亮是绕着什么转的？", options:["太阳","火星","地球","金星"], answer:2},
+  {q:"世界最高峰是？", options:["乔戈里峰","珠穆朗玛峰","干城章嘉峰","洛子峰"], answer:1},
+  {q:"标准钢琴有多少个琴键？", options:["76 个","88 个","96 个","108 个"], answer:1},
+  {q:"北半球一年中白天最长的一天通常是？", options:["春分","夏至","秋分","冬至"], answer:1},
+  {q:"人体最大的器官是？", options:["肝脏","心脏","皮肤","肺"], answer:2},
+  {q:"声音不能在什么环境中传播？", options:["水中","空气中","真空中","钢铁中"], answer:2},
+  {q:"植物光合作用会释放什么气体？", options:["二氧化碳","氧气","氮气","氢气"], answer:1},
+  {q:"1 公斤等于多少克？", options:["100 克","500 克","1000 克","10000 克"], answer:2},
+  {q:"太阳系中体积最大的行星是？", options:["土星","木星","海王星","地球"], answer:1},
+  {q:"蜘蛛有几条腿？", options:["6 条","8 条","10 条","12 条"], answer:1},
+  {q:"冬天呼出的「白气」主要是？", options:["烟","水蒸气凝结成的小水滴","二氧化碳","灰尘"], answer:1},
+  {q:"企鹅主要生活在哪个半球？", options:["北半球","南半球","只在赤道","只在北极"], answer:1},
+  {q:"一年有几个节气？", options:["12 个","20 个","24 个","36 个"], answer:2},
+  {q:"哪种动物被称为「沙漠之舟」？", options:["马","骆驼","驴","牦牛"], answer:1},
+  {q:"电灯泡的发明常归功于谁的改良与推广？", options:["爱迪生","牛顿","达尔文","伽利略"], answer:0},
+  {q:"「三人行，必有我师焉」出自哪部典籍？", options:["《孟子》","《论语》","《庄子》","《诗经》"], answer:1}
+];
+var SECONDS = 15;
+
+/* ---------- StarDockLAN 接入（send / broadcast / onMessage / peers / state） ---------- */
+var LAN = window.StarDockLAN || null;
+var hasApi = !!(LAN && LAN.available);
+function lanState(){ if(!hasApi) return {}; try{ return LAN.state()||{}; }catch(e){ return {}; } }
+function isConnected(){ return !!lanState().connected; }
+function peerList(){
+  if(hasApi){ try{ var ps=LAN.peers(); if(Array.isArray(ps)) return ps; }catch(e){} }
+  return [];
+}
+function selfId(){ return lanState().selfId || "local"; }
+function peerName(id){
+  var ps=peerList();
+  for(var i=0;i<ps.length;i++) if(ps[i].id===id) return String(ps[i].name||id).slice(0,24);
+  return id===selfId() ? "我" : String(id||"?").slice(0,8);
+}
+function broadcast(data){
+  if(!isConnected()) return false;
+  try{ LAN.broadcast(data); return true; }catch(e){ return false; }
+}
+function sendTo(data, peerId){
+  if(!isConnected()) return false;
+  try{ LAN.send(data, peerId); return true; }catch(e){ return false; }
+}
+
+/* ---------- 音效（可选，本机合成） ---------- */
+var soundOn = true, audioCtx = null;
+var soundBtn = document.getElementById("soundBtn");
+try{ soundOn = localStorage.getItem("stardock-example-lan-quiz-sound") !== "off"; }catch(e){}
+function paintSound(){
+  soundBtn.textContent = soundOn ? "🔊 音效开" : "🔇 音效关";
+  soundBtn.setAttribute("aria-pressed", soundOn?"true":"false");
+}
+soundBtn.addEventListener("click", function(){
+  soundOn=!soundOn; paintSound();
+  try{ localStorage.setItem("stardock-example-lan-quiz-sound", soundOn?"on":"off"); }catch(e){}
+  if(soundOn) beep([880]);
+});
+function beep(freqs){
+  if(!soundOn) return;
+  try{
+    if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    if(audioCtx.state==="suspended") audioCtx.resume();
+    freqs.forEach(function(freq,i){
+      var osc=audioCtx.createOscillator(), gain=audioCtx.createGain();
+      var t0=audioCtx.currentTime+i*0.14;
+      osc.type="sine"; osc.frequency.value=freq;
+      gain.gain.setValueAtTime(0.0001,t0);
+      gain.gain.exponentialRampToValueAtTime(0.2,t0+0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001,t0+0.45);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(t0); osc.stop(t0+0.5);
+    });
+  }catch(e){}
+}
+paintSound();
+
+/* ---------- 游戏状态 ---------- */
+var phase = "idle";            /* idle | answering | revealed */
+var round = 0, roundNo = 0, qIndex = -1, order = [0,1,2,3];
+var startAt = 0, tickTimer = null;
+var answers = {};              /* peerId -> {choice, elapsed} */
+var scores = {};               /* peerId -> {score, correct, played} */
+var lastGain = {};             /* peerId -> 本轮得分 */
+var recentQ = [];
+
+var pill=document.getElementById("statusPill"), banner=document.getElementById("banner"),
+    peersEl=document.getElementById("peers"), toastEl=document.getElementById("toast"),
+    roundLabel=document.getElementById("roundLabel"), myScoreEl=document.getElementById("myScore"),
+    timerBar=document.getElementById("timerBar"), questionEl=document.getElementById("question"),
+    optionsEl=document.getElementById("options"), statusEl=document.getElementById("status"),
+    startBtn=document.getElementById("startBtn"), boardEl=document.getElementById("board"),
+    boardEmpty=document.getElementById("boardEmpty");
+
+function toast(text){
+  toastEl.textContent=text;
+  clearTimeout(toast._t);
+  toast._t=setTimeout(function(){ toastEl.textContent=""; },3500);
+}
+function ensureScore(id){
+  if(!scores[id]) scores[id]={score:0,correct:0,played:0};
+  return scores[id];
+}
+
+/* ---------- 状态横幅 / 成员 ---------- */
+function refreshStatus(){
+  if(!hasApi){
+    pill.textContent="单机模式"; pill.className="pill off";
+    banner.textContent="⚠️ 未检测到星坞局域网联机能力（window.StarDockLAN）。想多人玩：请在星坞 App 内打开本页，先在 App 里建房或加入房间（同一 Wi-Fi，4 位配对码）。现在是单机模式，可以自己抢答练手，分数只记在本机。";
+    banner.className="glass show";
+    return;
+  }
+  var s=lanState();
+  if(s.connected){
+    pill.textContent=(s.role==="host"?"已连接 · 你是主机":"已连接 · 已加入房间")+(s.room?" · "+s.room:"");
+    pill.className="pill ok"; banner.className="glass"; banner.textContent="";
+  }else{
+    pill.textContent="未连接房间"; pill.className="pill warn";
+    banner.textContent="⚠️ 已在星坞 App 内，但还没有连接房间。请先在 App 的联机界面建房（把 4 位配对码告诉朋友）或加入朋友的房间，再回来抢答。现在是单机模式。";
+    banner.className="glass show";
+  }
+}
+function renderPeers(){
+  peersEl.textContent="";
+  var ps=peerList();
+  if(!ps.length){
+    var solo=document.createElement("button");
+    solo.type="button"; solo.className="peer me"; solo.textContent="⭐ 我（单机）";
+    solo.addEventListener("click",function(){ toast("单机模式：连上房间后，点其他成员可定向发「加油」。"); });
+    peersEl.appendChild(solo);
+    return;
+  }
+  ps.slice().sort(function(a,b){ return (b.host?1:0)-(a.host?1:0); }).forEach(function(p){
+    var b=document.createElement("button");
+    b.type="button";
+    b.className="peer"+(p.host?" host":"")+(p.id===selfId()?" me":"")
+      +(phase==="answering" && answers[p.id] ? " answered":"");
+    b.textContent=(p.host?"⭐ ":"")+String(p.name||p.id).slice(0,24)
+      +(p.host?" · 主机":"")+(p.id===selfId()?"（你）":"")
+      +(phase==="answering" && answers[p.id] ? " ✓已答":"");
+    b.addEventListener("click",function(){
+      if(p.id===selfId()){ toast("这是你自己。点其他成员可定向发「加油」。"); return; }
+      if(sendTo({kind:"quiz-poke"}, p.id)) toast("已给「"+peerName(p.id)+"」发了加油 💪");
+      else toast("还没连上房间，发不出去。先在 App 里建房/加入。");
+    });
+    peersEl.appendChild(b);
+  });
+}
+
+/* ---------- 排行榜 ---------- */
+function renderBoard(){
+  var ids=Object.keys(scores);
+  boardEmpty.style.display=ids.length?"none":"block";
+  boardEl.textContent="";
+  ids.map(function(id){ return {id:id,s:scores[id]}; })
+     .sort(function(a,b){ return b.s.score-a.s.score || b.s.correct-a.s.correct; })
+     .forEach(function(row,i){
+       var li=document.createElement("li");
+       if(i===0 && row.s.score>0) li.className="first";
+       var rank=document.createElement("span"); rank.className="rank";
+       rank.textContent=["🥇","🥈","🥉"][i]||String(i+1);
+       var who=document.createElement("span"); who.className="who";
+       who.textContent=peerName(row.id)+(row.id===selfId()?"（你）":"");
+       var detail=document.createElement("span"); detail.className="detail";
+       detail.textContent="答对 "+row.s.correct+" / "+row.s.played+" 题";
+       who.appendChild(document.createElement("br")); who.appendChild(detail);
+       var gain=document.createElement("span"); gain.className="gain";
+       gain.textContent=lastGain[row.id] ? "+"+lastGain[row.id] : "";
+       var pts=document.createElement("span"); pts.className="pts";
+       pts.textContent=row.s.score+" 分";
+       li.appendChild(rank); li.appendChild(who); li.appendChild(gain); li.appendChild(pts);
+       boardEl.appendChild(li);
+     });
+  myScoreEl.textContent="我的分数 "+ensureScore(selfId()).score;
+}
+
+/* ---------- 出题 / 作答 / 揭晓 ---------- */
+function seededOrder(seed){
+  var a=[0,1,2,3], s=seed>>>0;
+  function rnd(){ s=(s*1664525+1013904223)>>>0; return s/4294967296; }
+  for(var i=a.length-1;i>0;i--){
+    var j=Math.floor(rnd()*(i+1)), t=a[i]; a[i]=a[j]; a[j]=t;
+  }
+  return a;
+}
+function pickQuestion(){
+  var idx;
+  do{ idx=Math.floor(Math.random()*QUESTIONS.length); }
+  while(recentQ.indexOf(idx)>=0 && recentQ.length<QUESTIONS.length-1);
+  recentQ.push(idx);
+  if(recentQ.length>8) recentQ.shift();
+  return idx;
+}
+function startRound(roundId, qi, byRemote){
+  if(phase==="answering") return;
+  phase="answering"; round=roundId; qIndex=qi; roundNo++;
+  order=seededOrder(roundId);
+  answers={}; lastGain={};
+  startAt=Date.now();
+  var q=QUESTIONS[qi];
+  roundLabel.textContent="第 "+roundNo+" 题 · "+SECONDS+" 秒抢答";
+  questionEl.textContent=q.q;
+  optionsEl.textContent="";
+  var letters=["A","B","C","D"];
+  order.forEach(function(origIdx,pos){
+    var b=document.createElement("button");
+    b.type="button"; b.className="opt"; b.setAttribute("data-orig",String(origIdx));
+    var letter=document.createElement("span"); letter.className="letter"; letter.textContent=letters[pos];
+    b.appendChild(letter);
+    b.appendChild(document.createTextNode(q.options[origIdx]));
+    b.addEventListener("click",function(){ answer(origIdx,b); });
+    optionsEl.appendChild(b);
+  });
+  statusEl.textContent=byRemote?"对方出题了，快抢答！":"题目已同步，快抢答！";
+  startBtn.disabled=true; startBtn.textContent="抢答进行中…";
+  beep([659.25,880]);
+  renderPeers(); renderBoard();
+  clearInterval(tickTimer);
+  tickTimer=setInterval(tick,100); tick();
+}
+function tick(){
+  if(phase!=="answering") return;
+  var left=SECONDS*1000-(Date.now()-startAt);
+  timerBar.style.width=Math.max(0,left/(SECONDS*1000)*100)+"%";
+  if(left<=0) reveal();
+}
+function answer(origIdx, btn){
+  if(phase!=="answering" || answers[selfId()]) return;
+  var elapsed=Math.min(SECONDS*1000, Date.now()-startAt);
+  answers[selfId()]={choice:origIdx, elapsed:elapsed};
+  btn.classList.add("picked");
+  optionsEl.querySelectorAll(".opt").forEach(function(b){ b.disabled=true; });
+  broadcast({kind:"quiz-answer", round:round, choice:origIdx, elapsed:elapsed});
+  statusEl.textContent=isConnected()?"已作答，等待其他人…（全员答完或倒计时结束揭晓）":"已作答，揭晓！";
+  renderPeers();
+  maybeReveal();
+}
+function expectedAnswerers(){
+  var ps=peerList();
+  return ps.length ? ps.map(function(p){ return p.id; }) : [selfId()];
+}
+function maybeReveal(){
+  if(phase!=="answering") return;
+  var expected=expectedAnswerers();
+  var all=expected.every(function(id){ return !!answers[id]; });
+  if(all && answers[selfId()]) reveal();
+}
+function reveal(){
+  if(phase!=="answering") return;
+  phase="revealed";
+  clearInterval(tickTimer);
+  timerBar.style.width="0%";
+  var q=QUESTIONS[qIndex];
+  /* 计分：答对 100 + 速度奖励（最高 50）；最快答对者再 +30 */
+  var correctIds=Object.keys(answers).filter(function(id){ return answers[id].choice===q.answer; });
+  var fastest=null;
+  correctIds.forEach(function(id){
+    if(!fastest || answers[id].elapsed<answers[fastest].elapsed) fastest=id;
+  });
+  lastGain={};
+  Object.keys(answers).forEach(function(id){
+    var rec=ensureScore(id); rec.played++;
+    var gain=0;
+    if(answers[id].choice===q.answer){
+      rec.correct++;
+      gain=100+Math.max(0,Math.round((SECONDS*1000-answers[id].elapsed)/(SECONDS*1000)*50));
+      if(id===fastest) gain+=30;
+    }
+    rec.score+=gain; lastGain[id]=gain;
+  });
+  optionsEl.querySelectorAll(".opt").forEach(function(b){
+    b.disabled=true;
+    var orig=+b.getAttribute("data-orig");
+    if(orig===q.answer) b.classList.add("correct");
+    else if(answers[selfId()] && answers[selfId()].choice===orig) b.classList.add("wrong");
+  });
+  var mine=answers[selfId()];
+  if(mine && mine.choice===q.answer){
+    statusEl.textContent="🎉 答对了！本轮 +"+lastGain[selfId()]+" 分"
+      +(fastest===selfId()?"（全场最快，含 +30 奖励）":"")+"。正确答案："+q.options[q.answer];
+    beep([880,1174.66,1567.98]);
+    if(navigator.vibrate){ try{ navigator.vibrate(80); }catch(e){} }
+  }else if(mine){
+    statusEl.textContent="差一点！正确答案是「"+q.options[q.answer]+"」。下一题扳回来！";
+    beep([392,329.63]);
+  }else{
+    statusEl.textContent="时间到！正确答案是「"+q.options[q.answer]+"」。";
+    beep([523.25]);
+  }
+  startBtn.disabled=false; startBtn.textContent="下一题";
+  renderPeers(); renderBoard();
+}
+startBtn.addEventListener("click", function(){
+  if(phase==="answering") return;
+  var roundId=Date.now(), qi=pickQuestion();
+  broadcast({kind:"quiz-start", round:roundId, q:qi});
+  startRound(roundId, qi, false);
+});
+
+/* ---------- 收消息：onMessage 优先，否则 CustomEvent，避免重复 ---------- */
+function handleMessage(data, from){
+  if(!data || typeof data!=="object" || typeof data.kind!=="string") return;
+  if(data.kind==="quiz-start"){
+    var qi=+data.q, rid=+data.round;
+    if(Number.isInteger(qi) && qi>=0 && qi<QUESTIONS.length && rid>0)
+      startRound(rid, qi, true);
+  }else if(data.kind==="quiz-answer"){
+    if(phase!=="answering" || +data.round!==round || !from) return;
+    var choice=+data.choice, elapsed=+data.elapsed;
+    if(!Number.isInteger(choice) || choice<0 || choice>3) return;
+    if(!isFinite(elapsed)) elapsed=SECONDS*1000;
+    answers[String(from)]={choice:choice, elapsed:Math.min(SECONDS*1000,Math.max(0,elapsed))};
+    renderPeers(); maybeReveal();
+  }else if(data.kind==="quiz-poke"){
+    toast("💪 「"+peerName(from)+"」给你发了加油！");
+    beep([1046.5]);
+  }
+}
+if(hasApi && typeof LAN.onMessage==="function"){
+  LAN.onMessage(function(m){ handleMessage(m&&m.data, m&&m.from); });
+}else{
+  window.addEventListener("stardock-lan", function(e){
+    var d=e.detail||{};
+    if(d.kind==="message") handleMessage(d.data, d.from);
+  });
+}
+window.addEventListener("stardock-lan", function(e){
+  var d=e.detail||{};
+  if(d.kind==="peers" || d.kind==="state"){ refreshStatus(); renderPeers(); maybeReveal(); }
+  if(d.kind==="error") toast("联机提示："+String(d.reason||"发送失败").slice(0,60));
+});
+setInterval(function(){ refreshStatus(); renderPeers(); }, 2500);
+
+refreshStatus(); renderPeers(); renderBoard();
+})();
+</script>
+</body>
+</html>

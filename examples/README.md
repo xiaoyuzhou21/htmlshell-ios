@@ -65,3 +65,21 @@ if (window.StarDockLAN && window.StarDockLAN.available) {
 ## English Summary
 
 `lan-party.html` is a single-file 3-in-1 demo — **chat + shared canvas + 10-second click race** — Chinese by default with an EN toggle, liquid-glass styling, dark-mode aware. Import it into StarDock on two devices on the same Wi-Fi; the host creates a room in the native UI and shares the 4-digit pairing code, the joiner picks the room and types the code; then both open the page and play. Without `window.StarDockLAN` (e.g. opened in a plain browser) it shows a clear notice and runs in solo demo mode. Experimental, LAN-only, plaintext — see [`../docs/lan-protocol.en.md`](../docs/lan-protocol.en.md).
+
+---
+
+## 示例库（6 精品 + 联机派对）
+
+装上就有好内容：中文默认、液态玻璃风格、无外部依赖、离线可用。导入各目录 `index.html` 或同名 `.stardock` 包即可。
+
+| 示例 | 类型 | 联机 |
+|---|---|---|
+| [折星合成](star-merge/) | 滑动合成小游戏 | — |
+| [专注舱 · 番茄钟](focus-cabin/) | 番茄钟+任务+统计 | — |
+| [折纸星空](origami-starfield/) | 粒子星空创意展示 | — |
+| [星光抢答王](lan-quiz/) | 多人抢答 | ✅ 试验性 |
+| [你画我猜](draw-guess/) | 房主权威+笔迹同步 | ✅ 试验性 |
+| [同步节拍](sync-metronome/) | 时钟同步全员同拍 | ✅ 试验性 |
+| [联机派对](lan-party.html) | 聊天+画板+点击竞速 | ✅ 试验性 |
+
+联机示例需同一 Wi-Fi 建房/加入（4 位配对码），局域网明文传输，请勿发送敏感信息。许可随仓库 `LICENSE`（PolyForm Noncommercial，自用免费，商用需作者书面授权）。
