@@ -313,6 +313,12 @@
     <string name="shortcut_paste_long">粘贴 HTML 代码导入</string>
     <string name="shortcut_scan_short">扫码连接</string>
     <string name="shortcut_scan_long">扫码 / 配对链接加入局域网房间</string>
+    <string name="profile_add_home">添加到主屏幕</string>
+    <string name="profile_add_home_desc">在桌面生成直达这个配置的图标</string>
+    <string name="shortcut_pin_confirm">请在系统弹窗中确认，把「%1$s」添加到主屏幕。</string>
+    <string name="shortcut_pin_unsupported">当前桌面不支持直接添加，已放入长按星坞图标的快捷菜单：长按星坞图标，再长按「%1$s」拖到主屏幕。</string>
+    <string name="shortcut_add_failed">添加到主屏幕失败，请重试。</string>
+    <string name="shortcut_profile_gone">这个配置已被删除，快捷方式已失效。</string>
     <string name="incoming_file_prompt">把「%1$s」导入到配置「%2$s」？导入会覆盖该配置当前站点；.stardock 包还会再弹权限确认。</string>
     <string name="incoming_text_url_prompt">从分享的链接导入到配置「%2$s」？\n%1$s</string>
     <string name="incoming_text_html_prompt">把分享的 HTML 代码导入到配置「%1$s」？导入会覆盖该配置当前站点。</string>

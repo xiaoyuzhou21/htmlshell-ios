@@ -128,8 +128,8 @@ Download and drop them into your AI assistant's skills directory.
 ## Quick import & connection methods
 
 Share sheet / open-with, in-app import, URL / clipboard / paste code,
-QR and deep links (unshipped parts marked as such), Shortcuts
-workarounds, USB fallback, plus LAN mDNS auto-discovery, manual IP,
+QR and deep links (unshipped parts marked as such), home-screen
+shortcuts straight to a profile, USB fallback, plus LAN mDNS auto-discovery, manual IP,
 hotspot direct and failure decision trees:
 [docs/quick-import.en.md](docs/quick-import.en.md).
 

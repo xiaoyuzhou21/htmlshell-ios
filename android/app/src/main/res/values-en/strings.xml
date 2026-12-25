@@ -313,6 +313,12 @@
     <string name="shortcut_paste_long">Paste HTML code to import</string>
     <string name="shortcut_scan_short">Scan to connect</string>
     <string name="shortcut_scan_long">Scan / pairing link to join a LAN room</string>
+    <string name="profile_add_home">Add to Home screen</string>
+    <string name="profile_add_home_desc">Put an icon on the Home screen that opens this profile</string>
+    <string name="shortcut_pin_confirm">Confirm in the system dialog to add “%1$s” to your Home screen.</string>
+    <string name="shortcut_pin_unsupported">This launcher cannot pin directly, so it was added to the long-press shortcut menu: long-press the StarDock icon, then long-press “%1$s” and drag it to your Home screen.</string>
+    <string name="shortcut_add_failed">Could not add to the Home screen. Please retry.</string>
+    <string name="shortcut_profile_gone">This profile was deleted, so the shortcut no longer works.</string>
     <string name="incoming_file_prompt">Import “%1$s” into profile “%2$s”? This replaces that profile’s current site; a .stardock package asks for permission confirmation again.</string>
     <string name="incoming_text_url_prompt">Import from the shared link into profile “%2$s”?\n%1$s</string>
     <string name="incoming_text_html_prompt">Import the shared HTML code into profile “%1$s”? This replaces that profile’s current site.</string>

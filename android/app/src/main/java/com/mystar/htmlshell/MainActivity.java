@@ -17,6 +17,8 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.pm.ShortcutInfo;
+import android.content.pm.ShortcutManager;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.Keyframe;
@@ -36,6 +38,7 @@ import android.graphics.Outline;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.Icon;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
@@ -5370,6 +5373,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         log("incoming deep link kind=" + link.kind);
         switch (link.kind) {
+            case "open":
+                openProfileFromDeepLink(link.profileId);
+                break;
             case "import": {
                 final String url = link.url;
                 builder()
@@ -5406,6 +5412,160 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 Toast.makeText(this, R.string.incoming_link_invalid,
                         Toast.LENGTH_LONG).show();
                 break;
+        }
+    }
+
+    /**
+     * stardock://open?profile=<id> — a pinned home-screen
+     * shortcut (or any other sender of the link) goes straight
+     * to that profile's site. This is the one deep link without
+     * a confirmation dialog: it only navigates inside the app,
+     * imports/joins nothing, and the id was strictly validated
+     * by QuickConnect. A deleted profile just toasts; switching
+     * to another profile goes through switchProfile(), so the
+     * process restart keeps web data fully isolated.
+     */
+    private void openProfileFromDeepLink(String profileId) {
+        Profiles.Profile target = profiles.byId(profileId);
+        if (target == null) {
+            log("open deep link: profile gone " + profileId);
+            Toast.makeText(this, R.string.shortcut_profile_gone,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (isImporting()) {
+            Toast.makeText(this, R.string.importing,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (target.id != null && target.id.equals(current.id)) {
+            // Already this profile: cold start lands on home, so
+            // the shortcut still has to take the user straight
+            // into the HTML (openSite reveals a live page as-is,
+            // otherwise restores the last page / entry).
+            if (current.entry == null) {
+                Toast.makeText(this, R.string.profile_empty_site,
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            log("open deep link: current profile -> site");
+            openSite();
+        } else {
+            log("open deep link: switch -> " + target.id);
+            switchProfile(target);
+        }
+    }
+
+    /** Shortcut id for a profile's home-screen icon. */
+    private static String profileShortcutId(String profileId) {
+        return "profile-" + profileId;
+    }
+
+    /**
+     * 「添加到主屏幕」: pin a launcher icon that deep-links
+     * straight to this profile (stardock://open?profile=<id>).
+     * The package icon is preferred; showProfiles() preloads it
+     * into profileIconCache, and a cache miss decodes off the
+     * main thread instead of stalling the tap.
+     */
+    private void addProfileToHomeScreen(final Profiles.Profile p) {
+        if (p == null || !QuickConnect.isValidProfileId(p.id)) {
+            Toast.makeText(this, R.string.shortcut_add_failed,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Bitmap cached = profileIconCache.get(p.id);
+        if (cached == null && p.pkg != null && p.pkg.icon != null) {
+            Thread loader = new Thread(() -> {
+                Bitmap icon = profilePackageIcon(p);
+                if (icon != null) profileIconCache.put(p.id, icon);
+                runOnUiThread(() -> {
+                    if (!destroyed) requestProfileShortcut(p, icon);
+                });
+            }, "stardock-shortcut-icon");
+            loader.setDaemon(true);
+            loader.start();
+            return;
+        }
+        requestProfileShortcut(p, cached);
+    }
+
+    private void requestProfileShortcut(Profiles.Profile p,
+                                        Bitmap iconBitmap) {
+        try {
+            ShortcutManager sm =
+                    getSystemService(ShortcutManager.class);
+            String link = QuickConnect.buildOpenLink(p.id);
+            if (sm == null || link == null) {
+                Toast.makeText(this, R.string.shortcut_add_failed,
+                        Toast.LENGTH_LONG).show();
+                return;
+            }
+            String label = displayName(p);
+            Intent intent = new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(link));
+            intent.setClass(this, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                    | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            Icon icon = iconBitmap != null && !iconBitmap.isRecycled()
+                    ? Icon.createWithBitmap(iconBitmap)
+                    : Icon.createWithResource(this,
+                            R.mipmap.ic_launcher);
+            ShortcutInfo info = new ShortcutInfo.Builder(this,
+                    profileShortcutId(p.id))
+                    .setShortLabel(label)
+                    .setLongLabel(label)
+                    .setIcon(icon)
+                    .setIntent(intent)
+                    .build();
+            if (sm.isRequestPinShortcutSupported()) {
+                boolean ok = sm.requestPinShortcut(info, null);
+                log("pin shortcut " + info.getId() + " ok=" + ok);
+                Toast.makeText(this, ok
+                                ? getString(
+                                        R.string.shortcut_pin_confirm,
+                                        label)
+                                : getString(
+                                        R.string.shortcut_add_failed),
+                        Toast.LENGTH_LONG).show();
+            } else {
+                // Launcher cannot pin on request: publish it as
+                // a dynamic shortcut so it shows in the
+                // long-press menu, where it can be dragged out.
+                boolean ok = sm.addDynamicShortcuts(
+                        Collections.singletonList(info));
+                log("dynamic shortcut " + info.getId()
+                        + " ok=" + ok);
+                Toast.makeText(this, ok
+                                ? getString(
+                                        R.string.shortcut_pin_unsupported,
+                                        label)
+                                : getString(
+                                        R.string.shortcut_add_failed),
+                        Toast.LENGTH_LONG).show();
+            }
+        } catch (Throwable e) {
+            log("add shortcut failed "
+                    + e.getClass().getSimpleName() + " "
+                    + CrashLog.scrub(e.getMessage()));
+            Toast.makeText(this, R.string.shortcut_add_failed,
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Grey out a deleted profile's home-screen / long-press
+     *  shortcut; tapping it then explains the profile is gone
+     *  instead of silently opening whatever profile is current. */
+    private void disableProfileShortcut(String profileId) {
+        try {
+            ShortcutManager sm =
+                    getSystemService(ShortcutManager.class);
+            if (sm != null && profileId != null) {
+                sm.disableShortcuts(Collections.singletonList(
+                                profileShortcutId(profileId)),
+                        getString(R.string.shortcut_profile_gone));
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -5620,6 +5780,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                         Toast.LENGTH_LONG).show();
                             }
                         }),
+                new SheetItem("⌂", getString(R.string.profile_add_home),
+                        getString(R.string.profile_add_home_desc),
+                        false, () -> addProfileToHomeScreen(p)),
                 new SheetItem("↗", getString(R.string.share_card),
                         getString(R.string.share_card_desc),
                         false, () -> shareProfileCard(p)),
@@ -5691,6 +5854,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 "stardock-profile-delete");
                         deleter.setDaemon(true);
                         deleter.start();
+                        disableProfileShortcut(p.id);
                         profileIconCache.remove(p.id);
                         suspendedStore.removeForProfile(p.id);
                         deleteScreenFitForProfile(p.id);

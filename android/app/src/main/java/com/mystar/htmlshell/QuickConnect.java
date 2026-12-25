@@ -17,7 +17,10 @@ import java.util.Map;
  * classification and the connection-method fallback order.
  *
  * Deep links (all of them only ever open a confirmation dialog in
- * MainActivity — nothing is imported or joined silently):
+ * MainActivity — nothing is imported or joined silently; the one
+ * exception is open, which only navigates to an existing local
+ * profile, e.g. from a pinned home-screen shortcut):
+ *   stardock://open?profile=<profile-id>
  *   stardock://import?url=https%3A%2F%2Fexample.com%2Fapp.stardock
  *   stardock://join?host=192.168.1.5&port=54321&code=1234&room=Name
  *     &s=<base64url 16B>   (v2 pairing-QR secret, auth=qr: the
@@ -72,14 +75,19 @@ final class QuickConnect {
     static final int MAX_ROOM_CHARS = 64;
     static final int MAX_HOST_CHARS = 255;
     static final int MAX_QUERY_PAIRS = 32;
+    /** Profile ids are "default" or a 32-char hex UUID (Profiles);
+     *  64 leaves headroom while keeping open links bounded. */
+    static final int MAX_PROFILE_ID_CHARS = 64;
 
     private QuickConnect() {
     }
 
     /** A parsed stardock:// deep link (or pasted pairing text). */
     static final class DeepLink {
-        /** import | join | lan | paste | file | scan */
+        /** open | import | join | lan | paste | file | scan */
         String kind = "";
+        /** Target profile id for kind=open, "" otherwise. */
+        String profileId = "";
         String url = "";
         String host = "";
         int port = 0;
@@ -315,6 +323,18 @@ final class QuickConnect {
 
         DeepLink link = new DeepLink();
         switch (action) {
+            case "open": {
+                // Home-screen shortcut straight to a profile. The
+                // id is taken verbatim (no trimming) and strictly
+                // validated, so a crafted link cannot smuggle path
+                // separators, whitespace or a second parameter
+                // into the profile lookup.
+                String profileId = params.get("profile");
+                if (!isValidProfileId(profileId)) return null;
+                link.kind = "open";
+                link.profileId = profileId;
+                return link;
+            }
             case "import": {
                 String url = params.get("url");
                 if (url == null) url = params.get("u");
@@ -415,6 +435,37 @@ final class QuickConnect {
         link.port = Integer.parseInt(hp[1]);
         link.code = code;
         return link;
+    }
+
+    /**
+     * Strict profile-id shape for stardock://open links and
+     * home-screen shortcuts: 1–64 chars of [A-Za-z0-9_-] only.
+     * Real ids are "default" or 32-char hex; anything with path
+     * separators, dots, whitespace, controls or query syntax is
+     * refused outright instead of being sanitized into a
+     * different profile.
+     */
+    static boolean isValidProfileId(String profileId) {
+        if (profileId == null || profileId.isEmpty()
+                || profileId.length() > MAX_PROFILE_ID_CHARS) {
+            return false;
+        }
+        for (int i = 0; i < profileId.length(); i++) {
+            char c = profileId.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** Deep link a pinned home-screen shortcut points at, or
+     *  null when the id could never parse back. */
+    static String buildOpenLink(String profileId) {
+        if (!isValidProfileId(profileId)) return null;
+        return "stardock://open?profile=" + encode(profileId);
     }
 
     /** Pairing link the host can copy/share (or turn into a QR

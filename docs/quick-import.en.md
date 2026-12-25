@@ -80,6 +80,7 @@ stardock://import?url=<URL-encoded http(s) direct link>&name=<name>  # confirm, 
 stardock://import?text=<URL-encoded HTML code>&name=<name>            # confirm, then import code (html= equivalent)
 stardock://join?host=<IP>&port=<port>&code=<4-digit code>&room=<room>&s=<QR secret>  # join a LAN room (s optional; QR = verified encryption)
 stardock://skill/<id>                                                 # open that Skill Center entry
+stardock://open?profile=<profile id>                                  # open that profile directly (home-screen shortcut, iOS 3.13 / Android 1.11)
 ```
 
 Safety (implemented): import deep links always show a confirmation
@@ -89,17 +90,24 @@ never reads local file paths; pairing codes / QR secrets stay out of
 logs. The share landing page (`docs/share/`) "Open in StarDock"
 button uses the `import?url=` form; see [share-card.md](share-card.md).
 
-### 6. Shortcuts ⚠️ workaround / 🚧 official actions not shipped
+### 6. Home-screen shortcut to a profile ✅ shipped (iOS 3.13 / Android 1.11)
 
-StarDock has no official Shortcuts actions yet (no iOS App Intents /
-Android shortcuts). Workarounds:
+Put an icon on the home screen that opens straight into one
+profile's HTML (cold-start direct, data isolation kept), via the
+`stardock://open?profile=<profile id>` deep link:
 
-- **iOS Shortcuts**: build your own shortcut that opens a fixed file
-  in Files, or opens a fixed download URL, then share into StarDock;
-  put it on the Home Screen for repeated acceptance of the same file.
-- **Android**: create a home-screen shortcut to the file from your
-  file manager and open it with StarDock (`.html`/`.zip`);
-  `.stardock` still goes through in-app import.
+- **Android**: profile menu → "Add to home screen" pins a shortcut
+  (package icon + profile name); launchers without pin support fall
+  back to a dynamic shortcut you drag out from the StarDock icon.
+  Deleting the profile disables its icon with an explanation.
+- **iOS**: iOS does not let apps place home-screen icons. Long-press
+  a profile → "Add to home screen", copy the direct link, create an
+  "Open URLs" shortcut in the Shortcuts app, paste the link, then
+  add it to the home screen with a name and icon. StarDock has no
+  Swift/App Intents build chain yet; official actions come later.
+
+If the profile was deleted, tapping the icon says the shortcut is
+dead instead of silently landing somewhere else.
 
 ### 7. USB file fallback ⚠️
 

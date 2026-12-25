@@ -135,6 +135,59 @@ public class QuickConnectTest {
                 "stardock://file").kind), "file deep link");
         check("scan".equals(QuickConnect.parseDeepLink(
                 "stardock://scan").kind), "scan deep link");
+        // ---- deep link: open (home-screen shortcut to a profile)
+        QuickConnect.DeepLink open = QuickConnect.parseDeepLink(
+                "stardock://open?profile=default");
+        check(open != null && open.kind.equals("open")
+                && open.profileId.equals("default"),
+                "open deep link carries profile id");
+        String hexId = "0123456789abcdef0123456789abcdef";
+        QuickConnect.DeepLink openHex = QuickConnect.parseDeepLink(
+                QuickConnect.buildOpenLink(hexId));
+        check(openHex != null && openHex.kind.equals("open")
+                && openHex.profileId.equals(hexId),
+                "open link build/parse round-trips hex id");
+        check(QuickConnect.buildOpenLink("../etc") == null
+                && QuickConnect.buildOpenLink(null) == null
+                && QuickConnect.buildOpenLink("") == null,
+                "buildOpenLink refuses invalid ids");
+        check(QuickConnect.parseDeepLink("stardock://open")
+                == null, "open deep link needs a profile id");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile=") == null,
+                "open deep link rejects empty profile id");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile") == null,
+                "open deep link rejects valueless profile");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile=%2E%2E%2Fetc") == null,
+                "open deep link rejects path traversal id");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile=a/b") == null,
+                "open deep link rejects slash in id");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile=a%20b") == null,
+                "open deep link rejects space in id");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile=%20default") == null,
+                "open deep link does not trim id into validity");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile=a%26b%3Dc") == null,
+                "open deep link rejects smuggled parameter syntax");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile="
+                        + "a".repeat(65)) == null,
+                "open deep link rejects over-long id");
+        check(QuickConnect.parseDeepLink(
+                "stardock://open?profile="
+                        + "a".repeat(64)) != null,
+                "open deep link accepts max-length id");
+        check(QuickConnect.isValidProfileId("default")
+                && QuickConnect.isValidProfileId(hexId)
+                && !QuickConnect.isValidProfileId(null)
+                && !QuickConnect.isValidProfileId("")
+                && !QuickConnect.isValidProfileId("a.b"),
+                "profile id shape check");
         check(QuickConnect.parseDeepLink("stardock://wipe")
                 == null, "unknown deep-link action refused");
         check(QuickConnect.parseDeepLink(null) == null,

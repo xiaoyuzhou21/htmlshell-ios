@@ -2387,9 +2387,15 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)restoreBackupForProfile:(NSDictionary *)profile;
 - (void)presentImportSheet;
 - (void)presentImportSheetWithExternalURL:(NSURL *)url;
-// v3.8 stardock:// deep links (import / join). Returns YES when the
-// link was recognised (including a shown error); NO for other URLs.
+// v3.8 stardock:// deep links (import / join / open). Returns YES
+// when the link was recognised (including a shown error); NO else.
 - (BOOL)handleDeepLinkURL:(NSURL *)url;
+// Home-screen shortcut: stardock://open?profile=<id> direct link
+// (clone builds use their own stardock<N>:// scheme) plus the
+// Shortcuts guide alert (iOS gives apps no way to pin icons).
+- (NSString *)homeScreenShortcutURLStringForProfileID:(NSString *)pid;
+- (void)presentHomeScreenShortcutGuideForProfile:(NSDictionary *)profile
+                              fromViewController:(UIViewController *)presenter;
 // v3.12 share card + window.StarDock capability API support.
 - (void)presentShareCardForProfile:(NSDictionary *)profile
                 fromViewController:(UIViewController *)presenter;
@@ -10767,8 +10773,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 #pragma mark Deep links (v3.8, stardock://)
 
-// Supported forms (all confirm-first, nothing installs or joins
-// silently):
+// Supported forms (import/join are confirm-first, nothing installs
+// or joins silently; open only switches to an existing profile):
+//   stardock://open?profile=<profile id>  (home-screen shortcut)
 //   stardock://import?url=<https://.../site.zip|.stardock|.html>
 //   stardock://import?text=<HTML code or an http(s) link>
 //   stardock://import?html=<HTML code>        (alias of text=)
@@ -10794,6 +10801,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [self handleJoinDeepLinkURL:url];
         return YES;
     }
+    if ([host isEqualToString:@"open"]) {
+        [self handleOpenProfileDeepLinkURL:url];
+        return YES;
+    }
     if ([host isEqualToString:@"share-card"]) {
         // Share cards are generated in-app only (catalog/profile);
         // an external link must not mint a poster with fake fields.
@@ -10803,7 +10814,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     }
     if (![host isEqualToString:@"import"]) {
         [self showAlertWithTitle:NSLocalizedString(@"这个深链不支持", nil)
-            message:NSLocalizedString(@"星坞深链有三种：stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间，stardock://skill/stardock-mobile 打开 Skill 中心。", nil)];
+            message:NSLocalizedString(@"星坞深链有四种：stardock://open?profile=配置ID 直达打开配置（主屏幕快捷方式用），stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间，stardock://skill/stardock-mobile 打开 Skill 中心。", nil)];
         return YES;
     }
     NSURLComponents *components =
@@ -10884,6 +10895,195 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
               blurActiveElement:NO completion:nil];
     [self presentSheet:importVC];
     return YES;
+}
+// stardock://open?profile=<id> -- the home-screen shortcut target.
+// Goes straight to that profile's site (its own directory and
+// website data store, so isolation is unchanged); an unknown id
+// (deleted profile, or a shortcut made in another StarDock/clone)
+// explains itself instead of silently landing somewhere else.
+- (void)handleOpenProfileDeepLinkURL:(NSURL *)url {
+    NSURLComponents *components =
+        [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *pid = nil;
+    for (NSURLQueryItem *item in components.queryItems) {
+        if ([item.name isEqualToString:@"profile"] && item.value.length) {
+            pid = [item.value stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            break;
+        }
+    }
+    if (!pid.length) {
+        [self showAlertWithTitle:NSLocalizedString(@"直达链接无效", nil)
+            message:NSLocalizedString(@"用法：stardock://open?profile=配置ID。配置ID不用手填，在配置列表长按某个配置，选「添加到主屏幕」即可复制现成的直达链接。", nil)];
+        return;
+    }
+    // Exact id first; a case-insensitive pass forgives a shortcut
+    // whose UUID was lower-cased while being typed/copied around.
+    NSDictionary *profile = [self profileWithID:pid];
+    if (!profile) {
+        for (NSDictionary *p in self.profiles) {
+            if ([p[@"id"] isKindOfClass:NSString.class] &&
+                [p[@"id"] caseInsensitiveCompare:pid] == NSOrderedSame) {
+                profile = p;
+                break;
+            }
+        }
+    }
+    if (!profile) {
+        [self showAlertWithTitle:NSLocalizedString(@"配置已删除", nil)
+            message:NSLocalizedString(@"这个主屏幕快捷方式指向的配置已删除（或不在这个星坞里）。请在配置列表长按其他配置，选「添加到主屏幕」重新做一个图标。", nil)];
+        return;
+    }
+    if (self.importInProgress) {
+        [self showAlertWithTitle:NSLocalizedString(@"导入正在进行", nil)
+            message:NSLocalizedString(@"等这次导入完成后再点主屏幕图标打开配置，以免切换打断导入。", nil)];
+        return;
+    }
+    NSString *targetID = profile[@"id"];
+    // A shortcut tap is an explicit "open this site": it overrides
+    // the cold-start land-on-Home rule, or a cold launch would stop
+    // at the guide page instead of going straight to the HTML.
+    _coldStartHomePending = NO;
+    __weak typeof(self) weakSelf = self;
+    void (^open)(void) = ^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        if ([targetID isEqualToString:self2.currentProfileID]) {
+            // Already current: from Home/guide go straight into the
+            // site (restoring the last page); already on the site,
+            // leave the page exactly as it is (no reload).
+            if (self2.guideShowing) {
+                if ([self2 profileHasSite:targetID])
+                    [self2 resumeCurrentSite];
+                else
+                    [self2 loadCurrentProfilePage];
+            }
+        } else {
+            // Flushes the outgoing profile, then rebuilds the
+            // WebView on the target's own data store and loads it.
+            [self2 switchToProfileID:targetID];
+        }
+    };
+    if (self.presentedViewController) {
+        // Whatever sheet/popup/alert is up would cover the site the
+        // shortcut asked for; dismiss the stack first, then open.
+        [self dismissViewControllerAnimated:YES completion:^{
+            open();
+            [weakSelf sheetDidDismiss];
+        }];
+    } else {
+        open();
+    }
+}
+- (NSString *)homeScreenShortcutURLStringForProfileID:(NSString *)pid {
+    // Main app: stardock://open?profile=<id>. Clone builds register
+    // stardock<N>:// (build.sh rewrites CFBundleURLTypes) and their
+    // profiles live in the clone, so copy that build's own scheme.
+    NSString *scheme = @"stardock";
+    NSArray *urlTypes =
+        NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
+    if ([urlTypes isKindOfClass:NSArray.class]) {
+        for (NSDictionary *type in urlTypes) {
+            if (![type isKindOfClass:NSDictionary.class]) continue;
+            NSArray *schemes = type[@"CFBundleURLSchemes"];
+            if ([schemes isKindOfClass:NSArray.class] &&
+                [schemes.firstObject isKindOfClass:NSString.class] &&
+                [schemes.firstObject hasPrefix:@"stardock"]) {
+                scheme = schemes.firstObject;
+                break;
+            }
+        }
+    }
+    NSCharacterSet *keep = [NSCharacterSet characterSetWithCharactersInString:
+        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
+    NSString *encoded = [pid stringByAddingPercentEncodingWithAllowedCharacters:
+        keep] ?: @"";
+    return [NSString stringWithFormat:@"%@://open?profile=%@",
+            scheme, encoded];
+}
+// 「添加到主屏幕」guide: iOS gives apps no API to pin a home-screen
+// icon, so walk the user through a Shortcuts "Open URLs" shortcut
+// holding this profile's direct link instead.
+- (void)presentHomeScreenShortcutGuideForProfile:(NSDictionary *)profile
+                              fromViewController:(UIViewController *)presenter {
+    NSString *pid = profile[@"id"];
+    if (![pid isKindOfClass:NSString.class] || !pid.length) return;
+    NSString *link = [self homeScreenShortcutURLStringForProfileID:pid];
+    NSString *name = [profile[@"name"] isKindOfClass:NSString.class] &&
+            [profile[@"name"] length]
+        ? profile[@"name"] : NSLocalizedString(@"配置", nil);
+    __weak typeof(self) weakSelf = self;
+    __weak UIViewController *weakPresenter = presenter;
+    // Follow-up alerts present from the profile list (still on
+    // screen under the guide alert); a shell toast would hide
+    // underneath that sheet.
+    UIViewController *(^host)(void) = ^{
+        UIViewController *p = weakPresenter;
+        if (p && p.view.window) return p;
+        return [weakSelf topmostViewController];
+    };
+    void (^openShortcuts)(void) = ^{
+        // Copy first so the link is ready to paste either way.
+        UIPasteboard.generalPasteboard.string = link;
+        [UIApplication.sharedApplication
+            openURL:[NSURL URLWithString:@"shortcuts://"] options:@{}
+            completionHandler:^(BOOL success) {
+            if (success) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:NSLocalizedString(@"打不开「快捷指令」App", nil)
+                    message:NSLocalizedString(@"请手动打开主屏幕上的「快捷指令」App。直达链接已复制，粘贴到「打开 URL」操作里即可。", nil)
+                    preferredStyle:UIAlertControllerStyleAlert];
+                [alert addAction:[UIAlertAction
+                    actionWithTitle:NSLocalizedString(@"好", nil)
+                    style:UIAlertActionStyleDefault handler:nil]];
+                // Let the guide alert finish dismissing first.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.35 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    [host() presentViewController:alert animated:YES
+                                       completion:nil];
+                });
+            });
+        }];
+    };
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"添加到主屏幕", nil)
+        message:[NSString stringWithFormat:
+            NSLocalizedString(@"iOS 不允许 App 直接往主屏幕放图标，要借「快捷指令」做一个直达图标：点开直接进「%@」，站点和数据仍单独存储。\n\n1. 点「复制直达链接」\n2. 打开「快捷指令」App，点右上角 + 新建快捷指令\n3. 添加「打开 URL」操作，把链接粘贴进去\n4. 点顶部名称旁的下拉箭头，选「添加到主屏幕」，命名并选图标\n\n点「打开快捷指令 App」会先自动复制链接。\n直达链接：%@", nil), name, link]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"复制直达链接", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+        UIPasteboard.generalPasteboard.string = link;
+        UIAlertController *copied = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"直达链接已复制", nil)
+            message:[NSString stringWithFormat:
+                NSLocalizedString(@"去「快捷指令」新建快捷指令，添加「打开 URL」并粘贴链接，再添加到主屏幕，命名并选图标。\n\n%@", nil), link]
+            preferredStyle:UIAlertControllerStyleAlert];
+        [copied addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"打开快捷指令 App", nil)
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) { openShortcuts(); }]];
+        [copied addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"好", nil)
+            style:UIAlertActionStyleCancel handler:nil]];
+        // Let the guide alert finish dismissing first.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [host() presentViewController:copied animated:YES
+                               completion:nil];
+        });
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"打开快捷指令 App", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) { openShortcuts(); }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+        style:UIAlertActionStyleCancel handler:nil]];
+    [host() presentViewController:alert animated:YES completion:nil];
 }
 - (void)handleJoinDeepLinkURL:(NSURL *)url {
     NSDictionary *params =
@@ -11654,6 +11854,12 @@ static UILabel *HSSectionTitle(NSString *title) {
                 handler:^(__kindof UIAction *a) {
                     [self.shell presentShareCardForProfile:p
                                         fromViewController:self];
+                }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"添加到主屏幕", nil)
+                image:HSSymbol(@"house", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell presentHomeScreenShortcutGuideForProfile:p
+                                              fromViewController:self];
                 }]];
             if ([self.shell profileHasBackup:p[@"id"]]) {
                 [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"恢复上一版站点", nil)

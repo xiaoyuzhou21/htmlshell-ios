@@ -775,7 +775,7 @@
 "打开仓库 Skill 页" = "Open repo Skill page";
 "星坞 / 在手机上写 HTML" = "StarDock / writing HTML on my phone";
 "星坞手机端 Skill" = "StarDock Mobile Skill";
-"星坞深链有三种：stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间，stardock://skill/stardock-mobile 打开 Skill 中心。" = "StarDock deep links come in three forms: stardock://import?url=<download link> (or text=<HTML>) imports a site, stardock://join?... joins a LAN room, stardock://skill/stardock-mobile opens the Skill Center.";
+"星坞深链有四种：stardock://open?profile=配置ID 直达打开配置（主屏幕快捷方式用），stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间，stardock://skill/stardock-mobile 打开 Skill 中心。" = "StarDock deep links come in four forms: stardock://open?profile=<profile ID> opens a profile directly (for Home Screen shortcuts), stardock://import?url=<download link> (or text=<HTML>) imports a site, stardock://join?... joins a LAN room, stardock://skill/stardock-mobile opens the Skill Center.";
 "星坞电脑版 / 把页面推到手机" = "StarDock desktop / pushing a page to my phone";
 "星坞电脑端 Skill" = "StarDock Desktop Skill";
 "查看内容" = "View content";
@@ -827,3 +827,17 @@
 "分享卡只能在星坞精选或配置菜单里生成。" = "Share cards can only be created from StarDock Picks or a profile menu.";
 "分享卡" = "Share card";
 "在浏览器打开？" = "Open in browser?";
+"添加到主屏幕" = "Add to Home Screen";
+"iOS 不允许 App 直接往主屏幕放图标，要借「快捷指令」做一个直达图标：点开直接进「%@」，站点和数据仍单独存储。\n\n1. 点「复制直达链接」\n2. 打开「快捷指令」App，点右上角 + 新建快捷指令\n3. 添加「打开 URL」操作，把链接粘贴进去\n4. 点顶部名称旁的下拉箭头，选「添加到主屏幕」，命名并选图标\n\n点「打开快捷指令 App」会先自动复制链接。\n直达链接：%@" = "iOS does not let an app put icons on the Home Screen itself, so this uses Shortcuts to make a direct icon: tapping it opens “%@” straight away, with its site and data still stored separately.\n\n1. Tap “Copy direct link”\n2. Open the Shortcuts app and tap + at the top right to create a shortcut\n3. Add the “Open URLs” action and paste the link into it\n4. Tap the dropdown arrow next to the name at the top, choose “Add to Home Screen”, then name it and pick an icon\n\n“Open Shortcuts app” copies the link first.\nDirect link: %@";
+"复制直达链接" = "Copy direct link";
+"打开快捷指令 App" = "Open Shortcuts app";
+"直达链接已复制" = "Direct link copied";
+"去「快捷指令」新建快捷指令，添加「打开 URL」并粘贴链接，再添加到主屏幕，命名并选图标。\n\n%@" = "In Shortcuts, create a new shortcut, add the “Open URLs” action, paste the link, then add it to the Home Screen with a name and icon.\n\n%@";
+"打不开「快捷指令」App" = "Could not open the Shortcuts app";
+"请手动打开主屏幕上的「快捷指令」App。直达链接已复制，粘贴到「打开 URL」操作里即可。" = "Open the Shortcuts app from your Home Screen manually. The direct link is copied; paste it into the “Open URLs” action.";
+"配置已删除" = "Profile deleted";
+"这个主屏幕快捷方式指向的配置已删除（或不在这个星坞里）。请在配置列表长按其他配置，选「添加到主屏幕」重新做一个图标。" = "The profile this Home Screen shortcut points to has been deleted (or is not in this StarDock). Long-press another profile in the profile list and choose “Add to Home Screen” to make a new icon.";
+"直达链接无效" = "Invalid direct link";
+"用法：stardock://open?profile=配置ID。配置ID不用手填，在配置列表长按某个配置，选「添加到主屏幕」即可复制现成的直达链接。" = "Usage: stardock://open?profile=<profile ID>. You do not need to type the ID: long-press a profile in the profile list and choose “Add to Home Screen” to copy a ready-made direct link.";
+"导入正在进行" = "Import in progress";
+"等这次导入完成后再点主屏幕图标打开配置，以免切换打断导入。" = "Wait for this import to finish, then tap the Home Screen icon again, so switching profiles does not interrupt the import.";
