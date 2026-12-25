@@ -56,16 +56,117 @@ static const NSTimeInterval kDevPushConfirmTimeout = 60;
 static const NSTimeInterval kDevPushBodyIdleTimeout = 30;
 static const NSTimeInterval kDevPushImportTimeout = 600;
 
+// Wire values are untrusted: only NSNumber may answer boolValue /
+// integerValue (NSDictionary/NSArray raise unrecognized-selector).
+static BOOL HSDevPushBoolValue(id value) {
+    return [value isKindOfClass:NSNumber.class] && [value boolValue];
+}
+// Pairing token (round-2 R2-P1-1): auto-sync used to trust the
+// self-reported sender+projectId alone, so anyone on the Wi-Fi
+// could impersonate an authorised computer and silently overwrite
+// its profile. Now, when the user picks "remember auto-sync" and
+// the import succeeds, the phone issues a 256-bit random token in
+// the {"type":"done"} reply and stores only its SHA-256 hash. A
+// later hot push auto-accepts only if its header carries that
+// token (pairToken). No/invalid token (including every pre-token
+// legacy record and senders that do not support the field yet)
+// falls back to the manual confirmation dialog, so the import
+// flow itself never breaks. Residual: the channel is plaintext
+// LAN, so a passive sniffer could capture and replay a token;
+// that needs a future HMAC challenge-response protocol revision.
+static NSString *HSDevPushSHA256Hex(NSString *text) {
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
+static NSString *HSDevPushNewPairToken(void) {
+    uint8_t raw[32];
+    arc4random_buf(raw, sizeof(raw));
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (NSUInteger i = 0; i < sizeof(raw); i++)
+        [hex appendFormat:@"%02x", raw[i]];
+    return hex;
+}
+// A well-formed token/hash is exactly 64 lowercase hex chars;
+// anything else normalises to @"" (never matches, manual confirm).
+static NSString *HSDevPushPairTokenValue(id value) {
+    if (![value isKindOfClass:NSString.class]) return @"";
+    NSString *lower = [(NSString *)value lowercaseString];
+    if (lower.length != 64) return @"";
+    NSCharacterSet *badHex = [[NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdef"]
+        invertedSet];
+    return [lower rangeOfCharacterFromSet:badHex].location ==
+                   NSNotFound
+        ? lower : @"";
+}
+static BOOL HSDevPushConstantTimeEqual(NSString *a, NSString *b) {
+    NSData *da = [a dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *db = [b dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *ba = da.bytes, *bb = db.bytes;
+    NSUInteger n = MAX(da.length, db.length);
+    uint8_t diff = (uint8_t)(da.length != db.length);
+    for (NSUInteger i = 0; i < n; i++) {
+        uint8_t ca = i < da.length ? ba[i] : 0;
+        uint8_t cb = i < db.length ? bb[i] : 0;
+        diff |= (uint8_t)(ca ^ cb);
+    }
+    return diff == 0;
+}
 static NSString *HSDevPushSanitized(NSString *s, NSUInteger maxLen) {
     if (![s isKindOfClass:NSString.class]) return @"";
     NSMutableString *out = [NSMutableString string];
-    for (NSUInteger i = 0; i < s.length && out.length < maxLen; i++) {
+    NSUInteger i = 0;
+    while (i < s.length) {
+        // Composed sequences: never split a surrogate pair (a lone
+        // surrogate poisons UTF-8/JSON/TXT encoding downstream).
+        NSRange range = [s rangeOfComposedCharacterSequenceAtIndex:i];
         unichar c = [s characterAtIndex:i];
-        if (c < 0x20 || c == 0x7f) continue;
-        [out appendFormat:@"%C", c];
+        i = NSMaxRange(range);
+        if (c < 0x20 || c == 0x7f ||
+            (c >= 0x202A && c <= 0x202E) ||
+            (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF)
+            continue;
+        if (out.length + range.length > maxLen) break;
+        [out appendString:[s substringWithRange:range]];
     }
     return [out stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceCharacterSet];
+}
+static NSData *HSDevPushTXTData(NSString *s) {
+    return [s dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+}
+// Linear bracket-depth pre-scan before NSJSONSerialization recurses
+// on a deeply nested header.
+static BOOL HSDevPushJSONDepthOK(NSData *data, NSUInteger maxDepth) {
+    const uint8_t *bytes = data.bytes;
+    NSUInteger depth = 0;
+    BOOL inString = NO, escaped = NO;
+    for (NSUInteger i = 0; i < data.length; i++) {
+        uint8_t c = bytes[i];
+        if (inString) {
+            if (escaped) escaped = NO;
+            else if (c == '\\') escaped = YES;
+            else if (c == '"') inString = NO;
+            continue;
+        }
+        if (c == '"') inString = YES;
+        else if (c == '{' || c == '[') {
+            if (++depth > maxDepth) return NO;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
+        }
+    }
+    return YES;
+}
+static unsigned long long HSDevPushFreeDiskBytes(void) {
+    NSDictionary *attrs = [NSFileManager.defaultManager
+        attributesOfFileSystemForPath:NSTemporaryDirectory() error:nil];
+    return [attrs[NSFileSystemFreeSize] unsignedLongLongValue];
 }
 static BOOL HSDevPushIsPrivateIPv4(uint32_t hostOrder) {
     uint8_t a = (hostOrder >> 24) & 0xff;
@@ -113,6 +214,9 @@ static NSString *HSDevPushLocalIP(void) {
 @property (nonatomic, assign) BOOL cancelled;
 @property (nonatomic, assign) BOOL decisionAccept;
 @property (nonatomic, assign) BOOL decisionRemember;
+// Authorisation is persisted only after a verified, successful
+// import (never on confirm alone).
+@property (nonatomic, assign) BOOL rememberAfterImport;
 @property (nonatomic, assign) BOOL importOK;
 @property (nonatomic, copy) NSString *importError;
 @property (nonatomic, strong) dispatch_semaphore_t decisionSemaphore;
@@ -137,6 +241,11 @@ static NSString *HSDevPushLocalIP(void) {
     if (!data) return NO;
     NSMutableData *line = [data mutableCopy];
     [line appendBytes:"\n" length:1];
+    // A zero-window peer must not block the sender forever (the
+    // reject path runs off the accept thread, but still bounded).
+    struct timeval sndTimeout = {.tv_sec = 5, .tv_usec = 0};
+    setsockopt(self.fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout,
+               sizeof(sndTimeout));
     const uint8_t *bytes = line.bytes;
     NSUInteger left = line.length;
     while (left > 0) {
@@ -175,6 +284,7 @@ static NSString *HSDevPushLocalIP(void) {
 
 @implementation HSDevPushManager {
     int _listenFD;
+    NSUInteger _listenGeneration; // invalidates stale accept loops
     NSNetService *_publishedService;
     HSDevPushConnection *_activeConnection;
     NSLock *_lock;
@@ -212,6 +322,7 @@ static NSString *HSDevPushLocalIP(void) {
             }
             NSString *compact = [storedID
                 stringByReplacingOccurrencesOfString:@"-" withString:@""];
+            if (compact.length < 6) compact = @"stardock";
             device = [NSString stringWithFormat:@"%@-%@", device,
                       [compact substringToIndex:6]];
         }
@@ -271,10 +382,29 @@ static NSString *HSDevPushLocalIP(void) {
     if (![raw isKindOfClass:NSArray.class]) return @[];
     NSMutableArray *out = [NSMutableArray array];
     for (id item in (NSArray *)raw) {
-        if ([item isKindOfClass:NSDictionary.class] &&
-            [item[@"sender"] isKindOfClass:NSString.class] &&
-            [item[@"projectId"] isKindOfClass:NSString.class])
-            [out addObject:item];
+        if (![item isKindOfClass:NSDictionary.class] ||
+            ![item[@"sender"] isKindOfClass:NSString.class] ||
+            ![item[@"projectId"] isKindOfClass:NSString.class])
+            continue;
+        NSMutableArray<NSString *> *permissions = [NSMutableArray array];
+        if ([item[@"permissions"] isKindOfClass:NSArray.class]) {
+            for (id perm in (NSArray *)item[@"permissions"]) {
+                NSString *clean = HSDevPushSanitized(perm, 40);
+                if (clean.length && permissions.count < 32 &&
+                    ![permissions containsObject:clean])
+                    [permissions addObject:clean];
+            }
+        }
+        [out addObject:@{
+            @"sender": HSDevPushSanitized(item[@"sender"], 80),
+            @"projectId": HSDevPushSanitized(item[@"projectId"], 128),
+            @"name": HSDevPushSanitized(item[@"name"], 120),
+            @"permissions": permissions,
+            // SHA-256 of the pairing token; @"" for legacy records
+            // (those no longer auto-sync until re-authorised).
+            @"tokenHash": HSDevPushPairTokenValue(item[@"tokenHash"]),
+        }];
+        if (out.count >= 64) break; // bounded record table
     }
     return out;
 }
@@ -283,10 +413,13 @@ static NSString *HSDevPushLocalIP(void) {
                                             forKey:kDevPushAuthorized];
     [self notifyState];
 }
-- (void)authorizeSender:(NSString *)sender
-              projectId:(NSString *)projectId
-                   name:(NSString *)name
-            permissions:(NSArray<NSString *> *)permissions {
+// Returns the freshly issued pairing token (sent to the desktop
+// in the done reply; only its hash is persisted). Re-authorising
+// rotates the token, invalidating any previously issued one.
+- (NSString *)authorizeSender:(NSString *)sender
+                    projectId:(NSString *)projectId
+                         name:(NSString *)name
+                  permissions:(NSArray<NSString *> *)permissions {
     NSMutableArray *records = [[self authorizedRecords] mutableCopy];
     [records removeObjectsAtIndexes:
         [records indexesOfObjectsPassingTest:
@@ -294,11 +427,24 @@ static NSString *HSDevPushLocalIP(void) {
                 return [r[@"sender"] isEqualToString:sender] &&
                        [r[@"projectId"] isEqualToString:projectId];
             }]];
+    NSMutableArray<NSString *> *cleanPermissions = [NSMutableArray array];
+    for (id perm in permissions ?: @[]) {
+        NSString *clean = HSDevPushSanitized(perm, 40);
+        if (clean.length && cleanPermissions.count < 32 &&
+            ![cleanPermissions containsObject:clean])
+            [cleanPermissions addObject:clean];
+    }
+    NSString *token = HSDevPushNewPairToken();
     [records addObject:@{
-        @"sender": sender ?: @"", @"projectId": projectId ?: @"",
-        @"name": name ?: @"", @"permissions": permissions ?: @[],
+        @"sender": HSDevPushSanitized(sender, 80),
+        @"projectId": HSDevPushSanitized(projectId, 128),
+        @"name": HSDevPushSanitized(name, 120),
+        @"permissions": cleanPermissions,
+        @"tokenHash": HSDevPushSHA256Hex(token),
     }];
+    while (records.count > 64) [records removeObjectAtIndex:0];
     [self saveAuthorizedRecords:records];
+    return token;
 }
 - (void)revokeAuthorizedAtIndex:(NSInteger)index {
     NSMutableArray *records = [[self authorizedRecords] mutableCopy];
@@ -309,22 +455,37 @@ static NSString *HSDevPushLocalIP(void) {
 - (void)revokeAllAuthorized {
     [self saveAuthorizedRecords:@[]];
 }
-// Auto-accept only an authorised sender+project whose declared
-// permissions have not grown beyond what the user approved.
+// Auto-accept only an authorised sender+project that proves
+// pairing with the issued token and whose declared permissions
+// have not grown beyond what the user approved. sender/projectId
+// alone are self-reported (mDNS-visible) and prove nothing.
 - (BOOL)isAutoSyncAuthorizedForHeader:(NSDictionary *)header {
-    if (!self.autoSyncEnabled || ![header[@"hot"] boolValue]) return NO;
-    NSArray<NSString *> *permissions = header[@"manifestPermissions"] ?: @[];
+    if (!self.autoSyncEnabled || !HSDevPushBoolValue(header[@"hot"]))
+        return NO;
+    NSString *token = HSDevPushPairTokenValue(header[@"pairToken"]);
+    if (!token.length) return NO; // no token: manual confirmation
+    NSString *tokenHash = HSDevPushSHA256Hex(token);
+    NSArray<NSString *> *permissions =
+        [header[@"manifestPermissions"] isKindOfClass:NSArray.class]
+            ? header[@"manifestPermissions"] : @[];
     for (NSDictionary *record in [self authorizedRecords]) {
         if (![record[@"sender"] isEqualToString:header[@"sender"]] ||
             ![record[@"projectId"] isEqualToString:header[@"projectId"]])
             continue;
-        NSSet *approved = [NSSet setWithArray:
-            [record[@"permissions"] isKindOfClass:NSArray.class]
-                ? record[@"permissions"] : @[]];
-        for (NSString *perm in permissions) {
-            if (![approved containsObject:perm]) return NO;
+        NSMutableSet *approved = [NSMutableSet set];
+        if ([record[@"permissions"] isKindOfClass:NSArray.class]) {
+            for (id perm in (NSArray *)record[@"permissions"])
+                if ([perm isKindOfClass:NSString.class])
+                    [approved addObject:perm];
         }
-        return YES;
+        for (id perm in permissions) {
+            if (![perm isKindOfClass:NSString.class] ||
+                ![approved containsObject:perm]) return NO;
+        }
+        NSString *recordHash =
+            HSDevPushPairTokenValue(record[@"tokenHash"]);
+        return recordHash.length &&
+               HSDevPushConstantTimeEqual(tokenHash, recordHash);
     }
     return NO;
 }
@@ -354,6 +515,7 @@ static NSString *HSDevPushLocalIP(void) {
         _publishedService.delegate = nil;
         _publishedService = nil;
     }
+    _listenGeneration++; // stale accept loop must not reuse the fd
     if (_listenFD >= 0) {
         shutdown(_listenFD, SHUT_RDWR); // wakes accept()
         close(_listenFD);
@@ -405,10 +567,10 @@ static NSString *HSDevPushLocalIP(void) {
                   name:self.deviceName port:(int)self.port];
     _publishedService.delegate = self;
     NSDictionary *txt = @{
-        @"name": [self.deviceName dataUsingEncoding:NSUTF8StringEncoding],
-        @"platform": [@"ios" dataUsingEncoding:NSUTF8StringEncoding],
-        @"app": [@"StarDock" dataUsingEncoding:NSUTF8StringEncoding],
-        @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
+        @"name": HSDevPushTXTData(self.deviceName),
+        @"platform": HSDevPushTXTData(@"ios"),
+        @"app": HSDevPushTXTData(@"StarDock"),
+        @"v": HSDevPushTXTData(@"1"),
     };
     [_publishedService setTXTRecordData:
         [NSNetService dataFromTXTRecordDictionary:txt]];
@@ -419,18 +581,35 @@ static NSString *HSDevPushLocalIP(void) {
              error:nil];
     [self notifyState];
 
+    NSUInteger generation = ++_listenGeneration;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         while (YES) {
             struct sockaddr_in peer;
             socklen_t peerLen = sizeof(peer);
             int clientFD = accept(fd, (struct sockaddr *)&peer, &peerLen);
-            if (clientFD < 0) break; // listener closed (stop/refresh)
+            HSDevPushManager *strongSelf = weakSelf;
+            if (!strongSelf ||
+                generation != strongSelf->_listenGeneration) {
+                // Refresh/stop tore this listener down; the fd may
+                // already belong to a new listener. Never serve a
+                // socket accepted by a stale loop.
+                if (clientFD >= 0) close(clientFD);
+                break;
+            }
+            if (clientFD < 0) {
+                if (errno == EINTR || errno == ECONNABORTED) continue;
+                if (errno == EMFILE || errno == ENFILE) {
+                    [NSThread sleepForTimeInterval:0.2];
+                    continue;
+                }
+                break; // listener closed (stop/refresh)
+            }
             char buf[INET_ADDRSTRLEN] = {0};
             inet_ntop(AF_INET, &peer.sin_addr, buf, sizeof(buf));
             NSString *peerIP = [NSString stringWithUTF8String:buf];
             BOOL lan = HSDevPushIsPrivateIPv4(ntohl(peer.sin_addr.s_addr));
-            [weakSelf handleClientFD:clientFD peerIP:peerIP isLAN:lan];
+            [strongSelf handleClientFD:clientFD peerIP:peerIP isLAN:lan];
         }
     });
 }
@@ -458,9 +637,14 @@ static NSString *HSDevPushLocalIP(void) {
     conn.fd = fd;
     conn.peerIP = peerIP;
     if (!isLAN || !self.enabled) {
-        [conn sendDictionary:@{@"type": @"reject",
-                               @"reason": isLAN ? @"disabled" : @"not_lan"}];
-        close(fd);
+        // Reject sends run off the accept thread (with SO_SNDTIMEO
+        // in sendDictionary): a zero-window peer cannot stall
+        // accepting for everyone else.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [conn sendDictionary:@{@"type": @"reject",
+                @"reason": isLAN ? @"disabled" : @"not_lan"}];
+            close(fd);
+        });
         return;
     }
     [_lock lock];
@@ -468,8 +652,10 @@ static NSString *HSDevPushLocalIP(void) {
     if (!busy) _activeConnection = conn;
     [_lock unlock];
     if (busy) {
-        [conn sendDictionary:@{@"type": @"reject", @"reason": @"busy"}];
-        close(fd);
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [conn sendDictionary:@{@"type": @"reject", @"reason": @"busy"}];
+            close(fd);
+        });
         return;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -503,10 +689,19 @@ static NSString *HSDevPushLocalIP(void) {
 // (a pipelining sender) are returned as the body prefix.
 - (NSData *)readHeaderLine:(HSDevPushConnection *)conn
                     prefix:(NSData **)prefixOut {
-    [self setReceiveTimeout:kDevPushHeaderTimeout fd:conn.fd];
+    // Total deadline, not per-recv idle: dripping 1 byte just under
+    // the idle timeout used to hold the single transfer slot for
+    // days. The recv timeout shrinks to whatever is left.
+    NSTimeInterval deadline =
+        NSDate.date.timeIntervalSince1970 + kDevPushHeaderTimeout;
     NSMutableData *buffer = [NSMutableData data];
     uint8_t chunk[8192];
+    NSUInteger scanOffset = 0;
     while (buffer.length <= kDevPushMaxHeader) {
+        NSTimeInterval remaining =
+            deadline - NSDate.date.timeIntervalSince1970;
+        if (remaining <= 0) return nil;
+        [self setReceiveTimeout:MAX(remaining, 0.1) fd:conn.fd];
         ssize_t n = recv(conn.fd, chunk, sizeof(chunk), 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
@@ -514,7 +709,7 @@ static NSString *HSDevPushLocalIP(void) {
         }
         [buffer appendBytes:chunk length:(NSUInteger)n];
         const uint8_t *bytes = buffer.bytes;
-        for (NSUInteger i = 0; i < buffer.length; i++) {
+        for (NSUInteger i = scanOffset; i < buffer.length; i++) {
             if (bytes[i] != '\n') continue;
             if (prefixOut) {
                 *prefixOut = i + 1 < buffer.length
@@ -524,6 +719,7 @@ static NSString *HSDevPushLocalIP(void) {
             }
             return [buffer subdataWithRange:NSMakeRange(0, i)];
         }
+        scanOffset = buffer.length;
     }
     return nil; // oversize header
 }
@@ -531,7 +727,7 @@ static NSString *HSDevPushLocalIP(void) {
 // *reasonOut to a wire reject reason when invalid.
 - (NSDictionary *)validatedHeader:(NSData *)line
                            reason:(NSString **)reasonOut {
-    id parsed = line.length
+    id parsed = line.length && HSDevPushJSONDepthOK(line, 100)
         ? [NSJSONSerialization JSONObjectWithData:line options:0 error:nil]
         : nil;
     if (![parsed isKindOfClass:NSDictionary.class]) {
@@ -539,7 +735,11 @@ static NSString *HSDevPushLocalIP(void) {
         return nil;
     }
     NSDictionary *raw = parsed;
-    if (![raw[@"type"] isEqualToString:@"dev-push"] ||
+    // Unauthenticated header: every field is type-checked before use
+    // ({"type":{}} / {"v":[]} / {"hot":{}} used to crash the app).
+    if (![raw[@"type"] isKindOfClass:NSString.class] ||
+        ![raw[@"type"] isEqualToString:@"dev-push"] ||
+        ![raw[@"v"] isKindOfClass:NSNumber.class] ||
         [raw[@"v"] integerValue] != 1) {
         *reasonOut = @"bad_header";
         return nil;
@@ -576,18 +776,29 @@ static NSString *HSDevPushLocalIP(void) {
         *reasonOut = @"unsupported_type";
         return nil;
     }
-    NSDictionary *manifest = [raw[@"manifest"]
+    NSDictionary *rawManifest = [raw[@"manifest"]
         isKindOfClass:NSDictionary.class] ? raw[@"manifest"] : nil;
     NSMutableArray<NSString *> *permissions = [NSMutableArray array];
-    if ([manifest[@"permissions"] isKindOfClass:NSArray.class]) {
-        for (id item in (NSArray *)manifest[@"permissions"]) {
+    NSMutableSet<NSString *> *seenPermissions = [NSMutableSet set];
+    if ([rawManifest[@"permissions"] isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)rawManifest[@"permissions"]) {
+            if (permissions.count >= 32) break; // bounded, O(1) dedupe
             NSString *perm = HSDevPushSanitized(
                 [item isKindOfClass:NSString.class]
                     ? [item lowercaseString] : @"", 40);
-            if (perm.length && ![permissions containsObject:perm])
+            if (perm.length && ![seenPermissions containsObject:perm]) {
+                [seenPermissions addObject:perm];
                 [permissions addObject:perm];
+            }
         }
     }
+    // Only a normalised manifest crosses into the shell: raw fields
+    // (e.g. a 256KiB version string) never reach the confirm dialog.
+    NSDictionary *manifest = rawManifest ? @{
+        @"name": HSDevPushSanitized(rawManifest[@"name"], 120),
+        @"version": HSDevPushSanitized(rawManifest[@"version"], 40),
+        @"permissions": permissions,
+    } : nil;
     NSString *name = HSDevPushSanitized(raw[@"name"], 120);
     if (!name.length)
         name = HSDevPushSanitized(manifest[@"name"], 120);
@@ -599,7 +810,10 @@ static NSString *HSDevPushLocalIP(void) {
         @"size": @(size),
         @"sha256": sha,
         @"sender": HSDevPushSanitized(raw[@"sender"], 80),
-        @"hot": @([raw[@"hot"] boolValue]),
+        @"hot": @(HSDevPushBoolValue(raw[@"hot"])),
+        // Pairing token for auto-sync; stripped before the header
+        // reaches the shell/UI/logs (see runConnection:).
+        @"pairToken": HSDevPushPairTokenValue(raw[@"pairToken"]),
         @"manifest": manifest ?: [NSNull null],
         @"manifestPermissions": permissions,
     };
@@ -620,8 +834,13 @@ static NSString *HSDevPushLocalIP(void) {
         }
         return;
     }
-    conn.header = header;
     BOOL autoSync = [self isAutoSyncAuthorizedForHeader:header];
+    // The token has done its job; never let it reach the confirm
+    // dialog, import options or logs via the header dictionary.
+    NSMutableDictionary *shellHeader = [header mutableCopy];
+    [shellHeader removeObjectForKey:@"pairToken"];
+    header = shellHeader;
+    conn.header = header;
     if (!autoSync) {
         // Confirm before a single body byte is read.
         __weak typeof(self) weakSelf = self;
@@ -650,12 +869,9 @@ static NSString *HSDevPushLocalIP(void) {
                      error:nil];
             return;
         }
-        if (conn.decisionRemember) {
-            [self authorizeSender:header[@"sender"]
-                        projectId:header[@"projectId"]
-                             name:header[@"name"]
-                      permissions:header[@"manifestPermissions"]];
-        }
+        // Persisted in receiveBody only after the body verifies
+        // and the import succeeds; confirming alone grants nothing.
+        conn.rememberAfterImport = conn.decisionRemember;
     }
     if (![conn sendDictionary:@{@"type": @"accept"}]) return;
     NSMutableDictionary *fullHeader = [header mutableCopy];
@@ -667,6 +883,14 @@ static NSString *HSDevPushLocalIP(void) {
              prefix:(NSData *)prefix
            autoSync:(BOOL)autoSync {
     long long size = [header[@"size"] longLongValue];
+    unsigned long long freeBytes = HSDevPushFreeDiskBytes();
+    if (freeBytes > 0 &&
+        (unsigned long long)size + 16ULL * 1024 * 1024 > freeBytes) {
+        [conn sendDictionary:@{@"type": @"done", @"ok": @NO,
+                               @"error": @"receive_failed"}];
+        [self setEvent:nil error:L(@"手机剩余空间不足，已拒绝这次推送")];
+        return;
+    }
     NSString *ext = [header[@"fileName"] pathExtension].lowercaseString;
     NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:
         [NSString stringWithFormat:@"devpush-%@.%@",
@@ -694,6 +918,7 @@ static NSString *HSDevPushLocalIP(void) {
     CC_SHA256_Init(&shaCtx);
     long long received = 0;
     BOOL failed = NO;
+    NSTimeInterval bodyStarted = NSDate.date.timeIntervalSince1970;
     NSData *pending = prefix;
     uint8_t chunk[65536];
     NSTimeInterval lastProgress = 0;
@@ -725,6 +950,15 @@ static NSString *HSDevPushLocalIP(void) {
         CC_SHA256_Update(&shaCtx, bytes, (CC_LONG)count);
         received += (long long)count;
         NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        // Minimum-throughput floor + total cap: a slow drip must
+        // not hold the single transfer slot indefinitely (the 30s
+        // idle timeout alone allowed 1 byte / 29s forever).
+        NSTimeInterval elapsed = now - bodyStarted;
+        if (elapsed > 900 ||
+            (elapsed > 60 && received < (long long)(elapsed * 16384))) {
+            failed = YES;
+            break;
+        }
         if (now - lastProgress > 0.25) {
             lastProgress = now;
             double progress = size > 0 ? (double)received / (double)size : 0;
@@ -796,15 +1030,38 @@ static NSString *HSDevPushLocalIP(void) {
     // Only delete once the shell says the import finished; on
     // timeout/cancel the import may still be reading the file, and
     // a leaked temp file is cleaned up by the system.
-    if (wait == 0 && !conn.cancelled)
+    if (wait == 0 && !conn.cancelled) {
         [fm removeItemAtPath:path error:nil];
+    } else {
+        // Import may still be reading the file; arrange a delayed
+        // cleanup so timed-out pushes cannot accumulate temp files.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(660 * NSEC_PER_SEC)),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [NSFileManager.defaultManager removeItemAtPath:path error:nil];
+        });
+    }
     if (wait != 0 || conn.cancelled) {
         [conn sendDictionary:@{@"type": @"done", @"ok": @NO,
                                @"error": @"import_timeout"}];
         return;
     }
     if (conn.importOK) {
-        [conn sendDictionary:@{@"type": @"done", @"ok": @YES}];
+        NSString *issuedToken = nil;
+        if (conn.rememberAfterImport) {
+            issuedToken = [self authorizeSender:header[@"sender"]
+                                      projectId:header[@"projectId"]
+                                           name:header[@"name"]
+                                    permissions:header[@"manifestPermissions"]];
+        }
+        NSMutableDictionary *done =
+            [@{@"type": @"done", @"ok": @YES} mutableCopy];
+        // Desktop stores this per phone+project and presents it as
+        // header pairToken on later hot pushes. Senders that do
+        // not understand the field simply keep getting the manual
+        // confirmation dialog (no flow breakage).
+        if (issuedToken.length) done[@"pairToken"] = issuedToken;
+        [conn sendDictionary:done];
         [self setEvent:[NSString stringWithFormat:
                             L(@"已接收并导入「%@」（%@）"),
                             header[@"name"],
@@ -821,13 +1078,17 @@ static NSString *HSDevPushLocalIP(void) {
 }
 
 + (BOOL)isLANHost:(NSString *)host {
-    if (!host.length) return NO;
+    if (![host isKindOfClass:NSString.class] || !host.length ||
+        host.length > 253)
+        return NO;
     NSString *lower = host.lowercaseString;
     if ([lower isEqualToString:@"localhost"] ||
         [lower hasSuffix:@".local"])
         return YES;
+    const char *utf8 = host.UTF8String; // nil for unpaired surrogates
+    if (!utf8) return NO;
     struct in_addr addr;
-    if (inet_pton(AF_INET, host.UTF8String, &addr) != 1) return NO;
+    if (inet_pton(AF_INET, utf8, &addr) != 1) return NO;
     return HSDevPushIsPrivateIPv4(ntohl(addr.s_addr));
 }
 @end
@@ -1127,8 +1388,11 @@ static UIButton *HSDevPushButton(NSString *title, NSString *symbol) {
     for (NSInteger i = 0; i < (NSInteger)records.count; i++) {
         NSDictionary *record = records[i];
         NSString *text = [NSString stringWithFormat:L(@"%@ · 来自 %@"),
-                          record[@"name"] ?: record[@"projectId"],
-                          record[@"sender"] ?: @""];
+                          [record[@"name"] isKindOfClass:NSString.class] &&
+                              [record[@"name"] length]
+                              ? record[@"name"] : record[@"projectId"],
+                          [record[@"sender"] isKindOfClass:NSString.class]
+                              ? record[@"sender"] : @""];
         UILabel *label = HSDevPushLabel(text, 14, UIFontWeightMedium,
                                         HSDevPushText());
         label.frame = CGRectMake(16, cy + 10, width - 32 - 84, 24);

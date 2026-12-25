@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.9.2 — 三轮轮审修复（iOS 3.9.2 / Android 1.7.2 / 桌面 1.2.2）
+
+- 崩溃/安全/交互/桌面遮罩三轮轮审全部 P0/P1 修复，最终无 P0/P1 残留；汇总见 `docs/crash-audit-2026-12-25.md`
+- iOS：ZIP 越界/死循环/尺寸撒谎、类型混淆（脚本桥/LAN/DevPush）、限读+净化、导入原子提交+启动恢复、队列有界、熔断、accept 背压
+- Android：渲染进程崩溃重建、深嵌套 JSON 防护、swap 原子化+www_prev 恢复、accept 限流、确认与内容同源校验（堵确认绕过）、CRC32 校验
+- 桌面：更新站点失败保旧站、注册表净化+.bak 回退、全局异常兜底、renderer/guest 崩溃恢复、manifest 门控+权限确认、舞台遮罩/窗格偏移修复
+- DevPush 配对令牌三端闭环：自动同步免确认需令牌，冒名降级手动确认；pack-stardock 符号链接/限额收紧
+- 三端新增崩溃回归测试（含 ASan+UBSan）；未修 P2/P3 与待真机项见审计汇总
+
 ## v3.9.1 — LAN 方言收敛（iOS 3.9.1 / Android 1.7.1 / 桌面 1.2.1）
 
 - 修复桌面建房 + Android 加入必失败（welcome 缺 v）、lan-party.html 移动端发不出消息（state 形状不一致）

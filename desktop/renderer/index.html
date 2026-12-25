@@ -35,12 +35,11 @@
     </div>
     <div id="profile-list" class="profile-list"></div>
     <div id="empty-state" class="empty-state" hidden>
-      <img src="../assets/icon.png" alt="" class="empty-star">
       <h2 data-i18n="emptyTitle">星坞还空着</h2>
-      <p data-i18n="emptyBody">导入一个 HTML 文件或 ZIP 整站，它就会停靠在这里，随时打开。</p>
+      <p data-i18n="emptyShort">导入后会停靠在这里。</p>
     </div>
 
-    <button id="btn-devpush" class="btn btn-primary lan-entry"><span data-i18n="sendToPhone">发送到手机</span></button>
+    <button id="btn-devpush" class="btn btn-glass lan-entry"><span data-i18n="sendToPhone">发送到手机</span></button>
     <button id="btn-lan" class="btn btn-glass lan-entry">
       <span class="lan-dot" id="lan-dot"></span><span data-i18n="lan">局域网联机</span>
       <span id="lan-entry-state" class="lan-entry-state"></span>
@@ -78,7 +77,7 @@
         <button id="btn-screenshot" class="btn btn-glass btn-sm" data-i18n="screenshot">截图 PNG</button>
         <button id="btn-devtools" class="btn btn-glass btn-sm" data-i18n="devtools">开发者工具</button>
         <button id="btn-console" class="btn btn-glass btn-sm" data-i18n="console">控制台</button>
-        <button id="btn-suspend" class="btn btn-primary btn-sm" data-i18n="suspend">挂起</button>
+        <button id="btn-suspend" class="btn btn-glass btn-sm" data-i18n="suspend">挂起</button>
       </div>
     </div>
 
@@ -86,7 +85,9 @@
       <div id="stage"></div>
       <div id="stage-empty" class="stage-empty">
         <img src="../assets/icon.png" alt="" class="empty-star">
-        <p data-i18n="emptyBody">导入一个 HTML 文件或 ZIP 整站，它就会停靠在这里，随时打开。</p>
+        <h2 id="stage-empty-title"></h2>
+        <p id="stage-empty-body"></p>
+        <button id="btn-stage-empty" class="btn btn-primary"></button>
       </div>
     </section>
 
@@ -111,9 +112,9 @@
 
 <!-- 设置弹窗 -->
 <div id="settings-modal" class="modal-backdrop" hidden>
-  <div class="modal glass-strong">
+  <div class="modal glass-strong" role="dialog" aria-modal="true" aria-labelledby="settings-title" tabindex="-1">
     <div class="eyebrow">SETTINGS</div>
-    <h2 data-i18n="settings">设置</h2>
+    <h2 id="settings-title" data-i18n="settings">设置</h2>
     <label class="field"><span data-i18n="language">语言</span>
       <select id="set-language" class="select">
         <option value="auto" data-i18n="langAuto">跟随系统</option>
@@ -123,9 +124,9 @@
     </label>
     <label class="field"><span data-i18n="theme">外观</span>
       <select id="set-theme" class="select">
+        <option value="auto" data-i18n="themeAuto">跟随系统</option>
         <option value="dark" data-i18n="themeDark">深色</option>
         <option value="light" data-i18n="themeLight">浅色</option>
-        <option value="auto" data-i18n="themeAuto">跟随系统</option>
       </select>
     </label>
     <label class="field"><span data-i18n="defaultDevice">默认机型</span>
@@ -159,8 +160,8 @@
 
 <!-- 粘贴代码弹窗 -->
 <div id="paste-modal" class="modal-backdrop" hidden>
-  <div class="modal glass-strong">
-    <h2 data-i18n="pasteTitle">粘贴 HTML 代码</h2>
+  <div class="modal glass-strong" role="dialog" aria-modal="true" aria-labelledby="paste-title" tabindex="-1">
+    <h2 id="paste-title" data-i18n="pasteTitle">粘贴 HTML 代码</h2>
     <label class="field"><span data-i18n="pasteName">配置名称</span>
       <input id="paste-name" class="input" type="text" maxlength="80">
     </label>
@@ -174,13 +175,13 @@
 
 <!-- LAN 面板 -->
 <div id="lan-modal" class="modal-backdrop" hidden>
-  <div class="modal glass-strong modal-wide">
+  <div class="modal glass-strong modal-wide" role="dialog" aria-modal="true" aria-labelledby="lan-title" tabindex="-1">
     <div class="eyebrow">LAN · EXPERIMENTAL</div>
-    <h2 data-i18n="lan">局域网联机</h2>
+    <h2 id="lan-title" data-i18n="lan">局域网联机</h2>
     <p class="warn" data-i18n="lanExperimental">试验性 · 局域网明文传输，请勿发送敏感信息</p>
     <p id="lan-unavailable" class="warn" hidden></p>
     <p id="lan-status" class="lan-status"></p>
-    <p class="hint">连接方式：①自动发现 ②手机扫码/配对链接 ③手动 IP+配对码 ④热点直连（先开热点再发现）⑤USB 传文件兜底。一种失败就换下一种；快捷导入：拖放、双击 .stardock、Ctrl/Cmd+Shift+I 导入剪贴板。</p>
+    <p class="hint" data-i18n="lanConnectHint">连接方式：①自动发现 ②手机扫码/配对链接 ③手动 IP+配对码 ④热点直连（先开热点再发现）⑤USB 传文件兜底。一种失败就换下一种；快捷导入：拖放、双击 .stardock、Ctrl/Cmd+Shift+I 导入剪贴板。</p>
 
     <div id="lan-code-box" class="lan-code-box" hidden>
       <span data-i18n="lanCode">配对码</span>
@@ -223,9 +224,9 @@
 </div>
 
 <div id="devpush-modal" class="modal-backdrop" hidden>
-  <div class="modal glass-strong modal-wide">
+  <div class="modal glass-strong modal-wide" role="dialog" aria-modal="true" aria-labelledby="devpush-title" tabindex="-1">
     <div class="eyebrow">DEV → PHONE</div>
-    <h2 data-i18n="sendToPhone">发送到手机</h2>
+    <h2 id="devpush-title" data-i18n="sendToPhone">发送到手机</h2>
     <p class="hint" data-i18n="devPushHint">电脑开发 → 手机直接导入</p>
     <div class="lan-manual-row">
       <button id="btn-dp-pick" class="btn btn-primary" data-i18n="devPushPick">选择项目</button>
@@ -247,7 +248,7 @@
     <div class="modal-actions"><button id="btn-dp-close" class="btn btn-primary" data-i18n="ok">确定</button></div>
   </div>
 </div>
-<div id="toast" hidden></div>
+<div id="toast" role="status" aria-live="polite" hidden></div>
 <div id="update-banner" class="glass-strong" hidden>
   <span id="update-banner-text"></span>
   <button class="btn btn-primary" id="btn-update-download" data-i18n="goDownload">去下载</button>

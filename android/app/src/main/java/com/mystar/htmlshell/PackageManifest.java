@@ -68,6 +68,12 @@ final class PackageManifest {
     static final String ERR_INVALID = "PKG_MANIFEST_INVALID";
     static final String ERR_FORMAT = "PKG_FORMAT_UNSUPPORTED";
 
+    /** Unknown-permission caps: a 256KB manifest must not be
+     *  able to force tens of thousands of confirm-dialog rows
+     *  or bloat profiles.json (audit 5.6 / fuzz F7). */
+    static final int MAX_UNKNOWN_PERMISSIONS = 32;
+    static final int MAX_UNKNOWN_PERMISSION_CHARS = 48;
+
     int formatVersion = SUPPORTED_FORMAT_VERSION;
     String name;
     String version;
@@ -79,6 +85,9 @@ final class PackageManifest {
     String entry;
     final Set<String> permissions = new LinkedHashSet<>();
     final List<String> unknownPermissions = new ArrayList<>();
+    /** Unknown permissions dropped by the cap above (shown as
+     *  "and N more" instead of silently vanishing). */
+    int unknownPermissionsOverflow = 0;
     boolean lanSupported;
     boolean lanRequired;
     String lanProtocol;
@@ -154,7 +163,13 @@ final class PackageManifest {
 
         Object fv = map.get("formatVersion");
         if (fv instanceof Number) {
-            m.formatVersion = ((Number) fv).intValue();
+            double fvValue = ((Number) fv).doubleValue();
+            if (fvValue != Math.floor(fvValue)
+                    || Double.isInfinite(fvValue)) {
+                // 1.9 is not format 1; never truncate into trust.
+                throw new IllegalArgumentException(ERR_INVALID);
+            }
+            m.formatVersion = (int) fvValue;
             if (m.formatVersion != SUPPORTED_FORMAT_VERSION) {
                 throw new IllegalArgumentException(ERR_FORMAT);
             }
@@ -168,7 +183,7 @@ final class PackageManifest {
         }
         m.version = cleanText(map.get("version"), 40);
         m.author = cleanText(map.get("author"), 80);
-        m.description = cleanText(map.get("description"), 500);
+        m.description = cleanText(map.get("description"), 500, true);
         m.icon = cleanPath(map.get("icon"));
         m.entry = cleanPath(map.get("entry"));
         m.minAppVersion = cleanText(map.get("minAppVersion"), 40);
@@ -184,6 +199,7 @@ final class PackageManifest {
             if (!(perms instanceof List)) {
                 throw new IllegalArgumentException(ERR_INVALID);
             }
+            Set<String> seenUnknown = new java.util.HashSet<>();
             for (Object item : (List<?>) perms) {
                 if (!(item instanceof String)) continue;
                 String perm = ((String) item).trim()
@@ -191,8 +207,20 @@ final class PackageManifest {
                 if (perm.isEmpty()) continue;
                 if (isKnownPermission(perm)) {
                     m.permissions.add(perm);
-                } else if (!m.unknownPermissions.contains(perm)) {
-                    m.unknownPermissions.add(perm);
+                } else if (seenUnknown.add(perm)) {
+                    if (perm.length()
+                            > MAX_UNKNOWN_PERMISSION_CHARS) {
+                        perm = perm.substring(0,
+                                MAX_UNKNOWN_PERMISSION_CHARS);
+                    }
+                    if (m.unknownPermissions.size()
+                            < MAX_UNKNOWN_PERMISSIONS) {
+                        if (!m.unknownPermissions.contains(perm)) {
+                            m.unknownPermissions.add(perm);
+                        }
+                    } else {
+                        m.unknownPermissionsOverflow++;
+                    }
                 }
             }
         }
@@ -281,12 +309,44 @@ final class PackageManifest {
         return sb.toString();
     }
 
-    /** Trimmed, length-capped string field; null when absent/blank. */
+    /** Trimmed, length-capped string field; null when absent/blank.
+     *  Control / bidi-override characters are stripped so a package
+     *  name cannot spoof the confirmation dialog, and truncation
+     *  never splits a surrogate pair. */
     private static String cleanText(Object value, int maxLength) {
+        return cleanText(value, maxLength, false);
+    }
+
+    private static String cleanText(Object value, int maxLength,
+                                    boolean allowNewline) {
         if (!(value instanceof String)) return null;
-        String s = ((String) value).trim();
+        String raw = (String) value;
+        StringBuilder sb = new StringBuilder(
+                Math.min(raw.length(), maxLength + 16));
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (allowNewline && c == '\n') {
+                sb.append(c);
+                continue;
+            }
+            if (c < 0x20 || c == 0x7F
+                    || (c >= 0x202A && c <= 0x202E)
+                    || (c >= 0x2066 && c <= 0x2069)
+                    || c == 0xFEFF) {
+                continue;
+            }
+            sb.append(c);
+            if (sb.length() > maxLength + 1) break;
+        }
+        String s = sb.toString().trim();
         if (s.isEmpty()) return null;
-        if (s.length() > maxLength) s = s.substring(0, maxLength).trim();
+        if (s.length() > maxLength) {
+            s = s.substring(0, maxLength);
+            if (Character.isHighSurrogate(s.charAt(s.length() - 1))) {
+                s = s.substring(0, s.length() - 1);
+            }
+            s = s.trim();
+        }
         return s.isEmpty() ? null : s;
     }
 

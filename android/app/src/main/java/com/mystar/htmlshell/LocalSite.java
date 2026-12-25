@@ -60,7 +60,8 @@ public class LocalSite {
     }
 
     public boolean isLocal(Uri uri) {
-        return uri != null && HOST.equals(uri.getHost());
+        return uri != null && HOST.equals(uri.getHost())
+                && "https".equals(uri.getScheme());
     }
 
     public String entryUrl() {
@@ -99,8 +100,8 @@ public class LocalSite {
                         new ByteArrayInputStream(new byte[0]));
             }
             return fileResponse(file, request.getRequestHeaders());
-        } catch (Exception e) {
-            return text(500, "Error", "500 — " + e.getMessage());
+        } catch (Throwable e) {
+            return text(500, "Error", "500");
         }
     }
 

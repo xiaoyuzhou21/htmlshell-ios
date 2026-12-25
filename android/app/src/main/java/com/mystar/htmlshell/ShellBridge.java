@@ -36,6 +36,12 @@ import java.util.UUID;
 final class ShellBridge {
 
     static final long MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024;
+    /** One base64 chunk cap (~1MB decoded). The injected script
+     *  sends ~32KB slices; anything far larger is refused BEFORE
+     *  decoding so a page cannot OOM the bridge thread with one
+     *  giant string (audit 9.1). */
+    static final int MAX_CHUNK_BASE64_CHARS = 1536 * 1024;
+    static final int MAX_MIME_CHARS = 128;
 
     interface Host {
         /** True when the top page is the imported local site. */
@@ -172,6 +178,10 @@ final class ShellBridge {
                                              double size) {
         cancelActiveLocked();
         if (!host.bridgeDownloadsAllowed()) return "";
+        if (Double.isNaN(size) || Double.isInfinite(size)
+                || size < 0) {
+            return "";
+        }
         long declared = (long) size;
         if (declared > MAX_DOWNLOAD_BYTES) {
             host.bridgeDownloadTooBig();
@@ -187,6 +197,7 @@ final class ShellBridge {
             activeOut = new FileOutputStream(activeTemp);
             activeName = sanitizeFileName(name, mime);
             activeMime = mime == null || mime.isEmpty()
+                    || mime.length() > MAX_MIME_CHARS
                     ? "application/octet-stream" : mime;
             activeBytes = 0;
             declaredBytes = declared;
@@ -204,10 +215,17 @@ final class ShellBridge {
                 || activeOut == null || base64 == null) {
             return false;
         }
+        if (base64.length() > MAX_CHUNK_BASE64_CHARS) {
+            cancelActiveLocked();
+            host.bridgeDownloadTooBig();
+            return false;
+        }
         try {
             byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
             activeBytes += bytes.length;
-            if (activeBytes > MAX_DOWNLOAD_BYTES) {
+            if (activeBytes > MAX_DOWNLOAD_BYTES
+                    || (declaredBytes > 0
+                    && activeBytes > declaredBytes)) {
                 cancelActiveLocked();
                 host.bridgeDownloadTooBig();
                 return false;

@@ -87,15 +87,24 @@ final class SuspendedStore {
 
     File snapshotFile(Entry e) {
         if (e == null || e.snapshot == null) return null;
-        return new File(snapshotDir, e.snapshot);
+        // Same path guard as deleteSnapshotFile: a corrupt meta
+        // file must not point the thumbnail decoder outside the
+        // snapshot dir.
+        String name = e.snapshot;
+        if (name.contains("/") || name.contains("\\")
+                || name.contains("..")) {
+            return null;
+        }
+        return new File(snapshotDir, name);
     }
 
-    /** Newest first. */
-    List<Entry> all() {
+    /** Newest first. Synchronized snapshot: writers run on bg
+     *  threads (setSnapshot) while the UI reads. */
+    synchronized List<Entry> all() {
         return new ArrayList<>(entries);
     }
 
-    boolean hasForProfile(String profileId) {
+    synchronized boolean hasForProfile(String profileId) {
         for (Entry e : entries) {
             if (e.profileId != null && e.profileId.equals(profileId)) {
                 return true;
@@ -104,7 +113,7 @@ final class SuspendedStore {
         return false;
     }
 
-    Entry newestForProfile(String profileId) {
+    synchronized Entry newestForProfile(String profileId) {
         for (Entry e : entries) {
             if (e.profileId != null && e.profileId.equals(profileId)) {
                 return e;
@@ -239,9 +248,16 @@ final class SuspendedStore {
 
     // ------------------------------------------------------------ io
 
+    /** suspended.json size cap: 12 entries are a few KB; anything
+     *  larger is corruption and must not be read whole at startup. */
+    private static final long MAX_META_BYTES = 1024 * 1024;
+
     private void load() {
         try {
-            if (!metaFile.isFile() || metaFile.length() == 0) return;
+            if (!metaFile.isFile() || metaFile.length() == 0
+                    || metaFile.length() > MAX_META_BYTES) {
+                return;
+            }
             byte[] buf;
             try (FileInputStream in = new FileInputStream(metaFile)) {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -270,7 +286,7 @@ final class SuspendedStore {
                     // Skip a broken entry, keep the rest of the list.
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
             // A corrupt suspended.json must never block startup; the
             // boolean markers + last-URL records still restore pages.
             entries.clear();

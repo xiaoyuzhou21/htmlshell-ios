@@ -113,8 +113,10 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 星坞 StarDock for Android — HTML runner shell (EXPERIMENTAL — only lightly verified on an
@@ -284,6 +286,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             "devpush_autosync_grants";
     private static final String KEY_DEVPUSH_PROJECTS = "devpush_projects";
     private DevPushManager devPush;
+    /** Serialises grant read-modify-write (issue on the DevPush
+     *  connection thread vs clear/count on the UI thread). */
+    private final Object devPushGrantLock = new Object();
     private boolean devPushListenFailed = false;
     private AlertDialog devPushDialog;
     private LinearLayout devPushPanelBox;
@@ -310,7 +315,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private long lastPkgDenyToastAt = 0;
     private volatile long lastNetworkDenyLogAt = 0;
     private String pendingGeoOrigin;
+    /** Manual/QR import in flight (UI-thread owned). DevPush
+     *  imports run on receiver threads and are counted separately
+     *  below; isImporting() is the union every guard must check
+     *  (round-2 audit R3: DevPush/QR imports used to leave this
+     *  flag false, so profile switch/create/delete could race
+     *  the swap). */
     private boolean importing = false;
+    private final AtomicInteger devPushImportsInFlight =
+            new AtomicInteger();
     private TextView importProgressLabel;
     private long lastImportProgressAt = 0;
     private ObjectAnimator dockAnimator;
@@ -323,6 +336,146 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private long lastFlushAt = 0;
     private String lastFlushedUrl;
     private String lastRecordedUrl;
+    // ---- crash-audit hardening state ----
+    /** Top-page URL mirrored on the main thread; bridge threads
+     *  read this instead of calling web.getUrl() off-thread. */
+    private volatile String currentTopUrl;
+    private int renderCrashCount = 0;
+    private long lastRenderCrashAt = 0;
+    private boolean activityResumed = false;
+    private Intent pendingIncomingIntent;
+    /** Live dialogs, for onDestroy cleanup. Every dialog
+     *  unregisters itself on dismiss (see builder() and
+     *  setDialogDismissListener), so the set only ever holds
+     *  dialogs that are actually open — it used to only grow
+     *  (round-2 audit R1). */
+    private final java.util.Set<AlertDialog> openDialogs =
+            new HashSet<>();
+    /** Written by the profile-icon loader thread, read/cleared
+     *  on the UI thread: must be concurrent (round-2 audit R2;
+     *  a plain HashMap can corrupt under concurrent put/get).
+     *  Keys are profile ids (never null: load() skips empty ids,
+     *  create() uses UUIDs) and values are only put when non-null,
+     *  so ConcurrentHashMap's no-null rule cannot trip. */
+    private final Map<String, Bitmap> profileIconCache =
+            new ConcurrentHashMap<>();
+    private volatile java.net.HttpURLConnection activeImportConn;
+    private long lastClipboardReadAt = 0;
+    private boolean clipboardReadPending = false;
+    private long lastClipboardWriteAt = 0;
+    private long lastThemeColorAt = 0;
+    private long lastBridgeLogAt = 0;
+    private long lastDownloadLocalAt = 0;
+    private Boolean animationsCached;
+    private long animationsCachedAt = 0;
+
+    // ------------------------------------------------------ safe accessors
+
+    /** SharedPreferences reads that survive type corruption
+     *  (backup restore / downgrade): a wrong-typed value returns
+     *  the default instead of crashing startup in a loop. */
+    private boolean prefBool(String key, boolean def) {
+        try {
+            return prefs.getBoolean(key, def);
+        } catch (Throwable e) {
+            return def;
+        }
+    }
+
+    private int prefInt(String key, int def) {
+        try {
+            return prefs.getInt(key, def);
+        } catch (Throwable e) {
+            return def;
+        }
+    }
+
+    private float prefFloat(String key, float def) {
+        try {
+            return prefs.getFloat(key, def);
+        } catch (Throwable e) {
+            return def;
+        }
+    }
+
+    private String prefString(String key, String def) {
+        try {
+            return prefs.getString(key, def);
+        } catch (Throwable e) {
+            return def;
+        }
+    }
+
+    private Set<String> prefStringSet(String key) {
+        try {
+            Set<String> v = prefs.getStringSet(key, null);
+            return v == null ? new HashSet<>() : new HashSet<>(v);
+        } catch (Throwable e) {
+            return new HashSet<>();
+        }
+    }
+
+    /** bgExecutor.execute that cannot throw RejectedExecution
+     *  after onDestroy shutdown (audit 4.7). */
+    private boolean bgExecute(Runnable task) {
+        if (destroyed) return false;
+        try {
+            bgExecutor.execute(task);
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static String truncateForDialog(String text) {
+        if (text == null) return "";
+        return text.length() > 4000
+                ? text.substring(0, 4000) + "…" : text;
+    }
+
+    /** Any import in flight — manual/QR (importing) or DevPush
+     *  receiver threads (counted, since several pushes can queue
+     *  on importLock). Profile switch/create/delete and starting
+     *  another import must all check this, not importing alone. */
+    private boolean isImporting() {
+        return importing || devPushImportsInFlight.get() > 0;
+    }
+
+    /** Set a dialog's dismiss listener without breaking the
+     *  openDialogs registry: unregister first, then run the
+     *  caller's listener (even if it throws, the dialog is out
+     *  of the registry). Call sites must use this instead of
+     *  dialog.setOnDismissListener, which would overwrite the
+     *  unregistering listener builder() installed. */
+    private void setDialogDismissListener(
+            AlertDialog dialog,
+            DialogInterface.OnDismissListener listener) {
+        dialog.setOnDismissListener(d -> {
+            openDialogs.remove(dialog);
+            if (listener != null) listener.onDismiss(d);
+        });
+    }
+
+    /** Show a dialog only while the activity can host a window;
+     *  returns false when suppressed (destroyed/finishing). */
+    private boolean showDialogSafely(AlertDialog dialog) {
+        if (dialog == null || destroyed || isFinishing()) {
+            // Never shown => dismiss listener will never fire;
+            // unregister now so suppressed dialogs cannot pile
+            // up in the registry either.
+            if (dialog != null) openDialogs.remove(dialog);
+            return false;
+        }
+        try {
+            dialog.show();
+            return true;
+        } catch (Throwable e) {
+            openDialogs.remove(dialog);
+            log("dialog show suppressed "
+                    + e.getClass().getSimpleName());
+            return false;
+        }
+    }
 
     // ------------------------------------------------------------------ life
 
@@ -334,11 +487,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         prefs = getSharedPreferences(ShellApp.PREFS, MODE_PRIVATE);
-        suspendedExpanded = prefs.getBoolean(KEY_SUSPENDED_EXPANDED, true);
+        suspendedExpanded = prefBool(KEY_SUSPENDED_EXPANDED, true);
         initLan();
         initDevPush();
         profiles = new Profiles(this);
-        String curId = prefs.getString(ShellApp.KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
+        String curId = prefString(ShellApp.KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
         current = profiles.byId(curId);
         if (current == null) {
             if (profiles.list.isEmpty()) {
@@ -439,7 +592,37 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // the current page is kept exactly as left.
         boolean profileSwitch = getIntent() != null
                 && getIntent().getBooleanExtra(EXTRA_PROFILE_SWITCH, false);
-        if (current.entry != null && profileSwitch) {
+        // Activity recreation (config change we do not absorb /
+        // process death with saved state): restore the visible
+        // state instead of always landing cold on home.
+        boolean restoredState = false;
+        if (savedInstanceState != null) {
+            homeShown = savedInstanceState.getBoolean(
+                    "homeShown", homeShown);
+            pageClosed = savedInstanceState.getBoolean(
+                    "pageClosed", pageClosed);
+            String capUri = savedInstanceState.getString("captureUri");
+            String capFile = savedInstanceState.getString("captureFile");
+            if (capUri != null) captureUri = Uri.parse(capUri);
+            if (capFile != null) captureFile = new File(capFile);
+            restoredState = true;
+        }
+        // Finish interrupted profile deletions off-thread.
+        bgExecute(() -> {
+            for (File orphan : profiles.orphanProfileDirs()) {
+                Profiles.deleteRecursive(orphan);
+            }
+        });
+        if (restoredState && current.entry != null && !homeShown
+                && !pageClosed) {
+            ensureWebView();
+            if (web != null) {
+                String last = prefString(lastUrlKey(), null);
+                web.loadUrl(isRestorable(last) ? last
+                        : site.entryUrl());
+            }
+            log("launch restored-state -> site");
+        } else if (current.entry != null && profileSwitch) {
             ensureWebView();
             homeShown = false;
             pageClosed = false;
@@ -448,7 +631,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             prefs.edit().remove(suspendedKey()).commit();
             suspendedStore.removeForProfile(current.id);
             if (web != null) {
-                String last = prefs.getString(lastUrlKey(), null);
+                String last = prefString(lastUrlKey(), null);
                 web.loadUrl(isRestorable(last) ? last : site.entryUrl());
             }
             log("launch profile-switch -> site");
@@ -477,7 +660,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     Toast.LENGTH_LONG).show();
             log("previous crash reported to user");
         }
-        handleIncoming(getIntent());
+        // Defer incoming share/deep-link handling to first
+        // onResume: showing dialogs from onCreate can BadToken
+        // on some OEM ROMs (audit 4.8).
+        pendingIncomingIntent = getIntent();
         // 1.5.1 update self-check: one silent check shortly after
         // a cold start (never on the profile-switch restart, which
         // is the same session continuing). Offline / unknown /
@@ -495,7 +681,28 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleIncoming(intent);
+        if (activityResumed) {
+            handleIncoming(intent);
+        } else {
+            pendingIncomingIntent = intent;
+        }
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean("homeShown", homeShown);
+        outState.putBoolean("pageClosed", pageClosed);
+        if (captureUri != null) {
+            outState.putString("captureUri", captureUri.toString());
+        }
+        if (captureFile != null) {
+            outState.putString("captureFile",
+                    captureFile.getAbsolutePath());
+        }
+        if (currentTopUrl != null) {
+            outState.putString("currentTopUrl", currentTopUrl);
+        }
     }
 
     /**
@@ -563,7 +770,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private boolean isSuspended() {
-        return prefs.getBoolean(suspendedKey(), false);
+        return prefBool(suspendedKey(), false);
     }
 
     /**
@@ -607,7 +814,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // so the suspend action itself never waits on compression.
         String url = web != null ? web.getUrl() : null;
         if (!isRestorable(url)) {
-            url = prefs.getString(lastUrlKey(), null);
+            url = prefString(lastUrlKey(), null);
         }
         SuspendedStore.Entry entry = null;
         if (isRestorable(url)) {
@@ -712,7 +919,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         if (web != null && !livePage) {
             String last = wasClosed ? null
-                    : prefs.getString(lastUrlKey(), null);
+                    : prefString(lastUrlKey(), null);
             String dest = isRestorable(targetUrl) ? targetUrl
                     : isRestorable(last) ? last : site.entryUrl();
             web.loadUrl(dest);
@@ -756,7 +963,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // commit() (synchronous) so the value survives an immediate
             // process kill / profile-switch restart. Skipped when the
             // URL is unchanged (onPageFinished fires repeatedly).
-            prefs.edit().putString(lastUrlKey(), url).commit();
+            prefs.edit().putString(lastUrlKey(), url).apply();
         }
     }
 
@@ -857,6 +1064,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     protected void onResume() {
         super.onResume();
+        activityResumed = true;
+        if (pendingIncomingIntent != null) {
+            Intent pending = pendingIncomingIntent;
+            pendingIncomingIntent = null;
+            handleIncoming(pending);
+        }
         if (web != null && !isHomeVisible()) web.onResume();
         refreshPowerSave();
         // 1.6 DevPush: foreground receiver. start() re-registers
@@ -868,6 +1081,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     @Override
     protected void onPause() {
+        activityResumed = false;
         // Going to background / minimizing / switching apps: persist
         // now, then pause the WebView so page timers/animations stop
         // burning CPU/battery in the background (1.3). State is kept;
@@ -884,10 +1098,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (level >= TRIM_MEMORY_RUNNING_LOW) {
             // Shed decoration bitmaps first; never site data.
             releaseDockBackdrop();
-            for (Bitmap b : thumbCache.values()) {
-                if (b != null && !b.isRecycled()) b.recycle();
-            }
+            // Drop cache references only: ImageViews may still be
+            // displaying these bitmaps, and recycling a displayed
+            // bitmap crashes the next draw (audit 3.9). GC reclaims
+            // them once unreferenced.
             thumbCache.clear();
+            profileIconCache.clear();
             suspendedSignature = "";
             log("trim memory level=" + level + " (bitmaps released)");
         }
@@ -913,6 +1129,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // Flush only — destroying the view must not clear any data.
         flushWebData("destroy");
         handler.removeCallbacksAndMessages(null);
+        // Dismiss every dialog we created (audit 4.3): leaked
+        // windows + callbacks into a dead activity otherwise.
+        for (AlertDialog dialog
+                : new ArrayList<>(openDialogs)) {
+            try {
+                if (dialog.isShowing()) dialog.dismiss();
+            } catch (Throwable ignored) {
+            }
+        }
+        openDialogs.clear();
+        if (customView != null) hideCustomView();
         if (suspendedAnim != null) suspendedAnim.cancel();
         if (dockAnimator != null) dockAnimator.cancel();
         if (sweepAnimator != null) sweepAnimator.cancel();
@@ -920,10 +1147,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (dockPanel != null) dockPanel.animate().cancel();
         if (dockHandle != null) dockHandle.animate().cancel();
         releaseDockBackdrop();
-        for (Bitmap b : thumbCache.values()) {
-            if (b != null && !b.isRecycled()) b.recycle();
-        }
         thumbCache.clear();
+        profileIconCache.clear();
         if (lan != null) lan.shutdown();
         if (devPush != null) devPush.stop();
         if (bridge != null) bridge.shutdown();
@@ -935,6 +1160,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (pendingPermission != null) {
             pendingPermission.deny();
             pendingPermission = null;
+        }
+        if (pendingGeoCallback != null) {
+            try {
+                pendingGeoCallback.invoke(
+                        pendingGeoOrigin, false, false);
+            } catch (Throwable ignored) {
+            }
         }
         pendingGeoCallback = null;
         pendingGeoOrigin = null;
@@ -959,21 +1191,32 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private boolean ensureWebView() {
         if (web != null) return true;
         if (destroyed) return false;
+        WebView created = null;
         try {
-            web = buildWebView();
+            created = buildWebView();
+            root.addView(created, 0, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+            web = created;
+            applyScreenFitLayout();
+            return true;
         } catch (Throwable e) {
             web = null;
+            if (created != null) {
+                try {
+                    ViewGroup parent =
+                            (ViewGroup) created.getParent();
+                    if (parent != null) parent.removeView(created);
+                    created.destroy();
+                } catch (Throwable ignored) {
+                }
+            }
             log("webview unavailable " + e.getClass().getSimpleName()
                     + " " + CrashLog.scrub(e.getMessage()));
             Toast.makeText(this, R.string.webview_unavailable,
                     Toast.LENGTH_LONG).show();
             return false;
         }
-        root.addView(web, 0, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT));
-        applyScreenFitLayout();
-        return true;
     }
 
     private WebView buildWebView() {
@@ -1077,6 +1320,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public void onPageStarted(WebView view, String url,
                                       Bitmap favicon) {
+                currentTopUrl = url;
                 // Early injection attempt (viewport fallback works
                 // best before layout); the script is idempotent and
                 // re-arms itself on DOMContentLoaded. onPageFinished
@@ -1087,6 +1331,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                currentTopUrl = url;
+                renderCrashCount = 0;
                 injectShellScript(view);
                 if (pageClosed && "about:blank".equals(url)) {
                     // Direct exit settled: drop back/forward history so
@@ -1112,8 +1358,51 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean onRenderProcessGone(WebView view,
                                                android.webkit.RenderProcessGoneDetail detail) {
-                log("render process gone, reloading");
-                view.reload();
+                // Platform contract: returning true means WE
+                // dispose of this WebView. Reloading/keeping it
+                // crashes or white-screens (audit 1.1, P0).
+                boolean crashed = detail != null && detail.didCrash();
+                String url = currentTopUrl;
+                if (url == null) {
+                    url = prefString(lastUrlKey(), null);
+                }
+                log("render process gone crashed=" + crashed
+                        + " rebuilding webview");
+                try {
+                    ViewGroup parent =
+                            (ViewGroup) view.getParent();
+                    if (parent != null) parent.removeView(view);
+                } catch (Throwable ignored) {
+                }
+                if (web == view) web = null;
+                currentTopUrl = null;
+                try {
+                    view.setWebViewClient(null);
+                    view.setWebChromeClient(null);
+                    view.destroy();
+                } catch (Throwable ignored) {
+                }
+                if (destroyed) return true;
+                long now = System.currentTimeMillis();
+                if (now - lastRenderCrashAt > 60_000L) {
+                    renderCrashCount = 0;
+                }
+                lastRenderCrashAt = now;
+                renderCrashCount++;
+                if (renderCrashCount > 3) {
+                    // Crash loop: stay on home, do not rebuild.
+                    homeShown = true;
+                    refreshGuide();
+                    Toast.makeText(MainActivity.this,
+                            R.string.webview_unavailable,
+                            Toast.LENGTH_LONG).show();
+                    return true;
+                }
+                if (ensureWebView() && web != null
+                        && !isHomeVisible()) {
+                    web.loadUrl(isRestorable(url) ? url
+                            : site.entryUrl());
+                }
                 return true;
             }
         });
@@ -1133,8 +1422,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean onJsAlert(WebView view, String url, String message,
                                      final JsResult result) {
+                if (destroyed || isFinishing()) {
+                    result.cancel();
+                    return true;
+                }
                 builder()
-                        .setMessage(message)
+                        .setMessage(truncateForDialog(message))
                         .setPositiveButton(R.string.ok, (d, i) -> result.confirm())
                         .setOnCancelListener(d -> result.cancel())
                         .show();
@@ -1144,8 +1437,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean onJsConfirm(WebView view, String url, String message,
                                        final JsResult result) {
+                if (destroyed || isFinishing()) {
+                    result.cancel();
+                    return true;
+                }
                 builder()
-                        .setMessage(message)
+                        .setMessage(truncateForDialog(message))
                         .setPositiveButton(R.string.ok, (d, i) -> result.confirm())
                         .setNegativeButton(R.string.cancel, (d, i) -> result.cancel())
                         .setOnCancelListener(d -> result.cancel())
@@ -1156,10 +1453,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean onJsPrompt(WebView view, String url, String message,
                                       String defaultValue, final JsPromptResult result) {
+                if (destroyed || isFinishing()) {
+                    result.cancel();
+                    return true;
+                }
                 final EditText input = glassInput(null, false);
-                input.setText(defaultValue == null ? "" : defaultValue);
+                input.setText(defaultValue == null ? ""
+                        : truncateForDialog(defaultValue));
                 builder()
-                        .setMessage(message)
+                        .setMessage(truncateForDialog(message))
                         .setView(padInput(input))
                         .setPositiveButton(R.string.ok,
                                 (d, i) -> result.confirm(input.getText().toString()))
@@ -1246,6 +1548,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 // ask the user, then request the runtime permission
                 // on its own code, and only invoke with the real
                 // result. Retain stays false (ask every time).
+                if (destroyed || isFinishing()) {
+                    callback.invoke(origin, false, false);
+                    return;
+                }
                 builder()
                         .setMessage(R.string.geo_prompt)
                         .setPositiveButton(R.string.allow, (d, i) -> {
@@ -1257,6 +1563,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     == PackageManager.PERMISSION_GRANTED) {
                                 callback.invoke(origin, true, false);
                                 return;
+                            }
+                            if (pendingGeoCallback != null) {
+                                try {
+                                    pendingGeoCallback.invoke(
+                                            pendingGeoOrigin,
+                                            false, false);
+                                } catch (Throwable ignored) {
+                                }
                             }
                             pendingGeoCallback = callback;
                             pendingGeoOrigin = origin;
@@ -1314,6 +1628,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     request.grant(request.getResources());
                     return;
                 }
+                if (pendingPermission != null) {
+                    try {
+                        pendingPermission.deny();
+                    } catch (Throwable ignored) {
+                    }
+                }
                 pendingPermission = request;
                 try {
                     requestPermissions(need.toArray(new String[0]),
@@ -1326,16 +1646,24 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
             @Override
             public void onShowCustomView(View view, CustomViewCallback callback) {
-                if (customView != null) {
-                    callback.onCustomViewHidden();
+                if (customView != null || destroyed || root == null
+                        || view == null) {
+                    if (callback != null) {
+                        callback.onCustomViewHidden();
+                    }
                     return;
                 }
                 customView = view;
                 customCallback = callback;
+                if (view.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) view.getParent()).removeView(view);
+                }
                 root.addView(view, new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
-                dockHandle.setVisibility(View.GONE);
+                if (dockHandle != null) {
+                    dockHandle.setVisibility(View.GONE);
+                }
                 if (dockPanel != null) dockPanel.setVisibility(View.GONE);
                 // Fullscreen video: hide both bars whatever the
                 // display mode; hideCustomView restores the mode.
@@ -1361,7 +1689,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void hideCustomView() {
         if (customView != null) {
-            root.removeView(customView);
+            ViewGroup parent =
+                    (ViewGroup) customView.getParent();
+            if (parent != null) parent.removeView(customView);
             customView = null;
         }
         if (customCallback != null) {
@@ -1690,15 +2020,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         String pp = screenProfilePrefix();
         String op = screenOrientPrefix();
         ScreenFit.Settings cfg = new ScreenFit.Settings();
-        cfg.mode = prefs.getInt(pp + "mode", ScreenFit.MODE_SAFE);
-        cfg.allowIntrusion = prefs.getBoolean(pp + "allow_intrusion",
+        cfg.mode = prefInt(pp + "mode", ScreenFit.MODE_SAFE);
+        cfg.allowIntrusion = prefBool(pp + "allow_intrusion",
                 false);
-        cfg.dockAutoFade = prefs.getBoolean(pp + "dock_auto_fade", true);
-        cfg.padLeftDp = prefs.getInt(op + "pad_left", 0);
-        cfg.padTopDp = prefs.getInt(op + "pad_top", 0);
-        cfg.padRightDp = prefs.getInt(op + "pad_right", 0);
-        cfg.padBottomDp = prefs.getInt(op + "pad_bottom", 0);
-        cfg.dockEdgeDp = prefs.getInt(op + "dock_edge",
+        cfg.dockAutoFade = prefBool(pp + "dock_auto_fade", true);
+        cfg.padLeftDp = prefInt(op + "pad_left", 0);
+        cfg.padTopDp = prefInt(op + "pad_top", 0);
+        cfg.padRightDp = prefInt(op + "pad_right", 0);
+        cfg.padBottomDp = prefInt(op + "pad_bottom", 0);
+        cfg.dockEdgeDp = prefInt(op + "dock_edge",
                 ScreenFit.DEFAULT_DOCK_EDGE_DP);
         screenFit = cfg.sanitized();
     }
@@ -1724,14 +2054,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      *  (falls back to the pre-1.4 global keys once). */
     private boolean dockLeftPref() {
         String key = screenOrientPrefix() + "dock_left";
-        if (prefs.contains(key)) return prefs.getBoolean(key, false);
-        return prefs.getBoolean("dockLeft", false);
+        if (prefs.contains(key)) return prefBool(key, false);
+        return prefBool("dockLeft", false);
     }
 
     private float dockYPref() {
         String key = screenOrientPrefix() + "dock_y";
-        if (prefs.contains(key)) return prefs.getFloat(key, 0.68f);
-        return prefs.getFloat("dockY", 0.68f);
+        if (prefs.contains(key)) return prefFloat(key, 0.68f);
+        return prefFloat("dockY", 0.68f);
     }
 
     /** Delete every screen-fit key of a profile (spec section 4.3). */
@@ -1865,6 +2195,41 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        boolean newDark = (newConfig.uiMode
+                & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        if (newDark != darkMode) {
+            darkMode = newDark;
+            log("uiMode -> " + (darkMode ? "dark" : "light"));
+            if (root != null) {
+                root.setBackgroundResource(R.drawable.bg_gradient);
+                // Rebuild native chrome in the new palette; the
+                // WebView/page itself is untouched.
+                if (guide != null) {
+                    int index = root.indexOfChild(guide);
+                    root.removeView(guide);
+                    guide = buildGuide();
+                    root.addView(guide,
+                            Math.max(0, Math.min(index,
+                                    root.getChildCount())),
+                            new FrameLayout.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT));
+                    suspendedSignature = "";
+                }
+                if (dockPanel != null) {
+                    root.removeView(dockPanel);
+                    dockPanel = null;
+                    dockBackdrop = null;
+                    dockGlassOverlay = null;
+                    dockExpanded = false;
+                }
+                releaseDockBackdrop();
+                refreshGuide();
+                applyDockMode();
+                positionDock();
+            }
+        }
         // Rotation / fold-unfold / split-screen / density change:
         // configChanges keeps the activity (and page) alive; reflow
         // everything from fresh insets instead of recreating.
@@ -2214,7 +2579,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // 1.2.2: home distinguishes a suspended page, a saved last
             // page (cold start), and a plain open (after direct exit).
             if (!empty) {
-                String last = prefs.getString(lastUrlKey(), null);
+                String last = prefString(lastUrlKey(), null);
                 boolean hasLast = !pageClosed && (isRestorable(last)
                         || (web != null && isRestorable(web.getUrl())));
                 String label = isSuspended()
@@ -2234,7 +2599,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 guideStatus.setText(getString(R.string.guide_suspended_hint,
                         current.entry));
             } else if (!pageClosed
-                    && isRestorable(prefs.getString(lastUrlKey(), null))
+                    && isRestorable(prefString(lastUrlKey(), null))
                     && (web == null || !isRestorable(web.getUrl()))) {
                 guideStatus.setText(R.string.guide_last_page_hint);
             } else {
@@ -2673,12 +3038,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             canvas.scale(scale, scale);
             canvas.translate(-pp.leftMargin, -pp.topMargin);
             int panelVis = dockPanel.getVisibility();
-            int handleVis = dockHandle.getVisibility();
+            int handleVis = dockHandle == null ? View.GONE
+                    : dockHandle.getVisibility();
             dockPanel.setVisibility(View.INVISIBLE);
-            dockHandle.setVisibility(View.INVISIBLE);
-            root.draw(canvas);
-            dockPanel.setVisibility(panelVis);
-            dockHandle.setVisibility(handleVis);
+            if (dockHandle != null) {
+                dockHandle.setVisibility(View.INVISIBLE);
+            }
+            try {
+                root.draw(canvas);
+            } finally {
+                dockPanel.setVisibility(panelVis);
+                if (dockHandle != null) {
+                    dockHandle.setVisibility(handleVis);
+                }
+            }
             Bitmap old = backdropBitmap;
             backdropBitmap = crop;
             dockBackdrop.setBackground(new BitmapDrawable(
@@ -3025,10 +3398,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         row.setAlpha(1f);
                         row.setTranslationY(0f);
                     } else {
-                        row.setAlpha(0f);
+                        // Alpha floor .35 (same rule as iOS): rows stay
+                        // visible while tappable — no blind taps on
+                        // invisible keys; no 60ms dead delay either.
+                        row.setAlpha(0.35f);
                         row.setTranslationY(dp(8));
                         row.animate().alpha(1f).translationY(0f)
-                                .setStartDelay(60 + i * stagger)
+                                .setStartDelay(i * stagger)
                                 .setDuration(260)
                                 .setInterpolator(new DecelerateInterpolator())
                                 .start();
@@ -3080,8 +3456,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             homeBtn.setAlpha(isHomeVisible() ? 0.55f : 1f);
         }
         boolean canFwd = web != null && web.canGoForward();
-        fwdBtn.setEnabled(canFwd);
-        fwdBtn.setAlpha(canFwd ? 1f : 0.4f);
+        if (fwdBtn != null) {
+            fwdBtn.setEnabled(canFwd);
+            fwdBtn.setAlpha(canFwd ? 1f : 0.4f);
+        }
+        if (reloadBtn == null) return;
         reloadBtn.setText((loading ? "■   " : "↻   ")
                 + getString(loading ? R.string.dock_stop : R.string.dock_reload));
     }
@@ -3102,10 +3481,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** Dock visibility modes: 0 auto-hide, 1 always, 2 hidden. */
     private int dockMode() {
-        return prefs.getInt("dockMode", 0);
+        return prefInt("dockMode", 0);
     }
 
     private void applyDockMode() {
+        if (edgeStrip == null || dockHandle == null) return;
         int mode = dockMode();
         // Edge strip is also the immersive edge-swipe exit path, so
         // it stays armed in immersive even when the dock is shown.
@@ -3242,7 +3622,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 String docId = c.getString(0);
                 String name = c.getString(1);
                 String mime = c.getString(2);
-                if (name == null || name.equals(".DS_Store")) continue;
+                if (name == null || name.equals(".DS_Store")
+                        || name.length() > 255) {
+                    continue;
+                }
+                if (++count[0] > Importer.MAX_ZIP_ENTRIES) {
+                    throw new java.io.IOException(
+                            "ZIP_TOO_MANY_FILES");
+                }
                 // Display names come from the provider; never let one
                 // escape the temp dir.
                 name = name.replace('/', '_').replace('\\', '_');
@@ -3254,9 +3641,6 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     sub.mkdirs();
                     copyDocumentTree(treeUri, docId, sub, count, total, depth + 1);
                 } else {
-                    if (++count[0] > Importer.MAX_ZIP_ENTRIES) {
-                        throw new java.io.IOException("ZIP_TOO_MANY_FILES");
-                    }
                     Uri docUri = android.provider.DocumentsContract
                             .buildDocumentUriUsingTree(treeUri, docId);
                     File target = new File(dstDir, name);
@@ -3267,6 +3651,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         if (in == null) continue;
                         byte[] buf = new byte[128 * 1024];
                         int n;
+                        long sinceSpace = 0;
                         while ((n = in.read(buf)) > 0) {
                             if (activeImporter != null
                                     && activeImporter.isCancelled()) {
@@ -3277,6 +3662,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             if (total[0] > Importer.MAX_TOTAL_BYTES) {
                                 throw new java.io.IOException(
                                         "ZIP_TOO_LARGE");
+                            }
+                            sinceSpace += n;
+                            if (sinceSpace >= 16L * 1024 * 1024) {
+                                sinceSpace = 0;
+                                long usable = getCacheDir()
+                                        .getUsableSpace();
+                                if (usable > 0 && usable
+                                        < Importer.SPACE_RESERVE_BYTES) {
+                                    throw new java.io.IOException(
+                                            "ZIP_NO_SPACE");
+                                }
                             }
                             out.write(buf, 0, n);
                         }
@@ -3306,9 +3702,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     Toast.LENGTH_SHORT).show();
             return;
         }
-        if (text.startsWith("http://") || text.startsWith("https://")) {
-            importFromUrl(text.split("\\s+")[0]);
-        } else if (text.contains("<")) {
+        String probe = text.length() > 65536
+                ? text.substring(0, 65536) : text;
+        if (probe.startsWith("http://")
+                || probe.startsWith("https://")) {
+            importFromUrl(probe.split("\\s+")[0]);
+        } else if (probe.contains("<")) {
             final String html = text;
             runImport("clipboard", () -> newImporter().importPaste(html));
         } else {
@@ -3322,6 +3721,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void showPasteDialog(String prefill) {
+        if (prefill != null && prefill.length() > 256 * 1024) {
+            Toast.makeText(this, R.string.import_too_large,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         final EditText input = glassInput(getString(R.string.paste_hint), true);
         if (prefill != null && !prefill.isEmpty()) {
             input.setText(prefill);
@@ -3366,26 +3770,84 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      */
     private void importFromUrl(final String url) {
         beginStagedImport("url " + url, () -> {
-            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
-            conn.setConnectTimeout(20000);
-            conn.setReadTimeout(60000);
-            conn.setInstanceFollowRedirects(true);
-            conn.setRequestProperty("User-Agent", "HTMLShell-Android");
-            int code = conn.getResponseCode();
-            if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
-            String name = Uri.parse(url).getLastPathSegment();
-            if (name == null) name = "";
-            String type = conn.getContentType() == null ? "" : conn.getContentType();
-            StagedImport staged = new StagedImport();
-            staged.stardock = PackageManifest.isPackageFileName(name);
-            try (InputStream in = conn.getInputStream()) {
-                staged.file = copyToImportTemp(in);
+            String current = url;
+            HttpURLConnection conn = null;
+            try {
+                for (int hop = 0; hop <= 5; hop++) {
+                    URL parsed = new URL(current);
+                    String scheme = parsed.getProtocol()
+                            .toLowerCase(Locale.ROOT);
+                    if (!"http".equals(scheme)
+                            && !"https".equals(scheme)) {
+                        throw new Exception("unsupported scheme");
+                    }
+                    java.net.URLConnection raw =
+                            parsed.openConnection();
+                    if (!(raw instanceof HttpURLConnection)) {
+                        throw new Exception("unsupported scheme");
+                    }
+                    conn = (HttpURLConnection) raw;
+                    activeImportConn = conn;
+                    conn.setConnectTimeout(20000);
+                    conn.setReadTimeout(60000);
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setRequestProperty("User-Agent",
+                            "HTMLShell-Android");
+                    int code = conn.getResponseCode();
+                    if (code >= 300 && code < 400) {
+                        String location =
+                                conn.getHeaderField("Location");
+                        conn.disconnect();
+                        activeImportConn = null;
+                        if (location == null || hop == 5) {
+                            throw new Exception("HTTP " + code);
+                        }
+                        URL next = new URL(parsed, location);
+                        if ("https".equals(scheme)
+                                && !"https".equalsIgnoreCase(
+                                next.getProtocol())) {
+                            throw new Exception(
+                                    "redirect downgrade refused");
+                        }
+                        current = next.toString();
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        throw new Exception("HTTP " + code);
+                    }
+                    long declared = conn.getContentLengthLong();
+                    long usable = getCacheDir().getUsableSpace();
+                    if (declared > Importer.MAX_TOTAL_BYTES) {
+                        throw new Exception("ZIP_TOO_LARGE");
+                    }
+                    if (usable > 0 && declared > 0 && usable
+                            < declared
+                            + Importer.SPACE_RESERVE_BYTES) {
+                        throw new Exception("ZIP_NO_SPACE");
+                    }
+                    String name = Uri.parse(current)
+                            .getLastPathSegment();
+                    if (name == null) name = "";
+                    String type = conn.getContentType() == null
+                            ? "" : conn.getContentType();
+                    StagedImport staged = new StagedImport();
+                    staged.stardock =
+                            PackageManifest.isPackageFileName(name);
+                    try (InputStream in = conn.getInputStream()) {
+                        staged.file = copyToImportTemp(in);
+                    }
+                    staged.archive = staged.stardock
+                            || PackageManifest
+                            .isArchiveFileName(name)
+                            || type.contains("zip")
+                            || hasZipMagic(staged.file);
+                    return staged;
+                }
+                throw new Exception("too many redirects");
+            } finally {
+                activeImportConn = null;
+                if (conn != null) conn.disconnect();
             }
-            staged.archive = staged.stardock
-                    || PackageManifest.isArchiveFileName(name)
-                    || type.contains("zip")
-                    || hasZipMagic(staged.file);
-            return staged;
         });
     }
 
@@ -3411,7 +3873,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private Thread importThread;
 
     private void runImport(final String source, final ImportTask task) {
-        if (importing) {
+        if (isImporting()) {
             Toast.makeText(this, R.string.importing,
                     Toast.LENGTH_SHORT).show();
             return;
@@ -3432,7 +3894,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      */
     private void beginStagedImport(final String source,
                                    final StageFetch fetch) {
-        if (importing) {
+        if (isImporting()) {
             Toast.makeText(this, R.string.importing,
                     Toast.LENGTH_SHORT).show();
             return;
@@ -3489,13 +3951,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
-                        executeImport(source, () -> {
-                            try (InputStream in = new FileInputStream(
-                                    ready.file)) {
-                                return newImporter().importZip(in,
-                                        importProgress());
-                            }
-                        }, ready.file);
+                        executeImport(source, () -> newImporter()
+                                .importZipFile(ready.file,
+                                        importProgress(), null),
+                                ready.file);
                         return;
                     }
                     if (peek.manifest.requiresNewerApp(
@@ -3513,7 +3972,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     }
                     showPackageConfirm(source, ready, peek);
                 });
-            } catch (final Exception e) {
+            } catch (final Throwable e) {
                 final StagedImport failed = staged;
                 runOnUiThread(() -> {
                     importing = false;
@@ -3544,9 +4003,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         File dir = new File(getCacheDir(), "import-staging");
         //noinspection ResultOfMethodCallIgnored
         dir.mkdirs();
-        File temp = new File(dir,
-                "pkg-" + System.currentTimeMillis() + ".tmp");
+        File temp = File.createTempFile("pkg-", ".tmp", dir);
         long total = 0;
+        long sinceSpace = 0;
+        long deadline = System.currentTimeMillis()
+                + 10L * 60 * 1000;
         byte[] buf = new byte[128 * 1024];
         try (OutputStream out = new java.io.BufferedOutputStream(
                 new FileOutputStream(temp), 128 * 1024)) {
@@ -3555,16 +4016,29 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (Thread.currentThread().isInterrupted()) {
                     throw new Exception("IMPORT_CANCELLED");
                 }
+                if (System.currentTimeMillis() > deadline) {
+                    throw new Exception("import timed out");
+                }
                 total += n;
                 if (total > Importer.MAX_TOTAL_BYTES) {
                     throw new Exception("ZIP_TOO_LARGE");
                 }
+                sinceSpace += n;
+                if (sinceSpace >= 16L * 1024 * 1024) {
+                    sinceSpace = 0;
+                    long usable = dir.getUsableSpace();
+                    if (usable > 0 && usable
+                            < Importer.SPACE_RESERVE_BYTES) {
+                        throw new Exception("ZIP_NO_SPACE");
+                    }
+                }
                 out.write(buf, 0, n);
             }
-        } catch (Exception e) {
+        } catch (Throwable e) {
             //noinspection ResultOfMethodCallIgnored
             temp.delete();
-            throw e;
+            if (e instanceof Exception) throw (Exception) e;
+            throw new Exception(e);
         }
         return temp;
     }
@@ -3653,7 +4127,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (!animationsEnabled()) return;
         int index = 0;
         for (View view : views) {
-            view.setAlpha(0f);
+            view.setAlpha(0.35f); // visible while tappable, no blind taps
             view.setTranslationY(dp(14));
             view.animate().alpha(1f).translationY(0f)
                     .setStartDelay(Math.min(index, 10) * 45L)
@@ -3820,6 +4294,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             col.addView(row, matchWrap(0, 0, 0, dp(8)));
             animated.add(row);
         }
+        if (manifest.unknownPermissionsOverflow > 0) {
+            anyPerm = true;
+            LinearLayout row = permissionRow("?",
+                    getString(R.string.pkg_unknown_more,
+                            manifest.unknownPermissionsOverflow),
+                    "", dangerText());
+            col.addView(row, matchWrap(0, 0, 0, dp(8)));
+            animated.add(row);
+        }
         if (!anyPerm) {
             LinearLayout row = permissionRow("✓",
                     getString(R.string.pkg_permissions_none), "",
@@ -3849,19 +4332,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .setPositiveButton(R.string.import_action, (d, i) -> {
                     if (decided[0]) return;
                     decided[0] = true;
-                    executeImport(source, () -> {
-                        try (InputStream in = new FileInputStream(
-                                staged.file)) {
-                            return newImporter().importZip(in,
-                                    importProgress(), manifest);
-                        }
-                    }, staged.file);
+                    executeImport(source, () -> newImporter()
+                            .importZipFile(staged.file,
+                                    importProgress(), manifest),
+                            staged.file);
                 })
                 .setNegativeButton(R.string.cancel,
                         (d, i) -> reject.run())
                 .setOnCancelListener(d -> reject.run())
                 .create();
-        dialog.show();
+        showDialogSafely(dialog);
         // Icon pops in, rows cascade; dialog window animation
         // (StarDockDialogAnim) handles the surface itself.
         if (animationsEnabled()) {
@@ -3942,7 +4422,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     /** Localized import failure for an error code / exception. */
-    private String importErrorMessage(Exception e) {
+    private String importErrorMessage(Throwable e) {
         String code = e == null ? null : e.getMessage();
         if ("IMPORT_CANCELLED".equals(code)) {
             return getString(R.string.import_cancelled);
@@ -3973,6 +4453,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         if ("PKG_NOT_ARCHIVE".equals(code)) {
             return getString(R.string.pkg_not_archive);
+        }
+        if ("PKG_DUPLICATE_ENTRY".equals(code)) {
+            return getString(R.string.import_duplicate_entry);
+        }
+        if ("ZIP_TOO_DEEP".equals(code)) {
+            return getString(R.string.import_too_deep);
         }
         return getString(R.string.import_failed,
                 String.valueOf(code));
@@ -4006,6 +4492,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     }
                     if (destroyed) return;
                     dialog.dismiss();
+                    if (profiles.byId(current.id) == null) {
+                        log("import finished for removed profile");
+                        return;
+                    }
+                    profileIconCache.remove(current.id);
                     current.entry = r.entry;
                     current.pkg = r.manifest;
                     if (r.manifest != null && current.name == null) {
@@ -4043,7 +4534,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     announce(getString(R.string.import_success,
                             r.fileCount, r.entry));
                 });
-            } catch (final Exception e) {
+            } catch (final Throwable e) {
                 runOnUiThread(() -> {
                     importing = false;
                     activeImporter = null;
@@ -4102,24 +4593,46 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .setNegativeButton(R.string.import_cancel, (d, i) -> {
                     // Cooperative cancel: Importer checks between
                     // entries/chunks; staging rollback keeps the old
-                    // site. Interrupt also unblocks URL reads.
+                    // site. Interrupt alone cannot unblock a socket
+                    // read, so disconnect the connection too.
                     if (activeImporter != null) activeImporter.cancel();
+                    HttpURLConnection conn = activeImportConn;
+                    if (conn != null) conn.disconnect();
                     if (importThread != null) importThread.interrupt();
                     log("import cancel requested");
                 })
                 .create();
-        dialog.show();
+        showDialogSafely(dialog);
         return dialog;
     }
 
     private void importUri(final Uri uri) {
-        String name = queryDisplayName(uri);
-        final String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
-        String mime = null;
-        try {
-            mime = getContentResolver().getType(uri);
-        } catch (Exception ignored) {
-        }
+        if (uri == null) return;
+        // ContentResolver queries are IPC to another app; a slow
+        // or hostile provider must not ANR the main thread.
+        Thread query = new Thread(() -> {
+            String name = queryDisplayName(uri);
+            String mime = null;
+            try {
+                mime = getContentResolver().getType(uri);
+            } catch (Throwable ignored) {
+            }
+            final String fName = name;
+            final String fMime = mime;
+            runOnUiThread(() -> {
+                if (!destroyed) {
+                    importUriResolved(uri, fName, fMime);
+                }
+            });
+        }, "stardock-import-query");
+        query.setDaemon(true);
+        query.start();
+    }
+
+    private void importUriResolved(final Uri uri, String name,
+                                   String mime) {
+        final String lower = name == null ? ""
+                : name.toLowerCase(Locale.ROOT);
         int kind = QuickConnect.fileKind(lower, mime);
         if (kind == QuickConnect.FILE_UNKNOWN) {
             log("unsupported file " + name);
@@ -4158,13 +4671,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private String queryDisplayName(Uri uri) {
+        if (uri == null) return null;
         String name = null;
         try (Cursor c = getContentResolver().query(uri,
                 new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) name = c.getString(0);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
-        if (name == null) name = uri.getLastPathSegment();
+        if (name == null) {
+            try {
+                name = uri.getLastPathSegment();
+            } catch (Throwable ignored) {
+            }
+        }
+        if (name != null && name.length() > 255) {
+            name = name.substring(0, 255);
+        }
         return name;
     }
 
@@ -4178,6 +4700,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * inside beginStagedImport().
      */
     private void handleIncoming(Intent intent) {
+        try {
+            handleIncomingInner(intent);
+        } catch (Throwable e) {
+            // Malformed share/deep-link extras from another app
+            // must never crash the shell (audit 2.6).
+            log("incoming intent refused "
+                    + e.getClass().getSimpleName());
+        }
+    }
+
+    private void handleIncomingInner(Intent intent) {
         if (intent == null) return;
         String action = intent.getAction();
         if (action == null) return;
@@ -4210,8 +4743,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         Intent.EXTRA_TEXT);
                 if (text == null && intent.getClipData() != null
                         && intent.getClipData().getItemCount() > 0) {
+                    // getText() only: coerceToText can do IO /
+                    // load a URI on the main thread.
                     text = intent.getClipData().getItemAt(0)
-                            .coerceToText(this);
+                            .getText();
                 }
                 if (text == null || text.toString().trim().isEmpty()) {
                     handled = false;
@@ -4231,13 +4766,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** EXTRA_STREAM, falling back to the first ClipData URI. */
     private Uri streamUriFrom(Intent intent) {
-        Uri uri;
-        if (Build.VERSION.SDK_INT >= 33) {
-            uri = intent.getParcelableExtra(Intent.EXTRA_STREAM,
-                    Uri.class);
-        } else {
-            //noinspection deprecation
-            uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        Uri uri = null;
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                uri = intent.getParcelableExtra(Intent.EXTRA_STREAM,
+                        Uri.class);
+            } else {
+                Object extra = intent.getParcelableExtra(
+                        Intent.EXTRA_STREAM);
+                if (extra instanceof Uri) uri = (Uri) extra;
+            }
+        } catch (Throwable ignored) {
+            uri = null;
         }
         if (uri == null && intent.getClipData() != null) {
             for (int i = 0;
@@ -4251,12 +4791,25 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** Confirm-then-import for a viewed/shared file. */
     private void confirmIncomingFile(final Uri uri) {
-        String name = queryDisplayName(uri);
-        if (name == null || name.isEmpty()) {
-            name = String.valueOf(uri.getLastPathSegment());
-        }
-        log("incoming file " + name);
         if (uri == null) return;
+        Thread query = new Thread(() -> {
+            String name = queryDisplayName(uri);
+            final String shown = name == null || name.isEmpty()
+                    ? String.valueOf(uri.getLastPathSegment())
+                    : name;
+            runOnUiThread(() -> {
+                if (!destroyed) {
+                    confirmIncomingFileNamed(uri, shown);
+                }
+            });
+        }, "stardock-incoming-query");
+        query.setDaemon(true);
+        query.start();
+    }
+
+    private void confirmIncomingFileNamed(final Uri uri,
+                                          String name) {
+        log("incoming file " + name);
         // 1.6 DevPush QR import (stardock://import?url=...).
         if ("stardock".equalsIgnoreCase(uri.getScheme())) {
             handleDevPushScan(uri);
@@ -4284,7 +4837,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 builder()
                         .setMessage(getString(
                                 R.string.incoming_text_url_prompt,
-                                url, displayName(current)))
+                                truncateForDialog(url),
+                                displayName(current)))
                         .setPositiveButton(R.string.import_action,
                                 (d, i) -> importFromUrl(url))
                         .setNegativeButton(R.string.cancel, null)
@@ -4331,7 +4885,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 builder()
                         .setMessage(getString(
                                 R.string.incoming_deeplink_import_prompt,
-                                url, displayName(current)))
+                                truncateForDialog(url),
+                                displayName(current)))
                         .setPositiveButton(R.string.import_action,
                                 (d, i) -> importFromUrl(url))
                         .setNegativeButton(R.string.cancel, null)
@@ -4402,6 +4957,35 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void showProfiles() {
         CrashLog.setLastOp("show-profiles");
+        // Icon files are read/decoded off the main thread; the
+        // sheet opens once missing icons are cached (audit 3.2).
+        List<Profiles.Profile> missing = new ArrayList<>();
+        for (Profiles.Profile p : profiles.list) {
+            if (p.pkg != null && p.pkg.icon != null
+                    && !profileIconCache.containsKey(p.id)) {
+                missing.add(p);
+            }
+        }
+        if (!missing.isEmpty()) {
+            Thread loader = new Thread(() -> {
+                for (Profiles.Profile p : missing) {
+                    Bitmap icon = profilePackageIcon(p);
+                    if (icon != null) {
+                        profileIconCache.put(p.id, icon);
+                    }
+                }
+                runOnUiThread(() -> {
+                    if (!destroyed) showProfilesSheet();
+                });
+            }, "stardock-profile-icons");
+            loader.setDaemon(true);
+            loader.start();
+            return;
+        }
+        showProfilesSheet();
+    }
+
+    private void showProfilesSheet() {
         try {
             final List<Profiles.Profile> items = new ArrayList<>(profiles.list);
             List<SheetItem> rows = new ArrayList<>();
@@ -4431,7 +5015,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         subtitle,
                         false, () -> profileOptions(p));
                 if (p.pkg != null) {
-                    row.icon = profilePackageIcon(p);
+                    row.icon = profileIconCache.get(p.id);
                     if (p.pkg.isLan()) {
                         row.badge = "◎ " + getString(
                                 R.string.pkg_lan_badge);
@@ -4459,8 +5043,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             return null;
         }
         try {
-            File iconFile = new File(profiles.wwwDir(p.id),
-                    p.pkg.icon);
+            File www = new File(profiles.profileDir(p.id), "www");
+            File iconFile = new File(www, p.pkg.icon);
+            String wwwPath = www.getCanonicalPath();
+            if (!iconFile.getCanonicalPath()
+                    .startsWith(wwwPath + File.separator)) {
+                return null;
+            }
             if (!iconFile.isFile()
                     || iconFile.length() > 4L * 1024 * 1024) {
                 return null;
@@ -4477,7 +5066,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (read != bytes.length) return null;
             }
             return decodeIcon(bytes);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return null;
         }
     }
@@ -4492,6 +5081,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .setView(padInput(input))
                 .setPositiveButton(R.string.ok, (d, i) -> {
                     try {
+                        if (isImporting()) {
+                            Toast.makeText(this, R.string.importing,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
                         String name = input.getText() == null ? ""
                                 : input.getText().toString();
                         Profiles.Profile p = profiles.create(name);
@@ -4575,17 +5169,37 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void confirmDeleteProfile(final Profiles.Profile p) {
         CrashLog.setLastOp("delete-profile");
+        if (isImporting()) {
+            Toast.makeText(this, R.string.importing,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         builder()
                 .setMessage(getString(R.string.profile_delete_confirm, displayName(p)))
                 .setPositiveButton(R.string.profile_delete, (d, i) -> {
                     try {
+                        if (isImporting()) {
+                            Toast.makeText(this, R.string.importing,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
                         boolean wasCurrent = p.id != null && p.id.equals(current.id);
-                        if (!profiles.remove(p)) {
+                        if (!profiles.removeMetadataOnly(p)) {
                             // Metadata save failed: profile + files kept.
                             Toast.makeText(this, R.string.profile_delete_failed,
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
+                        // Files deleted off the main thread; if the
+                        // process restarts first (deleting current),
+                        // orphan cleanup on next launch finishes it.
+                        final File doomed = profiles.profileDir(p.id);
+                        Thread deleter = new Thread(() ->
+                                Profiles.deleteRecursive(doomed),
+                                "stardock-profile-delete");
+                        deleter.setDaemon(true);
+                        deleter.start();
+                        profileIconCache.remove(p.id);
                         suspendedStore.removeForProfile(p.id);
                         deleteScreenFitForProfile(p.id);
                         suspendedSignature = "";
@@ -4635,6 +5249,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      */
     private void switchProfile(final Profiles.Profile p) {
         CrashLog.setLastOp("switch-profile");
+        if (isImporting()) {
+            // killProcess mid-swap could strand the import
+            // (audit 4.4); www_prev recovery is the backstop,
+            // not a license to race it.
+            Toast.makeText(this, R.string.importing,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
         if (p == null || !Profiles.needsRestart(current.id, p.id, switching)) {
             if (p != null && p.id != null && !p.id.equals(current.id) && switching) {
                 log("switch ignored (already switching) -> " + p.id);
@@ -4730,7 +5352,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 .setMessage(R.string.settings_clear_cache_confirm)
                                 .setPositiveButton(R.string.settings_clear_cache,
                                         (d, i) -> {
-                                            if (web != null) web.clearCache(true);
+                                            try {
+                                                if (web != null) {
+                                                    web.clearCache(true);
+                                                }
+                                            } catch (Throwable e) {
+                                                log("clear cache failed");
+                                            }
                                             log("cache cleared");
                                             Toast.makeText(this, R.string.cleared,
                                                     Toast.LENGTH_SHORT).show();
@@ -4743,13 +5371,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 .setMessage(R.string.settings_clear_data_confirm)
                                 .setPositiveButton(R.string.settings_clear_data,
                                         (d, i) -> {
-                                            CookieManager.getInstance()
-                                                    .removeAllCookies(null);
-                                            WebStorage.getInstance().deleteAllData();
-                                            if (web != null) {
-                                                web.clearCache(true);
-                                                web.clearHistory();
-                                                web.clearFormData();
+                                            try {
+                                                CookieManager.getInstance()
+                                                        .removeAllCookies(null);
+                                            } catch (Throwable ignored) {
+                                            }
+                                            try {
+                                                WebStorage.getInstance()
+                                                        .deleteAllData();
+                                            } catch (Throwable ignored) {
+                                            }
+                                            try {
+                                                if (web != null) {
+                                                    web.clearCache(true);
+                                                    web.clearHistory();
+                                                    web.clearFormData();
+                                                }
+                                            } catch (Throwable ignored) {
                                             }
                                             prefs.edit().remove(lastUrlKey())
                                                     .remove(suspendedKey()).commit();
@@ -5138,13 +5776,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .create();
         screenDialog = dialog;
         screenDialogRefresh = refresh[0];
-        dialog.setOnDismissListener(d -> {
+        setDialogDismissListener(dialog, d -> {
             if (screenDialog == dialog) {
                 screenDialog = null;
                 screenDialogRefresh = null;
             }
         });
-        dialog.show();
+        showDialogSafely(dialog);
         // Bottom sheet with light dim so the live preview (page /
         // guide / dock behind) stays visible while tuning. On a
         // vertical-hinge foldable the sheet stays in the left pane.
@@ -5229,7 +5867,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /** First immersive entry: one-time occlusion/exit hint with a
      *  "don't show again" checkbox, remembered globally. */
     private void maybeShowImmersiveHint() {
-        if (prefs.getBoolean("screen_immersive_hint_done", false)) {
+        if (prefBool("screen_immersive_hint_done", false)) {
             return;
         }
         CheckBox check = new CheckBox(this);
@@ -5649,7 +6287,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
             return;
         }
-        String ignored = prefs.getString(
+        String ignored = prefString(
                 KEY_IGNORED_UPDATE_VERSION, null);
         if (UpdateCheck.shouldPrompt(current, latest, ignored, manual)) {
             showUpdateDialog(current, latest,
@@ -5680,12 +6318,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             log("update version ignored " + latest);
                         })
                 .create();
-        dialog.setOnDismissListener(d -> updateDialogShowing = false);
-        dialog.show();
+        setDialogDismissListener(dialog,
+                d -> updateDialogShowing = false);
+        showDialogSafely(dialog);
     }
 
     private void showLog() {
-        String body = readLog();
+        Thread reader = new Thread(() -> {
+            String body = readLog();
+            runOnUiThread(() -> {
+                if (!destroyed) showLogSheet(body);
+            });
+        }, "stardock-log-read");
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    private void showLogSheet(String body) {
         TextView tv = text(body.isEmpty() ? getString(R.string.log_empty) : body,
                 13, ink());
         tv.setTypeface(Typeface.MONOSPACE);
@@ -5756,13 +6405,27 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 fileCallback.onReceiveValue(result);
                 fileCallback = null;
             }
+            if (result == null && captureFile != null) {
+                //noinspection ResultOfMethodCallIgnored
+                captureFile.delete();
+            }
+            if (captureUri != null) {
+                try {
+                    revokeUriPermission(captureUri,
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                    | Intent
+                                    .FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Throwable ignored) {
+                }
+            }
             captureUri = null;
             captureFile = null;
         } else if (requestCode == REQ_FILE_CHOOSER) {
             Uri[] result = null;
             if (resultCode == RESULT_OK && data != null) {
                 if (data.getClipData() != null) {
-                    int n = data.getClipData().getItemCount();
+                    int n = Math.min(100,
+                            data.getClipData().getItemCount());
                     result = new Uri[n];
                     for (int i = 0; i < n; i++) {
                         result[i] = data.getClipData().getItemAt(i).getUri();
@@ -5800,7 +6463,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             boolean granted = grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
             if (granted && pending != null) {
-                pending.run();
+                try {
+                    pending.run();
+                } catch (Throwable e) {
+                    log("pending download failed");
+                }
             } else {
                 Toast.makeText(this, R.string.download_unsupported,
                         Toast.LENGTH_LONG).show();
@@ -5818,19 +6485,6 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
     }
 
-    private void requestPermissionsIfNeeded(String[] perms) {
-        List<String> need = new ArrayList<>();
-        for (String p : perms) {
-            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p);
-        }
-        if (!need.isEmpty()) {
-            try {
-                requestPermissions(need.toArray(new String[0]),
-                        REQ_PERMISSIONS);
-            } catch (Exception ignored) {
-            }
-        }
-    }
 
     // ------------------------------------------------- 1.3 perf / haptics
 
@@ -5981,7 +6635,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         try {
             if (isSuspended()
                     && !suspendedStore.hasForProfile(current.id)) {
-                String last = prefs.getString(lastUrlKey(), null);
+                String last = prefString(lastUrlKey(), null);
                 if (isRestorable(last)) {
                     suspendedStore.upsert(current.id, last,
                             current.entry, System.currentTimeMillis());
@@ -6386,15 +7040,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             return;
         }
         target.setTag(entry.id);
-        bgExecutor.execute(() -> {
+        bgExecute(() -> {
             Bitmap decoded = null;
             try {
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
                 BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0
+                        || file.length() > 4L * 1024 * 1024) {
+                    return;
+                }
                 BitmapFactory.Options opts = new BitmapFactory.Options();
                 opts.inSampleSize = 1;
-                while (bounds.outWidth / (opts.inSampleSize * 2) >= 360) {
+                while (bounds.outWidth / (opts.inSampleSize * 2) >= 360
+                        || bounds.outHeight
+                        / (opts.inSampleSize * 2) >= 720) {
                     opts.inSampleSize *= 2;
                 }
                 opts.inPreferredConfig = Bitmap.Config.RGB_565;
@@ -6409,10 +7069,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     bitmap.recycle();
                     return;
                 }
-                Bitmap old = thumbCache.put(entry.id, bitmap);
-                if (old != null && old != bitmap && !old.isRecycled()) {
-                    old.recycle();
-                }
+                // Replace reference only; the old bitmap may
+                // still be on screen in another card.
+                thumbCache.put(entry.id, bitmap);
                 if (entry.id.equals(target.getTag())) {
                     target.setImageBitmap(bitmap);
                     if (animationsEnabled()) {
@@ -6467,8 +7126,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         boolean wasNewestCurrent = isCurrent
                 && suspendedStore.newestForProfile(current.id) == entry;
         suspendedStore.remove(entry);
-        Bitmap cached = thumbCache.remove(entry.id);
-        if (cached != null && !cached.isRecycled()) cached.recycle();
+        thumbCache.remove(entry.id);
         suspendedSignature = "";
         if (isCurrent) {
             syncSuspendedMarker();
@@ -6585,7 +7243,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void compressSnapshot(final SuspendedStore.Entry entry,
                                   final Bitmap bitmap) {
-        bgExecutor.execute(() -> {
+        boolean queued = bgExecute(() -> {
             try {
                 byte[] jpeg = null;
                 for (int quality : PerfPolicy.snapshotQualityLadder()) {
@@ -6604,8 +7262,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     suspendedStore.setSnapshot(entry, name);
                     runOnUiThread(() -> {
                         if (destroyed) return;
-                        Bitmap old = thumbCache.remove(entry.id);
-                        if (old != null && !old.isRecycled()) old.recycle();
+                        thumbCache.remove(entry.id);
                         suspendedSignature = "";
                         if (isHomeVisible()) refreshGuide();
                     });
@@ -6616,6 +7273,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (!bitmap.isRecycled()) bitmap.recycle();
             }
         });
+        if (!queued && !bitmap.isRecycled()) bitmap.recycle();
     }
 
     // ------------------------------------- 1.6 .stardock permissions
@@ -6685,9 +7343,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     public boolean isLocalTopPage() {
         try {
-            return web != null && web.getUrl() != null
-                    && site.isLocal(Uri.parse(web.getUrl()));
-        } catch (Exception e) {
+            String url = currentTopUrl;
+            return url != null && site != null
+                    && site.isLocal(Uri.parse(url));
+        } catch (Throwable e) {
             return false;
         }
     }
@@ -6699,17 +7358,28 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             if (now - lastShareAt < 1000 || destroyed) return;
             lastShareAt = now;
             StringBuilder body = new StringBuilder();
-            if (text != null && !text.isEmpty()) body.append(text);
-            if (url != null && (url.startsWith("http://")
+            if (text != null && !text.isEmpty()) {
+                body.append(text.length() > 65536
+                        ? text.substring(0, 65536) : text);
+            }
+            if (url != null && url.length() <= 8192
+                    && (url.startsWith("http://")
                     || url.startsWith("https://"))) {
                 if (body.length() > 0) body.append('\n');
                 body.append(url);
             }
-            if (body.length() == 0 && title != null) body.append(title);
+            if (body.length() == 0 && title != null) {
+                body.append(title.length() > 512
+                        ? title.substring(0, 512) : title);
+            }
             if (body.length() == 0) return;
             Intent send = new Intent(Intent.ACTION_SEND);
             send.setType("text/plain");
-            if (title != null) send.putExtra(Intent.EXTRA_SUBJECT, title);
+            if (title != null) {
+                send.putExtra(Intent.EXTRA_SUBJECT,
+                        title.length() > 512
+                                ? title.substring(0, 512) : title);
+            }
             send.putExtra(Intent.EXTRA_TEXT, body.toString());
             try {
                 startActivity(Intent.createChooser(send,
@@ -6751,6 +7421,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // imported local site may write silently; remote pages keep
         // their native (gesture-gated) clipboard path.
         if (!isLocalTopPage()) return;
+        if (text == null || text.length() > 1024 * 1024) return;
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastClipboardWriteAt < 250) return;
+            lastClipboardWriteAt = now;
+        }
         runOnUiThread(() -> {
             try {
                 ClipboardManager cm = (ClipboardManager)
@@ -6759,7 +7435,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     cm.setPrimaryClip(ClipData.newPlainText(
                             getString(R.string.app_name), text));
                 }
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
         });
     }
@@ -6772,13 +7448,24 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             return;
         }
         runOnUiThread(() -> {
-            if (destroyed) return;
+            if (destroyed) {
+                rejectClipboardRead();
+                return;
+            }
+            long now = System.currentTimeMillis();
+            if (clipboardReadPending
+                    || now - lastClipboardReadAt < 1000) {
+                rejectClipboardRead();
+                return;
+            }
+            clipboardReadPending = true;
+            lastClipboardReadAt = now;
             String host = "";
             try {
-                if (web != null && web.getUrl() != null) {
-                    host = Uri.parse(web.getUrl()).getHost();
+                if (currentTopUrl != null) {
+                    host = Uri.parse(currentTopUrl).getHost();
                 }
-            } catch (Exception ignored) {
+            } catch (Throwable ignored) {
             }
             builder()
                     .setMessage(getString(R.string.clipboard_read_prompt,
@@ -6786,6 +7473,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     ? getString(R.string.clipboard_page)
                                     : host))
                     .setPositiveButton(R.string.allow, (d, i) -> {
+                        clipboardReadPending = false;
                         String text = "";
                         try {
                             ClipboardManager cm = (ClipboardManager)
@@ -6797,13 +7485,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                         .getItemAt(0).coerceToText(this);
                                 text = cs == null ? "" : cs.toString();
                             }
-                        } catch (Exception ignored) {
+                        } catch (Throwable ignored) {
+                        }
+                        if (text.length() > 1024 * 1024) {
+                            text = text.substring(0, 1024 * 1024);
                         }
                         resolveClipboardRead(text);
                     })
-                    .setNegativeButton(R.string.deny,
-                            (d, i) -> rejectClipboardRead())
-                    .setOnCancelListener(d -> rejectClipboardRead())
+                    .setNegativeButton(R.string.deny, (d, i) -> {
+                        clipboardReadPending = false;
+                        rejectClipboardRead();
+                    })
+                    .setOnCancelListener(d -> {
+                        clipboardReadPending = false;
+                        rejectClipboardRead();
+                    })
                     .show();
         });
     }
@@ -6829,6 +7525,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     @Override
     public void bridgeThemeColor(String color) {
+        if (color == null || color.length() > 64) return;
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastThemeColorAt < 250) return;
+            lastThemeColorAt = now;
+        }
         runOnUiThread(() -> applyThemeColor(color));
     }
 
@@ -6853,7 +7555,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     static Integer parseCssColor(String css) {
-        if (css == null) return null;
+        if (css == null || css.length() > 64) return null;
         String s = css.trim().toLowerCase(Locale.ROOT);
         try {
             if (s.startsWith("#") && s.length() == 4) {
@@ -6938,66 +7640,124 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
             return;
         }
-        final File file = path == null ? null : site.resolveSitePath(path);
-        if (file == null || !file.isFile()) {
-            Toast.makeText(this, R.string.download_unsupported,
-                    Toast.LENGTH_LONG).show();
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastDownloadLocalAt < 1000) return;
+            lastDownloadLocalAt = now;
+        }
+        if (path == null || path.length() > 4096 || site == null) {
+            runOnUiThread(() -> Toast.makeText(this,
+                    R.string.download_unsupported,
+                    Toast.LENGTH_LONG).show());
             return;
         }
-        final String safeName = ShellBridge.sanitizeFileName(
-                name == null ? file.getName() : name,
-                LocalSite.mimeOf(file.getName()));
-        bgExecutor.execute(() -> {
+        bgExecute(() -> {
+            File temp = null;
             try {
-                File temp = new File(getCacheDir(),
-                        "local-download-" + System.currentTimeMillis());
+                final File file = site.resolveSitePath(path);
+                if (file == null || !file.isFile()
+                        || file.length()
+                        > 50L * 1024 * 1024) {
+                    runOnUiThread(() -> {
+                        if (!destroyed) {
+                            Toast.makeText(this,
+                                    R.string.download_unsupported,
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    });
+                    return;
+                }
+                final String safeName =
+                        ShellBridge.sanitizeFileName(
+                                name == null ? file.getName() : name,
+                                LocalSite.mimeOf(file.getName()));
+                temp = File.createTempFile("local-download-", "",
+                        getCacheDir());
+                final File tempFile = temp;
                 try (InputStream in = new FileInputStream(file);
                      OutputStream out = new FileOutputStream(temp)) {
                     byte[] buf = new byte[64 * 1024];
                     int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    long total = 0;
+                    while ((n = in.read(buf)) > 0) {
+                        total += n;
+                        if (total > 50L * 1024 * 1024) {
+                            throw new java.io.IOException(
+                                    "too big");
+                        }
+                        out.write(buf, 0, n);
+                    }
                 }
                 runOnUiThread(() -> {
+                    if (destroyed) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tempFile.delete();
+                        return;
+                    }
                     if (isLocalTopPage()) {
-                        saveToDownloads(temp, safeName,
+                        saveToDownloads(tempFile, safeName,
                                 LocalSite.mimeOf(file.getName()), true);
                     } else {
                         builder()
                                 .setMessage(getString(
                                         R.string.download_confirm, safeName))
                                 .setPositiveButton(R.string.download_save,
-                                        (d, i) -> saveToDownloads(temp,
+                                        (d, i) -> saveToDownloads(tempFile,
                                                 safeName,
                                                 LocalSite.mimeOf(file.getName()),
                                                 true))
                                 .setNegativeButton(R.string.cancel, (d, i) -> {
                                     //noinspection ResultOfMethodCallIgnored
-                                    temp.delete();
+                                    tempFile.delete();
                                 })
                                 .setOnCancelListener(d -> {
                                     //noinspection ResultOfMethodCallIgnored
-                                    temp.delete();
+                                    tempFile.delete();
                                 })
                                 .show();
                     }
                 });
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this,
-                        getString(R.string.import_failed, e.getMessage()),
-                        Toast.LENGTH_LONG).show());
+            } catch (Throwable e) {
+                if (temp != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    temp.delete();
+                }
+                runOnUiThread(() -> {
+                    if (!destroyed) {
+                        Toast.makeText(this,
+                                R.string.download_unsupported,
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
             }
         });
     }
 
     @Override
     public void bridgeDownloadTooBig() {
-        runOnUiThread(() -> Toast.makeText(this,
-                R.string.download_too_big, Toast.LENGTH_LONG).show());
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastDownloadLocalAt < 2000) return;
+            lastDownloadLocalAt = now;
+        }
+        runOnUiThread(() -> {
+            if (!destroyed) {
+                Toast.makeText(this, R.string.download_too_big,
+                        Toast.LENGTH_LONG).show();
+            }
+        });
     }
 
     @Override
     public void bridgeLog(String message) {
-        log(message);
+        if (message == null) return;
+        long now = System.currentTimeMillis();
+        synchronized (this) {
+            if (now - lastBridgeLogAt < 100) return;
+            lastBridgeLogAt = now;
+        }
+        log(message.length() > 512
+                ? message.substring(0, 512) : message);
     }
 
     /**
@@ -7025,7 +7785,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
             return;
         }
-        bgExecutor.execute(() -> {
+        bgExecute(() -> {
             boolean ok = false;
             String savedName = name;
             try {
@@ -7117,9 +7877,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private String[] acceptMimes(String[] accepts) {
         List<String> mimes = new ArrayList<>();
         if (accepts != null) {
+            int tokens = 0;
             for (String token : accepts) {
-                if (token == null) continue;
+                if (token == null || ++tokens > 64
+                        || token.length() > 512) {
+                    continue;
+                }
                 for (String part : token.split(",")) {
+                    if (mimes.size() >= 32) break;
                     String t = part.trim().toLowerCase(Locale.ROOT);
                     if (t.isEmpty()) continue;
                     if (t.contains("/")) {
@@ -7146,7 +7911,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /** capture attribute: camera (image) / camcorder (video) direct. */
     private boolean startCapture(String[] accepts) {
         boolean video = false;
-        boolean image = true;
+        boolean image = false;
         if (accepts != null) {
             for (String token : accepts) {
                 if (token == null) continue;
@@ -7202,7 +7967,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // TCP listener via DevPushManager; confirmation before any file
     // body is read; sha256 verified before import; same projectId
     // overwrites its profile in place (data kept); hot:true with a
-    // prior auto-sync grant receives silently and refreshes; QR
+    // prior auto-sync grant presenting its pairing token receives
+    // silently and refreshes (no/wrong token: manual confirmation;
+    // authorising + successful import issues/rotates the token in
+    // the done reply, only its SHA-256 is stored); QR
     // links (stardock://import?url=...) confirm, download once,
     // then import. Experimental plaintext LAN transfer — the
     // warning copy stays in every prompt and the panel.
@@ -7212,8 +7980,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean autoSyncAllowed(DevPush.Header header) {
                 return DevPush.shouldAutoAccept(true,
-                        prefs.getBoolean(KEY_DEVPUSH_AUTOSYNC, true),
-                        devPushGrants(), header.sender, header.projectId);
+                        prefBool(KEY_DEVPUSH_AUTOSYNC, true),
+                        devPushGrants(), header.sender, header.projectId,
+                        header.pairToken,
+                        DevPush.claimedPermissions(header));
             }
 
             @Override
@@ -7230,6 +8000,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
 
             @Override
+            public String issuePairToken(DevPush.Header header) {
+                return issueDevPushPairToken(header);
+            }
+
+            @Override
             public void onEvent(String code, String detail) {
                 log("devpush " + code
                         + (detail == null ? "" : " " + detail));
@@ -7240,10 +8015,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void startDevPushIfEnabled() {
         if (devPush == null || destroyed) return;
-        if (prefs.getBoolean(KEY_DEVPUSH_ENABLED, true)) {
-            String name = prefs.getString("lan_name", null);
+        if (prefBool(KEY_DEVPUSH_ENABLED, true)) {
+            String name = prefString("lan_name", null);
             if (name == null || name.trim().isEmpty()) name = Build.MODEL;
-            String id = prefs.getString("lan_id", "");
+            String id = prefString("lan_id", "");
             devPush.start(name, LanProtocol.shortId(id));
         } else {
             devPush.stop();
@@ -7293,24 +8068,52 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     // ---- persisted grants + project->profile mapping (StringSets
-    // of "a\nb" pairs; neither side can contain a newline after
-    // sanitising). Same projectId always lands in the same
-    // profile, so overwriting keeps that profile's web data.
+    // of newline-joined fields; no field can contain a newline
+    // after sanitising). Grant records are
+    // sender/projectId/tokenHash/permissions... (see
+    // DevPush.encodeGrant; pre-token two-field records decode
+    // with no token hash and never auto-sync). Same projectId
+    // always lands in the same profile, so overwriting keeps
+    // that profile's web data.
 
     private Set<String> devPushGrants() {
-        return new HashSet<>(prefs.getStringSet(
-                KEY_DEVPUSH_GRANTS, new HashSet<>()));
+        synchronized (devPushGrantLock) {
+            return prefStringSet(KEY_DEVPUSH_GRANTS);
+        }
     }
 
-    private void addDevPushGrant(String sender, String projectId) {
-        Set<String> grants = devPushGrants();
-        grants.add(DevPush.pairKey(sender, projectId));
-        prefs.edit().putStringSet(KEY_DEVPUSH_GRANTS, grants).apply();
+    /**
+     * Persist a fresh auto-sync grant and return its pairing
+     * token for the done reply. Called by DevPushManager only
+     * after the user authorised auto-sync AND the import
+     * succeeded. Only the token's SHA-256 is stored; the write
+     * is committed before the token is handed out, so a token
+     * whose hash never landed is never issued (null instead,
+     * next push confirms manually). Re-authorising replaces
+     * the pair's record, rotating/invalidating the old token.
+     * The token itself is never logged or shown.
+     */
+    private String issueDevPushPairToken(DevPush.Header header) {
+        String token = DevPush.newPairToken();
+        String tokenHash = DevPush.pairTokenHash(token);
+        if (tokenHash == null) return null;
+        synchronized (devPushGrantLock) {
+            Set<String> grants = DevPush.updatedGrants(
+                    prefStringSet(KEY_DEVPUSH_GRANTS),
+                    header.sender, header.projectId, tokenHash,
+                    DevPush.claimedPermissions(header));
+            if (!prefs.edit()
+                    .putStringSet(KEY_DEVPUSH_GRANTS, grants)
+                    .commit()) {
+                return null;
+            }
+        }
+        log("devpush autosync grant " + header.projectId);
+        return token;
     }
 
     private String devPushProfileForProject(String projectId) {
-        for (String pair : prefs.getStringSet(
-                KEY_DEVPUSH_PROJECTS, new HashSet<>())) {
+        for (String pair : prefStringSet(KEY_DEVPUSH_PROJECTS)) {
             int nl = pair.indexOf('\n');
             if (nl > 0 && pair.substring(0, nl).equals(projectId)) {
                 return pair.substring(nl + 1);
@@ -7320,8 +8123,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private String devPushProjectForProfile(String profileId) {
-        for (String pair : prefs.getStringSet(
-                KEY_DEVPUSH_PROJECTS, new HashSet<>())) {
+        for (String pair : prefStringSet(KEY_DEVPUSH_PROJECTS)) {
             int nl = pair.indexOf('\n');
             if (nl > 0 && pair.substring(nl + 1).equals(profileId)) {
                 return pair.substring(0, nl);
@@ -7332,8 +8134,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void saveDevPushProjectMapping(String projectId,
                                            String profileId) {
-        Set<String> map = new HashSet<>(prefs.getStringSet(
-                KEY_DEVPUSH_PROJECTS, new HashSet<>()));
+        Set<String> map = prefStringSet(KEY_DEVPUSH_PROJECTS);
         map.removeIf(pair -> {
             int nl = pair.indexOf('\n');
             return nl > 0 && (pair.substring(0, nl).equals(projectId)
@@ -7399,10 +8200,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .setPositiveButton(R.string.devpush_accept_open, (d, i) -> {
                     if (answered[0]) return;
                     answered[0] = true;
-                    if (remember.isChecked()) {
-                        addDevPushGrant(header.sender, header.projectId);
-                        log("devpush autosync grant " + header.projectId);
-                    }
+                    // No grant is persisted here: the manager
+                    // issues it (with the pairing token) only
+                    // after the import succeeds, so a failed
+                    // import leaves no authorisation behind.
                     callback.accept(remember.isChecked());
                 })
                 .setNegativeButton(R.string.devpush_reject, (d, i) -> {
@@ -7416,7 +8217,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     callback.reject();
                 })
                 .create();
-        dialog.setOnDismissListener(d -> {
+        setDialogDismissListener(dialog, d -> {
             if (devPushConfirmDialog == dialog) {
                 devPushConfirmDialog = null;
             }
@@ -7430,7 +8231,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
         });
         devPushConfirmDialog = dialog;
-        dialog.show();
+        if (!showDialogSafely(dialog)) {
+            answered[0] = true;
+            devPushConfirmDialog = null;
+            callback.reject();
+            return;
+        }
         handler.postDelayed(() -> {
             if (!answered[0] && dialog.isShowing()) {
                 timedOut[0] = true;
@@ -7457,10 +8263,125 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * fresh profile named after the project. Returns null on
      * success or a short error for the desktop done line.
      */
+    /** Second confirmation when the package's actual permissions
+     *  exceed what the sender declared (background thread; blocks
+     *  up to 60s for the UI answer). */
+    private boolean confirmActualPermissions(String name,
+                                             List<String> extra) {
+        if (destroyed) return false;
+        java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        boolean[] accepted = {false};
+        runOnUiThread(() -> {
+            if (destroyed || isFinishing()) {
+                latch.countDown();
+                return;
+            }
+            builder().setTitle(R.string.devpush_title)
+                    .setMessage(getString(
+                            R.string.devpush_scan_permissions_body,
+                            name == null ? "" : name,
+                            joinStrings(extra)))
+                    .setPositiveButton(R.string.devpush_accept_open,
+                            (d, i) -> {
+                                accepted[0] = true;
+                                latch.countDown();
+                            })
+                    .setNegativeButton(R.string.devpush_reject,
+                            (d, i) -> latch.countDown())
+                    .setOnCancelListener(
+                            d -> latch.countDown())
+                    .show();
+        });
+        try {
+            return latch.await(60,
+                    java.util.concurrent.TimeUnit.SECONDS)
+                    && accepted[0];
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
     private String importDevPushPackage(File file,
                                         DevPush.Header header,
                                         boolean silent) {
+        // Round-2 audit R3: hold the importing guard for the
+        // whole DevPush/QR import, not just importLock. Counted
+        // (not a boolean) because pushes queue on importLock and
+        // the QR path also holds the manual importing flag; each
+        // caller releases exactly its own count in finally, on
+        // every return path of the locked body.
+        devPushImportsInFlight.incrementAndGet();
+        try {
+            return importDevPushPackageLocked(file, header, silent);
+        } finally {
+            devPushImportsInFlight.decrementAndGet();
+        }
+    }
+
+    private String importDevPushPackageLocked(File file,
+                                              DevPush.Header header,
+                                              boolean silent) {
         synchronized (importLock) {
+            // Bind the confirmation to the package's ACTUAL
+            // manifest, read from the same central directory the
+            // import will use — never the sender's self-reported
+            // header copy (audit 5.5 / fuzz F1).
+            boolean isZip = false;
+            PackageManifest actual = null;
+            try (InputStream probe = new FileInputStream(file)) {
+                int b1 = probe.read();
+                int b2 = probe.read();
+                isZip = b1 == 'P' && b2 == 'K';
+            } catch (Throwable e) {
+                return "import_failed";
+            }
+            if (isZip) {
+                try {
+                    actual = Importer.peekPackage(file).manifest;
+                } catch (Throwable e) {
+                    String msg = e.getMessage();
+                    log("devpush peek refused " + msg);
+                    return msg == null ? "import_failed" : msg;
+                }
+                if (actual != null && actual.requiresNewerApp(
+                        currentVersionName())) {
+                    return "PKG_REQUIRES_NEWER";
+                }
+                java.util.Set<String> claimed =
+                        new java.util.HashSet<>();
+                if (header.manifest != null) {
+                    claimed.addAll(header.manifest.permissions);
+                }
+                List<String> extra = new ArrayList<>();
+                if (actual != null) {
+                    for (String perm : actual.permissions) {
+                        if (!claimed.contains(perm)) {
+                            extra.add(perm);
+                        }
+                    }
+                    if (actual.lanSupported
+                            && !claimed.contains(
+                            PackageManifest.PERM_LAN)
+                            && !extra.contains(
+                            PackageManifest.PERM_LAN)) {
+                        extra.add(PackageManifest.PERM_LAN);
+                    }
+                    extra.addAll(actual.unknownPermissions);
+                }
+                if (!extra.isEmpty()) {
+                    if (silent) {
+                        log("devpush silent manifest mismatch "
+                                + extra);
+                        return "manifest_mismatch";
+                    }
+                    if (!confirmActualPermissions(header.name,
+                            extra)) {
+                        return "rejected";
+                    }
+                }
+            }
             final Profiles.Profile[] targetBox = new Profiles.Profile[1];
             final boolean[] createdBox = {false};
             // Profile bookkeeping on the UI thread (the list is
@@ -7491,22 +8412,27 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             Importer importer = new Importer(
                     profiles.profileDir(target.id));
             Importer.Result result;
-            try (java.io.BufferedInputStream in =
-                         new java.io.BufferedInputStream(
-                                 new FileInputStream(file), 64 * 1024)) {
-                in.mark(4);
-                int b1 = in.read();
-                int b2 = in.read();
-                in.reset();
-                // .stardock / ZIP by magic; a bare HTML push is
-                // imported as a single page. Plain ZIPs without a
-                // manifest keep the legacy entry detection.
-                result = (b1 == 'P' && b2 == 'K')
-                        ? importer.importZip(in, null)
-                        : importer.importHtml(in);
-            } catch (Exception e) {
+            try {
+                // .stardock / ZIP by magic, imported from the
+                // central directory peekPackage just confirmed;
+                // a bare HTML push is a single page.
+                if (isZip) {
+                    result = importer.importZipFile(file, null,
+                            actual);
+                } else {
+                    try (InputStream in =
+                                 new java.io.BufferedInputStream(
+                                         new FileInputStream(file),
+                                         64 * 1024)) {
+                        result = importer.importHtml(in);
+                    }
+                }
+            } catch (Throwable e) {
                 if (createdBox[0]) {
-                    runOnUiAndWait(() -> profiles.remove(target));
+                    runOnUiAndWait(() ->
+                            profiles.removeMetadataOnly(target));
+                    Profiles.deleteRecursive(
+                            profiles.profileDir(target.id));
                 }
                 String msg = e.getMessage();
                 log("devpush import failed " + msg);
@@ -7516,6 +8442,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             final Importer.Result r = result;
             runOnUiAndWait(() -> {
                 target.entry = r.entry;
+                // Actual landed manifest (null clears any stale
+                // package identity from a previous import).
+                target.pkg = r.manifest;
+                profileIconCache.remove(target.id);
                 target.updatedAt = System.currentTimeMillis();
                 if (target.name == null && header.name != null) {
                     target.name = Profiles.normalizeName(header.name);
@@ -7547,7 +8477,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 // Brief delay so the done reply reaches the desktop
                 // before the profile-switch process restart.
                 handler.postDelayed(() -> {
-                    if (!destroyed) switchProfile(target);
+                    if (!destroyed && !isImporting()) {
+                        switchProfile(target);
+                    }
                 }, 800);
             }
             return;
@@ -7582,21 +8514,44 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /** Run on the UI thread and wait (bounded); false on timeout. */
     private boolean runOnUiAndWait(Runnable action) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            action.run();
-            return true;
+            try {
+                action.run();
+                return true;
+            } catch (Throwable e) {
+                log("ui action failed "
+                        + e.getClass().getSimpleName());
+                return false;
+            }
         }
         java.util.concurrent.CountDownLatch latch =
                 new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean cancelled =
+                new java.util.concurrent.atomic.AtomicBoolean();
+        boolean[] ok = {false};
         runOnUiThread(() -> {
+            // Timed-out actions must not run late against state
+            // the caller already abandoned (audit 2.8).
+            if (cancelled.get()) {
+                latch.countDown();
+                return;
+            }
             try {
                 action.run();
+                ok[0] = true;
+            } catch (Throwable e) {
+                log("ui action failed "
+                        + e.getClass().getSimpleName());
             } finally {
                 latch.countDown();
             }
         });
         try {
-            return latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+            boolean done = latch.await(10,
+                    java.util.concurrent.TimeUnit.SECONDS);
+            if (!done) cancelled.set(true);
+            return done && ok[0];
         } catch (InterruptedException e) {
+            cancelled.set(true);
             Thread.currentThread().interrupt();
             return false;
         }
@@ -7623,7 +8578,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void downloadDevPushLink(final DevPush.ImportLink link) {
-        if (importing) {
+        if (isImporting()) {
             Toast.makeText(this, R.string.importing,
                     Toast.LENGTH_SHORT).show();
             return;
@@ -7642,6 +8597,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 temp = File.createTempFile("scan-", ".pkg", dir);
                 HttpURLConnection conn = (HttpURLConnection)
                         new URL(link.url).openConnection();
+                activeImportConn = conn;
                 conn.setConnectTimeout(10_000);
                 conn.setReadTimeout(60_000);
                 // One-time LAN link: never follow a redirect off it.
@@ -7663,62 +8619,108 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     copied = DevPush.copyCapped(
                             in, out, DevPush.MAX_PACKAGE_BYTES);
                 } finally {
+                    activeImportConn = null;
                     conn.disconnect();
                 }
                 if (copied < 0) throw new Exception("TOO_LARGE");
                 if (Thread.currentThread().isInterrupted()) {
                     throw new Exception("IMPORT_CANCELLED");
                 }
-                DevPush.Manifest manifest = peekManifest(temp);
+                // Actual manifest via the same central-directory
+                // peek the import binds to; an invalid package is
+                // refused here, not legacy-imported (audit 5.5).
+                PackageManifest actual = null;
+                boolean zipMagic = false;
+                try (InputStream probe =
+                             new FileInputStream(temp)) {
+                    zipMagic = probe.read() == 'P'
+                            && probe.read() == 'K';
+                }
+                if (zipMagic) {
+                    actual = Importer.peekPackage(temp).manifest;
+                    if (actual != null && actual.requiresNewerApp(
+                            currentVersionName())) {
+                        throw new Exception("PKG_REQUIRES_NEWER");
+                    }
+                }
+                DevPush.Manifest manifest = null;
+                if (actual != null) {
+                    manifest = new DevPush.Manifest();
+                    manifest.name = actual.name;
+                    manifest.permissions.addAll(actual.permissions);
+                    if (actual.lanSupported && !manifest.permissions
+                            .contains(PackageManifest.PERM_LAN)) {
+                        manifest.permissions.add(
+                                PackageManifest.PERM_LAN);
+                    }
+                    manifest.permissions.addAll(
+                            actual.unknownPermissions);
+                }
                 DevPush.Header header = new DevPush.Header();
                 String name = manifest != null && manifest.name != null
                         ? manifest.name : getString(R.string.devpush_title);
                 header.name = name;
-                header.projectId = manifest != null && manifest.id != null
-                        ? manifest.id : "scan:" + name;
+                header.projectId = "scan:" + name;
                 header.sender = link.host;
                 header.fileName = "package.stardock";
                 header.size = temp.length();
                 header.manifest = manifest;
                 final File pkg = temp;
+                final DevPush.Manifest shownManifest = manifest;
                 temp = null; // ownership moves to the import step
                 runOnUiThread(() -> {
-                    importing = false;
                     dialog.dismiss();
                     if (destroyed) {
+                        importing = false;
                         //noinspection ResultOfMethodCallIgnored
                         pkg.delete();
                         return;
                     }
+                    // importing stays true through the permission
+                    // confirm and the import itself (round-2 audit
+                    // R3: it used to clear here, leaving switch/
+                    // delete free to race importScannedPackage).
+                    // importScannedPackage clears it when done;
+                    // rejecting/cancelling below clears it too.
                     // Permissions were not known before the download:
                     // if the package declares any, confirm again
                     // with the list before importing.
-                    if (manifest != null
-                            && !manifest.permissions.isEmpty()) {
-                        builder().setTitle(R.string.devpush_scan_title)
+                    if (shownManifest != null
+                            && !shownManifest.permissions.isEmpty()) {
+                        AlertDialog confirm = builder()
+                                .setTitle(R.string.devpush_scan_title)
                                 .setMessage(getString(
                                         R.string.devpush_scan_permissions_body,
                                         name, joinStrings(
-                                                manifest.permissions)))
+                                                shownManifest.permissions)))
                                 .setPositiveButton(
                                         R.string.devpush_accept_open,
                                         (d, i) -> importScannedPackage(
                                                 pkg, header))
                                 .setNegativeButton(R.string.devpush_reject,
                                         (d, i) -> {
+                                            importing = false;
                                             //noinspection ResultOfMethodCallIgnored
                                             pkg.delete();
                                         })
                                 .setOnCancelListener(d -> {
+                                    importing = false;
                                     //noinspection ResultOfMethodCallIgnored
                                     pkg.delete();
                                 })
-                                .show();
+                                .create();
+                        if (!showDialogSafely(confirm)) {
+                            // Suppressed (finishing/destroyed): no
+                            // button will ever clear the flag.
+                            importing = false;
+                            //noinspection ResultOfMethodCallIgnored
+                            pkg.delete();
+                        }
                     } else {
                         importScannedPackage(pkg, header);
                     }
                 });
-            } catch (final Exception e) {
+            } catch (final Throwable e) {
                 if (temp != null) {
                     //noinspection ResultOfMethodCallIgnored
                     temp.delete();
@@ -7744,51 +8746,36 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         importThread.start();
     }
 
+    /** Import a QR-downloaded package. importing must already
+     *  be true (held since downloadDevPushLink); it is cleared
+     *  here on the UI thread on every outcome, so profile
+     *  switch/create/delete stay blocked until the swap lands
+     *  or fails (round-2 audit R3). */
     private void importScannedPackage(final File pkg,
                                       final DevPush.Header header) {
         new Thread(() -> {
-            String error = importDevPushPackage(pkg, header, false);
+            String error;
+            try {
+                error = importDevPushPackage(pkg, header, false);
+            } catch (Throwable e) {
+                log("devpush scan import failed "
+                        + e.getClass().getSimpleName());
+                error = "import_failed";
+            }
             //noinspection ResultOfMethodCallIgnored
             pkg.delete();
-            if (error != null) {
-                runOnUiThread(() -> {
-                    if (!destroyed) {
-                        Toast.makeText(this, getString(
-                                R.string.import_failed, error),
-                                Toast.LENGTH_LONG).show();
-                    }
-                });
-            }
+            final String result = error;
+            runOnUiThread(() -> {
+                importing = false;
+                if (result != null && !destroyed) {
+                    Toast.makeText(this, getString(
+                            R.string.import_failed, result),
+                            Toast.LENGTH_LONG).show();
+                }
+            });
         }, "devpush-scan-import").start();
     }
 
-    /** Read manifest.json out of a downloaded .stardock, if any. */
-    private DevPush.Manifest peekManifest(File pkg) {
-        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(pkg)) {
-            java.util.zip.ZipEntry entry = zip.getEntry("manifest.json");
-            if (entry == null) entry = zip.getEntry("./manifest.json");
-            if (entry == null
-                    || entry.getSize() > DevPush.MAX_MANIFEST_BYTES) {
-                return null;
-            }
-            try (InputStream in = zip.getInputStream(entry)) {
-                java.io.ByteArrayOutputStream bos =
-                        new java.io.ByteArrayOutputStream();
-                byte[] buf = new byte[8192];
-                int n;
-                while ((n = in.read(buf)) > 0) {
-                    bos.write(buf, 0, n);
-                    if (bos.size() > DevPush.MAX_MANIFEST_BYTES) {
-                        return null;
-                    }
-                }
-                return DevPush.parseManifestJson(new String(
-                        bos.toByteArray(), StandardCharsets.UTF_8));
-            }
-        } catch (Exception e) {
-            return null; // plain ZIP / HTML: legacy import path
-        }
-    }
 
     // ---- settings panel
 
@@ -7823,11 +8810,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         devPushDialog = builder().setView(scroll)
                 .setNegativeButton(R.string.lan_close, null)
                 .create();
-        devPushDialog.setOnDismissListener(d -> {
+        setDialogDismissListener(devPushDialog, d -> {
             devPushDialog = null;
             devPushPanelBox = null;
         });
-        devPushDialog.show();
+        showDialogSafely(devPushDialog);
         refreshDevPushPanel();
     }
 
@@ -7840,8 +8827,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         LinearLayout box = devPushPanelBox;
         box.removeAllViews();
-        boolean enabled = prefs.getBoolean(KEY_DEVPUSH_ENABLED, true);
-        boolean autoSync = prefs.getBoolean(KEY_DEVPUSH_AUTOSYNC, true);
+        boolean enabled = prefBool(KEY_DEVPUSH_ENABLED, true);
+        boolean autoSync = prefBool(KEY_DEVPUSH_AUTOSYNC, true);
 
         LinearLayout statusCard = new LinearLayout(this);
         statusCard.setOrientation(LinearLayout.VERTICAL);
@@ -7861,7 +8848,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         statusText.setTypeface(Typeface.create(
                 "sans-serif-medium", Typeface.NORMAL));
         statusCard.addView(statusText, matchWrap(0, 0, 0, dp(4)));
-        String name = prefs.getString("lan_name", null);
+        String name = prefString("lan_name", null);
         if (name == null || name.trim().isEmpty()) name = Build.MODEL;
         statusCard.addView(text(getString(R.string.devpush_device_name,
                 name), 13, ink2()), matchWrap(0, 0, 0, dp(4)));
@@ -7908,7 +8895,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             Button clearBtn = bigButton(getString(
                     R.string.devpush_clear_grants, grants), false);
             clearBtn.setOnClickListener(v -> {
-                prefs.edit().remove(KEY_DEVPUSH_GRANTS).apply();
+                // Deleting the stored hashes invalidates every
+                // issued pairing token at once.
+                synchronized (devPushGrantLock) {
+                    prefs.edit().remove(KEY_DEVPUSH_GRANTS).apply();
+                }
                 Toast.makeText(this, R.string.devpush_grants_cleared,
                         Toast.LENGTH_SHORT).show();
                 refreshDevPushPanel();
@@ -7937,12 +8928,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // the connection while it runs; disconnect is explicit.
 
     private void initLan() {
-        String id = prefs.getString("lan_id", null);
+        String id = prefString("lan_id", null);
         if (id == null || id.isEmpty()) {
             id = java.util.UUID.randomUUID().toString();
             prefs.edit().putString("lan_id", id).apply();
         }
-        String name = prefs.getString("lan_name", null);
+        String name = prefString("lan_name", null);
         if (name == null || name.trim().isEmpty()) name = Build.MODEL;
         lan = new LanManager(this, new LanManager.Listener() {
             @Override
@@ -7999,7 +8990,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (destroyed) return;
                 log("lan error=" + error);
                 int msg;
-                switch (error) {
+                switch (error == null ? "" : error) {
                     case "bad_code":
                         msg = R.string.lan_err_bad_code;
                         break;
@@ -8124,9 +9115,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void dispatchLanToPage(org.json.JSONObject envelope) {
         if (!pkgAllows(PackageManifest.PERM_LAN)) return;
         if (web == null || destroyed || envelope == null) return;
-        String js = "window.__sdLanDispatch&&window.__sdLanDispatch("
-                + org.json.JSONObject.quote(envelope.toString())
-                + ");";
+        final String js;
+        try {
+            js = "window.__sdLanDispatch&&window.__sdLanDispatch("
+                    + org.json.JSONObject.quote(envelope.toString())
+                    + ");";
+        } catch (Throwable e) {
+            return;
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                web.evaluateJavascript(js, null);
+            } catch (Throwable ignored) {
+            }
+            return;
+        }
         // Bridge sends arrive on the JS thread; WebView calls
         // belong on the main thread.
         handler.post(() -> {
@@ -8487,7 +9490,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         lanDialog = builder().setView(scroll)
                 .setNegativeButton(R.string.lan_close, null)
                 .create();
-        lanDialog.setOnDismissListener(d -> {
+        setDialogDismissListener(lanDialog, d -> {
             lanDialog = null;
             // Panel closed while merely searching: stop the
             // multicast scan. An active room stays connected.
@@ -8496,7 +9499,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 lan.stopDiscovery();
             }
         });
-        lanDialog.show();
+        showDialogSafely(lanDialog);
         refreshLanPanel();
     }
 
@@ -8671,7 +9674,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private String lastLanMethod() {
         return QuickConnect.normalizeMethod(
-                prefs.getString(KEY_LAN_METHOD, null));
+                prefString(KEY_LAN_METHOD, null));
     }
 
     private void rememberLanMethod(String method) {
@@ -9122,9 +10125,30 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      */
     private AlertDialog.Builder builder() {
         return new AlertDialog.Builder(this, R.style.StarDockDialog) {
+            /** Caller's builder-level dismiss listener, captured
+             *  so create() can chain it after unregistering the
+             *  dialog from openDialogs instead of letting it
+             *  overwrite (or be overwritten by) that step. */
+            private DialogInterface.OnDismissListener
+                    userDismissListener;
+
+            @Override
+            public AlertDialog.Builder setOnDismissListener(
+                    DialogInterface.OnDismissListener listener) {
+                userDismissListener = listener;
+                return this;
+            }
+
             @Override
             public AlertDialog create() {
                 AlertDialog dialog = super.create();
+                openDialogs.add(dialog);
+                // Unregister on dismiss (round-2 audit R1: the
+                // registry only ever grew). A caller that needs
+                // its own listener after create() must go through
+                // setDialogDismissListener, which re-chains this.
+                setDialogDismissListener(dialog,
+                        userDismissListener);
                 if (dialog.getWindow() != null) {
                     dialog.getWindow().setBackgroundDrawable(
                             Glass.surface(Glass.dialog(
@@ -9136,7 +10160,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public AlertDialog show() {
                 AlertDialog dialog = create();
-                dialog.show();
+                showDialogSafely(dialog);
                 return dialog;
             }
         };
@@ -9144,13 +10168,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** True unless the user turned animations off system-wide. */
     private boolean animationsEnabled() {
+        long now = System.currentTimeMillis();
+        if (animationsCached != null
+                && now - animationsCachedAt < 5000) {
+            return animationsCached;
+        }
+        boolean enabled;
         try {
-            if (!ValueAnimator.areAnimatorsEnabled()) return false;
-            return Settings.Global.getFloat(getContentResolver(),
+            enabled = ValueAnimator.areAnimatorsEnabled()
+                    && Settings.Global.getFloat(getContentResolver(),
                     Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f;
         } catch (Exception e) {
-            return true;
+            enabled = true;
         }
+        animationsCached = enabled;
+        animationsCachedAt = now;
+        return enabled;
     }
 
     /**
@@ -9364,9 +10397,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .setNegativeButton(R.string.cancel, null)
                 .create();
         if (onDismiss != null) {
-            holder[0].setOnDismissListener(d -> onDismiss.run());
+            setDialogDismissListener(holder[0],
+                    d -> onDismiss.run());
         }
-        holder[0].show();
+        showDialogSafely(holder[0]);
         staggerIn(animatedRows);
     }
 

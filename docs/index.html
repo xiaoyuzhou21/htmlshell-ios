@@ -54,10 +54,30 @@ code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius
 </div>
 
 <div class="card">
+<h2 data-zh="证书签名（p12 / Apple ID / 企业证书）" data-en="Certificate signing (p12 / Apple ID / enterprise)">证书签名（p12 / Apple ID / 企业证书）</h2>
+<p data-zh="按你手里有什么选一条路线。证书只在你自己的设备上用，本站不托管、不索要任何证书文件。"
+ data-en="Pick a route based on what you have. Certificates stay on your own device; this site never hosts or asks for certificate files.">按你手里有什么选一条路线。证书只在你自己的设备上用，本站不托管、不索要任何证书文件。</p>
+<p><strong data-zh="① 有 p12 证书 + 描述文件" data-en="① You have a p12 certificate + provisioning profile">① 有 p12 证书 + 描述文件</strong></p>
+<p data-zh="在 Feather / KSign / 全能签里导入 p12（输证书密码）和 .mobileprovision 描述文件，再导入星坞 IPA 签名安装；也可以先添加上面的源地址，选星坞签名。证书与描述文件必须配套（同一开发者账号、Bundle ID 匹配），否则签名会报错。"
+ data-en="In Feather / KSign / QuanNengQian, import your p12 (enter its password) and .mobileprovision profile, then import the StarDock IPA to sign and install; or add the source above and sign StarDock from there. Certificate and profile must match (same developer account, matching Bundle ID) or signing fails.">在 Feather / KSign / 全能签里导入 p12（输证书密码）和 .mobileprovision 描述文件，再导入星坞 IPA 签名安装；也可以先添加上面的源地址，选星坞签名。证书与描述文件必须配套（同一开发者账号、Bundle ID 匹配），否则签名会报错。</p>
+<p><strong data-zh="② 只有免费 Apple ID" data-en="② Free Apple ID only">② 只有免费 Apple ID</strong></p>
+<p data-zh="用 SideStore / AltStore 以自己的 Apple ID 签名，点上面一键添加源即可。免费签名 7 天过期，需定期在同一 Wi-Fi 下续签；同时最多装 3 个自签 App。"
+ data-en="Sign with your own Apple ID via SideStore / AltStore — tap Add Source above. Free signing expires after 7 days and needs periodic refresh on the same Wi-Fi; at most 3 sideloaded apps at once.">用 SideStore / AltStore 以自己的 Apple ID 签名，点上面一键添加源即可。免费签名 7 天过期，需定期在同一 Wi-Fi 下续签；同时最多装 3 个自签 App。</p>
+<p><strong data-zh="③ 企业 / 开发者证书" data-en="③ Enterprise / developer certificates">③ 企业 / 开发者证书</strong></p>
+<p data-zh="自己公司或付费开发者账号的证书按①的步骤导入签名即可。风险提示：不要买来路不明的共享证书——随时可能被苹果吊销导致掉签，共享账号还有封号与隐私风险；证书来源要正规，p12 和密码不要发给任何人。"
+ data-en="Certificates from your own company or paid developer account follow route ①. Risks: never buy shared certificates of unknown origin — Apple can revoke them anytime (apps stop launching), and shared accounts carry ban and privacy risks. Use legitimate sources only, and never send your p12 or its password to anyone.">自己公司或付费开发者账号的证书按①的步骤导入签名即可。风险提示：不要买来路不明的共享证书——随时可能被苹果吊销导致掉签，共享账号还有封号与隐私风险；证书来源要正规，p12 和密码不要发给任何人。</p>
+<p><strong data-zh="④ 证书过期 / 掉签了怎么办" data-en="④ Expired or revoked — recovery">④ 证书过期 / 掉签了怎么办</strong></p>
+<p data-zh="App 打不开多半是签名过期或证书被吊销：不要先删 App（删了数据就没了），用同一证书在签名工具里重新签名覆盖安装，数据一般保留；证书已失效就换新证书重签，Bundle ID 保持一致才能覆盖保数据。免费 ID 过期在 SideStore / AltStore 里点续签。"
+ data-en="If the app stops launching, the signature likely expired or the certificate was revoked. Don't delete the app first (that erases data): re-sign and overwrite-install with the same certificate to keep data. If the certificate is dead, re-sign with a new one, keeping the same Bundle ID to preserve data. For free IDs, refresh in SideStore / AltStore.">App 打不开多半是签名过期或证书被吊销：不要先删 App（删了数据就没了），用同一证书在签名工具里重新签名覆盖安装，数据一般保留；证书已失效就换新证书重签，Bundle ID 保持一致才能覆盖保数据。免费 ID 过期在 SideStore / AltStore 里点续签。</p>
+<a class="btn" href="https://github.com/xiaoyuzhou21/htmlshell-ios/blob/main/docs/signing-guide.zh-CN.md" data-zh="看完整自签指南（中文）" data-en="Full signing guide (中文)">看完整自签指南（中文）</a>
+<a class="btn ghost" href="https://github.com/xiaoyuzhou21/htmlshell-ios/blob/main/docs/signing-guide.md" data-zh="Signing guide (English)" data-en="Signing guide (English)">Signing guide (English)</a>
+</div>
+
+<div class="card">
 <h2 data-zh="Android / 电脑版下载" data-en="Android / Desktop download">Android / 电脑版下载</h2>
 <p data-zh="Android 为实验版，仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试。电脑版 Mac DMG + Windows EXE 未签名，打开方法见仓库说明。"
  data-en="Android is experimental, lightly verified on an emulator only; community device testing welcome. Desktop Mac DMG + Windows EXE are unsigned; see repo notes.">Android 为实验版，仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试。电脑版 Mac DMG + Windows EXE 未签名，打开方法见仓库说明。</p>
-<a class="btn" href="https://github.com/xiaoyuzhou21/htmlshell-ios/releases/latest" data-zh="去 Releases 下载最新版 v3.9.1（iOS 3.9.1 / Android 1.7.1 / 电脑版 1.2.1）" data-en="Download latest release v3.9.1 (iOS 3.9.1 / Android 1.7.1 / Desktop 1.2.1)">去 Releases 下载最新版 v3.9.1（iOS 3.9.1 / Android 1.7.1 / 电脑版 1.2.1）</a>
+<a class="btn" href="https://github.com/xiaoyuzhou21/htmlshell-ios/releases/latest" data-zh="去 Releases 下载最新版 v3.9.2（iOS 3.9.2 / Android 1.7.2 / 电脑版 1.2.2）" data-en="Download latest release v3.9.2 (iOS 3.9.2 / Android 1.7.2 / Desktop 1.2.2)">去 Releases 下载最新版 v3.9.2（iOS 3.9.2 / Android 1.7.2 / 电脑版 1.2.2）</a>
 </div>
 
 <div class="card">

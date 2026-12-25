@@ -37,7 +37,7 @@
   function applyI18n() {
     document.documentElement.lang = state.lang === 'en' ? 'en' : 'zh-CN';
     document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
-    document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.title = t(el.dataset.i18nTitle); });
+    document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.title = t(el.dataset.i18nTitle); el.setAttribute('aria-label', t(el.dataset.i18nTitle)); });
     $('paste-code').placeholder = t('pastePlaceholder');
     $('btn-dock-toggle').textContent = state.dockCollapsed ? t('expand') : t('collapse');
     renderProfiles(); renderSuspended(); renderLan(); updateToolbar();
@@ -46,6 +46,38 @@
     const theme = state.settings.theme;
     const dark = theme === 'dark' || (theme === 'auto' && (!state.info || state.info.systemDark));
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  }
+  /* 弹窗统一开关：焦点进弹窗、关闭还原、Esc 关闭、Tab 不逃逸 */
+  const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal'];
+  let modalReturnFocus = null;
+  function openModal(id) {
+    modalReturnFocus = document.activeElement || null;
+    $(id).hidden = false;
+    const dlg = $(id).querySelector('.modal');
+    const first = dlg ? dlg.querySelector('button, select, input, textarea') : null;
+    const target = first || dlg;
+    if (target && target.focus) target.focus();
+  }
+  function closeModal(id) {
+    $(id).hidden = true;
+    if (modalReturnFocus && modalReturnFocus.focus) modalReturnFocus.focus();
+    modalReturnFocus = null;
+  }
+  function bindModalKeys() {
+    window.addEventListener('keydown', (e) => {
+      const openId = MODAL_IDS.find((id) => !$(id).hidden);
+      if (!openId) return;
+      if (e.key === 'Escape') { e.preventDefault(); closeModal(openId); return; }
+      if (e.key !== 'Tab') return;
+      const dlg = $(openId).querySelector('.modal');
+      if (!dlg) return;
+      const focusables = Array.from(dlg.querySelectorAll('button, select, input, textarea'))
+        .filter((el) => !el.disabled && el.offsetParent !== null);
+      if (!focusables.length) return;
+      const first = focusables[0], last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    });
   }
   function fillDeviceSelect(select, value) {
     select.innerHTML = S.DEVICES.map((d) =>
@@ -61,14 +93,14 @@
     list.innerHTML = state.profiles.map((p) => {
       const st = statusOf(p.id);
       const actions = [];
-      if (st === 'docked') actions.push('<button class="btn btn-primary btn-sm" data-act="open">' + t('open') + '</button>');
+      if (st === 'docked') actions.push('<button class="btn btn-glass btn-sm" data-act="open">' + t('open') + '</button>');
       if (st === 'running') {
         actions.push('<button class="btn btn-glass btn-sm" data-act="open">' + t('open') + '</button>');
         actions.push('<button class="btn btn-glass btn-sm" data-act="suspend">' + t('suspend') + '</button>');
         actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
       }
       if (st === 'suspended') {
-        actions.push('<button class="btn btn-primary btn-sm" data-act="resume">' + t('resume') + '</button>');
+        actions.push('<button class="btn btn-glass btn-sm" data-act="resume">' + t('resume') + '</button>');
         actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
       }
       actions.push('<button class="btn btn-glass btn-sm" data-act="rename">' + t('rename') + '</button>');
@@ -76,18 +108,26 @@
       actions.push('<button class="btn btn-glass btn-sm" data-act="folder">' + t('openFolder') + '</button>');
       actions.push('<button class="btn btn-glass btn-sm" data-act="clear">' + t('clearData') + '</button>');
       actions.push('<button class="btn btn-danger btn-sm" data-act="delete">' + t('delete') + '</button>');
-      return '<article class="profile-card glass-soft' + (p.id === state.activeId ? ' active' : '') + '" data-id="' + p.id + '">' +
+      return '<article class="profile-card glass-soft' + (p.id === state.activeId ? ' active' : '') + '" data-id="' + p.id + '"' +
+        (st === 'running' ? ' tabindex="0"' : '') + ' aria-label="' + esc(p.name) + ' · ' + t(st) + '">' +
         '<div class="p-name">' + esc(p.name) +
         '<span class="status-pill ' + st + '">' + t(st) + '</span></div>' +
         '<div class="p-meta">' + t('entryFile') + '：' + esc(p.entry) + '<br>' +
         t('updatedAt') + ' ' + esc(S.formatTime(p.updatedAt, state.lang)) + '</div>' +
         '<div class="p-actions">' + actions.join('') + '</div></article>';
     }).join('');
+    updateStageEmpty();
     list.querySelectorAll('.profile-card').forEach((card) => {
       const id = card.dataset.id;
       card.addEventListener('click', (e) => {
         if (e.target.closest('button')) return;
         if (statusOf(id) === 'running') activate(id);
+      });
+      card.addEventListener('keydown', (e) => {
+        if (e.target !== card) return;
+        if ((e.key === 'Enter' || e.key === ' ') && statusOf(id) === 'running') {
+          e.preventDefault(); activate(id);
+        }
       });
       card.querySelectorAll('button[data-act]').forEach((btn) => {
         btn.addEventListener('click', () => profileAction(id, btn.dataset.act, card));
@@ -98,7 +138,7 @@
   async function profileAction(id, act, card) {
     try {
       if (act === 'open') openProfile(id);
-      else if (act === 'resume') { state.suspended.delete(id); openProfile(id); }
+      else if (act === 'resume') { state.suspended.delete(id); openProfile(id); renderSuspended(); }
       else if (act === 'suspend') await suspendProfile(id);
       else if (act === 'close') closeProfile(id);
       else if (act === 'rename') startRename(id, card);
@@ -144,15 +184,49 @@
   }
 
   /* ---------------- 运行 / 挂起 / 关闭 ---------------- */
+  const MAX_RUNNING = 8, MAX_PANES_TOTAL = 12;
+  function totalPanes() {
+    let n = 0;
+    for (const rec of state.running.values()) n += rec.panes.length;
+    return n;
+  }
+  /* 空状态遮罩的唯一同步点：有激活中的运行配置就必须隐藏，
+   * 无激活配置（冷启动/全部关闭/挂起）才显示。所有状态迁移都走这里，
+   * 避免某个分支漏写 hidden 导致遮罩盖在窗格上。 */
+  function syncStageEmpty() {
+    $('stage-empty').hidden = !!(state.activeId && state.running.has(state.activeId));
+    updateStageEmpty();
+  }
+  /* 舞台空状态按状态二分：无配置→导入；有配置未打开→打开最近。
+   * 单主按钮仲裁：舞台空状态可见时它的按钮是唯一奶油主按钮，
+   * 侧栏「导入 HTML」降玻璃；有页面运行时反之。 */
+  function updateStageEmpty() {
+    const has = state.profiles.length > 0;
+    $('stage-empty-title').textContent = t(has ? 'stageIdleTitle' : 'emptyTitle');
+    $('stage-empty-body').textContent = t(has ? 'stageIdleBody' : 'emptyBody');
+    $('btn-stage-empty').textContent = t(has ? 'openRecent' : 'importHtml');
+    const stagePrimary = !$('stage-empty').hidden;
+    $('btn-stage-empty').className = 'btn ' + (stagePrimary ? 'btn-primary' : 'btn-glass');
+    $('btn-import-html').className = 'btn ' + (stagePrimary ? 'btn-glass' : 'btn-primary');
+  }
   function openProfile(id) {
+    if (!profileById(id)) return;
     if (!state.running.has(id)) {
+      if (state.running.size >= MAX_RUNNING) { toast('同时运行的配置已达上限（' + MAX_RUNNING + '），先挂起或关闭一些'); return; }
+      if (totalPanes() >= MAX_PANES_TOTAL) { toast('窗格总数已达上限（' + MAX_PANES_TOTAL + '），先关闭一些窗格'); return; }
       const container = document.createElement('div');
       container.className = 'profile-stage';
       container.style.display = 'contents';
       $('stage').appendChild(container);
       const rec = { container, panes: [] };
       state.running.set(id, rec);
+      /* 先激活再建窗格：遮罩立即隐藏，且 addPane 内的 layoutPanes
+       * 布局的是这个新配置（而不是上一个激活配置/空），首帧即缩放到位，
+       * 不依赖 rAF 补布局。 */
+      activate(id);
       addPane(id, state.settings.defaultDevice, false);
+      renderProfiles(); updateToolbar();
+      return;
     }
     activate(id);
   }
@@ -161,10 +235,14 @@
     for (const [pid, rec] of state.running) {
       rec.container.style.display = pid === id ? 'contents' : 'none';
     }
-    $('stage-empty').hidden = state.running.has(id);
+    syncStageEmpty();
     const p = profileById(id);
     if (p) $('current-name').textContent = p.name;
     renderProfiles(); updateToolbar();
+    /* 同步布局：切换/打开后立即按当前窗口尺寸缩放，不等 rAF
+     * （窗口被遮挡时 rAF 可能迟迟不跑，窗格会停在旧尺寸偏移）。
+     * rAF 再补一遍，吸收滚动条出现等引起的尺寸变化。 */
+    layoutPanes();
     requestAnimationFrame(layoutPanes);
   }
   async function suspendProfile(id) {
@@ -183,9 +261,9 @@
     if (state.activeId === id) {
       const next = state.running.keys().next();
       if (!next.done) activate(next.value);
-      else { state.activeId = null; $('stage-empty').hidden = false;
-    if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {}); $('current-name').textContent = ''; }
+      else { state.activeId = null; $('current-name').textContent = ''; }
     }
+    syncStageEmpty();
     renderProfiles(); renderSuspended(); updateToolbar();
   }
   function closeProfile(id, silent) {
@@ -194,9 +272,9 @@
     if (state.activeId === id) {
       const next = state.running.keys().next();
       if (!next.done) activate(next.value);
-      else { state.activeId = null; $('stage-empty').hidden = false;
-    if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {}); $('current-name').textContent = ''; }
+      else { state.activeId = null; $('current-name').textContent = ''; }
     }
+    syncStageEmpty();
     if (!silent) { renderProfiles(); renderSuspended(); updateToolbar(); }
   }
   function destroyRunning(id) {
@@ -227,7 +305,7 @@
       return '<div class="suspended-card glass-soft" data-id="' + id + '">' +
         (snap ? '<img src="' + snap + '" alt="">' : '<img alt="">') +
         '<div class="s-name">' + esc(p.name) + '</div>' +
-        '<div class="p-actions"><button class="btn btn-primary btn-sm" data-act="resume">' + t('resume') + '</button>' +
+        '<div class="p-actions"><button class="btn btn-glass btn-sm" data-act="resume">' + t('resume') + '</button>' +
         '<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button></div></div>';
     }).join('');
     $('suspended-cards').querySelectorAll('.suspended-card').forEach((card) => {
@@ -241,6 +319,7 @@
     const rec = state.running.get(profileId);
     const p = profileById(profileId);
     if (!rec || !p) return null;
+    if (totalPanes() >= MAX_PANES_TOTAL) { toast('窗格总数已达上限（' + MAX_PANES_TOTAL + '）'); return null; }
     const paneEl = document.createElement('div');
     paneEl.className = 'device-pane';
     paneEl.innerHTML =
@@ -262,6 +341,10 @@
     const pane = {
       profileId, deviceId: deviceId || state.settings.defaultDevice,
       landscape: !!landscape, el: paneEl, webview,
+      /* webview 方法在 dom-ready 前调用会同步抛错（Electron 规定），
+       * 用此标志门控所有 guest 调用，见 injectSafeVars。 */
+      domReady: false,
+      head: paneEl.querySelector('.pane-head'),
       frame: paneEl.querySelector('.device-frame'),
       screen: paneEl.querySelector('.device-screen'),
       scaleBox: paneEl.querySelector('.pane-scale')
@@ -347,39 +430,76 @@
 
   /** 把安全区以 CSS 变量注入页面（env() 无法被宿主覆盖，变量供页面主动适配） */
   function injectSafeVars(pane) {
-    if (!pane.geo || !pane.webview.executeJavaScript) return;
+    /* 根因修复：新建窗格时 layoutPane 在 webview dom-ready 之前就调用这里，
+     * Electron 的 webview 方法在 dom-ready 前不是返回 rejected Promise，
+     * 而是同步抛错（"The WebView must be attached to the DOM and the
+     * dom-ready event emitted before this method can be called"），
+     * .catch() 兜不住。旧代码里这个异常一路冒泡中断 openProfile，
+     * activate() 没机会执行 → 空状态遮罩不隐藏、layoutPanes 没跑 → 窗格未缩放偏移。
+     * 现在：未就绪直接跳过（dom-ready 处理器会按最新 geo 补注入），
+     * 且同步调用再包一层 try/catch，注入失败永不中断打开/布局流程。 */
+    if (!pane.geo || !pane.domReady || !pane.webview.executeJavaScript) return;
     const s = pane.geo.safe;
     const css = ':root{--stardock-safe-top:' + s.top + 'px;--stardock-safe-bottom:' + s.bottom +
       'px;--stardock-safe-left:' + s.left + 'px;--stardock-safe-right:' + s.right + 'px;}';
-    pane.webview.executeJavaScript(
-      '(function(){var id="stardock-safe-vars";var el=document.getElementById(id);' +
-      'if(!el){el=document.createElement("style");el.id=id;(document.head||document.documentElement).appendChild(el);}' +
-      'el.textContent=' + JSON.stringify(css) + ';})()'
-    ).catch(() => {});
+    try {
+      const result = pane.webview.executeJavaScript(
+        '(function(){var id="stardock-safe-vars";var el=document.getElementById(id);' +
+        'if(!el){el=document.createElement("style");el.id=id;(document.head||document.documentElement).appendChild(el);}' +
+        'el.textContent=' + JSON.stringify(css) + ';})()'
+      );
+      if (result && result.catch) result.catch(() => {});
+    } catch (e) { /* guest 导航/销毁竞态：等下一次 dom-ready 再注入 */ }
   }
 
   /** 适应窗口：所有窗格统一缩放；或按 zoom-select 固定比例 */
   function layoutPanes() {
     const rec = state.running.get(state.activeId);
-    if (!rec) return;
+    if (!rec || !rec.panes.length) return;
     const wrap = $('stage-wrap');
+    /* #stage 四周 padding 26px；窗格间 gap 28px（与 styles.css 一致） */
     const availW = Math.max(200, wrap.clientWidth - 52);
-    const availH = Math.max(200, wrap.clientHeight - 90);
+    const availH = Math.max(200, wrap.clientHeight - 52);
     const totalW = rec.panes.reduce((sum, pane) => sum + pane.geo.width + pane.bezel * 2, 0) +
       28 * Math.max(0, rec.panes.length - 1);
     const maxH = Math.max.apply(null, rec.panes.map((pane) => pane.geo.height + pane.bezel * 2));
     const zoomVal = $('zoom-select').value;
-    const scale = zoomVal === 'fit'
-      ? Math.min(1, availW / totalW, availH / maxH)
+    const fit = zoomVal === 'fit';
+    /* 先按窗格头单行高度（约 38px + 列内 gap 10px）估算，应用后再实测修正 */
+    let scale = fit
+      ? Math.min(1, availW / totalW, Math.max(0.05, (availH - 48) / maxH))
       : parseFloat(zoomVal);
-    rec.panes.forEach((pane) => {
-      const w = pane.geo.width + pane.bezel * 2;
-      const h = pane.geo.height + pane.bezel * 2;
-      pane.scaleBox.style.width = Math.round(w * scale) + 'px';
-      pane.scaleBox.style.height = Math.round(h * scale) + 'px';
-      pane.frame.style.transform = 'scale(' + scale + ')';
-      pane.frame.style.transformOrigin = 'top left';
-    });
+    const applyScale = (s) => {
+      rec.panes.forEach((pane) => {
+        const w = pane.geo.width + pane.bezel * 2;
+        const h = pane.geo.height + pane.bezel * 2;
+        const scaledW = Math.round(w * s);
+        pane.scaleBox.style.width = scaledW + 'px';
+        pane.scaleBox.style.height = Math.round(h * s) + 'px';
+        /* 窗格列宽锁定为缩放后的机身宽：窗格头（机型下拉+尺寸+按钮）
+         * 自然宽度远大于缩放后的手机，旧布局让它撑宽整列，多窗格时
+         * 实际总宽超过缩放计算的总宽，居中溢出把内容挤偏/裁掉左侧。
+         * 现在窗格头在列宽内换行居中（styles.css .pane-head），
+         * 列宽 == 机身宽，totalW 的数学才成立。 */
+        pane.el.style.width = scaledW + 'px';
+        pane.frame.style.transform = 'scale(' + s + ')';
+        pane.frame.style.transformOrigin = 'top left';
+      });
+    };
+    applyScale(scale);
+    if (fit) {
+      /* 窗格头换行后可能变高（两行），实测其高度再收一次缩放，
+       * 保证机身+窗格头整体落在舞台高度内，不被顶偏/裁切。
+       * 缩放只减不增，迭代至多 3 次必然收敛。 */
+      for (let i = 0; i < 3; i++) {
+        const headH = Math.max.apply(null, rec.panes.map((pane) =>
+          (pane.head ? pane.head.offsetHeight : 0) + 10));
+        const byHeight = (availH - headH) / maxH;
+        if (byHeight >= scale - 0.001) break;
+        scale = Math.max(0.05, byHeight);
+        applyScale(scale);
+      }
+    }
   }
 
   function activePane() {
@@ -406,13 +526,76 @@
   }
 
   /* ---------------- webview 事件：控制台 / LAN 桥 ---------------- */
+  function showPaneError(pane, message, allowWait) {
+    hidePaneError(pane);
+    const overlay = document.createElement('div');
+    overlay.className = 'pane-error';
+    overlay.innerHTML = '<div class="pane-error-msg"></div>' +
+      '<div class="pane-error-actions">' +
+      '<button class="btn btn-primary btn-sm" data-act="reload">' + t('reload') + '</button>' +
+      (allowWait ? '<button class="btn btn-glass btn-sm" data-act="wait">继续等待</button>' : '') +
+      '<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button></div>';
+    overlay.querySelector('.pane-error-msg').textContent = message;
+    overlay.querySelector('[data-act="reload"]').addEventListener('click', () => {
+      hidePaneError(pane);
+      const prof = profileById(pane.profileId);
+      try { if (prof) pane.webview.loadURL(prof.entryUrl); else pane.webview.reload(); } catch (e) {}
+    });
+    const waitBtn = overlay.querySelector('[data-act="wait"]');
+    if (waitBtn) waitBtn.addEventListener('click', () => hidePaneError(pane));
+    overlay.querySelector('[data-act="close"]').addEventListener('click', () => {
+      const rec = state.running.get(pane.profileId);
+      if (rec && rec.panes.length > 1) {
+        rec.panes = rec.panes.filter((x) => x !== pane);
+        pane.el.remove(); layoutPanes();
+      } else closeProfile(pane.profileId);
+    });
+    pane.screen.appendChild(overlay);
+    pane.errorOverlay = overlay;
+  }
+  function hidePaneError(pane) {
+    if (pane.errorOverlay) { pane.errorOverlay.remove(); pane.errorOverlay = null; }
+  }
   function wireWebview(pane) {
     const wv = pane.webview;
+    pane.crashTimes = [];
+    wv.addEventListener('did-fail-load', (e) => {
+      if (!e.isMainFrame || e.errorCode === -3) return; // -3 = 主动中止
+      const hint = e.errorCode === -6 || e.errorCode === -7
+        ? '入口文件不存在，可能已被删除，请重新导入或更新站点文件。'
+        : '页面加载失败（' + e.errorCode + ' ' + (e.errorDescription || '') + '）';
+      logConsole('error', hint, '');
+      showPaneError(pane, hint, false);
+    });
+    wv.addEventListener('render-process-gone', (e) => {
+      const now = Date.now();
+      pane.crashTimes = pane.crashTimes.filter((ts) => now - ts < 60000);
+      pane.crashTimes.push(now);
+      logConsole('error', '页面进程崩溃（' + ((e.details && e.details.reason) || 'gone') + '）', '');
+      if (pane.crashTimes.length <= 3) {
+        showPaneError(pane, '页面进程崩溃，正在自动重载…', false);
+        setTimeout(() => {
+          const prof = profileById(pane.profileId);
+          try { if (prof) wv.loadURL(prof.entryUrl); else wv.reload(); } catch (err) {}
+        }, [500, 1500, 4000][pane.crashTimes.length - 1]);
+      } else {
+        showPaneError(pane, '页面反复崩溃，已停止自动重载。可以手动重载或关闭此窗格。', false);
+      }
+    });
+    wv.addEventListener('unresponsive', () => {
+      showPaneError(pane, '页面无响应（可能死循环或占用大量资源）。', true);
+    });
+    wv.addEventListener('responsive', () => hidePaneError(pane));
     wv.addEventListener('console-message', (e) => {
       const level = e.level === 3 ? 'error' : e.level === 2 ? 'warning' : 'log';
       logConsole(level, e.message, (e.sourceId || '').split('/').pop() + ':' + (e.line || ''));
     });
+    /* domReady 只门控首次 dom-ready 之前的窗口期；之后导航/崩溃竞态下
+     * executeJavaScript 的同步抛错由 injectSafeVars 的 try/catch 兜住，
+     * 每次 dom-ready 都会按当前 geo 重新注入，不会漏。 */
     wv.addEventListener('dom-ready', () => {
+      pane.domReady = true;
+      hidePaneError(pane);
       injectSafeVars(pane);
       pushLanToWebview(wv);
       updateToolbar();
@@ -498,7 +681,7 @@
       (upgrade ? ' · ' + esc(t('lanNeedsUpgrade')) : '') + '</div>' +
       '<div class="r-meta">' + esc(room.host || '') + (room.port ? ' :' + room.port : '') + '</div></div>' +
       '<input class="input input-code" maxlength="4" inputmode="numeric" placeholder="0000" data-room-code="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
-      '<button class="btn btn-primary btn-sm" data-room-join="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
+      '<button class="btn btn-glass btn-sm" data-room-join="' + i + '"' + (upgrade ? ' disabled' : '') + '>' +
       esc(upgrade ? t('lanNeedsUpgrade') : t('lanJoin')) + '</button></div>';
     }).join('');
     box.querySelectorAll('[data-room-join]').forEach((btn) => {
@@ -536,24 +719,34 @@
 
   /* ---------------- 事件绑定 ---------------- */
   function bind() {
+    bindModalKeys();
+    $('btn-stage-empty').addEventListener('click', () => {
+      if (!state.profiles.length) { importViaDialog('html'); return; }
+      const recent = state.profiles.slice()
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))[0];
+      if (!recent) return;
+      state.suspended.delete(recent.id);
+      openProfile(recent.id);
+      renderSuspended();
+    });
     $('btn-import-html').addEventListener('click', () => importViaDialog('html'));
     $('btn-import-zip').addEventListener('click', () => importViaDialog('zip'));
     $('btn-import-folder').addEventListener('click', () => importViaDialog('folder'));
-    $('btn-paste').addEventListener('click', () => { $('paste-modal').hidden = false; });
-    $('btn-paste-cancel').addEventListener('click', () => { $('paste-modal').hidden = true; });
+    $('btn-paste').addEventListener('click', () => openModal('paste-modal'));
+    $('btn-paste-cancel').addEventListener('click', () => closeModal('paste-modal'));
     $('btn-paste-ok').addEventListener('click', async () => {
       try {
         const created = await api.invoke('profiles:import-code', {
           name: $('paste-name').value.trim(), code: $('paste-code').value
         });
-        $('paste-modal').hidden = true;
+        closeModal('paste-modal');
         $('paste-code').value = ''; $('paste-name').value = '';
         await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);
       } catch (err) { fail(err); }
     });
 
-    $('btn-back').addEventListener('click', () => { const p = activePane(); if (p && p.webview.canGoBack()) p.webview.goBack(); });
-    $('btn-forward').addEventListener('click', () => { const p = activePane(); if (p && p.webview.canGoForward()) p.webview.goForward(); });
+    $('btn-back').addEventListener('click', () => { const p = activePane(); try { if (p && p.webview.canGoBack()) p.webview.goBack(); } catch (e) {} });
+    $('btn-forward').addEventListener('click', () => { const p = activePane(); try { if (p && p.webview.canGoForward()) p.webview.goForward(); } catch (e) {} });
     $('btn-reload').addEventListener('click', () => { if (state.activeId) reloadProfile(state.activeId); });
     $('device-select').addEventListener('change', (e) => {
       const pane = activePane();
@@ -580,7 +773,7 @@
       }));
     $('zoom-select').addEventListener('change', layoutPanes);
     $('btn-screenshot').addEventListener('click', () => { const p = activePane(); if (p) screenshotPane(p); });
-    $('btn-devtools').addEventListener('click', () => { const p = activePane(); if (p) p.webview.openDevTools(); });
+    $('btn-devtools').addEventListener('click', () => { const p = activePane(); try { if (p) p.webview.openDevTools(); } catch (e) {} });
     $('btn-console').addEventListener('click', () => {
       const panel = $('console-panel');
       panel.hidden = !panel.hidden;
@@ -602,7 +795,7 @@
       $('set-autoreload').checked = !!state.settings.autoReload;
       $('set-update-check').checked = state.settings.updateCheck !== false;
       $('about-line').textContent = t('about') + ' · ' + t('version') + ' ' + state.info.version;
-      $('settings-modal').hidden = false;
+      openModal('settings-modal');
     });
     const saveSettings = async () => {
       state.settings = await api.invoke('settings:set', {
@@ -619,24 +812,28 @@
     ['set-language', 'set-theme', 'set-device', 'set-autoreload', 'set-update-check'].forEach((id) =>
       $(id).addEventListener('change', saveSettings));
     $('set-device-name').addEventListener('change', saveSettings);
-    $('btn-settings-close').addEventListener('click', () => { $('settings-modal').hidden = true; });
+    $('btn-settings-close').addEventListener('click', () => closeModal('settings-modal'));
     document.querySelectorAll('[data-github]').forEach((el) =>
       el.addEventListener('click', () => api.invoke('shell:open-github', el.dataset.github)));
     let pendingUpdate = null;
     async function runUpdateCheck(manual) {
       if (manual) $('update-status').textContent = t('checkingUpdate');
-      const r = await api.invoke('update:check');
-      if (r.error) { if (manual) $('update-status').textContent = t('updateCheckFailed'); return; }
-      if (r.hasUpdate) {
-        pendingUpdate = r;
-        const msg = t('updateAvailable') + '：' + r.latest + '（' + t('version') + ' ' + r.current + '）';
-        if (manual) $('update-status').textContent = msg;
-        if (r.latest !== state.settings.dismissedUpdateVersion) {
-          $('update-banner-text').textContent = msg;
-          $('update-banner').hidden = false;
+      try {
+        const r = await api.invoke('update:check');
+        if (!r || r.error) { if (manual) $('update-status').textContent = t('updateCheckFailed'); return; }
+        if (r.hasUpdate) {
+          pendingUpdate = r;
+          const msg = t('updateAvailable') + '：' + r.latest + '（' + t('version') + ' ' + r.current + '）';
+          if (manual) $('update-status').textContent = msg;
+          if (r.latest !== state.settings.dismissedUpdateVersion) {
+            $('update-banner-text').textContent = msg;
+            $('update-banner').hidden = false;
+          }
+        } else if (manual) {
+          $('update-status').textContent = t('upToDate') + '（' + r.current + '）';
         }
-      } else if (manual) {
-        $('update-status').textContent = t('upToDate') + '（' + r.current + '）';
+      } catch (err) {
+        if (manual) $('update-status').textContent = t('updateCheckFailed');
       }
     }
     $('btn-check-update').addEventListener('click', () => runUpdateCheck(true));
@@ -655,12 +852,12 @@
     /* LAN */
     $('btn-lan').addEventListener('click', async () => {
       $('lan-room-name').value = state.settings.deviceName + (state.lang === 'en' ? "'s StarDock" : ' 的星坞');
-      $('lan-modal').hidden = false;
+      openModal('lan-modal');
       state.lan = await api.invoke('lan:snapshot');
       renderLan();
       if (state.lan.available && !state.lan.state.connected) discoverRooms();
     });
-    $('btn-lan-close').addEventListener('click', () => { $('lan-modal').hidden = true; });
+    $('btn-lan-close').addEventListener('click', () => closeModal('lan-modal'));
     $('btn-lan-host').addEventListener('click', async () => {
       try {
         state.lan = await api.invoke('lan:host', { roomName: $('lan-room-name').value.trim() });
@@ -685,19 +882,27 @@
     window.addEventListener('dragover', (e) => e.preventDefault());
     window.addEventListener('drop', async (e) => {
       e.preventDefault(); dragDepth = 0; $('drop-overlay').hidden = true;
+      let skippedNoPath = 0;
       for (const file of e.dataTransfer.files) {
         const filePath = api.pathForFile(file);
-        if (!filePath) continue;
+        if (!filePath) { skippedNoPath++; continue; }
         try {
           const created = await api.invoke('profiles:import-path', filePath);
+          if (!created) continue; // 用户在应用包权限确认中取消
           await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);
         } catch (err) { fail(err); }
       }
+      if (skippedNoPath) toast(skippedNoPath + ' 个文件无法导入（没有本地路径）');
     });
+    window.addEventListener('dragend', () => { dragDepth = 0; $('drop-overlay').hidden = true; });
 
     window.addEventListener('resize', layoutPanes);
 
     /* 主进程事件 */
+    api.on('evt:theme', ({ systemDark }) => {
+      if (state.info) state.info.systemDark = !!systemDark;
+      if (state.settings) applyTheme();
+    });
     api.on('quick-imported', async (prof) => { await refreshProfiles(); if (prof && prof.id) openProfile(prof.id); });
     api.on('quick-join', async (j) => { if (j && j.host) await lanJoin({ host: j.host, port: Number(j.port)||0, code: j.code||'' }); });
     api.on('evt:files-changed', ({ profileId }) => {
@@ -724,7 +929,7 @@
       } else if (kind === 'error') {
         const reason = (payload && (payload.reason || payload.message)) || String(payload || 'error');
         broadcastLanDetail({ kind: 'error', reason });
-        toast(reason === 'reconnecting' ? t('lanReconnecting') : 'LAN: ' + reason);
+        toast(reason === 'reconnecting' ? t('lanReconnecting') : t('lanGenericError'));
       }
       renderLan();
     });
@@ -742,7 +947,7 @@
   function bindDevPush() {
     const status = (txt) => { $('dp-status').textContent = txt || ''; };
     $('btn-devpush').addEventListener('click', async () => {
-      $('devpush-modal').hidden = false;
+      openModal('devpush-modal');
       try {
         const st = await api.invoke('devpush:state');
         if (st.projectPath) $('dp-project').textContent = st.projectPath;
@@ -751,7 +956,7 @@
       } catch (e) {}
       discoverPhones();
     });
-    $('btn-dp-close').addEventListener('click', () => { $('devpush-modal').hidden = true; });
+    $('btn-dp-close').addEventListener('click', () => closeModal('devpush-modal'));
     $('btn-dp-pick').addEventListener('click', async () => {
       try {
         const r = await api.invoke('devpush:pick');
@@ -770,7 +975,7 @@
       if (!phones.length) { $('dp-phones').innerHTML = '<p class="hint">' + t('devPushNoPhone') + '</p>'; return; }
       for (const ph of phones) {
         const b = document.createElement('button');
-        b.className = 'btn btn-primary'; b.textContent = '📱 ' + ph.name + ' (' + ph.host + ')';
+        b.className = 'btn btn-glass'; b.textContent = ph.name + ' (' + ph.host + ')';
         b.addEventListener('click', () => sendTo({ host: ph.host, port: ph.port }));
         $('dp-phones').appendChild(b);
       }
@@ -778,7 +983,7 @@
     $('btn-dp-discover').addEventListener('click', discoverPhones);
     $('btn-dp-manual-send').addEventListener('click', () => {
       const m = /^(.+):(\d+)$/.exec($('dp-manual').value.trim());
-      if (m) sendTo({ host: m[1], port: Number(m[2]) }); else status('IP:端口');
+      if (m) sendTo({ host: m[1], port: Number(m[2]) }); else status(t('lanManualHint'));
     });
     $('dp-hot').addEventListener('change', async (e) => {
       try { await api.invoke('devpush:hot', { enabled: e.target.checked }); } catch (err) { status(err.message); }
@@ -809,7 +1014,7 @@
     state.lan = await api.invoke('lan:snapshot');
     await refreshProfiles();
     applyI18n();
-    $('stage-empty').hidden = false;
+    syncStageEmpty();
     if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {});
   }
   init().catch(fail);

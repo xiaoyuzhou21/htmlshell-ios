@@ -30,8 +30,8 @@ main = (ROOT / 'main.m').read_text(encoding='utf-8')
 build = (ROOT / 'build.sh').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.9.1'
-      and info['CFBundleVersion'] == '391', 'version 3.9.1 (391)')
+check(info['CFBundleShortVersionString'] == '3.9.2'
+      and info['CFBundleVersion'] == '392', 'version 3.9.2 (392)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged (in-place upgrade keeps data)')
 check('_stardock-dev._tcp' in info.get('NSBonjourServices', []),
@@ -47,10 +47,10 @@ check('HSDevPush.m' in build and 'HSDevPush.o' in build,
 
 for needle, msg in [
     ('_stardock-dev._tcp.', 'Bonjour type _stardock-dev._tcp.'),
-    ('@"platform": [@"ios"', 'TXT platform=ios'),
-    ('@"app": [@"StarDock"', 'TXT app=StarDock'),
-    ('@"v": [@"1"', 'TXT v=1'),
-    ('@"name": [self.deviceName', 'TXT name=<device>'),
+    ('@"platform": HSDevPushTXTData(@"ios")', 'TXT platform=ios'),
+    ('@"app": HSDevPushTXTData(@"StarDock")', 'TXT app=StarDock'),
+    ('@"v": HSDevPushTXTData(@"1")', 'TXT v=1'),
+    ('@"name": HSDevPushTXTData(self.deviceName)', 'TXT name=<device>'),
     ('addr.sin_port = 0', 'system-assigned TCP port'),
     ('"dev-push"', 'dev-push header type checked'),
     ('200LL * 1024 * 1024', '200MB size cap'),
@@ -93,6 +93,22 @@ check(dev.index('dispatch_semaphore_wait(\n            conn.decisionSemaphore')
       'confirm decision precedes accept precedes body receive')
 check('permissions have not grown' in dev or 'not grown beyond' in dev,
       'auto-sync blocked when permissions grow')
+# Pairing token (round-2 R2-P1-1): issued in done reply, hash-only
+# storage, required for auto-accept, stripped before shell.
+for needle, msg in [
+    ('HSDevPushNewPairToken', 'pairing token generated (256-bit)'),
+    ('done[@"pairToken"] = issuedToken',
+     'pairing token issued in done reply'),
+    ('@"tokenHash": HSDevPushSHA256Hex(token)',
+     'only token hash persisted'),
+    ('HSDevPushPairTokenValue(header[@"pairToken"])',
+     'auto-sync gate reads header pairToken'),
+    ('removeObjectForKey:@"pairToken"',
+     'token stripped before shell/UI/logs'),
+    ('arc4random_buf', 'token from CSPRNG'),
+]:
+    check(needle in dev, f'HSDevPush: {msg}')
+check('pairToken' in devh, 'pairing token documented in HSDevPush.h')
 
 for needle, msg in [
     ('setupDevPush', 'receiver wired at launch'),

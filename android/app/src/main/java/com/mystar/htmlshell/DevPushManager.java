@@ -28,9 +28,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * foreground, advertise NSD {@code _stardock-dev._tcp} and listen
  * on a system-assigned TCP port for desktop pushes (protocol v1,
  * see DevPush). One push at a time; the file body is only read
- * after the user confirms (or a hot-sync grant applies), sha256 is
- * verified before import, and every connection is cleaned up so
- * the next push can reconnect immediately.
+ * after the user confirms (or a hot-sync grant presenting its
+ * pairing token applies), sha256 is verified before import, and
+ * every connection is cleaned up so the next push can reconnect
+ * immediately.
  *
  * LAN reliability notes (vendor ROMs differ a lot here):
  *  - start() is idempotent and always re-registers NSD from
@@ -48,7 +49,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class DevPushManager {
 
     interface Listener {
-        /** Hot-sync gate: global switch + per sender/project grant. */
+        /**
+         * Hot-sync gate: global switch + per sender/project grant
+         * + pairing token + approved-permission subset. This is
+         * the only place the header's pairToken may be read; the
+         * manager strips it immediately afterwards.
+         */
         boolean autoSyncAllowed(DevPush.Header header);
 
         /**
@@ -66,6 +72,19 @@ final class DevPushManager {
          */
         String importPackage(File file, DevPush.Header header,
                              boolean silent);
+
+        /**
+         * Persist a fresh auto-sync grant for this header and
+         * return the pairing token to carry in the done reply.
+         * Called only after the user authorised auto-sync in the
+         * confirmation AND the import succeeded — confirming
+         * alone grants nothing, and a failed import must leave
+         * no grant behind. Only the token's SHA-256 may be
+         * stored. Return null when persisting failed: the done
+         * reply then carries no token and the next push simply
+         * asks for manual confirmation again.
+         */
+        String issuePairToken(DevPush.Header header);
 
         /** Diagnostics for the self-check log / panel refresh. */
         void onEvent(String code, String detail);
@@ -99,6 +118,17 @@ final class DevPushManager {
 
     private ServerSocket serverSocket;
     private Thread acceptThread;
+    /** Accept bound (audit 6.1): header readers are capped;
+     *  excess connections close without a thread. One real push
+     *  at a time is still enforced by busy. */
+    private final java.util.concurrent.Semaphore acceptPermits =
+            new java.util.concurrent.Semaphore(8);
+    private final java.util.Set<Socket> activeSockets =
+            java.util.Collections.synchronizedSet(
+                    new java.util.HashSet<>());
+    private volatile CountDownLatch pendingConfirmLatch;
+    private volatile boolean[] pendingConfirmAccepted;
+    private Runnable nsdRetryRunnable;
     private NsdManager nsd;
     private NsdManager.RegistrationListener regListener;
     private int nsdRetries = 0;
@@ -163,10 +193,32 @@ final class DevPushManager {
         listener.onEvent("listening", manualAddress());
     }
 
-    /** Stop listening + advertising; in-flight pushes are dropped. */
+    /** Stop listening + advertising; in-flight pushes are dropped:
+     *  active sockets close and a pending confirmation is rejected
+     *  immediately instead of hanging to the 60s timeout. */
     synchronized void stop() {
         if (!running && serverSocket == null) return;
         running = false;
+        if (nsdRetryRunnable != null) {
+            main.removeCallbacks(nsdRetryRunnable);
+            nsdRetryRunnable = null;
+        }
+        CountDownLatch latch = pendingConfirmLatch;
+        if (latch != null) {
+            if (pendingConfirmAccepted != null) {
+                pendingConfirmAccepted[0] = false;
+            }
+            latch.countDown();
+        }
+        synchronized (activeSockets) {
+            for (Socket s : new java.util.ArrayList<>(
+                    activeSockets)) {
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                }
+            }
+        }
         unregisterNsd();
         if (serverSocket != null) {
             try {
@@ -183,19 +235,50 @@ final class DevPushManager {
     // ---------------------------------------------------------- accept
 
     private void acceptLoop(ServerSocket ss) {
+        int consecutiveFailures = 0;
         while (running && !ss.isClosed()) {
             Socket socket;
             try {
                 socket = ss.accept();
+                consecutiveFailures = 0;
             } catch (IOException e) {
-                // Socket closed by stop() or a transient accept
-                // error: exit if stopped, else keep listening so a
-                // single bad connection cannot kill the receiver.
                 if (!running || ss.isClosed()) return;
+                // Back off: fd exhaustion must not busy-loop.
+                if (++consecutiveFailures >= 20) {
+                    listener.onEvent("listen_failed",
+                            "accept_failed");
+                    return;
+                }
+                try {
+                    Thread.sleep(Math.min(1000L,
+                            100L * consecutiveFailures));
+                } catch (InterruptedException ie) {
+                    return;
+                }
                 continue;
             }
-            Thread t = new Thread(() -> handleConnection(socket),
-                    "devpush-conn");
+            if (!acceptPermits.tryAcquire()) {
+                try {
+                    socket.close();
+                } catch (IOException ignored) {
+                }
+                continue;
+            }
+            final Socket accepted = socket;
+            Thread t = new Thread(() -> {
+                activeSockets.add(accepted);
+                try {
+                    handleConnection(accepted);
+                } catch (Throwable ignored) {
+                    try {
+                        accepted.close();
+                    } catch (IOException ignored2) {
+                    }
+                } finally {
+                    activeSockets.remove(accepted);
+                    acceptPermits.release();
+                }
+            }, "devpush-conn");
             t.setDaemon(true);
             t.start();
         }
@@ -246,14 +329,28 @@ final class DevPushManager {
             }
             claimed = true;
 
+            long usable = appContext.getCacheDir().getUsableSpace();
+            if (usable > 0 && usable < header.size
+                    + Importer.SPACE_RESERVE_BYTES) {
+                sendLine(out, DevPush.rejectLine("no_space"));
+                listener.onEvent("rejected_no_space", header.name);
+                return;
+            }
+
             boolean silent = header.hot && listener.autoSyncAllowed(header);
+            // The token has done its job; never let it reach the
+            // confirmation dialog, import or logs via the header.
+            header.pairToken = null;
+            boolean rememberAutoSync = false;
             if (!silent) {
                 if (promptThrottled(remoteIp)) {
                     sendLine(out, DevPush.rejectLine("throttled"));
                     listener.onEvent("rejected_throttled", remoteIp);
                     return;
                 }
-                Boolean accepted = awaitConfirmation(header, remoteIp);
+                boolean[] remember = {false};
+                Boolean accepted = awaitConfirmation(
+                        header, remoteIp, remember);
                 if (accepted == null) {
                     sendLine(out, DevPush.rejectLine("timeout"));
                     listener.onEvent("rejected_timeout", header.name);
@@ -264,6 +361,10 @@ final class DevPushManager {
                     listener.onEvent("rejected_user", header.name);
                     return;
                 }
+                // Persisted only after the body verifies and the
+                // import succeeds (below); confirming alone
+                // grants nothing.
+                rememberAutoSync = remember[0];
             }
 
             // Confirmation is in — only now do we accept the body.
@@ -296,10 +397,24 @@ final class DevPushManager {
                         importError + " " + header.name);
                 return;
             }
-            sendLine(out, DevPush.doneLine(true, null));
+            // Import succeeded: only now may an authorised
+            // auto-sync grant be persisted and its pairing token
+            // issued in the done reply (desktop stores it per
+            // sender+project and presents it on later hot
+            // pushes). A persistence failure degrades to a plain
+            // done — next push asks manually, nothing breaks.
+            String issuedToken = null;
+            if (rememberAutoSync) {
+                try {
+                    issuedToken = listener.issuePairToken(header);
+                } catch (Throwable ignored) {
+                    issuedToken = null;
+                }
+            }
+            sendLine(out, DevPush.doneLine(true, null, issuedToken));
             listener.onEvent(silent ? "hot_synced" : "imported",
                     header.name);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             // Connection dropped mid-push, disk full, import blew
             // up: log and clean up; the listener keeps running so
             // the desktop can simply reconnect and retry.
@@ -321,6 +436,14 @@ final class DevPushManager {
     private boolean promptThrottled(String remoteIp) {
         long now = System.currentTimeMillis();
         synchronized (lastPromptAt) {
+            if (lastPromptAt.size() >= 1024) {
+                lastPromptAt.entrySet().removeIf(
+                        e -> now - e.getValue() > 60_000L);
+            }
+            if (lastPromptAt.size() >= 1024
+                    && !lastPromptAt.containsKey(remoteIp)) {
+                return true; // table full: throttle new sources
+            }
             Long last = lastPromptAt.get(remoteIp);
             lastPromptAt.put(remoteIp, now);
             return last != null && now - last < PROMPT_THROTTLE_MS;
@@ -331,16 +454,20 @@ final class DevPushManager {
      * Show the confirmation on the main thread and block this
      * connection thread for the answer. Returns TRUE/FALSE, or
      * null on the 60s protocol timeout. The remember-auto-sync
-     * checkbox result is applied by the UI layer before accept().
+     * choice is reported via rememberOut and acted on by the
+     * caller only after a successful import — never at click
+     * time.
      */
     private Boolean awaitConfirmation(DevPush.Header header,
-                                      String remoteIp) {
+                                      String remoteIp,
+                                      boolean[] rememberOut) {
         CountDownLatch latch = new CountDownLatch(1);
         boolean[] accepted = {false};
         ConfirmCallback callback = new ConfirmCallback() {
             @Override
             public void accept(boolean rememberAutoSync) {
                 accepted[0] = true;
+                rememberOut[0] = rememberAutoSync;
                 latch.countDown();
             }
 
@@ -350,6 +477,8 @@ final class DevPushManager {
                 latch.countDown();
             }
         };
+        pendingConfirmAccepted = accepted;
+        pendingConfirmLatch = latch;
         main.post(() -> listener.requestConfirmation(
                 header, remoteIp, callback));
         try {
@@ -359,6 +488,11 @@ final class DevPushManager {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return null;
+        } finally {
+            if (pendingConfirmLatch == latch) {
+                pendingConfirmLatch = null;
+                pendingConfirmAccepted = null;
+            }
         }
     }
 
@@ -403,9 +537,12 @@ final class DevPushManager {
         for (String[] kv : DevPush.txtAttributes(deviceName)) {
             info.setAttribute(kv[0], kv[1]);
         }
-        regListener = new NsdManager.RegistrationListener() {
+        final NsdManager.RegistrationListener[] self =
+                new NsdManager.RegistrationListener[1];
+        self[0] = new NsdManager.RegistrationListener() {
             @Override
             public void onServiceRegistered(NsdServiceInfo i) {
+                if (regListener != self[0]) return;
                 nsdRegistered = true;
                 nsdRetries = 0;
                 listener.onEvent("nsd_registered", i.getServiceName());
@@ -414,6 +551,7 @@ final class DevPushManager {
             @Override
             public void onRegistrationFailed(NsdServiceInfo i,
                                              int errorCode) {
+                if (regListener != self[0]) return;
                 nsdRegistered = false;
                 listener.onEvent("nsd_failed",
                         "code=" + errorCode);
@@ -422,15 +560,20 @@ final class DevPushManager {
 
             @Override
             public void onServiceUnregistered(NsdServiceInfo i) {
-                nsdRegistered = false;
+                if (regListener == self[0]) {
+                    nsdRegistered = false;
+                }
             }
 
             @Override
             public void onUnregistrationFailed(NsdServiceInfo i,
                                                int errorCode) {
-                nsdRegistered = false;
+                if (regListener == self[0]) {
+                    nsdRegistered = false;
+                }
             }
         };
+        regListener = self[0];
         try {
             mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD,
                     regListener);
@@ -445,9 +588,14 @@ final class DevPushManager {
         if (!running || nsdRetries >= NSD_MAX_RETRIES) return;
         nsdRetries++;
         long delay = Math.min(30_000L, 2_000L << (nsdRetries - 1));
-        main.postDelayed(() -> {
+        if (nsdRetryRunnable != null) {
+            main.removeCallbacks(nsdRetryRunnable);
+        }
+        nsdRetryRunnable = () -> {
+            nsdRetryRunnable = null;
             if (running && !nsdRegistered) registerNsd();
-        }, delay);
+        };
+        main.postDelayed(nsdRetryRunnable, delay);
     }
 
     private synchronized void unregisterNsd() {

@@ -56,6 +56,18 @@ final class QuickConnect {
      *  after staging instead of trusting the sender's label. */
     static final int FILE_SNIFF = 3;
 
+    /** Incoming text/link caps (audit 8.1): shared text and deep
+     *  links are untrusted and handled on the main thread, so
+     *  classification/parsing never scan unbounded input. HTML
+     *  shares larger than this still import via paste/file; the
+     *  classifier only needs a bounded prefix to decide. */
+    static final int MAX_CLASSIFY_CHARS = 64 * 1024;
+    static final int MAX_DEEP_LINK_CHARS = 8 * 1024;
+    static final int MAX_URL_CHARS = 2048;
+    static final int MAX_ROOM_CHARS = 64;
+    static final int MAX_HOST_CHARS = 255;
+    static final int MAX_QUERY_PAIRS = 32;
+
     private QuickConnect() {
     }
 
@@ -162,6 +174,9 @@ final class QuickConnect {
      *  punctuation (including CJK brackets) is trimmed. */
     static String firstHttpUrl(String text) {
         if (text == null) return null;
+        if (text.length() > MAX_CLASSIFY_CHARS) {
+            text = text.substring(0, MAX_CLASSIFY_CHARS);
+        }
         String lower = text.toLowerCase(Locale.ROOT);
         int at = lower.indexOf("http://");
         int ats = lower.indexOf("https://");
@@ -186,6 +201,7 @@ final class QuickConnect {
                 break;
             }
         }
+        if (url.length() > MAX_URL_CHARS) return null;
         // Require something after the scheme + host-ish text.
         int schemeEnd = url.indexOf("://");
         return schemeEnd >= 0 && url.length() > schemeEnd + 3
@@ -195,28 +211,63 @@ final class QuickConnect {
     static int classifySharedText(String text) {
         if (text == null || text.trim().isEmpty()) return TEXT_EMPTY;
         String trimmed = text.trim();
+        // Decide on a bounded prefix; the full text is only used
+        // after the user confirms an HTML import.
+        String probe = trimmed.length() > MAX_CLASSIFY_CHARS
+                ? trimmed.substring(0, MAX_CLASSIFY_CHARS) : trimmed;
         if (trimmed.toLowerCase(Locale.ROOT)
                 .startsWith("stardock://")) {
             return TEXT_DEEP_LINK;
         }
         // HTML wins over a URL mentioned inside the markup: a shared
         // page that links somewhere is still a page to import.
-        if (looksLikeHtml(trimmed)) return TEXT_HTML;
-        if (firstHttpUrl(trimmed) != null) return TEXT_URL;
+        if (looksLikeHtml(probe)) return TEXT_HTML;
+        if (firstHttpUrl(probe) != null) return TEXT_URL;
         return TEXT_PLAIN;
     }
 
     static boolean looksLikeHtml(String text) {
         if (text == null) return false;
-        String lower = text.toLowerCase(Locale.ROOT);
+        String probe = text.length() > MAX_CLASSIFY_CHARS
+                ? text.substring(0, MAX_CLASSIFY_CHARS) : text;
+        String lower = probe.toLowerCase(Locale.ROOT);
         if (lower.contains("<!doctype html")
                 || lower.contains("<html")) {
             return true;
         }
-        // Any real tag (<h1>, </div>, <br/>…): the import still
-        // asks first, so erring towards HTML here is safe.
-        return lower.matches("(?s).*</?[a-z][a-z0-9]*"
-                + "(\\s[^>]*)?/?>.*");
+        // Any real tag (<h1>, </div>, <br/>…): linear scan, no
+        // regex backtracking on hostile tag-free text. The import
+        // still asks first, so erring towards HTML is safe.
+        for (int i = 0; i + 2 < lower.length(); i++) {
+            if (lower.charAt(i) != '<') continue;
+            int j = i + 1;
+            if (lower.charAt(j) == '/') j++;
+            if (j >= lower.length()
+                    || lower.charAt(j) < 'a'
+                    || lower.charAt(j) > 'z') {
+                continue;
+            }
+            while (j < lower.length()) {
+                char c = lower.charAt(j);
+                if ((c >= 'a' && c <= 'z')
+                        || (c >= '0' && c <= '9')) {
+                    j++;
+                } else {
+                    break;
+                }
+            }
+            // Tag name must end at whitespace, '/' or '>' and the
+            // tag must close reasonably soon.
+            if (j < lower.length()) {
+                char c = lower.charAt(j);
+                if (c == '>' || c == '/'
+                        || Character.isWhitespace(c)) {
+                    int close = lower.indexOf('>', j);
+                    if (close >= 0 && close - i <= 1024) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -226,7 +277,9 @@ final class QuickConnect {
      * 4-digit code). Callers must still confirm with the user.
      */
     static DeepLink parseDeepLink(String raw) {
-        if (raw == null) return null;
+        if (raw == null || raw.length() > MAX_DEEP_LINK_CHARS) {
+            return null;
+        }
         String s = raw.trim();
         // A pasted/shared link may carry trailing prose; the link
         // itself ends at the first whitespace.
@@ -258,6 +311,7 @@ final class QuickConnect {
                 String url = params.get("url");
                 if (url == null) url = params.get("u");
                 url = url == null ? "" : url.trim();
+                if (url.length() > MAX_URL_CHARS) return null;
                 String lower = url.toLowerCase(Locale.ROOT);
                 if (!lower.startsWith("http://")
                         && !lower.startsWith("https://")) {
@@ -285,17 +339,19 @@ final class QuickConnect {
                     return null;
                 }
                 String code = trimOrEmpty(params.get("code"));
-                if (host.isEmpty() || port < 1 || port > 65535
+                if (host.isEmpty() || host.length() > MAX_HOST_CHARS
+                        || port < 1 || port > 65535
                         || !LanProtocol.isValidCode(code)
-                        || host.indexOf(' ') >= 0
-                        || host.indexOf('/') >= 0) {
+                        || !isValidHostChars(host)) {
                     return null;
                 }
                 link.kind = "join";
                 link.host = host;
                 link.port = port;
                 link.code = code;
-                link.room = trimOrEmpty(params.get("room"));
+                String room = trimOrEmpty(params.get("room"));
+                link.room = room.length() > MAX_ROOM_CHARS
+                        ? room.substring(0, MAX_ROOM_CHARS) : room;
                 return link;
             }
             case "lan":
@@ -322,7 +378,9 @@ final class QuickConnect {
      * shows). Returns null when neither parses.
      */
     static DeepLink parsePairingText(String raw) {
-        if (raw == null) return null;
+        if (raw == null || raw.length() > MAX_DEEP_LINK_CHARS) {
+            return null;
+        }
         String s = raw.trim();
         if (s.toLowerCase(Locale.ROOT).startsWith("stardock://")) {
             DeepLink link = parseDeepLink(s);
@@ -371,11 +429,31 @@ final class QuickConnect {
         return s == null ? "" : s.trim();
     }
 
+    /** Host from a deep link: hostname / IPv4 / IPv6 literal
+     *  characters only, no controls, spaces or separators that
+     *  could smuggle UI text or a second authority. */
+    private static boolean isValidHostChars(String host) {
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '.' || c == '-' || c == '_'
+                    || c == ':' || c == '[' || c == ']'
+                    || c == '%';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     private static Map<String, String> parseQuery(String query) {
         Map<String, String> out = new HashMap<>();
         if (query == null || query.isEmpty()) return out;
+        int pairs = 0;
         for (String pair : query.split("&")) {
             if (pair.isEmpty()) continue;
+            if (++pairs > MAX_QUERY_PAIRS) break;
+            if (pair.length() > MAX_URL_CHARS + 64) continue;
             int eq = pair.indexOf('=');
             String key = eq >= 0 ? pair.substring(0, eq) : pair;
             String value = eq >= 0 ? pair.substring(eq + 1) : "";

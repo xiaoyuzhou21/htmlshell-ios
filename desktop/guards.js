@@ -1,0 +1,742 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+// PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
+'use strict';
+/*
+ * guards.js — 主进程崩溃防护纯逻辑层（无 Electron 依赖，可单测）
+ * 注册表/设置净化、JSON 原子落盘 + .bak 回退、站点导入
+ * （临时目录校验 → 原子替换，失败保留旧站）与导入限额。
+ */
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { extractZip, listEntries, extractEntry } = require('./zip.js');
+const shared = require('./shared.js');
+
+const IMPORT_LIMITS = {
+  maxZipBytes: 200 * 1024 * 1024,      // ZIP/.stardock 压缩包文件本身（与 DevPush 200MB 口径对齐）
+  maxHtmlBytes: 50 * 1024 * 1024,      // 单 HTML 文件
+  maxCodeBytes: 10 * 1024 * 1024,      // 粘贴代码
+  maxFolderBytes: 512 * 1024 * 1024,   // 文件夹导入总量（与 ZIP 解压总量上限对齐）
+  maxFolderFileBytes: 256 * 1024 * 1024,
+  maxFolderFiles: 10000,
+  maxFolderDepth: 32
+};
+
+const PROFILE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const PROFILE_SOURCES = new Set(['html', 'zip', 'folder', 'code']);
+
+/** 净化 profiles 注册表：坏条目丢弃计数，绝不整表陪葬。返回 {profiles, dropped}。 */
+function sanitizeProfiles(raw) {
+  const profiles = [];
+  let dropped = 0;
+  if (!Array.isArray(raw)) return { profiles, dropped: raw == null ? 0 : 1 };
+  const seen = new Set();
+  for (const p of raw) {
+    if (!p || typeof p !== 'object' || Array.isArray(p)) { dropped++; continue; }
+    if (typeof p.id !== 'string' || !PROFILE_ID_RE.test(p.id) || seen.has(p.id)) { dropped++; continue; }
+    const entry = typeof p.entry === 'string' ? shared.sanitizeEntryPath(p.entry) : null;
+    if (!entry || !/\.html?$/i.test(entry)) { dropped++; continue; }
+    seen.add(p.id);
+    const ts = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : Date.now());
+    profiles.push({
+      id: p.id,
+      name: (typeof p.name === 'string' && p.name.trim() ? p.name.trim() : '新配置').slice(0, 80),
+      entry,
+      source: PROFILE_SOURCES.has(p.source) ? p.source : 'html',
+      createdAt: ts(p.createdAt),
+      updatedAt: ts(p.updatedAt)
+    });
+  }
+  return { profiles, dropped };
+}
+
+const SETTINGS_SCHEMA = {
+  language: { type: 'enum', values: ['auto', 'zh', 'en'] },
+  theme: { type: 'enum', values: ['dark', 'light', 'auto'] },
+  autoReload: { type: 'boolean' },
+  deviceName: { type: 'string', max: 80 },
+  defaultDevice: { type: 'string', max: 64 },
+  deviceId: { type: 'string', max: 128 },
+  updateCheck: { type: 'boolean' },
+  dismissedUpdateVersion: { type: 'string', max: 32 },
+  lastProjectPath: { type: 'string', max: 4096 },
+  devPushHot: { type: 'boolean' }
+};
+
+/** 净化 settings：只接受已知键且类型/长度合法，其余回退默认值。 */
+function sanitizeSettings(raw, defaults) {
+  const out = Object.assign({}, defaults);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [key, rule] of Object.entries(SETTINGS_SCHEMA)) {
+    if (!(key in raw)) continue;
+    const v = raw[key];
+    if (rule.type === 'boolean' && typeof v === 'boolean') out[key] = v;
+    else if (rule.type === 'enum' && rule.values.includes(v)) out[key] = v;
+    else if (rule.type === 'string' && typeof v === 'string') out[key] = v.slice(0, rule.max);
+  }
+  const lp = raw.lastPhone;
+  if (lp && typeof lp === 'object' && !Array.isArray(lp) &&
+      typeof lp.host === 'string' && lp.host.length <= 255 &&
+      Number.isInteger(lp.port) && lp.port >= 1 && lp.port <= 65535) {
+    out.lastPhone = { host: lp.host, port: lp.port };
+    if (typeof lp.name === 'string') out.lastPhone.name = lp.name.slice(0, 80);
+  } else if ('lastPhone' in raw) {
+    out.lastPhone = null;
+  }
+  return out;
+}
+
+/* ---------------- JSON 落盘：唯一 tmp + fsync + .bak ---------------- */
+function fsyncDir(dir) {
+  try {
+    const fd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  } catch (e) { /* Windows 等平台不支持目录 fsync，尽力而为 */ }
+}
+function writeFileSyncFsync(file, data) {
+  const fd = fs.openSync(file, 'w');
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+function uniqueSuffix() {
+  return process.pid + '-' + crypto.randomBytes(6).toString('hex');
+}
+
+/**
+ * 原子写 JSON：tmp(唯一名)+fsync → rename → 同步刷新 .bak（同样 tmp+rename）。
+ * .bak 始终是上一份完整可解析的版本；主文件损坏时可回退。
+ */
+function writeJsonAtomic(file, value) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const data = JSON.stringify(value, null, 2);
+  const tmp = file + '.tmp-' + uniqueSuffix();
+  try {
+    writeFileSyncFsync(tmp, data);
+    fs.renameSync(tmp, file);
+    fsyncDir(dir);
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+    throw e;
+  }
+  // 刷新 .bak 为当前版本；失败不影响主文件（.bak 仍是上一版）
+  const bakTmp = file + '.bak.tmp-' + uniqueSuffix();
+  try {
+    writeFileSyncFsync(bakTmp, data);
+    fs.renameSync(bakTmp, file + '.bak');
+    fsyncDir(dir);
+  } catch (e) {
+    try { fs.rmSync(bakTmp, { force: true }); } catch (_) {}
+  }
+}
+
+/* 注册表读取上限（与 iOS profiles.json 限读 4MiB 对齐）：userData 外部可写，
+ * 超大文件不得在启动时整份读入内存；超限按损坏处理走 .bak/fallback。 */
+const MAX_PROFILES_BYTES = 4 * 1024 * 1024;
+const MAX_SETTINGS_BYTES = 1024 * 1024;
+
+/**
+ * 限读普通文件：fstat 先行拒绝非普通文件（FIFO 打开会永久阻塞）与超限，
+ * 再按上限+1 分块读，stat 后文件长大也读不爆内存。超限抛 code=ETOOBIG。
+ */
+function readFileCapped(file, maxBytes) {
+  // O_NONBLOCK：路径被换成 FIFO 时 open 本身不阻塞，随后 fstat 拒绝
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0));
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) {
+      const e = new Error('不是普通文件：' + file);
+      e.code = 'ENOTFILE';
+      throw e;
+    }
+    if (st.size > maxBytes) {
+      const e = new Error('文件过大（' + st.size + ' 字节，上限 ' + maxBytes + '）：' + file);
+      e.code = 'ETOOBIG';
+      throw e;
+    }
+    const chunks = [];
+    let total = 0;
+    const buf = Buffer.alloc(Math.min(64 * 1024, maxBytes + 1));
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > maxBytes) {
+        const e = new Error('文件过大（上限 ' + maxBytes + ' 字节）：' + file);
+        e.code = 'ETOOBIG';
+        throw e;
+      }
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
+    return Buffer.concat(chunks, total);
+  } finally { fs.closeSync(fd); }
+}
+
+/**
+ * 读 JSON：主文件损坏/超限 → 回退 .bak → 回退 fallback。
+ * 返回 {value, source: 'main'|'bak'|'fallback'|'missing', error}
+ * source='fallback' 表示主+备都不可用，调用方必须 degraded 禁止回写覆盖。
+ */
+function readJsonWithBak(file, fallback, maxBytes) {
+  const cap = maxBytes || MAX_PROFILES_BYTES;
+  let mainError = null;
+  try {
+    return { value: JSON.parse(readFileCapped(file, cap).toString('utf8')), source: 'main', error: null };
+  } catch (e) {
+    if (e && e.code === 'ENOENT') {
+      // 主文件不存在但 .bak 在（例如 rename 中途断电）：仍尝试备份
+      try {
+        return { value: JSON.parse(readFileCapped(file + '.bak', cap).toString('utf8')), source: 'bak', error: e };
+      } catch (_) {
+        return { value: fallback, source: 'missing', error: null };
+      }
+    }
+    mainError = e;
+  }
+  try {
+    return { value: JSON.parse(readFileCapped(file + '.bak', cap).toString('utf8')), source: 'bak', error: mainError };
+  } catch (_) {
+    return { value: fallback, source: 'fallback', error: mainError };
+  }
+}
+
+/**
+ * 把损坏的主文件留一份 .bad 副本（不覆盖已有），供用户/排查找回。
+ * 超限/非普通文件不整份拷贝（防内存与磁盘峰值），返回 null。
+ */
+function preserveCorruptFile(file, maxBytes) {
+  try {
+    const st = fs.lstatSync(file);
+    if (!st.isFile() || st.size > (maxBytes || MAX_PROFILES_BYTES)) return null;
+    const bad = file + '.bad-' + new Date().toISOString().replace(/[:.]/g, '-');
+    fs.copyFileSync(file, bad, fs.constants.COPYFILE_EXCL);
+    return bad;
+  } catch (e) { return null; }
+}
+
+/* ---------------- 文件夹扫描/拷贝（限额 + 迭代防爆栈） ---------------- */
+function isInsideOrEqual(child, parent) {
+  const c = path.resolve(child);
+  const p = path.resolve(parent);
+  return c === p || c.startsWith(p + path.sep);
+}
+const SKIP_NAMES = new Set(['.DS_Store', '.git', 'node_modules']);
+
+/**
+ * 预扫描文件夹：迭代遍历（深度上限），只收普通文件，
+ * 跳过符号链接与 FIFO/设备等非普通文件（打开 FIFO 会永久阻塞）。
+ * 超限直接抛错，此时尚未拷贝任何文件。
+ */
+function scanFolder(src, limits) {
+  const entries = [];
+  let totalBytes = 0;
+  const stack = [{ dir: src, rel: '', depth: 0 }];
+  while (stack.length) {
+    const { dir, rel, depth } = stack.pop();
+    if (depth > limits.maxFolderDepth) throw new Error('文件夹嵌套太深（>' + limits.maxFolderDepth + ' 层）');
+    for (const name of fs.readdirSync(dir)) {
+      if (SKIP_NAMES.has(name)) continue;
+      const full = path.join(dir, name);
+      const childRel = rel ? rel + '/' + name : name;
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        stack.push({ dir: full, rel: childRel, depth: depth + 1 });
+      } else if (st.isFile()) {
+        if (st.size > limits.maxFolderFileBytes) throw new Error('文件过大：' + childRel);
+        totalBytes += st.size;
+        if (totalBytes > limits.maxFolderBytes) {
+          throw new Error('文件夹总量过大（>' + Math.round(limits.maxFolderBytes / 1048576) + 'MB）');
+        }
+        entries.push({ rel: childRel, full, size: st.size });
+        if (entries.length > limits.maxFolderFiles) {
+          throw new Error('文件数量过多（>' + limits.maxFolderFiles + '）');
+        }
+      }
+      // 非普通文件（FIFO/socket/设备）跳过，绝不打开
+    }
+  }
+  return { entries, totalBytes };
+}
+
+function copyScannedFolder(entries, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const e of entries) {
+    // 拷贝前复查：扫描后被换成符号链接/FIFO 的不跟随、不打开
+    const st = fs.lstatSync(e.full);
+    if (!st.isFile()) continue;
+    const target = path.join(dest, ...e.rel.split('/'));
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(e.full, target);
+  }
+}
+
+/** 列出站点相对文件清单（迭代 + 上限），供挑入口。 */
+function listSiteFiles(dir, limits) {
+  const lim = limits || IMPORT_LIMITS;
+  const out = [];
+  const stack = [{ dir, rel: '', depth: 0 }];
+  while (stack.length) {
+    const { dir: cur, rel, depth } = stack.pop();
+    if (depth > lim.maxFolderDepth) continue;
+    let names;
+    try { names = fs.readdirSync(cur); } catch (e) { continue; }
+    for (const name of names) {
+      if (name === '.DS_Store') continue;
+      const full = path.join(cur, name);
+      const childRel = rel ? rel + '/' + name : name;
+      let st;
+      try { st = fs.lstatSync(full); } catch (e) { continue; }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) stack.push({ dir: full, rel: childRel, depth: depth + 1 });
+      else if (st.isFile()) {
+        out.push(childRel);
+        if (out.length > lim.maxFolderFiles) return out;
+      }
+    }
+  }
+  return out;
+}
+
+function statRegularFile(file, maxBytes, label) {
+  const st = fs.statSync(file);
+  if (!st.isFile()) throw new Error(label + '不是普通文件');
+  if (st.size > maxBytes) {
+    throw new Error(label + '过大（' + Math.round(st.size / 1048576) + 'MB，上限 ' +
+      Math.round(maxBytes / 1048576) + 'MB）');
+  }
+  return st;
+}
+
+/* ---------------- .stardock manifest 校验（docs/stardock-package.md） ----------------
+ * 口径对齐移动端：根 manifest.json 存在即按包处理——formatVersion 严格整数 1、
+ * name 必填字符串、permissions 须为数组、未知权限标注不静默丢弃、entry 穿越
+ * 整包拒绝；无 manifest 的普通 ZIP/文件夹照常导入（peek 返回 null，不弹确认）。
+ * 权限确认弹窗在 main.js，导入落盘时 buildSiteIn 复验实际落盘的 manifest，
+ * 并与用户确认过的那份比对（防确认期间文件被替换）；落盘有 manifest 而
+ * confirmed 为 null/undefined（peek 时无 manifest、落盘前被换包，或根本
+ * 未走确认）一律拒绝，须重新导入走权限确认，绝不静默放行。 */
+const SUPPORTED_FORMAT_VERSION = 1;
+const MAX_MANIFEST_BYTES = 256 * 1024; // 与 Android peek 上限对齐
+const KNOWN_PERMISSIONS = [
+  'network', 'lan', 'storage', 'camera', 'microphone',
+  'location', 'clipboard', 'downloads', 'notifications'
+];
+const PERMISSION_LABELS = {
+  network: '联网', lan: '局域网联机', storage: '本地存储', camera: '相机',
+  microphone: '麦克风', location: '定位', clipboard: '剪贴板',
+  downloads: '下载文件', notifications: '通知'
+};
+const MAX_UNKNOWN_PERMISSIONS = 32;
+const MAX_UNKNOWN_PERMISSION_CHARS = 48;
+
+/** 清洗展示文本：去控制符/双向覆盖符防确认弹窗伪装，截断不切代理对。 */
+function cleanManifestText(value, maxChars) {
+  if (typeof value !== 'string') return null;
+  const s = value
+    .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .trim();
+  if (!s) return null;
+  let out = s.slice(0, maxChars);
+  if (out.length && /[\ud800-\udbff]/.test(out[out.length - 1])) out = out.slice(0, -1);
+  return out || null;
+}
+
+/** JSON 深度预扫描（字符串感知）：深嵌套在 JSON.parse 前拒绝，防爆栈。 */
+function jsonDepthExceeds(text, maxDepth) {
+  let depth = 0, inStr = false, esc = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === '{' || c === '[') { if (++depth > maxDepth) return true; }
+    else if (c === '}' || c === ']') depth--;
+  }
+  return false;
+}
+
+/** 点分数字版本比较；任一不可解析返回 null（不猜）。 */
+function compareVersions(a, b) {
+  const parse = (v) => {
+    if (typeof v !== 'string' || !/^\d+(\.\d+){0,3}$/.test(v.trim())) return null;
+    return v.trim().split('.').map(Number);
+  };
+  const pa = parse(a), pb = parse(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (pa[i] || 0) - (pb[i] || 0);
+    if (d) return d > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+/**
+ * 解析+校验 manifest.json 文本，返回净化后的 manifest。
+ * 非法一律抛错（绝不半信任导入）；错误信息面向用户。
+ */
+function parsePackageManifest(text) {
+  if (typeof text !== 'string' || Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
+    throw new Error('.stardock 包的 manifest.json 过大或无效，已拒绝导入');
+  }
+  if (jsonDepthExceeds(text, 100)) {
+    throw new Error('.stardock 包的 manifest.json 嵌套过深，已拒绝导入');
+  }
+  let raw;
+  try { raw = JSON.parse(text); } catch (e) {
+    throw new Error('.stardock 包的 manifest.json 不是合法 JSON，已拒绝导入');
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('.stardock 包的 manifest.json 格式无效，已拒绝导入');
+  }
+  const fv = raw.formatVersion;
+  if (typeof fv !== 'number' || !Number.isInteger(fv)) {
+    throw new Error('.stardock 包的 manifest 缺少合法 formatVersion，已拒绝导入');
+  }
+  if (fv > SUPPORTED_FORMAT_VERSION) {
+    throw new Error('.stardock 包格式版本 ' + fv + ' 高于本机支持的 ' +
+      SUPPORTED_FORMAT_VERSION + '，请升级星坞后再导入');
+  }
+  if (fv < SUPPORTED_FORMAT_VERSION) {
+    throw new Error('.stardock 包的 formatVersion 无效（' + fv + '），已拒绝导入');
+  }
+  const name = cleanManifestText(raw.name, 80);
+  if (!name) {
+    throw new Error('.stardock 包的 manifest 缺少应用名称 name，已拒绝导入');
+  }
+  const manifest = {
+    formatVersion: fv,
+    name,
+    version: cleanManifestText(raw.version, 40),
+    author: cleanManifestText(raw.author, 80),
+    description: cleanManifestText(raw.description, 500),
+    entry: null,
+    icon: null,
+    permissions: [],
+    unknownPermissions: [],
+    unknownPermissionsOverflow: 0,
+    lanSupported: false,
+    lanRequired: false,
+    minAppVersion: cleanManifestText(raw.minAppVersion, 40)
+  };
+  if (raw.entry != null) {
+    const entry = typeof raw.entry === 'string' ? shared.sanitizeEntryPath(raw.entry) : null;
+    if (!entry || !/\.html?$/i.test(entry)) {
+      throw new Error('.stardock 包的 manifest.entry 无效（须为包内 HTML 路径），已拒绝导入');
+    }
+    manifest.entry = entry;
+  }
+  if (typeof raw.icon === 'string') manifest.icon = shared.sanitizeEntryPath(raw.icon);
+  if (raw.permissions != null) {
+    if (!Array.isArray(raw.permissions)) {
+      throw new Error('.stardock 包的 manifest.permissions 须为字符串数组，已拒绝导入');
+    }
+    const known = new Set();
+    const unknownSeen = new Set();
+    for (const item of raw.permissions) {
+      if (typeof item !== 'string') continue;
+      const perm = item.trim().toLowerCase();
+      if (!perm) continue;
+      if (KNOWN_PERMISSIONS.includes(perm)) { known.add(perm); continue; }
+      if (unknownSeen.has(perm)) continue;
+      unknownSeen.add(perm);
+      if (manifest.unknownPermissions.length < MAX_UNKNOWN_PERMISSIONS) {
+        manifest.unknownPermissions.push(perm.slice(0, MAX_UNKNOWN_PERMISSION_CHARS));
+      } else {
+        manifest.unknownPermissionsOverflow++;
+      }
+    }
+    manifest.permissions = KNOWN_PERMISSIONS.filter((p) => known.has(p));
+  }
+  if (raw.lan && typeof raw.lan === 'object' && !Array.isArray(raw.lan)) {
+    manifest.lanSupported = raw.lan.supported === true;
+    manifest.lanRequired = raw.lan.required === true;
+    if (manifest.lanRequired) manifest.lanSupported = true;
+  }
+  // lan 块本身即联机声明，与 permissions 合并展示/确认
+  if (manifest.lanSupported && !manifest.permissions.includes('lan')) {
+    manifest.permissions = KNOWN_PERMISSIONS.filter(
+      (p) => p === 'lan' || manifest.permissions.includes(p));
+  }
+  return manifest;
+}
+
+/**
+ * 导入前窥视压缩包：根 manifest.json 存在则校验并返回 manifest，
+ * 不存在返回 null（普通 ZIP）。manifest 非法/entry 不存在直接抛错拒绝。
+ * 不解压整包，只读中央目录与 manifest 条目本身（限 256KiB）。
+ */
+function peekStardockManifest(filePath, limitsOverride) {
+  const limits = Object.assign({}, IMPORT_LIMITS, limitsOverride || {});
+  statRegularFile(filePath, limits.maxZipBytes, 'ZIP 文件');
+  const buf = fs.readFileSync(filePath);
+  const entries = listEntries(buf);
+  const names = new Set();
+  const manifestEntries = [];
+  for (const e of entries) {
+    if (e.isDir) continue;
+    const rel = shared.sanitizeEntryPath(e.name);
+    if (rel) names.add(rel);
+    if (rel === 'manifest.json') manifestEntries.push(e);
+  }
+  if (!manifestEntries.length) return null;
+  if (manifestEntries.length > 1) {
+    throw new Error('.stardock 包含重复的 manifest.json，已拒绝导入');
+  }
+  const manEntry = manifestEntries[0];
+  if (manEntry.size > MAX_MANIFEST_BYTES) {
+    throw new Error('.stardock 包的 manifest.json 过大，已拒绝导入');
+  }
+  const manifest = parsePackageManifest(extractEntry(buf, manEntry).toString('utf8'));
+  if (manifest.entry && !names.has(manifest.entry)) {
+    throw new Error('.stardock 包的入口文件不存在：' + manifest.entry + '，已拒绝导入');
+  }
+  return manifest;
+}
+
+/**
+ * 导入前窥视文件夹：根 manifest.json（普通文件）存在则校验并返回 manifest，
+ * 不存在返回 null（普通文件夹）。符号链接/FIFO/目录形态的 manifest.json
+ * 与 scanFolder/copyScannedFolder 口径一致——不跟随、不落盘，按无 manifest
+ * 处理；落盘时 buildSiteIn 以 staging 实际文件为准复验，peek 后换包拦得住。
+ * manifest 非法/entry 不存在（或为符号链接、落盘不会带入）直接抛错拒绝。
+ */
+function peekFolderManifest(dirPath) {
+  const st = fs.statSync(dirPath);
+  if (!st.isDirectory()) throw new Error('来源不是文件夹');
+  const manPath = path.join(dirPath, 'manifest.json');
+  let lst;
+  try { lst = fs.lstatSync(manPath); } catch (e) {
+    if (e && e.code === 'ENOENT') return null;
+    throw e;
+  }
+  if (!lst.isFile()) return null;
+  if (lst.size > MAX_MANIFEST_BYTES) {
+    throw new Error('.stardock 包的 manifest.json 过大，已拒绝导入');
+  }
+  const manifest = parsePackageManifest(
+    readFileCapped(manPath, MAX_MANIFEST_BYTES).toString('utf8'));
+  if (manifest.entry) {
+    const entryAbs = path.join(dirPath, ...manifest.entry.split('/'));
+    let entryOk = false;
+    try { entryOk = fs.lstatSync(entryAbs).isFile(); } catch (e) { /* 缺失 */ }
+    if (!entryOk) {
+      throw new Error('.stardock 包的入口文件不存在：' + manifest.entry + '，已拒绝导入');
+    }
+  }
+  return manifest;
+}
+
+/**
+ * 确认过的 manifest 与落盘实际 manifest 是否一致（权限/名称/入口任一变化
+ * 即拒绝）。actual 存在而 confirmed 为 null/undefined 表示未经权限确认
+ * （含 peek 为普通包、落盘前被换成带 manifest 的包），恒不一致——
+ * 调用方据此拒绝导入并要求重新确认，绝不把「未确认」当「已确认无权限」。
+ */
+function manifestMatchesConfirmed(actual, confirmed) {
+  if (!actual || !confirmed) return false;
+  const key = (m) => JSON.stringify([
+    m.formatVersion, m.name, m.entry,
+    m.permissions, m.unknownPermissions, m.unknownPermissionsOverflow,
+    m.lanSupported, m.lanRequired
+  ]);
+  return key(actual) === key(confirmed);
+}
+
+/**
+ * 落盘复验（zip 解压后 / 文件夹拷贝后共用）：以 staging 实际文件清单为准。
+ * 无 manifest：confirmed 非空说明确认后被换包，拒绝；返回 null。
+ * 有 manifest：先校验合法性，再要求 confirmed 与之完全一致——confirmed
+ * 为 null/undefined（未经确认）或内容变化都拒绝，旧站不动。
+ * 返回校验通过的 manifest（调用方取其 entry 优先于自动挑选）。
+ */
+function checkLandedManifest(staging, files, confirmed) {
+  if (!files.includes('manifest.json')) {
+    if (confirmed) {
+      throw new Error('包内容在权限确认后发生了变化，已取消导入');
+    }
+    return null;
+  }
+  const manifest = parsePackageManifest(
+    readFileCapped(path.join(staging, 'manifest.json'), MAX_MANIFEST_BYTES).toString('utf8'));
+  if (!confirmed) {
+    throw new Error('导入内容包含 manifest.json 声明权限，但未经权限确认，已取消导入；请重新导入并确认权限');
+  }
+  if (!manifestMatchesConfirmed(manifest, confirmed)) {
+    throw new Error('包内容在权限确认后发生了变化，已取消导入');
+  }
+  if (manifest.entry && !files.includes(manifest.entry)) {
+    throw new Error('.stardock 包的入口文件不存在：' + manifest.entry + '，已拒绝导入');
+  }
+  return manifest;
+}
+
+/** 在 staging 目录里把来源落盘并校验入口，返回入口相对路径。失败抛错（不动旧站）。 */
+function buildSiteIn(staging, source, limits) {
+  fs.mkdirSync(staging, { recursive: true });
+  let entry = null;
+  if (source.kind === 'html') {
+    statRegularFile(source.path, limits.maxHtmlBytes, 'HTML 文件');
+    fs.copyFileSync(source.path, path.join(staging, 'index.html'));
+    entry = 'index.html';
+  } else if (source.kind === 'code') {
+    const code = String(source.code == null ? '' : source.code);
+    if (Buffer.byteLength(code, 'utf8') > limits.maxCodeBytes) {
+      throw new Error('粘贴代码过大（上限 ' + Math.round(limits.maxCodeBytes / 1048576) + 'MB）');
+    }
+    fs.writeFileSync(path.join(staging, 'index.html'), code, 'utf8');
+    entry = 'index.html';
+  } else if (source.kind === 'zip') {
+    statRegularFile(source.path, limits.maxZipBytes, 'ZIP 文件');
+    const buf = fs.readFileSync(source.path);
+    const { files } = extractZip(buf, staging);
+    // 根 manifest.json 存在即按 .stardock 包复验（peek 后换包、confirmed
+    // 为 null 却落盘有 manifest、或绕过确认直达此处都拦得住）；
+    // 声明入口优先于自动挑选。
+    const manifest = checkLandedManifest(staging, files, source.confirmedManifest);
+    entry = (manifest && manifest.entry) || shared.pickEntryFile(files);
+    if (!entry) throw new Error('ZIP 里没有找到 HTML 入口文件');
+  } else if (source.kind === 'folder') {
+    const srcStat = fs.statSync(source.path);
+    if (!srcStat.isDirectory()) throw new Error('来源不是文件夹');
+    // 源包含目标（或反之）会自我递归拷贝：直接拒绝
+    if (isInsideOrEqual(staging, source.path) || isInsideOrEqual(source.path, staging)) {
+      throw new Error('不能导入包含星坞数据目录的文件夹（会自我递归拷贝）');
+    }
+    const { entries } = scanFolder(source.path, limits);
+    // 根 manifest 超限在拷贝前拒绝，不先拷几百 MB 再校验
+    const manEntry = entries.find((e) => e.rel === 'manifest.json');
+    if (manEntry && manEntry.size > MAX_MANIFEST_BYTES) {
+      throw new Error('.stardock 包的 manifest.json 过大，已拒绝导入');
+    }
+    copyScannedFolder(entries, staging);
+    // 与 zip 同口径：以实际落盘文件为准复验根 manifest（拷贝期被换成
+    // 符号链接而未落盘、或 peek 后新增/替换 manifest 都按落盘实况判定），
+    // 未经权限确认（confirmed 为 null/undefined）一律拒绝。
+    const landed = listSiteFiles(staging, limits);
+    const manifest = checkLandedManifest(staging, landed, source.confirmedManifest);
+    entry = (manifest && manifest.entry) || shared.pickEntryFile(landed);
+    if (!entry) throw new Error('文件夹里没有找到 HTML 入口文件');
+  } else {
+    throw new Error('未知导入来源：' + (source && source.kind));
+  }
+  // 入口校验：必须是 staging 内的真实普通文件
+  const entryAbs = path.join(staging, ...entry.split('/'));
+  if (!isInsideOrEqual(entryAbs, staging) || !fs.existsSync(entryAbs) ||
+      !fs.lstatSync(entryAbs).isFile()) {
+    throw new Error('入口文件校验失败：' + entry);
+  }
+  return entry;
+}
+
+/**
+ * 把来源落进 dest 站点目录：先在同级临时目录构建+校验入口，
+ * 成功后换名替换（旧站先改名备份、换入失败回滚），失败保留旧站原样。
+ */
+function materializeSite(dest, source, limitsOverride) {
+  const limits = Object.assign({}, IMPORT_LIMITS, limitsOverride || {});
+  const parent = path.dirname(dest);
+  fs.mkdirSync(parent, { recursive: true });
+  const staging = dest + '.staging-' + uniqueSuffix();
+  const backup = dest + '.old-' + uniqueSuffix();
+  try {
+    const entry = buildSiteIn(staging, source, limits);
+    let backedUp = false;
+    try {
+      if (fs.existsSync(dest)) { fs.renameSync(dest, backup); backedUp = true; }
+      fs.renameSync(staging, dest);
+    } catch (e) {
+      // 换入失败：把旧站改回来
+      if (backedUp && !fs.existsSync(dest)) {
+        try { fs.renameSync(backup, dest); backedUp = false; } catch (_) {}
+      }
+      throw e;
+    }
+    // 备份清理失败不算导入失败（新站已换入）；残留 old 下次启动清理
+    if (backedUp) { try { fs.rmSync(backup, { recursive: true, force: true }); } catch (e) {} }
+    return entry;
+  } finally {
+    try { fs.rmSync(staging, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+/**
+ * 清理上次崩溃残留的 staging/old 目录（只清 profiles 根下两层，限量）。
+ * 关键顺序：materializeSite 换名窗口（dest→old 后、staging→dest 前）被杀时
+ * site 缺失、旧站只剩 site.old-* 这唯一副本——必须先恢复再清理，
+ * 绝不无条件删 old。site 在位时 old 才是可删的过期备份。
+ * 返回 {cleaned, restored}。
+ */
+function cleanupStaleStaging(profilesRoot) {
+  let cleaned = 0, restored = 0;
+  let ids;
+  try { ids = fs.readdirSync(profilesRoot); } catch (e) { return { cleaned, restored }; }
+  for (const id of ids.slice(0, 1000)) {
+    const dir = path.join(profilesRoot, id);
+    let names;
+    try {
+      if (!fs.lstatSync(dir).isDirectory()) continue;
+      names = fs.readdirSync(dir);
+    } catch (e) { continue; }
+    const staging = names.filter((n) => /^site\.staging-/.test(n));
+    const olds = names.filter((n) => /^site\.old-/.test(n));
+    for (const name of staging) {
+      try { fs.rmSync(path.join(dir, name), { recursive: true, force: true }); cleaned++; } catch (e) {}
+    }
+    if (!olds.length) continue;
+    const site = path.join(dir, 'site');
+    let siteStat = null;
+    try { siteStat = fs.lstatSync(site); } catch (e) { /* 缺失 */ }
+    if (siteStat && siteStat.isDirectory()) {
+      // 新站已换入，old 是过期备份，可删
+      for (const name of olds) {
+        try { fs.rmSync(path.join(dir, name), { recursive: true, force: true }); cleaned++; } catch (e) {}
+      }
+      continue;
+    }
+    if (siteStat) continue; // site 是文件/链接等异常形态：old 可能是唯一副本，保留不动
+    // site 缺失：从真实目录的 old 里挑最新一份恢复，其余在恢复成功后才删
+    const candidates = [];
+    for (const name of olds) {
+      try {
+        const st = fs.lstatSync(path.join(dir, name));
+        if (st.isDirectory()) candidates.push({ name, mtimeMs: st.mtimeMs });
+      } catch (e) {}
+    }
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    let recoveredName = null;
+    for (const cand of candidates) {
+      try {
+        fs.renameSync(path.join(dir, cand.name), site);
+        recoveredName = cand.name;
+        restored++;
+        break;
+      } catch (e) { /* 换下一份试 */ }
+    }
+    if (!recoveredName) continue; // 恢复失败：全部 old 保留，绝不删唯一副本
+    for (const name of olds) {
+      if (name === recoveredName) continue;
+      // 符号链接 old 只删链接本身（rmSync 不跟随），真实目录删整份过期备份
+      try { fs.rmSync(path.join(dir, name), { recursive: true, force: true }); cleaned++; } catch (e) {}
+    }
+  }
+  return { cleaned, restored };
+}
+
+module.exports = {
+  IMPORT_LIMITS, PROFILE_ID_RE,
+  MAX_PROFILES_BYTES, MAX_SETTINGS_BYTES, MAX_MANIFEST_BYTES,
+  KNOWN_PERMISSIONS, PERMISSION_LABELS, SUPPORTED_FORMAT_VERSION,
+  sanitizeProfiles, sanitizeSettings,
+  writeJsonAtomic, readJsonWithBak, preserveCorruptFile, readFileCapped,
+  parsePackageManifest, peekStardockManifest, peekFolderManifest,
+  manifestMatchesConfirmed, compareVersions,
+  scanFolder, listSiteFiles, materializeSite, cleanupStaleStaging,
+  isInsideOrEqual
+};

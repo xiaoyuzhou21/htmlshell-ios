@@ -114,11 +114,32 @@ public final class CrashLog {
     /** Async routine log (1.3). Order is preserved by the serial
      *  queue; a process kill may lose the last queued line or two,
      *  which is acceptable for diagnostics (never for user data). */
+    /** Bounded async queue depth: a page spamming bridgeLog must
+     *  not pile unbounded runnables (audit 9.2). */
+    private static final java.util.concurrent.atomic.AtomicInteger
+            LOG_PENDING = new java.util.concurrent.atomic
+            .AtomicInteger(0);
+    private static final int MAX_LOG_PENDING = 256;
+
     public static void appendLogAsync(final File dir, final String line) {
+        if (line == null) return;
+        String capped = line.length() > 2048
+                ? line.substring(0, 2048) : line;
+        if (LOG_PENDING.incrementAndGet() > MAX_LOG_PENDING) {
+            LOG_PENDING.decrementAndGet();
+            return; // drop routine lines under flood, never block
+        }
         try {
-            LOG_QUEUE.execute(() -> appendLog(dir, line));
+            LOG_QUEUE.execute(() -> {
+                try {
+                    appendLog(dir, capped);
+                } finally {
+                    LOG_PENDING.decrementAndGet();
+                }
+            });
         } catch (Throwable ignored) {
-            appendLog(dir, line);
+            LOG_PENDING.decrementAndGet();
+            appendLog(dir, capped);
         }
     }
 
@@ -138,8 +159,12 @@ public final class CrashLog {
         return LOG_TIME.get().format(new Date(millis));
     }
 
-    /** Append one line to shell.log with size rotation; synced to disk. */
-    public static void appendLog(File dir, String line) {
+    /** Append one line to shell.log with size rotation; synced to
+     *  disk. Synchronized: the async queue, ShellApp and the crash
+     *  handler can otherwise interleave rotation + append. */
+    public static synchronized void appendLog(File dir, String line) {
+        if (dir == null || line == null) return;
+        if (line.length() > 8192) line = line.substring(0, 8192);
         try {
             File log = new File(dir, "shell.log");
             if (log.length() > MAX_LOG_BYTES) {
@@ -199,7 +224,11 @@ public final class CrashLog {
      */
     public static String scrub(String message) {
         if (message == null) return "";
-        String s = message.replaceAll("https?://\\S+", "<url>");
+        // Truncate BEFORE the regexes: an exception message can be
+        // megabytes and this runs inside the crash handler.
+        String s = message.length() > 2048
+                ? message.substring(0, 2048) : message;
+        s = s.replaceAll("https?://\\S+", "<url>");
         s = s.replaceAll("content://\\S+", "<uri>");
         s = s.replaceAll("file://\\S+", "<uri>");
         s = s.replaceAll("/[\\w.\\-]+(?:/[\\w.\\-]+)+", "<path>");

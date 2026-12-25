@@ -11,6 +11,18 @@
 // streamed to a temp file, SHA-256 verified, handed to the shell for
 // import, and the result is reported back as {"type":"done",...}.
 //
+// Pairing token: when the user authorises hot auto-sync and the
+// import succeeds, the done reply carries "pairToken" (64 hex
+// chars, 256-bit random; the phone stores only its SHA-256). The
+// desktop must store it per phone+project and send it back as the
+// header field "pairToken" on later hot pushes; auto-accept
+// requires a matching token, so a self-reported sender+projectId
+// alone can no longer impersonate an authorised computer. A push
+// without a valid token (older desktop, lost token, legacy
+// authorisation) simply gets the manual confirmation dialog, and
+// re-authorising rotates the token. Revoking in Settings deletes
+// the stored hash and invalidates the token.
+//
 // Channel B (QR import) is the `stardock://import?url=` URL scheme,
 // handled by the shell (see main.m); this manager only exposes the
 // LAN-host check it shares with the TCP path.
@@ -30,7 +42,8 @@ extern const long long HSDevPushMaxBytes;
 + (instancetype)sharedManager;
 
 // Settings (persisted; both default ON — auto-sync only ever applies
-// to sender+project pairs the user explicitly authorised).
+// to sender+project pairs the user explicitly authorised AND that
+// present the pairing token issued at authorisation time).
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL autoSyncEnabled;
 
@@ -73,7 +86,9 @@ extern const long long HSDevPushMaxBytes;
 - (void)refreshBroadcast; // foreground restore: re-publish + re-listen
 - (void)stopForBackground;
 
-// Authorised hot-sync pairs: [{sender, projectId, name, permissions}].
+// Authorised hot-sync pairs: [{sender, projectId, name,
+// permissions, tokenHash}] (hash only; the token itself is never
+// stored or exposed).
 - (NSArray<NSDictionary *> *)authorizedRecords;
 - (void)revokeAuthorizedAtIndex:(NSInteger)index;
 - (void)revokeAllAuthorized;

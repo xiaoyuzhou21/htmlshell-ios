@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.9.1 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.9.2 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.9.1-unsigned.ipa}"
+OUT="${1:-StarDock-3.9.2-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -44,7 +44,7 @@ echo "==> link"
     -framework UIKit -framework WebKit -framework Foundation \
     -framework UniformTypeIdentifiers -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework CoreLocation -framework Security \
-    -framework CoreImage \
+    -framework CoreImage -framework ImageIO \
     -lSystem -lobjc -lz -liconv
 chmod +x "$APP/HTMLShell"
 # Strip local symbols (crash backtraces lose local names; the in-app

@@ -57,7 +57,7 @@ a dock where your star of a page can berth and shine.
 ## Download & install
 
 Get the latest build from [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
-(current release: **iOS 3.9.1 / Android 1.7.1 / Desktop 1.2.1**, Release `v3.9.1`):
+(current release: **iOS 3.9.2 / Android 1.7.2 / Desktop 1.2.2**, Release `v3.9.2`):
 
 | Platform | Requires | Package | Install |
 | --- | --- | --- | --- |

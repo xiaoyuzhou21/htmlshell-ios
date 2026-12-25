@@ -9,10 +9,33 @@
   pack-stardock --check <包.stardock>
 规范: docs/stardock-package.md
 """
-import json, os, sys, zipfile
+import json, os, re, stat, sys, zipfile
 
 PERMISSIONS = {"network", "lan", "storage", "camera", "microphone",
                "location", "clipboard", "downloads", "notifications"}
+
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_ENTRIES = 10000
+MAX_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_FILE_BYTES = 256 * 1024 * 1024
+MAX_DEPTH = 32
+MAX_PERMISSIONS = 64
+
+
+def clean(text):
+    """打印前清洗控制符/bidi/ANSI 转义，防终端转义注入与仿冒文本。"""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]", "?", str(text))
+
+
+def bad_path(name):
+    if not isinstance(name, str) or not name:
+        return True
+    if "\x00" in name:
+        return True
+    p = name.replace("\\", "/")
+    if p.startswith("/") or re.match(r"^[a-zA-Z]:", p):
+        return True
+    return ".." in p.split("/")
 
 
 def validate(manifest, names):
@@ -20,40 +43,117 @@ def validate(manifest, names):
     if not isinstance(manifest, dict):
         return ["manifest.json 不是 JSON 对象"], []
     fv = manifest.get("formatVersion")
-    if fv != 1:
-        errors.append(f"formatVersion 必须为 1，实际 {fv!r}")
+    if isinstance(fv, bool) or not isinstance(fv, int) or fv != 1:
+        errors.append(f"formatVersion 必须为整数 1，实际 {clean(repr(fv))}")
     name = manifest.get("name")
-    if not name or not isinstance(name, str):
-        errors.append("name 必填且为字符串")
+    if not isinstance(name, str) or not name.strip():
+        errors.append("name 必填且为非空字符串")
     elif len(name) > 60:
         errors.append("name 超过 60 字符")
     entry = manifest.get("entry", "index.html")
-    if entry not in names:
-        errors.append(f"入口文件不存在: {entry}")
+    if not isinstance(entry, str) or bad_path(entry):
+        errors.append(f"入口路径非法: {clean(repr(entry))}")
+    elif entry not in names:
+        errors.append(f"入口文件不存在: {clean(entry)}")
     icon = manifest.get("icon")
-    if icon and icon not in names:
-        errors.append(f"图标文件不存在: {icon}")
-    for p in manifest.get("permissions", []):
-        if p not in PERMISSIONS:
-            warnings.append(f"未知权限将被忽略: {p}")
+    if icon is not None:
+        if not isinstance(icon, str) or bad_path(icon):
+            errors.append(f"图标路径非法: {clean(repr(icon))}")
+        elif icon not in names:
+            errors.append(f"图标文件不存在: {clean(icon)}")
+    for field, cap in (("version", 32), ("author", 80), ("description", 500)):
+        v = manifest.get(field)
+        if v is not None and (not isinstance(v, str) or len(v) > cap):
+            errors.append(f"{field} 必须是长度 ≤{cap} 的字符串")
+    perms = manifest.get("permissions", [])
+    if not isinstance(perms, list) or any(not isinstance(p, str) for p in perms):
+        errors.append("permissions 必须是字符串数组")
+    else:
+        if len(perms) > MAX_PERMISSIONS:
+            errors.append(f"permissions 过多（>{MAX_PERMISSIONS}）")
+        for p in perms:
+            if len(p) > 48:
+                errors.append(f"权限名过长: {clean(p[:60])}")
+            elif p not in PERMISSIONS:
+                warnings.append(f"未知权限将被忽略: {clean(p)}")
     lan = manifest.get("lan")
-    if lan is not None and not isinstance(lan, dict):
-        errors.append("lan 必须是对象 {supported, required, protocol}")
+    if lan is not None:
+        if not isinstance(lan, dict):
+            errors.append("lan 必须是对象 {supported, required, protocol}")
+        else:
+            for k in ("supported", "required"):
+                if k in lan and not isinstance(lan[k], bool):
+                    errors.append(f"lan.{k} 必须是布尔值")
+            if "protocol" in lan and (isinstance(lan["protocol"], bool)
+                                      or not isinstance(lan["protocol"], int)):
+                errors.append("lan.protocol 必须是整数")
     if not manifest.get("author"):
         warnings.append("建议填写 author（版权归属/防冒充）")
+    seen = set()
     for n in names:
-        if n.startswith("/") or ".." in n.split("/"):
-            errors.append(f"非法路径: {n}")
+        if bad_path(n):
+            errors.append(f"非法路径: {clean(n)}")
+        if n in seen:
+            errors.append(f"重复条目: {clean(n)}")
+        seen.add(n)
     return errors, warnings
+
+
+def _reject_constant(value):
+    raise ValueError(f"manifest 含非法 JSON 常量: {value}")
+
+
+def parse_manifest(raw):
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError(f"manifest.json 过大（>{MAX_MANIFEST_BYTES // 1024}KB）")
+    return json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_constant)
 
 
 def check_package(path):
     with zipfile.ZipFile(path) as z:
-        names = z.namelist()
+        infos = z.infolist()
+        if len(infos) > MAX_ENTRIES:
+            print(f"✗ 条目过多（>{MAX_ENTRIES}）")
+            return 1
+        names = []
+        total = 0
+        for info in infos:
+            names.append(info.filename)
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                print(f"✗ 含符号链接条目，已拒绝: {clean(info.filename)}")
+                return 1
+            if info.flag_bits & 0x1:
+                print(f"✗ 含加密条目，已拒绝: {clean(info.filename)}")
+                return 1
+            if info.file_size > MAX_FILE_BYTES:
+                print(f"✗ 单文件过大: {clean(info.filename)}")
+                return 1
+            total += info.file_size
+            if total > MAX_TOTAL_BYTES:
+                print(f"✗ 解压总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
+                return 1
         if "manifest.json" not in names:
             print("✗ 根目录缺少 manifest.json（普通 ZIP 可导入，但不是 .stardock 包）")
             return 1
-        manifest = json.loads(z.read("manifest.json").decode("utf-8"))
+        # manifest 限读 1MB+1，绝不全量解压入内存
+        with z.open("manifest.json") as f:
+            raw = f.read(MAX_MANIFEST_BYTES + 1)
+        manifest = parse_manifest(raw)
+        # 全部条目流式验 CRC + 实际解压量计数（声明撒谎也兜得住）
+        actual_total = 0
+        for info in infos:
+            if info.is_dir():
+                continue
+            with z.open(info) as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    actual_total += len(chunk)
+                    if actual_total > MAX_TOTAL_BYTES:
+                        print(f"✗ 实际解压总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
+                        return 1
     errors, warnings = validate(manifest, names)
     for w in warnings:
         print("⚠", w)
@@ -61,25 +161,70 @@ def check_package(path):
         print("✗", e)
     if errors:
         return 1
-    print(f"✓ {manifest.get('name')} v{manifest.get('version', '?')} "
-          f"权限={manifest.get('permissions', [])} lan={manifest.get('lan')}")
+    print(f"✓ {clean(manifest.get('name'))} v{clean(manifest.get('version', '?'))} "
+          f"权限={[clean(p) for p in manifest.get('permissions', [])]} lan={clean(manifest.get('lan'))}")
     return 0
 
 
 def pack(folder, out):
+    if not os.path.isdir(folder):
+        print(f"✗ 文件夹不存在: {clean(folder)}")
+        return 1
     manifest_path = os.path.join(folder, "manifest.json")
-    if not os.path.isfile(manifest_path):
+    if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
         print("✗ 文件夹根目录缺少 manifest.json，见 docs/stardock-package.md")
         return 1
-    with open(manifest_path, encoding="utf-8") as f:
-        manifest = json.load(f)
-    names = []
+    if os.path.getsize(manifest_path) > MAX_MANIFEST_BYTES:
+        print(f"✗ manifest.json 过大（>{MAX_MANIFEST_BYTES // 1024}KB）")
+        return 1
+    with open(manifest_path, "rb") as f:
+        manifest = parse_manifest(f.read(MAX_MANIFEST_BYTES + 1))
+    out = out or (os.path.basename(os.path.abspath(folder)) + ".stardock")
+    out_abs = os.path.abspath(out)
+    names, total = [], 0
     for root, dirs, files in os.walk(folder):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
+        rel_root = os.path.relpath(root, folder)
+        depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
+        if depth > MAX_DEPTH:
+            print(f"✗ 文件夹嵌套太深（>{MAX_DEPTH} 层）")
+            return 1
+        # 不跟随符号链接目录；隐藏目录跳过
+        kept = []
+        for d in dirs:
+            if d.startswith("."):
+                continue
+            if os.path.islink(os.path.join(root, d)):
+                print(f"✗ 含符号链接目录，已拒绝打包（防带出文件夹外文件）: "
+                      f"{clean(os.path.relpath(os.path.join(root, d), folder))}")
+                return 1
+            kept.append(d)
+        dirs[:] = kept
         for fn in files:
             if fn.startswith("."):
                 continue
-            names.append(os.path.relpath(os.path.join(root, fn), folder))
+            full = os.path.join(root, fn)
+            if os.path.abspath(full) == out_abs:
+                continue
+            # 符号链接一律拒绝：跟随会把文件夹外文件（如 ~/.ssh）带进包里分享出去
+            if os.path.islink(full):
+                print(f"✗ 含符号链接文件，已拒绝打包（防带出文件夹外文件）: "
+                      f"{clean(os.path.relpath(full, folder))}")
+                return 1
+            st = os.lstat(full)
+            if not stat.S_ISREG(st.st_mode):
+                print(f"✗ 含非普通文件，已拒绝打包: {clean(os.path.relpath(full, folder))}")
+                return 1
+            if st.st_size > MAX_FILE_BYTES:
+                print(f"✗ 单文件过大: {clean(os.path.relpath(full, folder))}")
+                return 1
+            total += st.st_size
+            if total > MAX_TOTAL_BYTES:
+                print(f"✗ 文件夹总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
+                return 1
+            names.append(os.path.relpath(full, folder).replace(os.sep, "/"))
+            if len(names) > MAX_ENTRIES:
+                print(f"✗ 文件数量过多（>{MAX_ENTRIES}）")
+                return 1
     errors, warnings = validate(manifest, names)
     for w in warnings:
         print("⚠", w)
@@ -87,11 +232,10 @@ def pack(folder, out):
         for e in errors:
             print("✗", e)
         return 1
-    out = out or (os.path.basename(os.path.abspath(folder)) + ".stardock")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for n in sorted(names):
-            z.write(os.path.join(folder, n), n)
-    print(f"✓ 已打包 {out}（{os.path.getsize(out)} 字节，{len(names)} 个文件）")
+            z.write(os.path.join(folder, *n.split("/")), n)
+    print(f"✓ 已打包 {clean(out)}（{os.path.getsize(out)} 字节，{len(names)} 个文件）")
     return check_package(out)
 
 
@@ -100,14 +244,31 @@ def main(argv):
         print(__doc__)
         return 0
     if argv[0] == "--check":
+        if len(argv) < 2:
+            print("✗ 用法: pack-stardock --check <包.stardock>")
+            return 2
         return check_package(argv[1])
     out = None
     if "-o" in argv:
         i = argv.index("-o")
+        if i + 1 >= len(argv):
+            print("✗ -o 后缺少输出路径")
+            return 2
         out = argv[i + 1]
         argv = argv[:i] + argv[i + 2:]
+    if not argv:
+        print("✗ 用法: pack-stardock <文件夹> [-o 输出.stardock]")
+        return 2
     return pack(argv[0], out)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, RuntimeError, RecursionError,
+            zipfile.BadZipFile, zipfile.LargeZipFile) as e:
+        # 畸形输入给一行人话错误，不满屏堆栈
+        print(f"✗ {clean(type(e).__name__)}: {clean(e)}")
+        sys.exit(1)
+    except BrokenPipeError:
+        sys.exit(1)

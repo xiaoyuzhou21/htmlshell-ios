@@ -69,10 +69,32 @@ public class Profiles {
     private final File profilesRoot;
     public final List<Profile> list = new ArrayList<>();
 
+    /** profiles.json cap: metadata for a sane profile count is
+     *  far below this; larger means corruption/bloat and the
+     *  .bak copy gets its chance instead of an OOM at startup. */
+    static final long MAX_META_BYTES = 4L * 1024 * 1024;
+    static final int MAX_PROFILES = 256;
+
     public Profiles(Context ctx) {
         profilesRoot = new File(ctx.getFilesDir(), "profiles");
         //noinspection ResultOfMethodCallIgnored
         profilesRoot.mkdirs();
+        // Interrupted import swap recovery (audit 5.1): if a kill
+        // landed between www->www_prev and staging->www, restore
+        // www_prev before anything mkdirs an empty www over it.
+        // Rename-only here (cheap, main thread); stale staging
+        // trees are dropped by the next import on its thread.
+        try {
+            File[] dirs = profilesRoot.listFiles();
+            if (dirs != null) {
+                for (File d : dirs) {
+                    if (d.isDirectory()) {
+                        Importer.recoverProfileDir(d);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         metaFile = new File(ctx.getFilesDir(), "profiles.json");
         backupFile = new File(ctx.getFilesDir(), "profiles.json.bak");
         load();
@@ -129,7 +151,7 @@ public class Profiles {
             if (!www.isDirectory()) throw new IOException("www dir not created");
             if (!save()) throw new IOException("profiles.json save failed");
             return p;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             list.remove(p);
             // Brand-new UUID directory: safe to remove the partial shell.
             deleteRecursive(profileDir(p.id));
@@ -153,6 +175,20 @@ public class Profiles {
      * loses the profile or its files.
      */
     public boolean remove(Profile p) {
+        if (!removeMetadataOnly(p)) return false;
+        deleteRecursive(profileDir(p.id));
+        return true;
+    }
+
+    /**
+     * Remove + persist metadata WITHOUT deleting files. The UI
+     * delete path uses this, then deletes the (potentially GBs)
+     * directory on a background thread instead of ANRing the main
+     * thread (audit 3.1). If the process dies before the bg
+     * delete finishes, orphanProfileDirs() cleanup on next launch
+     * finishes the job.
+     */
+    public boolean removeMetadataOnly(Profile p) {
         if (p == null) return false;
         int index = list.indexOf(p);
         if (index < 0) return false;
@@ -161,8 +197,27 @@ public class Profiles {
             list.add(Math.min(index, list.size()), p);
             return false;
         }
-        deleteRecursive(profileDir(p.id));
         return true;
+    }
+
+    /** Profile directories on disk with no metadata entry
+     *  (interrupted delete). Caller deletes them off-thread. */
+    public List<File> orphanProfileDirs() {
+        List<File> orphans = new ArrayList<>();
+        try {
+            Set<String> live = new HashSet<>();
+            for (Profile p : list) live.add(sanitize(p.id));
+            File[] dirs = profilesRoot.listFiles();
+            if (dirs != null) {
+                for (File d : dirs) {
+                    if (d.isDirectory() && !live.contains(d.getName())) {
+                        orphans.add(d);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return orphans;
     }
 
     public File profileDir(String id) {
@@ -195,7 +250,7 @@ public class Profiles {
             // Best-effort backup for torn/corrupt main file recovery.
             writeAtomically(backupFile, bytes);
             return true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return false;
         }
     }
@@ -209,26 +264,26 @@ public class Profiles {
         if (target == null || bytes == null) return false;
         File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
         try {
-            FileOutputStream out = new FileOutputStream(tmp);
-            out.write(bytes);
-            out.flush();
-            out.getFD().sync();
-            out.close();
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(bytes);
+                out.flush();
+                out.getFD().sync();
+            }
             if (tmp.renameTo(target)) return true;
-            // Rename can fail on some filesystems if target exists.
-            //noinspection ResultOfMethodCallIgnored
-            target.delete();
-            if (tmp.renameTo(target)) return true;
-            // Last resort: direct write (still fsynced).
-            FileOutputStream direct = new FileOutputStream(target);
-            direct.write(bytes);
-            direct.flush();
-            direct.getFD().sync();
-            direct.close();
+            // Rename failed: never delete the live target first
+            // (that destroys atomicity and can lose both copies).
+            // Direct overwrite is the last resort; the .bak copy
+            // covers a torn write here.
+            try (FileOutputStream direct =
+                         new FileOutputStream(target)) {
+                direct.write(bytes);
+                direct.flush();
+                direct.getFD().sync();
+            }
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
             return true;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             //noinspection ResultOfMethodCallIgnored
             tmp.delete();
             return false;
@@ -260,7 +315,10 @@ public class Profiles {
     /** Returns null when the file is missing/unparseable as a whole. */
     private List<Profile> parseFile(File file) {
         try {
-            if (file == null || !file.exists() || file.length() == 0) return null;
+            if (file == null || !file.exists() || file.length() == 0
+                    || file.length() > MAX_META_BYTES) {
+                return null;
+            }
             byte[] buf;
             try (FileInputStream in = new FileInputStream(file)) {
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -273,7 +331,8 @@ public class Profiles {
             JSONArray arr = new JSONArray(new String(buf, StandardCharsets.UTF_8));
             List<Profile> out = new ArrayList<>();
             Set<String> seen = new HashSet<>();
-            for (int i = 0; i < arr.length(); i++) {
+            for (int i = 0; i < arr.length()
+                    && out.size() < MAX_PROFILES; i++) {
                 try {
                     JSONObject o = arr.getJSONObject(i);
                     String id = o.optString("id", "");
@@ -302,18 +361,40 @@ public class Profiles {
                 }
             }
             return out.isEmpty() ? null : out;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return null;
         }
     }
 
+    /**
+     * Iterative recursive delete: no stack-depth limit (a deep
+     * imported tree cannot StackOverflow the deleter) and
+     * symlinks are deleted as links, never followed into their
+     * target tree.
+     */
     public static void deleteRecursive(File f) {
-        if (f == null || !f.exists()) return;
-        if (f.isDirectory()) {
-            File[] kids = f.listFiles();
-            if (kids != null) for (File k : kids) deleteRecursive(k);
+        if (f == null) return;
+        java.util.ArrayDeque<File> stack = new java.util.ArrayDeque<>();
+        java.util.ArrayDeque<File> dirs = new java.util.ArrayDeque<>();
+        stack.push(f);
+        while (!stack.isEmpty()) {
+            File cur = stack.pop();
+            boolean symlink = java.nio.file.Files.isSymbolicLink(
+                    cur.toPath());
+            if (!symlink && cur.isDirectory()) {
+                dirs.push(cur);
+                File[] kids = cur.listFiles();
+                if (kids != null) {
+                    for (File k : kids) stack.push(k);
+                }
+            } else {
+                //noinspection ResultOfMethodCallIgnored
+                cur.delete();
+            }
         }
-        //noinspection ResultOfMethodCallIgnored
-        f.delete();
+        while (!dirs.isEmpty()) {
+            //noinspection ResultOfMethodCallIgnored
+            dirs.pop().delete();
+        }
     }
 }

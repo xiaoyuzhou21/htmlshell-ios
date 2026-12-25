@@ -15,23 +15,88 @@ const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, global
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { extractZip } = require('./zip.js');
 const shared = require('./shared.js');
-const updates = require('./updates.js');
-const devpush = require('./devpush.js');
+const guards = require('./guards.js');
+/* 非核心模块损坏时降级而不是主进程起不来（UI 经 IPC 报错明示） */
+let updates;
+try { updates = require('./updates.js'); } catch (e) {
+  updates = {
+    LINKS: { repo: 'https://github.com/xiaoyuzhou21/htmlshell-ios',
+      releases: 'https://github.com/xiaoyuzhou21/htmlshell-ios/releases',
+      issues: 'https://github.com/xiaoyuzhou21/htmlshell-ios/issues',
+      source: 'https://github.com/xiaoyuzhou21/htmlshell-ios/archive/refs/heads/main.zip' },
+    checkForUpdate: async () => { throw new Error('更新模块不可用'); }
+  };
+}
+let devpush;
+try { devpush = require('./devpush.js'); } catch (e) {
+  const unavailable = () => { throw new Error('DevPush 模块不可用'); };
+  devpush = { packProject: unavailable, discoverPhones: async () => [],
+    pushToPhone: async () => unavailable(), serveOnce: async () => unavailable(),
+    qrSvg: unavailable, createPairTokenStore: null };
+}
 
 /* LAN 模块由另一条线实现；不存在时优雅降级（UI 明确提示，不静默失败） */
 let createLan = null;
+let isPrivateLanAddress = null;
 try {
   const lanMod = require('./lan.js');
   createLan = typeof lanMod === 'function' ? lanMod : lanMod.createLan;
   if (typeof createLan !== 'function') createLan = null;
+  if (typeof lanMod.isPrivateLanAddress === 'function') isPrivateLanAddress = lanMod.isPrivateLanAddress;
 } catch (e) {
   createLan = null;
 }
 
 const APP_NAME = '星坞 StarDock';
 let mainWindow = null;
+let stateReady = false;
+const pendingOpenActions = []; // whenReady/loadState 前的深链/打开文件先入队
+const loadWarnings = [];
+let crashHandling = false;
+
+/* 主进程异常兜底：落盘日志留痕；uncaught 后有序退出（继续跑不安全），
+ * unhandledRejection 只留痕不退出。日志轮转防无限增长。 */
+function logCrash(kind, err) {
+  try {
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'crash.log');
+    try {
+      if (fs.statSync(file).size > 1024 * 1024) fs.renameSync(file, file + '.1');
+    } catch (e) {}
+    fs.appendFileSync(file,
+      '[' + new Date().toISOString() + '] ' + kind + ': ' +
+      String((err && err.stack) || err) + '\n');
+  } catch (e) { /* 日志本身失败不能再抛 */ }
+}
+process.on('unhandledRejection', (err) => logCrash('unhandledRejection', err));
+process.on('uncaughtException', (err) => {
+  logCrash('uncaughtException', err);
+  if (crashHandling) return;
+  crashHandling = true;
+  try {
+    if (app.isReady()) {
+      dialog.showErrorBox(APP_NAME + ' 遇到内部错误',
+        '应用将退出以保护数据。日志已保存到 userData/logs/crash.log。\n' +
+        String((err && err.message) || err));
+    }
+  } catch (e) {}
+  // 给落盘/弹窗一点时间后有序退出；before-quit 清理仍会走
+  setTimeout(() => { try { app.quit(); } catch (e) { process.exit(1); } }, 300);
+});
+function safeOpenExternal(url) {
+  try {
+    const r = shell.openExternal(url);
+    if (r && r.catch) r.catch((e) => logCrash('openExternal', e));
+  } catch (e) { logCrash('openExternal', e); }
+}
+function sendToRenderer(channel, payload) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, payload);
+  } catch (e) { logCrash('sendToRenderer:' + channel, e); }
+}
+function asObj(arg) { return arg && typeof arg === 'object' && !Array.isArray(arg) ? arg : {}; }
 let lan = null;
 let lanState = { connected: false, role: 'none', state: 'idle', reconnecting: false, room: '', selfId: '', peerCount: 0 };
 let lanPeers = [];
@@ -44,36 +109,76 @@ function settingsFile() { return path.join(dataDir(), 'settings.json'); }
 function profileDir(id) { return path.join(dataDir(), 'profiles', id); }
 function siteDir(id) { return path.join(profileDir(id), 'site'); }
 
-function readJson(file, fallback) {
-  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fallback; }
-}
-function writeJson(file, value) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = file + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(value, null, 2));
-  fs.renameSync(tmp, file);
-}
-
 let profiles = [];
+/* 注册表主+备都不可读（fallback）或 loadState 整体失败时置位：
+ * 本次运行禁止回写对应文件，退出清理也不得用空表/默认值覆盖原注册表与 .bak。 */
+const stateDegraded = { profiles: false, settings: false };
 let settings = {
-  language: 'auto', theme: 'dark', autoReload: true,
+  language: 'auto', theme: 'auto', autoReload: true, // 默认跟随系统（与移动端一致）；已存设置不受影响
   deviceName: '', defaultDevice: 'iphone-17-pro-max', deviceId: '',
   updateCheck: true, dismissedUpdateVersion: '', lastPhone: null, lastProjectPath: '', devPushHot: false
 };
 
 function loadState() {
-  profiles = readJson(profilesFile(), []);
-  if (!Array.isArray(profiles)) profiles = [];
-  const saved = readJson(settingsFile(), {});
-  settings = Object.assign({}, settings, saved);
+  // profiles：损坏/超限回退 .bak，坏条目净化丢弃，不整表陪葬、不砖化启动；
+  // 主+备都不可用（fallback）则 degraded：本次运行不回写，保住原文件待修复
+  const profRead = guards.readJsonWithBak(profilesFile(), [], guards.MAX_PROFILES_BYTES);
+  if (profRead.source === 'bak') {
+    const bad = guards.preserveCorruptFile(profilesFile(), guards.MAX_PROFILES_BYTES);
+    loadWarnings.push('配置注册表已损坏，已从备份恢复' + (bad ? '（损坏文件留存为 ' + path.basename(bad) + '）' : '') + '。');
+  } else if (profRead.source === 'fallback') {
+    stateDegraded.profiles = true;
+    const bad = guards.preserveCorruptFile(profilesFile(), guards.MAX_PROFILES_BYTES);
+    loadWarnings.push('配置注册表与备份都无法读取，已隔离' + (bad ? '（留存为 ' + path.basename(bad) + '）' : '') +
+      '；本次运行不会覆盖原注册表，修复或删除 profiles.json 后重启可恢复。');
+  }
+  const clean = guards.sanitizeProfiles(profRead.value);
+  profiles = clean.profiles;
+  if (clean.dropped > 0) {
+    // 净化丢弃的条目在下次保存时会被写没：先留存原文件供找回
+    if (profRead.source === 'main') guards.preserveCorruptFile(profilesFile(), guards.MAX_PROFILES_BYTES);
+    loadWarnings.push('已隔离 ' + clean.dropped + ' 条损坏的配置记录，其余配置不受影响。');
+  }
+  const setRead = guards.readJsonWithBak(settingsFile(), {}, guards.MAX_SETTINGS_BYTES);
+  if (setRead.source === 'bak') {
+    guards.preserveCorruptFile(settingsFile(), guards.MAX_SETTINGS_BYTES);
+    loadWarnings.push('设置文件已损坏，已从备份恢复。');
+  } else if (setRead.source === 'fallback') {
+    stateDegraded.settings = true;
+    guards.preserveCorruptFile(settingsFile(), guards.MAX_SETTINGS_BYTES);
+    loadWarnings.push('设置文件与备份都无法读取，本次以默认值运行且不会覆盖原设置文件。');
+  }
+  settings = guards.sanitizeSettings(setRead.value, settings);
   if (!settings.deviceId) settings.deviceId = crypto.randomUUID();
   if (!settings.deviceName) {
     try { settings.deviceName = require('os').hostname().replace(/\.local$/, ''); } catch (e) { settings.deviceName = 'StarDock'; }
   }
-  saveSettings();
+  // 写盘失败（只读/磁盘满/degraded 禁回写）降级内存运行，不在建窗前抛错成无窗口僵尸
+  try { saveSettings(); } catch (e) {
+    if (!stateDegraded.settings) {
+      logCrash('loadState:saveSettings', e);
+      loadWarnings.push('设置无法写入磁盘（' + String(e.message || e) + '），本次以内存模式运行。');
+    }
+  }
+  try {
+    const res = guards.cleanupStaleStaging(path.join(dataDir(), 'profiles'));
+    if (res && res.restored > 0) {
+      loadWarnings.push('已从崩溃残留备份恢复 ' + res.restored + ' 个配置的站点文件。');
+    }
+  } catch (e) {}
 }
-function saveProfiles() { writeJson(profilesFile(), profiles); }
-function saveSettings() { writeJson(settingsFile(), settings); }
+function saveProfiles() {
+  if (stateDegraded.profiles) {
+    throw new Error('配置注册表已隔离保护，本次运行不回写（修复 profiles.json 后重启）');
+  }
+  guards.writeJsonAtomic(profilesFile(), profiles);
+}
+function saveSettings() {
+  if (stateDegraded.settings) {
+    throw new Error('设置文件已隔离保护，本次运行不回写（修复 settings.json 后重启）');
+  }
+  guards.writeJsonAtomic(settingsFile(), settings);
+}
 function findProfile(id) { return profiles.find((p) => p.id === id) || null; }
 function publicProfile(p) {
   return {
@@ -84,79 +189,90 @@ function publicProfile(p) {
   };
 }
 
-/* ---------------- 导入 ---------------- */
-function listSiteFiles(dir, base, out) {
-  out = out || [];
-  base = base || dir;
-  for (const name of fs.readdirSync(dir)) {
-    if (name === '.DS_Store') continue;
-    const full = path.join(dir, name);
-    const st = fs.lstatSync(full);
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) listSiteFiles(full, base, out);
-    else out.push(path.relative(base, full).split(path.sep).join('/'));
-  }
-  return out;
-}
-
-function copyDirRecursive(src, dest) {
-  fs.mkdirSync(dest, { recursive: true });
-  for (const name of fs.readdirSync(src)) {
-    if (name === '.DS_Store' || name === '.git' || name === 'node_modules') continue;
-    const s = path.join(src, name);
-    const d = path.join(dest, name);
-    const st = fs.lstatSync(s);
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) copyDirRecursive(s, d);
-    else fs.copyFileSync(s, d);
-  }
-}
-
-/** 把来源（html 文件 / zip / 文件夹 / 粘贴代码）落进某配置的 site 目录，返回入口。 */
+/* ---------------- 导入 ----------------
+ * materializeSite（guards.js）：临时目录构建+校验入口→原子替换，
+ * 失败保留旧站；文件夹/ZIP/HTML/code 均有总量/数量/深度上限。 */
 function materializeSite(id, source) {
-  const dest = siteDir(id);
-  fs.rmSync(dest, { recursive: true, force: true });
-  fs.mkdirSync(dest, { recursive: true });
-  if (source.kind === 'html') {
-    fs.copyFileSync(source.path, path.join(dest, 'index.html'));
-    return 'index.html';
-  }
-  if (source.kind === 'code') {
-    fs.writeFileSync(path.join(dest, 'index.html'), source.code, 'utf8');
-    return 'index.html';
-  }
-  if (source.kind === 'zip') {
-    const buf = fs.readFileSync(source.path);
-    const { files } = extractZip(buf, dest);
-    const entry = shared.pickEntryFile(files);
-    if (!entry) throw new Error('ZIP 里没有找到 HTML 入口文件');
-    return entry;
-  }
-  if (source.kind === 'folder') {
-    copyDirRecursive(source.path, dest);
-    const entry = shared.pickEntryFile(listSiteFiles(dest));
-    if (!entry) throw new Error('文件夹里没有找到 HTML 入口文件');
-    return entry;
-  }
-  throw new Error('未知导入来源：' + source.kind);
+  return guards.materializeSite(siteDir(id), source);
 }
 
 function createProfile(name, source) {
   const id = crypto.randomUUID().slice(0, 8) + '-' + Date.now().toString(36);
-  const entry = materializeSite(id, source);
+  let entry;
+  try {
+    entry = materializeSite(id, source);
+  } catch (e) {
+    // 导入失败不留孤儿目录
+    try { fs.rmSync(profileDir(id), { recursive: true, force: true }); } catch (_) {}
+    throw e;
+  }
   const now = Date.now();
   const profile = {
     id, name: String(name || shared.t('zh', 'newProfileName')).slice(0, 80),
     entry, source: source.kind, createdAt: now, updatedAt: now
   };
   profiles.unshift(profile);
-  saveProfiles();
-  startWatch(profile);
+  try {
+    saveProfiles();
+  } catch (e) {
+    profiles = profiles.filter((x) => x.id !== id);
+    try { fs.rmSync(profileDir(id), { recursive: true, force: true }); } catch (_) {}
+    throw e;
+  }
+  try { startWatch(profile); } catch (e) { logCrash('startWatch', e); }
   return publicProfile(profile);
 }
 
 function guessNameFromPath(p) {
-  return path.basename(p).replace(/\.(html?|zip)$/i, '') || shared.t('zh', 'newProfileName');
+  return path.basename(p).replace(/\.(html?|zip|stardock)$/i, '') || shared.t('zh', 'newProfileName');
+}
+
+/* .stardock 包导入门控：根 manifest.json 存在即校验（ZIP 用
+ * guards.peekStardockManifest、文件夹用 guards.peekFolderManifest，非法
+ * 直接抛错拒绝）并弹权限确认，用户确认后才导入；无 manifest 的普通
+ * ZIP/文件夹返回 null 照常导入。返回确认过的 manifest / null（已确认
+ * 无 manifest，落盘时若冒出 manifest guards 会拒绝并要求重新确认）；
+ * 用户取消返回 undefined。peeked 传入时以其为准（null=已窥视无 manifest）。 */
+async function confirmPackageImport(filePath, peeked) {
+  const manifest = peeked !== undefined ? peeked : guards.peekStardockManifest(filePath);
+  if (!manifest) return null;
+  const lines = [];
+  if (manifest.version) lines.push('版本：' + manifest.version);
+  if (manifest.author) lines.push('作者：' + manifest.author);
+  if (manifest.description) lines.push(manifest.description);
+  if (manifest.entry) lines.push('入口：' + manifest.entry);
+  if (manifest.permissions.length) {
+    lines.push('声明权限：' + manifest.permissions
+      .map((p) => guards.PERMISSION_LABELS[p] || p).join('、'));
+  } else {
+    lines.push('声明权限：无');
+  }
+  if (manifest.unknownPermissions.length) {
+    lines.push('未知权限（不会授予）：' + manifest.unknownPermissions.join('、') +
+      (manifest.unknownPermissionsOverflow
+        ? ' 等另 ' + manifest.unknownPermissionsOverflow + ' 项' : ''));
+  }
+  if (manifest.lanRequired) lines.push('此应用必须局域网联机才能使用。');
+  else if (manifest.lanSupported) lines.push('支持局域网联机。');
+  if (manifest.minAppVersion) {
+    const cmp = guards.compareVersions(manifest.minAppVersion, app.getVersion());
+    if (cmp !== null && cmp > 0) {
+      lines.push('⚠️ 需要星坞 ' + manifest.minAppVersion + ' 或更高版本（当前 ' +
+        app.getVersion() + '），可能无法正常运行。');
+    }
+  }
+  lines.push('未声明的权限默认拒绝。确认导入此应用包？');
+  const hasPerms = manifest.permissions.length > 0 || manifest.unknownPermissions.length > 0;
+  const r = await showConfirm({
+    type: 'question',
+    buttons: ['导入', '取消'],
+    // 声明了权限的包默认落在「取消」，须主动点导入才授予
+    defaultId: hasPerms ? 1 : 0,
+    cancelId: 1,
+    message: '导入应用包「' + manifest.name + '」？',
+    detail: lines.join('\n')
+  });
+  return r.response === 0 ? manifest : undefined;
 }
 
 /* ---------------- 文件变化监听（自动刷新） ---------------- */
@@ -172,9 +288,7 @@ function startWatch(profile) {
       if (!rec) return;
       clearTimeout(rec.timer);
       rec.timer = setTimeout(() => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('evt:files-changed', { profileId: profile.id });
-        }
+        sendToRenderer('evt:files-changed', { profileId: profile.id });
       }, 250);
     });
   } catch (e) {
@@ -195,14 +309,15 @@ function ensureLan() {
   if (lan) return lan;
   lan = createLan({ deviceName: settings.deviceName, deviceId: settings.deviceId, appVersion: app.getVersion(), platform: 'desktop' });
   const forward = (kind) => (payload) => {
-    if (kind === 'peers') lanPeers = Array.isArray(payload) ? payload : (payload && payload.peers) || [];
-    if (kind === 'state') {
-      lanState = normalizeLanState(payload);
-      if (!lanState.connected) { lanPeers = []; lanCode = ''; }
-    }
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('evt:lan', { kind, payload, state: lanState, peers: lanPeers, code: lanCode });
-    }
+    // 监听侧抛错不能冒泡回 socket/timer 变成主进程未捕获
+    try {
+      if (kind === 'peers') lanPeers = Array.isArray(payload) ? payload.slice(0, 64) : ((payload && payload.peers) || []).slice(0, 64);
+      if (kind === 'state') {
+        lanState = normalizeLanState(payload);
+        if (!lanState.connected) { lanPeers = []; lanCode = ''; }
+      }
+      sendToRenderer('evt:lan', { kind, payload, state: lanState, peers: lanPeers, code: lanCode });
+    } catch (e) { logCrash('lanForward:' + kind, e); }
   };
   if (lan && typeof lan.on === 'function') {
     lan.on('message', forward('message'));
@@ -237,6 +352,47 @@ function lanSnapshot() {
 }
 
 /* ---------------- 窗口 ---------------- */
+/* 主渲染进程崩溃/假死恢复：限次退避自动 reload，超限弹重启/退出。
+ * 否则 macOS 下白屏窗口常驻、点 Dock 也救不回。 */
+const rendererCrashTimes = [];
+let unresponsiveDialogOpen = false;
+function attachRendererRecovery(win) {
+  win.webContents.on('render-process-gone', (_e, details) => {
+    logCrash('render-process-gone', new Error(JSON.stringify(details || {})));
+    if (details && details.reason === 'clean-exit') return;
+    if (win.isDestroyed()) return;
+    const now = Date.now();
+    while (rendererCrashTimes.length && now - rendererCrashTimes[0] > 60000) rendererCrashTimes.shift();
+    rendererCrashTimes.push(now);
+    if (rendererCrashTimes.length > 3) {
+      dialog.showMessageBox(win, {
+        type: 'error', buttons: ['重启应用', '退出'], defaultId: 0, cancelId: 1,
+        message: '界面进程反复崩溃',
+        detail: '已自动恢复多次仍失败。重启应用通常可解决；配置与站点数据不会丢失。'
+      }).then((r) => {
+        if (r.response === 0) { app.relaunch(); app.exit(0); } else app.quit();
+      }).catch(() => app.quit());
+      return;
+    }
+    const delay = [500, 1500, 4000][rendererCrashTimes.length - 1] || 4000;
+    setTimeout(() => {
+      try { if (!win.isDestroyed()) win.webContents.reload(); } catch (e) { logCrash('rendererReload', e); }
+    }, delay);
+  });
+  win.on('unresponsive', () => {
+    if (unresponsiveDialogOpen || win.isDestroyed()) return;
+    unresponsiveDialogOpen = true;
+    dialog.showMessageBox(win, {
+      type: 'warning', buttons: ['继续等待', '重载界面'], defaultId: 0, cancelId: 0,
+      message: '界面无响应', detail: '可能是某个页面占用了大量资源。可以继续等待，或重载界面（运行中的页面会重新打开）。'
+    }).then((r) => {
+      unresponsiveDialogOpen = false;
+      if (r.response === 1 && !win.isDestroyed()) {
+        try { win.webContents.reload(); } catch (e) { logCrash('rendererReload', e); }
+      }
+    }).catch(() => { unresponsiveDialogOpen = false; });
+  });
+}
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1440, height: 920, minWidth: 980, minHeight: 640,
@@ -251,8 +407,11 @@ function createWindow() {
       webviewTag: true
     }
   });
-  mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
-  mainWindow.on('closed', () => { mainWindow = null; });
+  const win = mainWindow;
+  win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
+    .catch((e) => logCrash('loadFile', e));
+  win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
+  attachRendererRecovery(win);
 
   /* guest webview 安全：禁 node、注入 LAN preload、外链走系统浏览器 */
   mainWindow.webContents.on('will-attach-webview', (event, webPreferences, params) => {
@@ -267,46 +426,108 @@ function createWindow() {
   });
 }
 
+app.on('child-process-gone', (_e, details) => {
+  logCrash('child-process-gone', new Error(JSON.stringify(details || {})));
+});
 app.on('web-contents-created', (event, contents) => {
   if (contents.getType() === 'webview') {
     contents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
-      else if (/^file:\/\//i.test(url)) contents.loadURL(url);
+      if (/^https?:\/\//i.test(url)) safeOpenExternal(url);
+      else if (/^file:\/\//i.test(url)) {
+        try {
+          const r = contents.loadURL(url);
+          if (r && r.catch) r.catch((e) => logCrash('guestLoadURL', e));
+        } catch (e) { logCrash('guestLoadURL', e); }
+      }
       return { action: 'deny' };
     });
     contents.on('will-navigate', (e, url) => {
       if (!/^(file|https?|about|data|blob):/i.test(url)) e.preventDefault();
     });
+    // guest 崩溃留痕（渲染层窗格内另有错误态+一键重载）
+    contents.on('render-process-gone', (_e, details) => {
+      logCrash('guest-render-process-gone', new Error(JSON.stringify(details || {})));
+    });
+    contents.on('unresponsive', () => logCrash('guest-unresponsive', new Error('webview unresponsive')));
   }
 });
 
 /* ---------------- DevPush 一条龙 ---------------- */
 let dpProjectPath = '', dpQr = null, dpHotWatcher = null, dpHotTimer = null;
-function dpEmit(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('evt:devpush', payload);
+let dpHotInFlight = false, dpHotDirty = false;
+let dpPairTokenStore = null;
+/* 配对令牌存储（手机授权热同步后发放，文件权限 600，见 devpush.js）：
+ * 按 sender+projectId 存 userData/devpush-tokens.json，热推送回传免确认；
+ * 无令牌/存储不可用时手机降级手动确认。令牌不进日志与渲染层。 */
+function dpTokenStore() {
+  if (dpPairTokenStore) return dpPairTokenStore;
+  if (typeof devpush.createPairTokenStore !== 'function') return null;
+  try {
+    dpPairTokenStore = devpush.createPairTokenStore(
+      path.join(dataDir(), 'devpush-tokens.json'));
+  } catch (e) {
+    logCrash('dpTokenStore', e);
+    return null;
+  }
+  return dpPairTokenStore;
 }
+function dpEmit(payload) { sendToRenderer('evt:devpush', payload); }
 async function dpSendTo(target, hot) {
   if (!dpProjectPath) throw new Error('先选择项目');
   const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
   dpEmit({ kind: 'sending', name: pkg.name, target });
   const result = await devpush.pushToPhone(target, pkg, {
     sender: settings.deviceName, hot: !!hot,
+    pairTokenStore: dpTokenStore(),
     onProgress: (sent, total) => dpEmit({ kind: 'progress', sent, total })
   });
-  settings.lastPhone = target; settings.lastProjectPath = dpProjectPath; saveSettings();
+  const prevPhone = settings.lastPhone, prevPath = settings.lastProjectPath;
+  settings.lastPhone = target; settings.lastProjectPath = dpProjectPath;
+  try { saveSettings(); } catch (e) {
+    settings.lastPhone = prevPhone; settings.lastProjectPath = prevPath;
+    logCrash('dpSendTo:saveSettings', e);
+  }
   dpEmit({ kind: 'done', name: pkg.name });
   return { ok: true, name: pkg.name, result };
 }
-function dpSetHot(enabled) {
-  settings.devPushHot = !!enabled; saveSettings();
+/* 热同步单飞+合并：在途推送期间文件再变只记 dirty，完成后补推最新，
+ * 不并行多推导致手机确认弹窗叠加/新旧包乱序。 */
+async function dpHotPush() {
+  if (dpHotInFlight) { dpHotDirty = true; return; }
+  dpHotInFlight = true;
+  try {
+    do {
+      dpHotDirty = false;
+      await dpSendTo(settings.lastPhone, true);
+    } while (dpHotDirty && dpHotWatcher);
+  } catch (e) {
+    dpEmit({ kind: 'error', error: String(e.message || e) });
+  } finally {
+    dpHotInFlight = false;
+  }
+}
+function dpStopHotWatcher() {
+  clearTimeout(dpHotTimer);
   if (dpHotWatcher) { try { dpHotWatcher.close(); } catch (e) {} dpHotWatcher = null; }
+}
+function dpSetHot(enabled) {
+  const prev = settings.devPushHot;
+  settings.devPushHot = !!enabled;
+  try { saveSettings(); } catch (e) { settings.devPushHot = prev; throw e; }
+  dpStopHotWatcher();
   if (!enabled || !dpProjectPath || !settings.lastPhone) return false;
   try {
     dpHotWatcher = fs.watch(dpProjectPath, { recursive: true }, () => {
       clearTimeout(dpHotTimer);
-      dpHotTimer = setTimeout(() => {
-        dpSendTo(settings.lastPhone, true).catch((e) => dpEmit({ kind: 'error', error: String(e.message || e) }));
-      }, 600);
+      dpHotTimer = setTimeout(() => { dpHotPush(); }, 600);
+    });
+    // 删除/重命名被监听目录会发 error；无监听会抛成主进程未捕获
+    dpHotWatcher.on('error', (e) => {
+      logCrash('dpHotWatcher', e);
+      dpStopHotWatcher();
+      settings.devPushHot = false;
+      try { saveSettings(); } catch (_) {}
+      dpEmit({ kind: 'error', error: '热同步已停止：项目目录不可用（' + String(e.message || e) + '）' });
     });
   } catch (e) { return false; }
   return true;
@@ -326,8 +547,11 @@ const handlers = {
   'settings:get': () => Object.assign({}, settings),
   'settings:set': (patch) => {
     const allowed = ['language', 'theme', 'autoReload', 'deviceName', 'defaultDevice', 'updateCheck', 'dismissedUpdateVersion'];
-    for (const k of allowed) if (k in (patch || {})) settings[k] = patch[k];
-    saveSettings();
+    const clean = {};
+    for (const k of allowed) if (k in asObj(patch)) clean[k] = patch[k];
+    const prev = settings;
+    settings = guards.sanitizeSettings(Object.assign({}, settings, clean), settings);
+    try { saveSettings(); } catch (e) { settings = prev; throw e; }
     return Object.assign({}, settings);
   },
   'update:check': async () => {
@@ -335,19 +559,21 @@ const handlers = {
     catch (e) { return { current: app.getVersion(), latest: null, hasUpdate: false, error: String(e && e.message || e), url: updates.LINKS.releases }; }
   },
   'shell:open-github': (key) => {
-    const url = updates.LINKS[String(key || '')];
-    if (url) shell.openExternal(url);
-    return !!url;
+    const k = String(key || '');
+    const url = Object.prototype.hasOwnProperty.call(updates.LINKS, k) ? updates.LINKS[k] : null;
+    if (typeof url === 'string') { safeOpenExternal(url); return true; }
+    return false;
   },
   'shell:open-url': (url) => {
     const u = String(url || '');
-    if (/^https:\/\/github\.com\/xiaoyuzhou21\/htmlshell-ios(\/|$)/.test(u)) { shell.openExternal(u); return true; }
+    if (/^https:\/\/github\.com\/xiaoyuzhou21\/htmlshell-ios(\/|$)/.test(u)) { safeOpenExternal(u); return true; }
     return false;
   },
   'profiles:list': () => profiles.map(publicProfile),
   'profiles:import-dialog': async (kind) => {
+    if (!['zip', 'folder', 'html'].includes(kind)) throw new Error('未知导入类型');
     const filters = kind === 'zip'
-      ? [{ name: 'ZIP', extensions: ['zip'] }]
+      ? [{ name: 'ZIP / StarDock 应用包', extensions: ['zip', 'stardock'] }]
       : [{ name: 'HTML', extensions: ['html', 'htm'] }];
     const opts = kind === 'folder'
       ? { properties: ['openDirectory'] }
@@ -355,68 +581,120 @@ const handlers = {
     const res = await dialog.showOpenDialog(mainWindow, opts);
     if (res.canceled || !res.filePaths.length) return null;
     const p = res.filePaths[0];
+    if (kind === 'zip' || kind === 'folder') {
+      // 文件夹根 manifest.json 同样校验+权限确认，不因来源是目录而豁免
+      const manifest = await confirmPackageImport(p,
+        kind === 'folder' ? guards.peekFolderManifest(p) : undefined);
+      if (manifest === undefined) return null; // 用户在权限确认取消
+      return createProfile(manifest ? manifest.name : guessNameFromPath(p),
+        { kind, path: p, confirmedManifest: manifest });
+    }
     return createProfile(guessNameFromPath(p), { kind, path: p });
   },
-  'profiles:import-path': (filePath) => {
+  'profiles:import-path': async (filePath) => {
     if (typeof filePath !== 'string' || !fs.existsSync(filePath)) throw new Error('文件不存在');
     const st = fs.statSync(filePath);
-    if (st.isDirectory()) return createProfile(guessNameFromPath(filePath), { kind: 'folder', path: filePath });
-    if (/\.(zip|stardock)$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'zip', path: filePath });
+    if (st.isDirectory()) {
+      // 拖放/深链的目录路径同样走根 manifest 校验+权限确认
+      const manifest = await confirmPackageImport(filePath, guards.peekFolderManifest(filePath));
+      if (manifest === undefined) return null; // 用户在权限确认取消
+      return createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
+        { kind: 'folder', path: filePath, confirmedManifest: manifest });
+    }
+    if (/\.(zip|stardock)$/i.test(filePath)) {
+      const manifest = await confirmPackageImport(filePath);
+      if (manifest === undefined) return null; // 用户在权限确认取消
+      return createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
+        { kind: 'zip', path: filePath, confirmedManifest: manifest });
+    }
     if (/\.html?$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'html', path: filePath });
     throw new Error('只支持 HTML / ZIP / .stardock 文件或文件夹');
   },
-  'profiles:import-code': ({ name, code }) => {
-    if (!code || !String(code).trim()) throw new Error('代码为空');
-    return createProfile(name || shared.t('zh', 'newProfileName'), { kind: 'code', code: String(code) });
+  'profiles:import-code': (arg) => {
+    const { name, code } = asObj(arg);
+    if (typeof code !== 'string' || !code.trim()) throw new Error('代码为空');
+    return createProfile(name || shared.t('zh', 'newProfileName'), { kind: 'code', code });
   },
   'profiles:update-site': async (id) => {
     const profile = findProfile(id);
     if (!profile) throw new Error('配置不存在');
     const res = await dialog.showOpenDialog(mainWindow, {
       properties: ['openFile'],
-      filters: [{ name: 'HTML / ZIP', extensions: ['html', 'htm', 'zip'] }]
+      filters: [{ name: 'HTML / ZIP', extensions: ['html', 'htm', 'zip', 'stardock'] }]
     });
     if (res.canceled || !res.filePaths.length) return null;
     const p = res.filePaths[0];
-    const kind = /\.zip$/i.test(p) ? 'zip' : 'html';
+    const kind = /\.(zip|stardock)$/i.test(p) ? 'zip' : 'html';
+    // .stardock 包更新同样先校验 manifest+权限确认，取消不动旧站
+    let confirmedManifest = null;
+    if (kind === 'zip') {
+      confirmedManifest = await confirmPackageImport(p);
+      if (confirmedManifest === undefined) return null;
+    }
     stopWatch(id);
-    profile.entry = materializeSite(id, { kind, path: p });
-    profile.source = kind;
-    profile.updatedAt = Date.now();
-    saveProfiles();
-    startWatch(profile);
+    try {
+      // 临时目录校验+原子替换：失败时旧站原样保留，profile 字段不动
+      const entry = materializeSite(id, { kind, path: p, confirmedManifest });
+      profile.entry = entry;
+      profile.source = kind;
+      profile.updatedAt = Date.now();
+      try { saveProfiles(); } catch (e) {
+        // 站点已换入新版，内存与磁盘站点一致；注册表落盘失败明确报错
+        throw new Error('站点已更新，但注册表保存失败：' + String(e.message || e));
+      }
+    } finally {
+      try { startWatch(profile); } catch (e) { logCrash('startWatch', e); }
+    }
     return publicProfile(profile);
   },
-  'profiles:rename': ({ id, name }) => {
+  'profiles:rename': (arg) => {
+    const { id, name } = asObj(arg);
     const profile = findProfile(id);
     if (!profile) throw new Error('配置不存在');
+    const prevName = profile.name, prevUpdated = profile.updatedAt;
     profile.name = String(name || '').trim().slice(0, 80) || profile.name;
     profile.updatedAt = Date.now();
-    saveProfiles();
+    try { saveProfiles(); } catch (e) {
+      profile.name = prevName; profile.updatedAt = prevUpdated; throw e;
+    }
     return publicProfile(profile);
   },
   'profiles:delete': async (id) => {
     const profile = findProfile(id);
-    if (!profile) return false;
+    if (!profile || !guards.PROFILE_ID_RE.test(id)) return false;
     stopWatch(id);
+    const prev = profiles;
     profiles = profiles.filter((p) => p.id !== id);
-    saveProfiles();
+    try { saveProfiles(); } catch (e) {
+      profiles = prev;
+      try { startWatch(profile); } catch (_) {}
+      throw e;
+    }
     try { await session.fromPartition('persist:stardock-' + id).clearStorageData(); } catch (e) {}
     fs.rmSync(profileDir(id), { recursive: true, force: true });
     return true;
   },
   'profiles:clear-data': async (id) => {
+    if (!findProfile(id) || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
     const ses = session.fromPartition('persist:stardock-' + id);
     await ses.clearStorageData();
     await ses.clearCache();
     return true;
   },
-  'profiles:open-folder': (id) => shell.openPath(siteDir(id)).then(() => true),
-  'screenshot:save': async ({ dataUrl, suggestedName }) => {
-    const m = /^data:image\/png;base64,(.+)$/.exec(dataUrl || '');
+  'profiles:open-folder': async (id) => {
+    if (!findProfile(id) || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
+    await shell.openPath(siteDir(id));
+    return true;
+  },
+  'screenshot:save': async (arg) => {
+    const { dataUrl, suggestedName } = asObj(arg);
+    if (typeof dataUrl !== 'string' || dataUrl.length > 40 * 1024 * 1024) throw new Error('截图数据无效');
+    const m = /^data:image\/png;base64,(.+)$/.exec(dataUrl);
     if (!m) throw new Error('截图数据无效');
+    const safeName = path.basename(String(suggestedName || 'stardock-screenshot'))
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 80) || 'stardock-screenshot';
     const res = await dialog.showSaveDialog(mainWindow, {
-      defaultPath: (suggestedName || 'stardock-screenshot') + '.png',
+      defaultPath: safeName + '.png',
       filters: [{ name: 'PNG', extensions: ['png'] }]
     });
     if (res.canceled || !res.filePath) return null;
@@ -425,7 +703,8 @@ const handlers = {
   },
   /* ---- LAN ---- */
   'lan:snapshot': () => lanSnapshot(),
-  'lan:host': async ({ roomName }) => {
+  'lan:host': async (arg) => {
+    const { roomName } = asObj(arg);
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
     const result = await inst.host(String(roomName || settings.deviceName + ' 的星坞'));
@@ -440,7 +719,8 @@ const handlers = {
     const rooms = await inst.discover();
     return Array.isArray(rooms) ? rooms : [];
   },
-  'lan:join': async ({ room, host, port, code }) => {
+  'lan:join': async (arg) => {
+    const { room, host, port, code } = asObj(arg);
     const inst = ensureLan();
     if (!inst) return lanSnapshot();
     // 发现列表传 room 对象、手动加入传 host/port，统一解析（此前 room 对象未拆导致加入失败）
@@ -461,7 +741,8 @@ const handlers = {
     lanPeers = []; lanCode = '';
     return lanSnapshot();
   },
-  'lan:send': ({ data, to }) => {
+  'lan:send': (arg) => {
+    const { data, to } = asObj(arg);
     const inst = ensureLan();
     if (!inst) return false;
     if (typeof inst.send === 'function') return inst.send(data, to || undefined);
@@ -478,28 +759,46 @@ const handlers = {
     });
     if (res.canceled || !res.filePaths.length) return null;
     dpProjectPath = res.filePaths[0];
-    settings.lastProjectPath = dpProjectPath; saveSettings();
+    settings.lastProjectPath = dpProjectPath;
+    try { saveSettings(); } catch (e) { logCrash('devpushPick:saveSettings', e); }
     const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
     if (settings.devPushHot) dpSetHot(true);
     return { path: dpProjectPath, name: pkg.name, size: pkg.buffer.length, manifest: pkg.manifest };
   },
   'devpush:discover': async () => devpush.discoverPhones(2500),
-  'devpush:send': async ({ host, port, path: projectPath }) => {
-    if (projectPath) dpProjectPath = String(projectPath);
+  'devpush:send': async (arg) => {
+    const { host, port, path: projectPath } = asObj(arg);
+    if (projectPath) {
+      const pp = String(projectPath);
+      if (!fs.existsSync(pp)) throw new Error('项目路径不存在');
+      dpProjectPath = pp;
+    }
     if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
     const target = host ? { host: String(host), port: Number(port) } : settings.lastPhone;
-    if (!target || !target.host || !target.port) throw new Error('先搜索或手动输入手机 IP:端口');
+    if (!target || !target.host || !Number.isInteger(target.port) ||
+        target.port < 1 || target.port > 65535) {
+      throw new Error('先搜索或手动输入手机 IP:端口');
+    }
+    if (isPrivateLanAddress && !isPrivateLanAddress(target.host)) {
+      throw new Error('只能发送到局域网地址');
+    }
     return dpSendTo(target, false);
   },
   'devpush:qr': async () => {
     if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
     if (!dpProjectPath) throw new Error('先选择项目');
-    if (dpQr) dpQr.close();
+    if (dpQr) { try { dpQr.close(); } catch (e) {} dpQr = null; }
     const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
     dpQr = await devpush.serveOnce(pkg, 600000);
-    return { qrSvg: devpush.qrSvg(dpQr.qrText, 5), expiresAt: dpQr.expiresAt, name: pkg.name };
+    try {
+      return { qrSvg: devpush.qrSvg(dpQr.qrText, 5), expiresAt: dpQr.expiresAt, name: pkg.name };
+    } catch (e) {
+      try { dpQr.close(); } catch (_) {}
+      dpQr = null;
+      throw e;
+    }
   },
-  'devpush:hot': ({ enabled }) => ({ hot: dpSetHot(enabled) })
+  'devpush:hot': (arg) => ({ hot: dpSetHot(asObj(arg).enabled) })
 };
 
 function registerIpc() {
@@ -514,50 +813,193 @@ function registerIpc() {
 }
 
 
-/* 快捷导入：深链/打开方式/全局快捷键，导入前确认，不静默安装 */
-async function confirmImportPath(filePath){
-  if(!filePath||!fs.existsSync(filePath)) return;
-  const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入到星坞？',detail:String(filePath)});
-  if(r.response!==0) return;
-  try{ const prof=handlers['profiles:import-path'](filePath); if(mainWindow) mainWindow.webContents.send('quick-imported',prof); }catch(e){ dialog.showErrorBox('导入失败',String(e.message||e)); }
+/* 快捷导入：深链/打开方式/全局快捷键，导入前确认，不静默安装。
+ * whenReady/loadState 之前触发的先入队，建窗后再处理，避免注册表被覆盖/事件丢失。 */
+function showConfirm(opts) {
+  if (mainWindow && !mainWindow.isDestroyed()) return dialog.showMessageBox(mainWindow, opts);
+  return dialog.showMessageBox(opts);
 }
-async function handleDeepLink(raw){
-  try{ const u=new URL(String(raw)); if(u.protocol!=='stardock:') return;
-    const text=u.searchParams.get('text')||u.searchParams.get('html');
-    if(u.hostname==='import'&&text){ const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入深链中的 HTML？'}); if(r.response===0){ const prof=handlers['profiles:import-code']({name:u.searchParams.get('name')||'快捷导入',code:text}); if(mainWindow) mainWindow.webContents.send('quick-imported',prof);} return; }
-    if(u.hostname==='join'&&mainWindow) mainWindow.webContents.send('quick-join',{host:u.searchParams.get('host')||'',port:u.searchParams.get('port')||'',code:u.searchParams.get('code')||'',room:u.searchParams.get('room')||''});
-  }catch(e){}
+async function confirmImportPath(filePath) {
+  if (!stateReady) { pendingOpenActions.push(() => confirmImportPath(filePath)); return; }
+  if (!filePath || !fs.existsSync(filePath)) return;
+  try {
+    // 应用包（根 manifest.json）以权限确认弹窗为确认，不再叠加通用确认；
+    // manifest 非法在此直接报错拒绝。普通文件/文件夹走通用确认，之后
+    // import-path 会再窥视一次——通用确认期间被换成带 manifest 的包/
+    // 文件夹时，仍会补弹权限确认，落盘复验兜底拒绝未确认的 manifest。
+    const st = fs.statSync(filePath);
+    if (st.isDirectory()) {
+      const peeked = guards.peekFolderManifest(filePath);
+      if (peeked) {
+        const manifest = await confirmPackageImport(filePath, peeked);
+        if (manifest === undefined) return;
+        const prof = createProfile(manifest.name,
+          { kind: 'folder', path: filePath, confirmedManifest: manifest });
+        sendToRenderer('quick-imported', prof);
+        return;
+      }
+    } else if (/\.(zip|stardock)$/i.test(filePath) && st.isFile()) {
+      const peeked = guards.peekStardockManifest(filePath);
+      if (peeked) {
+        const manifest = await confirmPackageImport(filePath, peeked);
+        if (manifest === undefined) return;
+        const prof = createProfile(manifest.name,
+          { kind: 'zip', path: filePath, confirmedManifest: manifest });
+        sendToRenderer('quick-imported', prof);
+        return;
+      }
+    }
+    const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'], defaultId: 0, cancelId: 1, message: '导入到星坞？', detail: String(filePath) });
+    if (r.response !== 0) return;
+    const prof = await handlers['profiles:import-path'](filePath);
+    if (prof) sendToRenderer('quick-imported', prof);
+  } catch (e) { dialog.showErrorBox('导入失败', String(e.message || e)); }
 }
-function scanArgv(argv){ for(const a of argv||[]){ if(/^stardock:\/\//i.test(a)) handleDeepLink(a); else if(/\.(stardock|zip|html?)$/i.test(a)&&fs.existsSync(a)) confirmImportPath(a); } }
+async function handleDeepLink(raw) {
+  if (!stateReady) { pendingOpenActions.push(() => handleDeepLink(raw)); return; }
+  try {
+    const u = new URL(String(raw));
+    if (u.protocol !== 'stardock:') return;
+    const text = u.searchParams.get('text') || u.searchParams.get('html');
+    if (u.hostname === 'import' && text) {
+      const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'], defaultId: 0, cancelId: 1, message: '导入深链中的 HTML？' });
+      if (r.response === 0) {
+        const prof = handlers['profiles:import-code']({ name: u.searchParams.get('name') || '快捷导入', code: text });
+        sendToRenderer('quick-imported', prof);
+      }
+      return;
+    }
+    if (u.hostname === 'join') {
+      sendToRenderer('quick-join', { host: u.searchParams.get('host') || '', port: u.searchParams.get('port') || '', code: u.searchParams.get('code') || '', room: u.searchParams.get('room') || '' });
+    }
+  } catch (e) { logCrash('handleDeepLink', e); }
+}
+function scanArgv(argv) {
+  for (const a of argv || []) {
+    if (/^stardock:\/\//i.test(a)) handleDeepLink(a).catch((e) => logCrash('scanArgv', e));
+    else if (/\.(stardock|zip|html?)$/i.test(a) && fs.existsSync(a)) {
+      confirmImportPath(a).catch((e) => logCrash('scanArgv', e));
+    }
+  }
+}
 
 /* ---------------- 生命周期 ---------------- */
+let quitCleanupDone = false;
+let quitCleanupPromise = null;
+/* 退出落盘：等 LAN bye/mDNS goodbye、关 QR/热同步、flush 各 partition 存储、
+ * 注册表/设置 fsync 落盘；整体 3s 超时兜底，绝不无限挂住退出。 */
+function runQuitCleanup() {
+  if (quitCleanupPromise) return quitCleanupPromise;
+  const work = (async () => {
+    for (const id of Array.from(watchers.keys())) stopWatch(id);
+    dpStopHotWatcher();
+    if (dpQr) { try { dpQr.close(); } catch (e) {} dpQr = null; }
+    if (lan && typeof lan.leave === 'function') {
+      try { await lan.leave(); } catch (e) { logCrash('quit:lanLeave', e); }
+    }
+    const flushes = [];
+    try { flushes.push(Promise.resolve(session.defaultSession.flushStorageData())); } catch (e) {}
+    for (const profile of profiles) {
+      try {
+        flushes.push(Promise.resolve(
+          session.fromPartition('persist:stardock-' + profile.id).flushStorageData()));
+      } catch (e) {}
+    }
+    await Promise.allSettled(flushes);
+    try { saveProfiles(); } catch (e) { logCrash('quit:saveProfiles', e); }
+    try { saveSettings(); } catch (e) { logCrash('quit:saveSettings', e); }
+  })();
+  quitCleanupPromise = Promise.race([
+    work,
+    new Promise((r) => setTimeout(r, 3000))
+  ]).catch((e) => logCrash('quitCleanup', e));
+  return quitCleanupPromise;
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
 } else {
-  app.on('second-instance', (_e, argv) => { scanArgv(argv);
-    if (mainWindow) { if (mainWindow.isMinimized()) mainWindow.restore(); mainWindow.focus(); }
+  app.on('second-instance', (_e, argv) => {
+    scanArgv(argv);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
   });
-  app.on('open-file',(e,p)=>{e.preventDefault();confirmImportPath(p);});
-  app.on('open-url',(e,u)=>{e.preventDefault();handleDeepLink(u);});
-  if(process.defaultApp){ if(process.argv.length>=2) app.setAsDefaultProtocolClient('stardock',process.execPath,[path.resolve(process.argv[1])]); } else app.setAsDefaultProtocolClient('stardock');
-  app.whenReady().then(() => {
-    loadState();
-    try{ globalShortcut.register('CommandOrControl+Shift+I', async()=>{ const t=clipboard.readText().trim(); if(!t) return; if(fs.existsSync(t)) return confirmImportPath(t); const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入剪贴板 HTML','取消'],defaultId:0,cancelId:1,message:'导入剪贴板内容？'}); if(r.response===0){ const prof=handlers['profiles:import-code']({name:'剪贴板导入',code:t}); if(mainWindow) mainWindow.webContents.send('quick-imported',prof);} }); }catch(e){}
-    scanArgv(process.argv.slice(1));
+  app.on('open-file', (e, p) => { e.preventDefault(); confirmImportPath(p).catch((err) => logCrash('open-file', err)); });
+  app.on('open-url', (e, u) => { e.preventDefault(); handleDeepLink(u).catch((err) => logCrash('open-url', err)); });
+  if (process.defaultApp) {
+    if (process.argv.length >= 2) app.setAsDefaultProtocolClient('stardock', process.execPath, [path.resolve(process.argv[1])]);
+  } else app.setAsDefaultProtocolClient('stardock');
+  app.whenReady().then(async () => {
+    try { loadState(); } catch (e) {
+      // loadState 内部已降级；走到这里说明更深层故障，留痕后继续建窗。
+      // 内存状态不可信：degraded 禁回写，退出时绝不用空表覆盖原注册表。
+      logCrash('loadState', e);
+      stateDegraded.profiles = true;
+      stateDegraded.settings = true;
+      loadWarnings.push('启动数据加载异常（' + String(e.message || e) + '），已以空配置继续且不会覆盖原数据文件。');
+      profiles = [];
+    }
     registerIpc();
     createWindow();
-    profiles.forEach(startWatch);
+    // auto 主题跟随系统变化（日落切换等），推给渲染层即时重绘
+    nativeTheme.on('updated', () => {
+      sendToRenderer('evt:theme', { systemDark: nativeTheme.shouldUseDarkColors });
+    });
+    for (const profile of profiles) {
+      try { startWatch(profile); } catch (e) { logCrash('startWatch', e); }
+    }
+    try {
+      globalShortcut.register('CommandOrControl+Shift+I', async () => {
+        try {
+          const t = clipboard.readText().trim();
+          if (!t) return;
+          if (fs.existsSync(t)) return confirmImportPath(t);
+          const r = await showConfirm({ type: 'question', buttons: ['导入剪贴板 HTML', '取消'], defaultId: 0, cancelId: 1, message: '导入剪贴板内容？' });
+          if (r.response === 0) {
+            const prof = handlers['profiles:import-code']({ name: '剪贴板导入', code: t });
+            sendToRenderer('quick-imported', prof);
+          }
+        } catch (e) {
+          logCrash('globalShortcut', e);
+          dialog.showErrorBox('导入失败', String(e.message || e));
+        }
+      });
+    } catch (e) { logCrash('globalShortcutRegister', e); }
+    stateReady = true;
+    scanArgv(process.argv.slice(1));
+    while (pendingOpenActions.length) {
+      const action = pendingOpenActions.shift();
+      try { await action(); } catch (e) { logCrash('pendingOpenAction', e); }
+    }
+    if (loadWarnings.length) {
+      showConfirm({
+        type: 'warning', buttons: ['知道了'], defaultId: 0,
+        message: '数据已自动恢复', detail: loadWarnings.join('\n')
+      }).catch(() => {});
+      loadWarnings.length = 0;
+    }
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
+      else if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus();
     });
+  }).catch((e) => {
+    logCrash('whenReady', e);
+    try { dialog.showErrorBox(APP_NAME + ' 启动失败', String(e.message || e)); } catch (_) {}
+    app.quit();
   });
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') app.quit();
   });
-  app.on('will-quit',()=>{ try{globalShortcut.unregisterAll();}catch(e){} });
-  app.on('before-quit', () => {
-    for (const id of Array.from(watchers.keys())) stopWatch(id);
-    if (lan && typeof lan.leave === 'function') { try { lan.leave(); } catch (e) {} }
+  app.on('will-quit', () => { try { globalShortcut.unregisterAll(); } catch (e) {} });
+  app.on('before-quit', (event) => {
+    if (quitCleanupDone) return;
+    event.preventDefault();
+    runQuitCleanup().finally(() => {
+      quitCleanupDone = true;
+      app.quit();
+    });
   });
 }

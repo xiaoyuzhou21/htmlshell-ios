@@ -11,8 +11,9 @@ import java.util.Set;
  * Desktop-JVM tests for the 1.6 DevPush receiver pure logic:
  * header/manifest parsing + validation, accept/reject/done reply
  * lines, body intake with sha256 verification, the 200MB cap,
- * QR import-link parsing (LAN-only), hot-sync grant decisions and
- * display sanitising. Socket/NSD/UI behaviour needs a real phone
+ * QR import-link parsing (LAN-only), hot-sync grant + pairing
+ * token decisions (round-3 R3-P1-1) and display sanitising.
+ * Socket/NSD/UI behaviour needs a real phone
  * + computer on one Wi-Fi (see TESTING.md); it is not covered here.
  *
  * Run: javac -encoding UTF-8 -d /tmp/t \
@@ -245,21 +246,166 @@ public class DevPushTest {
         check(DevPush.parseLanHttpUrl("http://192.168.1.5:99999/d/t")
                 == null, "bad port refused");
 
+        // ---- pairing token (round-3 R3-P1-1 regression):
+        // sender+projectId are self-reported, so silent receive
+        // additionally requires the token issued at authorisation
+        // time; only its SHA-256 is ever persisted.
+        String token = DevPush.newPairToken();
+        check(token.length() == 64 && DevPush.isSha256Hex(token)
+                && token.equals(token.toLowerCase()),
+                "pair token is 256-bit lowercase hex");
+        check(!token.equals(DevPush.newPairToken()),
+                "pair tokens are random");
+        String tokenHash = DevPush.pairTokenHash(token);
+        check(tokenHash != null && !tokenHash.equals(token)
+                && tokenHash.equals(sha256(
+                        token.getBytes(StandardCharsets.UTF_8))),
+                "only SHA-256 of token is stored");
+        check(DevPush.normalizePairToken(token.toUpperCase())
+                .equals(token), "uppercase token normalised");
+        check(DevPush.normalizePairToken("xyz") == null
+                && DevPush.normalizePairToken(null) == null
+                && DevPush.pairTokenHash("xyz") == null,
+                "malformed token never matches");
+
+        // Header carries the token (normalised); absent/malformed
+        // parses to null, i.e. manual confirmation, not rejection.
+        r = DevPush.parseHeader(header("10", sha,
+                "\"hot\":true,\"pairToken\":\""
+                        + token.toUpperCase() + "\""));
+        check(r.header != null && token.equals(r.header.pairToken),
+                "header pairToken parsed + normalised");
+        r = DevPush.parseHeader(header("10", sha,
+                "\"hot\":true,\"pairToken\":\"not-a-token\""));
+        check(r.header != null && r.header.pairToken == null,
+                "malformed header pairToken dropped, push still parses");
+        r = DevPush.parseHeader(header("10", sha, "\"hot\":true"));
+        check(r.header != null && r.header.pairToken == null,
+                "absent pairToken is null");
+
+        // Done reply carries a freshly issued token on success
+        // only; failures never carry one.
+        check(("{\"type\":\"done\",\"ok\":true,\"pairToken\":\""
+                + token + "\"}").equals(
+                        DevPush.doneLine(true, null, token)),
+                "done ok carries issued pairToken");
+        check("{\"type\":\"done\",\"ok\":true}".equals(
+                DevPush.doneLine(true, null, "junk")),
+                "done ok drops malformed token");
+        check(!DevPush.doneLine(false, "import_failed", token)
+                .contains(token),
+                "done failure never carries a token");
+
         // ---- hot-sync grant decision
-        Set<String> grants = new HashSet<>();
-        grants.add(DevPush.pairKey("Mac", "proj-1"));
-        check(DevPush.shouldAutoAccept(true, true, grants, "Mac", "proj-1"),
-                "hot + granted auto-accepts");
+        java.util.List<String> approved =
+                java.util.Arrays.asList("camera", "lan");
+        Set<String> grants = DevPush.updatedGrants(null, "Mac",
+                "proj-1", tokenHash, approved);
+        check(grants.size() == 1
+                && !grants.iterator().next().contains(token),
+                "grant record stores hash, never the token");
+        DevPush.Grant decoded =
+                DevPush.decodeGrant(grants.iterator().next());
+        check(decoded != null && "Mac".equals(decoded.sender)
+                && "proj-1".equals(decoded.projectId)
+                && tokenHash.equals(decoded.tokenHash)
+                && decoded.permissions.equals(approved),
+                "grant record round-trips");
+        check(DevPush.shouldAutoAccept(true, true, grants, "Mac",
+                "proj-1", token, approved),
+                "hot + granted + token auto-accepts");
+        check(DevPush.shouldAutoAccept(true, true, grants, "Mac",
+                "proj-1", token,
+                java.util.Collections.singletonList("camera")),
+                "declared permissions subset auto-accepts");
+        check(DevPush.shouldAutoAccept(true, true, grants, "Mac",
+                "proj-1", token, null),
+                "no declared permissions auto-accepts");
+        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
+                "proj-1", null, approved),
+                "no token confirms (impersonation blocked)");
+        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
+                "proj-1", DevPush.newPairToken(), approved),
+                "wrong token confirms");
+        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
+                "proj-1", "junk", approved),
+                "malformed token confirms");
+        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
+                "proj-1", token,
+                java.util.Arrays.asList("camera", "storage")),
+                "permissions beyond approved confirm");
         check(!DevPush.shouldAutoAccept(false, true, grants,
-                "Mac", "proj-1"), "cold push always confirms");
+                "Mac", "proj-1", token, approved),
+                "cold push always confirms");
         check(!DevPush.shouldAutoAccept(true, false, grants,
-                "Mac", "proj-1"), "global auto-sync off confirms");
+                "Mac", "proj-1", token, approved),
+                "global auto-sync off confirms");
         check(!DevPush.shouldAutoAccept(true, true, grants,
-                "OtherPC", "proj-1"), "other sender confirms");
+                "OtherPC", "proj-1", token, approved),
+                "other sender confirms");
         check(!DevPush.shouldAutoAccept(true, true, grants,
-                "Mac", "proj-2"), "other project confirms");
-        check(!DevPush.shouldAutoAccept(true, true, null, "Mac", "proj-1"),
-                "no grants confirms");
+                "Mac", "proj-2", token, approved),
+                "other project confirms");
+        check(!DevPush.shouldAutoAccept(true, true, null, "Mac",
+                "proj-1", token, approved), "no grants confirms");
+
+        // Pre-token legacy grant (sender+projectId only) is
+        // inert: even presenting some token cannot revive it.
+        Set<String> legacy = new HashSet<>();
+        legacy.add(DevPush.pairKey("Mac", "proj-1"));
+        DevPush.Grant legacyGrant =
+                DevPush.decodeGrant(legacy.iterator().next());
+        check(legacyGrant != null && legacyGrant.tokenHash.isEmpty(),
+                "legacy grant decodes without token hash");
+        check(!DevPush.shouldAutoAccept(true, true, legacy, "Mac",
+                "proj-1", token, null),
+                "legacy grant never auto-accepts");
+        check(!DevPush.shouldAutoAccept(true, true, legacy, "Mac",
+                "proj-1", null, null),
+                "legacy grant + no token confirms");
+
+        // Re-authorising rotates: the old token dies, the new
+        // one works, and the legacy record is replaced.
+        String token2 = DevPush.newPairToken();
+        Set<String> rotated = DevPush.updatedGrants(legacy, "Mac",
+                "proj-1", DevPush.pairTokenHash(token2), approved);
+        check(rotated.size() == 1, "re-authorise replaces record");
+        check(!DevPush.shouldAutoAccept(true, true, rotated, "Mac",
+                "proj-1", token, approved),
+                "rotated-out token confirms");
+        check(DevPush.shouldAutoAccept(true, true, rotated, "Mac",
+                "proj-1", token2, approved),
+                "rotated-in token auto-accepts");
+
+        // Malformed records authorise nothing; the grant table
+        // stays bounded.
+        check(DevPush.decodeGrant("") == null
+                && DevPush.decodeGrant("only-one-field") == null
+                && DevPush.decodeGrant(null) == null,
+                "malformed grant records refused");
+        Set<String> many = null;
+        for (int i = 0; i < DevPush.MAX_GRANTS + 5; i++) {
+            many = DevPush.updatedGrants(many, "Mac", "proj-" + i,
+                    tokenHash, null);
+        }
+        check(many.size() == DevPush.MAX_GRANTS,
+                "grant table capped at " + DevPush.MAX_GRANTS);
+        check(DevPush.shouldAutoAccept(true, true, many, "Mac",
+                "proj-" + (DevPush.MAX_GRANTS + 4), token, null),
+                "newest grant survives the cap");
+
+        // Claimed permissions are cleaned like approved ones
+        // (lowercase/dedupe), so case cannot smuggle a subset
+        // mismatch either way.
+        DevPush.Header claimedHeader = DevPush.parseHeader(
+                header("10", sha, "\"manifest\":{\"permissions\":"
+                        + "[\"Camera\",\"camera\",\"LAN\"]}")).header;
+        check(DevPush.claimedPermissions(claimedHeader).equals(
+                java.util.Arrays.asList("camera", "lan")),
+                "claimed permissions cleaned + deduped");
+        check(DevPush.claimedPermissions(
+                DevPush.parseHeader(header("10", sha, null)).header)
+                .isEmpty(), "no manifest claims no permissions");
 
         // ---- display helpers
         check("512 B".equals(DevPush.formatSize(512)), "size B");

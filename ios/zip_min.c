@@ -47,6 +47,7 @@ static void dos_now(uint16_t *dosTime, uint16_t *dosDate) {
 }
 
 hs_zip_writer *hs_zip_create(const char *path) {
+    if (!path || !path[0]) return NULL;
     hs_zip_writer *w = calloc(1, sizeof(*w));
     if (!w) return NULL;
     w->path = strdup(path);
@@ -64,7 +65,14 @@ hs_zip_writer *hs_zip_create(const char *path) {
 static int begin_entry(hs_zip_writer *w, const char *arcName,
                        uint32_t crc, uint64_t size) {
     if (w->failed) return 1;
-    if (size > 0xFFFFFFFFULL || w->offset > 0xFFFFFFFFULL) { w->failed = 1; return 1; }
+    // Validate everything the 16/32-bit fields cannot represent
+    // before writing a single byte of this entry: a truncated name
+    // length or a 65536th entry used to produce a corrupt archive
+    // that only failed at finish, after partial output.
+    if (!arcName || !arcName[0] || strlen(arcName) > 0xFFFF ||
+        w->count >= 0xFFFF) { w->failed = 1; return 1; }
+    if (size > 0xFFFFFFFFULL || w->offset > 0xFFFFFFFFULL ||
+        size > 0xFFFFFFFFULL - w->offset) { w->failed = 1; return 1; }
     if (w->count == w->cap) {
         size_t ncap = w->cap ? w->cap * 2 : 64;
         hs_zip_entry *ne = realloc(w->entries, ncap * sizeof(*ne));
@@ -100,8 +108,19 @@ static int begin_entry(hs_zip_writer *w, const char *arcName,
 
 int hs_zip_add_data(hs_zip_writer *w, const char *arcName,
                     const void *data, size_t len) {
-    if (!w || w->failed) return 1;
-    uint32_t crc = (uint32_t)crc32(crc32(0L, Z_NULL, 0), data, (uInt)len);
+    if (!w || w->failed || !arcName || (len && !data)) return 1;
+    // crc32 takes uInt: feed in chunks so >4GiB inputs are not
+    // silently truncated (begin_entry rejects them anyway, but the
+    // CRC must be computed over the same bytes that were checked).
+    uint32_t crc = (uint32_t)crc32(0L, Z_NULL, 0);
+    const unsigned char *bytes = data;
+    size_t left = len;
+    while (left > 0) {
+        uInt chunk = left > 0x40000000u ? 0x40000000u : (uInt)left;
+        crc = (uint32_t)crc32(crc, bytes, chunk);
+        bytes += chunk;
+        left -= chunk;
+    }
     if (begin_entry(w, arcName, crc, len) != 0) return 1;
     if (len && fwrite(data, 1, len, w->f) != len) { w->failed = 1; return 1; }
     w->offset += len;
@@ -109,7 +128,7 @@ int hs_zip_add_data(hs_zip_writer *w, const char *arcName,
 }
 
 int hs_zip_add_file(hs_zip_writer *w, const char *arcName, const char *diskPath) {
-    if (!w || w->failed) return 1;
+    if (!w || w->failed || !arcName || !diskPath) return 1;
     FILE *in = fopen(diskPath, "rb");
     if (!in) { w->failed = 1; return 1; }
     // First pass: size + CRC (stored entries need both in the header).
@@ -151,6 +170,7 @@ int hs_zip_add_file(hs_zip_writer *w, const char *arcName, const char *diskPath)
 int hs_zip_finish(hs_zip_writer *w) {
     if (!w) return 1;
     int rc = w->failed ? 1 : 0;
+    if (w->count > 0xFFFF || w->offset > 0xFFFFFFFFULL) rc = 1;
     uint64_t cdStart = w->offset;
     for (size_t i = 0; i < w->count && rc == 0; i++) {
         hs_zip_entry *e = &w->entries[i];

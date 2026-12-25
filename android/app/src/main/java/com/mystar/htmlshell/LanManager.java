@@ -175,6 +175,11 @@ final class LanManager {
         final OutputStream out;
         final LanProtocol.RateLimiter msgRate =
                 new LanProtocol.RateLimiter();
+        /** All inbound frame types (ping/pong/unknown included):
+         *  msg has its own 300/s bucket, this caps total parse
+         *  work per connection (fuzz F12). */
+        final LanProtocol.RateLimiter inboundRate =
+                new LanProtocol.RateLimiter(900, 1800);
         private final ArrayDeque<byte[]> writeQueue =
                 new ArrayDeque<>();
         private long queuedBytes = 0;
@@ -249,7 +254,7 @@ final class LanManager {
                 try {
                     out.write(next);
                     out.flush();
-                } catch (IOException e) {
+                } catch (Throwable e) {
                     closeNow();
                     return;
                 }
@@ -339,6 +344,26 @@ final class LanManager {
     private volatile List<Peer> roster = Collections.emptyList();
 
     private ScheduledExecutorService pinger;
+    /** Accept-thread bound (audit 6.1): at most this many client
+     *  handler threads exist; excess connections are closed in
+     *  the accept loop without spawning a thread. */
+    private final java.util.concurrent.Semaphore acceptPermits =
+            new java.util.concurrent.Semaphore(
+                    LanProtocol.MAX_TOTAL_CONNECTIONS);
+    /** Bounded main-thread message delivery (audit 6.6). */
+    private final java.util.concurrent.atomic.AtomicInteger
+            pendingMessages =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final int MAX_PENDING_MESSAGES = 240;
+    private final java.util.concurrent.atomic.AtomicBoolean
+            statePostPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean
+            peersPostPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean
+            discoveredPostPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
 
     // NSD.
     private NsdManager nsd;
@@ -422,7 +447,22 @@ final class LanManager {
         return ip == null ? null : ip + ":" + listenPort;
     }
 
+    private static volatile String cachedLocalIp;
+    private static volatile long cachedLocalIpAtMs = 0;
+
     static String localIpv4() {
+        long nowMs = System.currentTimeMillis();
+        String cached = cachedLocalIp;
+        if (cached != null && nowMs - cachedLocalIpAtMs < 5000) {
+            return cached;
+        }
+        String result = scanLocalIpv4();
+        cachedLocalIp = result;
+        cachedLocalIpAtMs = nowMs;
+        return result;
+    }
+
+    private static String scanLocalIpv4() {
         String fallback = null;
         try {
             Enumeration<NetworkInterface> ifaces =
@@ -481,16 +521,50 @@ final class LanManager {
     }
 
     private void acceptLoop(ServerSocket ss) {
+        int consecutiveFailures = 0;
         while (state == State.HOSTING && !ss.isClosed()) {
+            Socket s;
             try {
-                Socket s = ss.accept();
-                Thread t = new Thread(() -> handleClient(s),
-                        "lan-client");
-                t.setDaemon(true);
-                t.start();
+                s = ss.accept();
+                consecutiveFailures = 0;
             } catch (IOException e) {
-                break; // closed by disconnect()
+                if (state != State.HOSTING || ss.isClosed()) {
+                    return; // closed by disconnect()
+                }
+                if (++consecutiveFailures >= 10) {
+                    disconnect();
+                    postError("host_failed");
+                    return;
+                }
+                try {
+                    Thread.sleep(Math.min(1000L,
+                            100L * consecutiveFailures));
+                } catch (InterruptedException ie) {
+                    return;
+                }
+                continue;
             }
+            if (!acceptPermits.tryAcquire()) {
+                try {
+                    s.close();
+                } catch (IOException ignored) {
+                }
+                continue;
+            }
+            Thread t = new Thread(() -> {
+                try {
+                    handleClient(s);
+                } catch (Throwable ignored) {
+                    try {
+                        s.close();
+                    } catch (IOException ignored2) {
+                    }
+                } finally {
+                    acceptPermits.release();
+                }
+            }, "lan-client");
+            t.setDaemon(true);
+            t.start();
         }
     }
 
@@ -615,8 +689,9 @@ final class LanManager {
             postMessage(syncEnvelope(conn, resumed));
 
             readLoop(conn, true);
-        } catch (Exception ignored) {
-            // Timeout / unbounded line / reset: drop the peer.
+        } catch (Throwable ignored) {
+            // Timeout / unbounded line / reset / hostile payload:
+            // drop the peer, never the process.
         } finally {
             if (conn != null) {
                 boolean wasMember;
@@ -708,10 +783,18 @@ final class LanManager {
             postError("bad_code");
             return false;
         }
+        if (host == null || host.trim().isEmpty()
+                || host.trim().length() > 255
+                || port < 1 || port > 65535) {
+            postError("connect_failed");
+            return false;
+        }
         state = State.JOINING;
-        room = roomHint == null ? "" : roomHint;
+        room = roomHint == null ? ""
+                : roomHint.length() > 64
+                ? roomHint.substring(0, 64) : roomHint;
         code = "";
-        joinHost = host;
+        joinHost = host.trim();
         joinPort = port;
         this.joinCode = joinCode;
         resumeToken = "";
@@ -849,11 +932,13 @@ final class LanManager {
                 }
                 hostConn = conn;
                 pendingConn = null;
-                hostId = reply.optString("id");
-                String welcomeRoom = reply.optString("room");
+                hostId = truncate(reply.optString("id"), 64);
+                String welcomeRoom =
+                        truncate(reply.optString("room"), 64);
                 if (!welcomeRoom.isEmpty()) room = welcomeRoom;
                 roster = parseRoster(reply.optJSONArray("peers"));
-                resumeToken = reply.optString("resumeToken");
+                resumeToken = truncate(
+                        reply.optString("resumeToken"), 128);
                 state = State.CONNECTED;
             }
             welcomed = true;
@@ -868,7 +953,7 @@ final class LanManager {
             flushSendQueue(conn);
             readLoop(conn, false);
             return sessionEnded(gen, conn);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             if (!welcomed) {
                 return attemptFailed(gen, reconnecting,
                         "connect_failed");
@@ -1032,6 +1117,10 @@ final class LanManager {
                 continue;
             }
             badJson = 0;
+            if (!conn.inboundRate.tryAcquire(
+                    System.currentTimeMillis())) {
+                continue; // flood: drop frame, keep connection
+            }
             String t = obj.optString("t");
             switch (t) {
                 case "ping": {
@@ -1055,7 +1144,8 @@ final class LanManager {
                     break;
                 case "bye":
                     conn.cleanBye = true;
-                    conn.byeReason = obj.optString("reason");
+                    conn.byeReason =
+                            truncate(obj.optString("reason"), 64);
                     return;
                 case "msg":
                     if (!conn.msgRate.tryAcquire(
@@ -1094,7 +1184,7 @@ final class LanManager {
             String to = obj.optString("to").trim();
             if (!to.isEmpty()) env.put("to", to);
             routeFromHost(env, to, from.id);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1138,6 +1228,11 @@ final class LanManager {
      */
     boolean sendData(String dataJson, String toId) {
         if (dataJson == null) dataJson = "null";
+        if (LanProtocol.jsonTooDeep(dataJson,
+                LanProtocol.MAX_JSON_DEPTH)) {
+            lastSendError = "message_too_deep";
+            return false;
+        }
         if (dataJson.getBytes(StandardCharsets.UTF_8).length
                 > LanProtocol.MAX_LINE_BYTES - 512) {
             lastSendError = "message_too_large";
@@ -1162,7 +1257,7 @@ final class LanManager {
         Object data;
         try {
             data = new JSONTokener(dataJson).nextValue();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             data = dataJson;
         }
         try {
@@ -1197,7 +1292,7 @@ final class LanManager {
             if (sendToHost(conn, dataJson, to)) return true;
             lastSendError = "send_failed";
             return false;
-        } catch (Exception e) {
+        } catch (Throwable e) {
             lastSendError = "send_failed";
             return false;
         }
@@ -1208,7 +1303,7 @@ final class LanManager {
         Object data;
         try {
             data = new JSONTokener(dataJson).nextValue();
-        } catch (Exception e) {
+        } catch (Throwable e) {
             data = dataJson;
         }
         try {
@@ -1217,7 +1312,7 @@ final class LanManager {
             env.put("data", data == null ? JSONObject.NULL : data);
             if (to != null && !to.isEmpty()) env.put("to", to);
             return conn.send(env);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return false;
         }
     }
@@ -1368,10 +1463,14 @@ final class LanManager {
         info.setAttribute("v", Integer.toString(PROTOCOL_V));
         info.setAttribute("room", room);
         info.setAttribute("host", selfName);
-        regListener = new NsdManager.RegistrationListener() {
+        final NsdManager.RegistrationListener[] self =
+                new NsdManager.RegistrationListener[1];
+        self[0] = new NsdManager.RegistrationListener() {
             @Override
             public void onServiceRegistered(NsdServiceInfo i) {
-                registeredName = i.getServiceName();
+                if (regListener == self[0]) {
+                    registeredName = i.getServiceName();
+                }
             }
 
             @Override
@@ -1383,7 +1482,9 @@ final class LanManager {
 
             @Override
             public void onServiceUnregistered(NsdServiceInfo i) {
-                registeredName = "";
+                if (regListener == self[0]) {
+                    registeredName = "";
+                }
             }
 
             @Override
@@ -1391,6 +1492,7 @@ final class LanManager {
                                                int errorCode) {
             }
         };
+        regListener = self[0];
         try {
             mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD,
                     regListener);
@@ -1418,7 +1520,9 @@ final class LanManager {
             return;
         }
         acquireMulticastLock();
-        discListener = new NsdManager.DiscoveryListener() {
+        final NsdManager.DiscoveryListener[] self =
+                new NsdManager.DiscoveryListener[1];
+        self[0] = new NsdManager.DiscoveryListener() {
             @Override
             public void onDiscoveryStarted(String type) {
             }
@@ -1430,7 +1534,9 @@ final class LanManager {
             @Override
             public void onStartDiscoveryFailed(String type,
                                                int errorCode) {
+                if (discListener != self[0]) return;
                 discovering = false;
+                discListener = null;
                 releaseMulticastLockIfIdle();
                 postDiscovered();
                 postError("discovery_failed");
@@ -1443,6 +1549,7 @@ final class LanManager {
 
             @Override
             public void onServiceFound(NsdServiceInfo info) {
+                if (discListener != self[0]) return;
                 if (!isOurType(info.getServiceType())) return;
                 if (info.getServiceName() != null
                         && info.getServiceName()
@@ -1454,12 +1561,14 @@ final class LanManager {
 
             @Override
             public void onServiceLost(NsdServiceInfo info) {
+                if (discListener != self[0]) return;
                 synchronized (discovered) {
                     discovered.remove(info.getServiceName());
                 }
                 postDiscovered();
             }
         };
+        discListener = self[0];
         try {
             mgr.discoverServices(SERVICE_TYPE,
                     NsdManager.PROTOCOL_DNS_SD, discListener);
@@ -1467,6 +1576,7 @@ final class LanManager {
             postDiscovered();
         } catch (Exception e) {
             discovering = false;
+            discListener = null;
             releaseMulticastLockIfIdle();
             postError("discovery_failed");
         }
@@ -1487,6 +1597,8 @@ final class LanManager {
         }
         synchronized (resolveQueue) {
             resolveQueue.clear();
+            resolving = false;
+            resolveGen++;
         }
         releaseMulticastLockIfIdle();
         postDiscovered();
@@ -1498,9 +1610,23 @@ final class LanManager {
         return SERVICE_TYPE.equalsIgnoreCase(t);
     }
 
-    /** NSD resolve is one-at-a-time on older Android; queue it. */
+    private int resolveGen = 0;
+
+    /** NSD resolve is one-at-a-time on older Android; queue it.
+     *  Bounded + de-duplicated by service name (audit 6.3). */
     private void enqueueResolve(NsdServiceInfo info) {
+        String name = info.getServiceName();
         synchronized (resolveQueue) {
+            if (resolveQueue.size()
+                    >= LanProtocol.MAX_DISCOVERED) {
+                return;
+            }
+            for (NsdServiceInfo queued : resolveQueue) {
+                if (name != null
+                        && name.equals(queued.getServiceName())) {
+                    return;
+                }
+            }
             resolveQueue.add(info);
         }
         resolveNext();
@@ -1508,12 +1634,21 @@ final class LanManager {
 
     private void resolveNext() {
         final NsdServiceInfo next;
+        final int gen;
         synchronized (resolveQueue) {
             if (resolving) return;
             next = resolveQueue.poll();
             if (next == null) return;
             resolving = true;
+            gen = ++resolveGen;
         }
+        main.postDelayed(() -> {
+            synchronized (resolveQueue) {
+                if (!resolving || resolveGen != gen) return;
+                resolving = false;
+            }
+            resolveNext();
+        }, 10_000);
         NsdManager mgr = nsd();
         if (mgr == null) {
             synchronized (resolveQueue) {
@@ -1553,7 +1688,9 @@ final class LanManager {
 
     private void finishResolve() {
         synchronized (resolveQueue) {
+            if (!resolving) return;
             resolving = false;
+            resolveGen++;
         }
         resolveNext();
     }
@@ -1582,6 +1719,11 @@ final class LanManager {
                 LanProtocol.sanitizeName(hostName, ""),
                 address, info.getPort(), incompatible);
         synchronized (discovered) {
+            if (!discovered.containsKey(serviceName)
+                    && discovered.size()
+                    >= LanProtocol.MAX_DISCOVERED) {
+                return;
+            }
             discovered.put(serviceName, d);
         }
         postDiscovered();
@@ -1753,7 +1895,7 @@ final class LanManager {
                 o.put("id", p.id);
                 o.put("name", p.name);
                 o.put("host", p.host || isHostPeer(p.id));
-                o.put("self", p.id.equals(selfId));
+                o.put("self", selfId.equals(p.id));
                 o.put("away", p.away);
             } catch (Exception ignored) {
             }
@@ -1764,29 +1906,60 @@ final class LanManager {
 
     // --------------------------------------------------------- helpers
 
+    private static String truncate(String s, int max) {
+        if (s == null) return "";
+        return s.length() > max ? s.substring(0, max) : s;
+    }
+
     private static JSONObject parseObject(String line) {
         if (line == null || line.isEmpty()) return null;
+        if (LanProtocol.jsonTooDeep(line,
+                LanProtocol.MAX_JSON_DEPTH)) {
+            return null;
+        }
         try {
             return new JSONObject(line);
-        } catch (Exception e) {
+        } catch (Throwable e) {
             return null;
         }
     }
 
     private void postState() {
-        main.post(listener::onLanStateChanged);
+        if (!statePostPending.compareAndSet(false, true)) return;
+        main.post(() -> {
+            statePostPending.set(false);
+            listener.onLanStateChanged();
+        });
     }
 
     private void postPeers() {
-        main.post(listener::onLanPeersChanged);
+        if (!peersPostPending.compareAndSet(false, true)) return;
+        main.post(() -> {
+            peersPostPending.set(false);
+            listener.onLanPeersChanged();
+        });
     }
 
     private void postDiscovered() {
-        main.post(listener::onLanDiscoveredChanged);
+        if (!discoveredPostPending.compareAndSet(false, true)) {
+            return;
+        }
+        main.post(() -> {
+            discoveredPostPending.set(false);
+            listener.onLanDiscoveredChanged();
+        });
     }
 
     private void postMessage(JSONObject env) {
-        main.post(() -> listener.onLanMessage(env));
+        if (pendingMessages.incrementAndGet()
+                > MAX_PENDING_MESSAGES) {
+            pendingMessages.decrementAndGet();
+            return;
+        }
+        main.post(() -> {
+            pendingMessages.decrementAndGet();
+            listener.onLanMessage(env);
+        });
     }
 
     private void postError(String error) {

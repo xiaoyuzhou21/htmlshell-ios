@@ -71,6 +71,15 @@ final class LanProtocol {
     static final int RECONNECT_WINDOW_MS = 120_000;
     /** Page sends queued while reconnecting. */
     static final int SEND_QUEUE_LIMIT = 100;
+    /** Max JSON nesting accepted from a peer. org.json parses
+     *  recursively and a 256KB line can nest ~120k deep, which
+     *  overflows the stack (StackOverflowError, not Exception).
+     *  Lines deeper than this are rejected BEFORE parsing. */
+    static final int MAX_JSON_DEPTH = 64;
+    /** NSD resolve queue / discovered-room caps (mDNS flood). */
+    static final int MAX_DISCOVERED = 64;
+    /** Pairing-code limiter table cap (spoofed-source flood). */
+    static final int MAX_CODE_LIMITER_IPS = 1024;
 
     /** Thrown when a peer sends a line longer than the cap. */
     static final class LineTooLongException extends IOException {
@@ -148,6 +157,7 @@ final class LanProtocol {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(256);
         boolean oversize = false;
         long discarded = 0;
+        long lastArmedRemaining = -1;
         while (true) {
             if (deadlineMs > 0) {
                 long remaining = deadlineMs
@@ -155,9 +165,19 @@ final class LanProtocol {
                 if (remaining <= 0) {
                     throw new SocketTimeoutException("deadline");
                 }
-                if (setter != null) {
+                // Re-arm at most every ~100ms of remaining-time
+                // change: per-byte setSoTimeout was ~262k
+                // setsockopt calls for one 256KB line. The armed
+                // value is never larger than the true remaining
+                // time at arm moment, and the deadline check above
+                // still runs per byte, so drip-feeding cannot
+                // stretch the absolute deadline.
+                if (setter != null && (lastArmedRemaining < 0
+                        || lastArmedRemaining - remaining >= 100
+                        || remaining < 100)) {
                     setter.setTimeoutMs((int) Math.min(
                             remaining, Integer.MAX_VALUE));
+                    lastArmedRemaining = remaining;
                 }
             }
             int b = in.read();
@@ -199,15 +219,27 @@ final class LanProtocol {
 
     /** Token bucket: MSG_RATE_PER_SEC sustained, MSG_BURST burst. */
     static final class RateLimiter {
-        private double tokens = MSG_BURST;
+        private final double ratePerSec;
+        private final double burst;
+        private double tokens;
         private long lastMs = -1;
+
+        RateLimiter() {
+            this(MSG_RATE_PER_SEC, MSG_BURST);
+        }
+
+        RateLimiter(double ratePerSec, double burst) {
+            this.ratePerSec = ratePerSec;
+            this.burst = burst;
+            this.tokens = burst;
+        }
 
         synchronized boolean tryAcquire(long nowMs) {
             if (lastMs < 0) lastMs = nowMs;
             double refill = (nowMs - lastMs)
-                    * (MSG_RATE_PER_SEC / 1000.0);
+                    * (ratePerSec / 1000.0);
             if (refill > 0) {
-                tokens = Math.min(MSG_BURST, tokens + refill);
+                tokens = Math.min(burst, tokens + refill);
                 lastMs = nowMs;
             }
             if (tokens >= 1.0) {
@@ -244,6 +276,14 @@ final class LanProtocol {
             if (isCoolingDown(ip, nowMs)) return true;
             long[] rec = byIp.get(ip);
             if (rec == null) {
+                if (byIp.size() >= MAX_CODE_LIMITER_IPS) {
+                    pruneExpired(nowMs);
+                }
+                if (byIp.size() >= MAX_CODE_LIMITER_IPS) {
+                    // Table full of live records (source flood):
+                    // refuse rather than grow without bound.
+                    return true;
+                }
                 rec = new long[]{0, 0};
                 byIp.put(ip, rec);
             }
@@ -262,6 +302,55 @@ final class LanProtocol {
         synchronized void clear() {
             byIp.clear();
         }
+
+        synchronized int size() {
+            return byIp.size();
+        }
+
+        /** Drop records whose cooldown has been served. */
+        private void pruneExpired(long nowMs) {
+            Iterator<Map.Entry<String, long[]>> it =
+                    byIp.entrySet().iterator();
+            while (it.hasNext()) {
+                long[] rec = it.next().getValue();
+                if (rec[1] > 0 && rec[1] <= nowMs) it.remove();
+            }
+        }
+    }
+
+    /**
+     * True when a JSON text nests deeper than maxDepth. Linear
+     * scan that skips string contents (with escapes), so brackets
+     * inside strings do not count. Unbalanced closers are left to
+     * the real parser; this only bounds recursion depth before
+     * handing untrusted text to org.json.
+     */
+    static boolean jsonTooDeep(String text, int maxDepth) {
+        if (text == null) return false;
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{' || c == '[') {
+                if (++depth > maxDepth) return true;
+            } else if (c == '}' || c == ']') {
+                if (depth > 0) depth--;
+            }
+        }
+        return false;
     }
 
     /** 128-bit resume token as 32 lowercase hex chars. */

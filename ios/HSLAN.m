@@ -85,16 +85,58 @@ static const NSTimeInterval kLANReconnectWindow = 120.0;
 static const NSUInteger kLANMaxQueuedSends = 100;
 static const NSUInteger kLANMaxNameLength = 32;
 
+// Wire values are untrusted: only NSNumber may answer boolValue /
+// integerValue (NSDictionary/NSArray raise unrecognized-selector).
+static BOOL HSLANBoolValue(id value) {
+    return [value isKindOfClass:NSNumber.class] && [value boolValue];
+}
 static NSString *HSLANSanitized(NSString *s, NSUInteger maxLen) {
     if (![s isKindOfClass:NSString.class]) return @"";
     NSMutableString *out = [NSMutableString string];
-    for (NSUInteger i = 0; i < s.length && out.length < maxLen; i++) {
+    NSUInteger i = 0;
+    while (i < s.length) {
+        // Composed sequences: truncating by unichar could split a
+        // surrogate pair and poison later UTF-8/JSON/TXT encoding.
+        NSRange range = [s rangeOfComposedCharacterSequenceAtIndex:i];
         unichar c = [s characterAtIndex:i];
-        if (c < 0x20 || c == 0x7f) continue;
-        [out appendFormat:@"%C", c];
+        i = NSMaxRange(range);
+        if (c < 0x20 || c == 0x7f ||
+            (c >= 0x202A && c <= 0x202E) ||   // bidi overrides
+            (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF)
+            continue;
+        if (out.length + range.length > maxLen) break;
+        [out appendString:[s substringWithRange:range]];
     }
     return [out stringByTrimmingCharactersInSet:
         NSCharacterSet.whitespaceCharacterSet];
+}
+// TXT-record values must never be nil (dictionary literal crash when
+// UTF-8 encoding fails on a malformed string).
+static NSData *HSLANTXTData(NSString *s) {
+    return [s dataUsingEncoding:NSUTF8StringEncoding] ?: [NSData data];
+}
+// Linear bracket-depth pre-scan (strings/escapes honoured) so deeply
+// nested JSON is rejected before NSJSONSerialization recurses.
+static BOOL HSLANJSONDepthOK(NSData *data, NSUInteger maxDepth) {
+    const uint8_t *bytes = data.bytes;
+    NSUInteger depth = 0;
+    BOOL inString = NO, escaped = NO;
+    for (NSUInteger i = 0; i < data.length; i++) {
+        uint8_t c = bytes[i];
+        if (inString) {
+            if (escaped) escaped = NO;
+            else if (c == '\\') escaped = YES;
+            else if (c == '"') inString = NO;
+            continue;
+        }
+        if (c == '"') inString = YES;
+        else if (c == '{' || c == '[') {
+            if (++depth > maxDepth) return NO;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
+        }
+    }
+    return YES;
 }
 static NSData *HSLANJSONLine(NSDictionary *dict) {
     if (![NSJSONSerialization isValidJSONObject:dict]) return nil;
@@ -131,23 +173,28 @@ static NSString *HSLANNewResumeToken(void) {
         [token appendFormat:@"%02x", bytes[i]];
     return token;
 }
-static NSString *HSLANIPString(const struct sockaddr *sa) {
+static NSString *HSLANIPStringLen(const struct sockaddr *sa, NSUInteger len) {
     char buf[INET6_ADDRSTRLEN] = {0};
-    if (sa->sa_family == AF_INET) {
+    if (!sa || len < sizeof(sa->sa_family)) return @"";
+    if (sa->sa_family == AF_INET && len >= sizeof(struct sockaddr_in)) {
         const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
         if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf)))
             return [NSString stringWithUTF8String:buf];
-    } else if (sa->sa_family == AF_INET6) {
+    } else if (sa->sa_family == AF_INET6 &&
+               len >= sizeof(struct sockaddr_in6)) {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
         if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, sizeof(buf)))
             return [NSString stringWithUTF8String:buf];
     }
     return @"";
 }
+static NSString *HSLANIPString(const struct sockaddr *sa) {
+    return HSLANIPStringLen(sa, sizeof(struct sockaddr_storage));
+}
 static NSString *HSLANAddressText(NSData *address) {
     if (!address.length) return @"";
     const struct sockaddr *sa = address.bytes;
-    NSString *ip = HSLANIPString(sa);
+    NSString *ip = HSLANIPStringLen(sa, address.length);
     if (!ip.length) return @"";
     if (sa->sa_family == AF_INET6) {
         int port = ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
@@ -199,10 +246,14 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 // Queues one JSON line for async sending. Returns NO when closed,
 // oversize, or the 4MB backlog cap is hit (onBackpressure fires).
 - (BOOL)enqueueDictionary:(NSDictionary *)dict;
+// Enqueue an already-serialised line (broadcasts serialise once).
+- (BOOL)enqueueLineData:(NSData *)line;
 - (void)close;           // immediate (shutdown now, fd closed on queue)
 - (void)closeAfterFlush; // flush queued lines, then close (2s cap)
-// Reader-thread token bucket for inbound application messages.
+// Reader-thread token buckets for inbound packets (msg/peers and
+// ping are limited separately; both sides of the room).
 - (BOOL)consumeMessageToken;
+- (BOOL)consumePingToken;
 @end
 
 @implementation HSLANConnection {
@@ -222,6 +273,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     BOOL _closing;
     double _msgTokens;
     NSTimeInterval _msgLastRefill;
+    double _pingTokens;
+    NSTimeInterval _pingLastRefill;
 }
 @synthesize fd = _fd, closed = _closed, remoteAddress = _remoteAddress, peerID = _peerID, peerName = _peerName, authed = _authed, lastSeen = _lastSeen, joinGeneration = _joinGeneration, onBackpressure = _onBackpressure, onWriteError = _onWriteError;
 - (instancetype)initWithFD:(int)fd remoteAddress:(NSString *)remoteAddress {
@@ -234,9 +287,16 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             "com.mystar.stardock.lan.write", DISPATCH_QUEUE_SERIAL);
         _msgTokens = kLANMsgBurst;
         _msgLastRefill = _lastSeen;
+        _pingTokens = 4;
+        _pingLastRefill = _lastSeen;
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        // A peer that never reads must not pin the write queue in
+        // send() forever; close() shutdown is the other wake-up.
+        struct timeval sndTimeout = {.tv_sec = 10, .tv_usec = 0};
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout,
+                   sizeof(sndTimeout));
     }
     return self;
 }
@@ -265,7 +325,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 }
 - (BOOL)enqueueDictionary:(NSDictionary *)dict {
     if (!dict) return NO;
-    NSData *line = HSLANJSONLine(dict);
+    return [self enqueueLineData:HSLANJSONLine(dict)];
+}
+- (BOOL)enqueueLineData:(NSData *)line {
     if (!line) return NO;
     [_lock lock];
     if (_closed || _closing || _fd < 0) {
@@ -362,8 +424,29 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _msgTokens -= 1.0;
     return YES;
 }
+// Heartbeat is one ping per 10s; 2/s sustained (burst 4) is ample
+// and stops ping->pong amplification floods.
+- (BOOL)consumePingToken {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    double elapsed = MAX(0, now - _pingLastRefill);
+    _pingLastRefill = now;
+    _pingTokens = MIN(4.0, _pingTokens + elapsed * 2.0);
+    if (_pingTokens < 1.0) return NO;
+    _pingTokens -= 1.0;
+    return YES;
+}
 - (void)dealloc {
-    if (_fd >= 0) close(_fd);
+    // Unified close: shutdown first so a reader still holding the
+    // raw fd number wakes instead of reading a recycled socket.
+    [_lock lock];
+    int fd = _fd;
+    _fd = -1;
+    _closed = YES;
+    [_lock unlock];
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+        close(fd);
+    }
 }
 @end
 
@@ -425,6 +508,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     NSInteger _reconnectAttempt;
     NSTimeInterval _reconnectDeadline;
     NSUInteger _reconnectGeneration;
+    NSUInteger _listenGeneration;   // invalidates stale accept loops
+    NSInteger _pendingAccepts;      // atomic; bounds main-queue pile-up
+    BOOL _roomsRefreshScheduled;
+    NSTimeInterval _backgroundedAt;
 }
 
 @synthesize state = _state, isHost = _isHost, pairingCode = _pairingCode, roomName = _roomName, selfID = _selfID, selfName = _selfName, lastError = _lastError, peers = _peers, discoveredRooms = _discoveredRooms, browsing = _browsing, onMessage = _onMessage, onState = _onState, onEvent = _onEvent;
@@ -467,8 +554,46 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             _selfName = HSLANSanitized(device, kLANMaxNameLength);
         }
         if (!_selfName.length) _selfName = @"StarDock";
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(appDidEnterBackground)
+                   name:UIApplicationDidEnterBackgroundNotification
+                 object:nil];
+        [nc addObserver:self selector:@selector(appWillEnterForeground)
+                   name:UIApplicationWillEnterForegroundNotification
+                 object:nil];
     }
     return self;
+}
+// Backgrounding suspends sockets/timers; without rebasing, every
+// member looks dead (>30s) the moment the app returns and gets
+// batch-kicked. Pause the heartbeat in background and refresh the
+// lastSeen baseline (and seat away clocks) on return.
+- (void)appDidEnterBackground {
+    _backgroundedAt = NSDate.date.timeIntervalSince1970;
+    [self stopHeartbeat];
+}
+- (void)appWillEnterForeground {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    NSTimeInterval away = _backgroundedAt > 0 ? now - _backgroundedAt : 0;
+    _backgroundedAt = 0;
+    for (HSLANConnection *conn in [_clients copy])
+        if (!conn.closed) conn.lastSeen = now;
+    if (_hostConnection && !_hostConnection.closed)
+        _hostConnection.lastSeen = now;
+    if (away > 0) {
+        for (NSString *pid in _seats) {
+            NSTimeInterval since =
+                [_seats[pid][@"awaySince"] doubleValue];
+            if (since > 0) _seats[pid][@"awaySince"] = @(since + away);
+        }
+    }
+    if ([self.state isEqualToString:@"hosting"] ||
+        [self.state isEqualToString:@"connected"])
+        [self startHeartbeat];
+    if (_browser) { // discovery registrations go stale in background
+        [self stopBrowsing];
+        [self startBrowsing];
+    }
 }
 - (NSString *)shortID {
     NSString *compact = [self.selfID
@@ -650,11 +775,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                   name:instance port:port];
     _publishedService.delegate = self;
     NSDictionary *txt = @{
-        @"v": [@"1" dataUsingEncoding:NSUTF8StringEncoding],
-        @"room": [HSLANSanitized(self.roomName, 48)
-                     dataUsingEncoding:NSUTF8StringEncoding],
-        @"host": [HSLANSanitized(self.selfName, 48)
-                     dataUsingEncoding:NSUTF8StringEncoding],
+        @"v": HSLANTXTData(@"1"),
+        @"room": HSLANTXTData(HSLANSanitized(self.roomName, 48)),
+        @"host": HSLANTXTData(HSLANSanitized(self.selfName, 48)),
     };
     [_publishedService setTXTRecordData:
         [NSNetService dataFromTXTRecordDictionary:txt]];
@@ -662,16 +785,51 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 
     [self setStateAndNotify:@"hosting"];
     [self startHeartbeat];
+    NSUInteger generation = ++_listenGeneration;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         while (YES) {
             struct sockaddr_storage peer;
             socklen_t peerLen = sizeof(peer);
             int clientFD = accept(fd, (struct sockaddr *)&peer, &peerLen);
-            if (clientFD < 0) break; // listener closed on disconnect
-            NSString *remote = HSLANIPString((struct sockaddr *)&peer);
+            HSLANManager *strongSelf = weakSelf;
+            if (!strongSelf ||
+                generation != strongSelf->_listenGeneration) {
+                // Listener was torn down (fd may already be recycled
+                // by a new room/DevPush): never hand this socket to
+                // the manager.
+                if (clientFD >= 0) close(clientFD);
+                break;
+            }
+            if (clientFD < 0) {
+                // Transient errors (interrupted, aborted connection,
+                // fd exhaustion) must not silently kill hosting
+                // while the UI still says "hosting".
+                if (errno == EINTR || errno == ECONNABORTED) continue;
+                if (errno == EMFILE || errno == ENFILE) {
+                    [NSThread sleepForTimeInterval:0.2];
+                    continue;
+                }
+                break; // listener closed on disconnect
+            }
+            // Bound pending accepts here, not on the main queue: a
+            // connect flood cannot pile unbounded fds into main.
+            NSInteger pending =
+                __sync_add_and_fetch(&strongSelf->_pendingAccepts, 1);
+            if (pending > kLANMaxConnections) {
+                __sync_sub_and_fetch(&strongSelf->_pendingAccepts, 1);
+                close(clientFD);
+                continue;
+            }
+            NSString *remote = HSLANIPStringLen(
+                (struct sockaddr *)&peer, peerLen);
             dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf acceptClientFD:clientFD remoteAddress:remote];
+                __sync_sub_and_fetch(&strongSelf->_pendingAccepts, 1);
+                if (generation != strongSelf->_listenGeneration) {
+                    close(clientFD);
+                    return;
+                }
+                [strongSelf acceptClientFD:clientFD remoteAddress:remote];
             });
         }
     });
@@ -741,8 +899,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 - (void)broadcastPeers {
     [self refreshHostPeers];
     NSDictionary *packet = @{@"t": @"peers", @"peers": self.peers};
+    NSData *line = HSLANJSONLine(packet); // serialise once for all
     for (HSLANConnection *conn in [_clients copy]) {
-        if (conn.authed) [conn enqueueDictionary:packet];
+        if (conn.authed) [conn enqueueLineData:line];
     }
     [self notifyState];
 }
@@ -845,25 +1004,46 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     self.discoveredRooms = rooms;
     [self notifyState];
 }
+// mDNS flood guard: cap tracked services and coalesce refreshes
+// (each refresh rebuilds the room list and notifies the UI).
+- (void)scheduleRoomsRefresh {
+    if (_roomsRefreshScheduled) return;
+    _roomsRefreshScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        HSLANManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_roomsRefreshScheduled = NO;
+        [strongSelf refreshDiscoveredRooms];
+    });
+}
 - (void)netServiceBrowser:(NSNetServiceBrowser *)browser
            didFindService:(NSNetService *)service
                moreComing:(BOOL)moreComing {
+    if (!service.name.length) return;
+    if (!_servicesByName[service.name] &&
+        _servicesByName.count >= 64)
+        return; // flood cap: ignore new services beyond 64
     _servicesByName[service.name] = service;
     service.delegate = self;
     [service resolveWithTimeout:5.0];
+    if (!moreComing) [self scheduleRoomsRefresh];
 }
 - (void)netServiceBrowser:(NSNetServiceBrowser *)browser
          didRemoveService:(NSNetService *)service
                moreComing:(BOOL)moreComing {
     [_servicesByName removeObjectForKey:service.name];
-    [self refreshDiscoveredRooms];
+    if (moreComing) [self scheduleRoomsRefresh];
+    else [self refreshDiscoveredRooms];
 }
 - (void)netServiceDidResolveAddress:(NSNetService *)sender {
-    [self refreshDiscoveredRooms];
+    [self scheduleRoomsRefresh];
 }
 - (void)netService:(NSNetService *)sender
      didNotResolve:(NSDictionary<NSString *, NSNumber *> *)errorDict {
-    [self refreshDiscoveredRooms];
+    [self scheduleRoomsRefresh];
 }
 - (void)netService:(NSNetService *)sender
      didNotPublish:(NSDictionary<NSString *, NSNumber *> *)errorDict {
@@ -914,10 +1094,16 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     // Clone builds register stardock<N>:// so the invite opens the
     // same clone that hosts the room (see build.sh).
     NSString *scheme = @"stardock";
-    NSArray *urlTypes = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
-    NSDictionary *firstType = urlTypes.firstObject;
-    NSArray *schemes = firstType[@"CFBundleURLSchemes"];
-    NSString *declared = schemes.firstObject;
+    id urlTypes = NSBundle.mainBundle.infoDictionary[@"CFBundleURLTypes"];
+    NSDictionary *firstType =
+        [urlTypes isKindOfClass:NSArray.class] &&
+        [((NSArray *)urlTypes).firstObject isKindOfClass:NSDictionary.class]
+            ? ((NSArray *)urlTypes).firstObject : nil;
+    id schemes = firstType[@"CFBundleURLSchemes"];
+    NSString *declared =
+        [schemes isKindOfClass:NSArray.class] &&
+        [((NSArray *)schemes).firstObject isKindOfClass:NSString.class]
+            ? ((NSArray *)schemes).firstObject : nil;
     if (declared.length) scheme = declared;
     return [NSString stringWithFormat:
         @"%@://join?host=%@&port=%ld&code=%@&room=%@",
@@ -945,7 +1131,12 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             params[item.name] = item.value;
     }
     NSString *host = HSLANSanitized(params[@"host"], 253);
-    NSInteger port = [params[@"port"] integerValue];
+    NSString *portText = HSLANSanitized(params[@"port"], 8);
+    NSInteger port = portText.length &&
+        [portText rangeOfCharacterFromSet:
+            NSCharacterSet.decimalDigitCharacterSet.invertedSet].location
+            == NSNotFound
+        ? portText.integerValue : 0;
     NSString *code = HSLANSanitized(params[@"code"], 8);
     if (!host.length || port < 1 || port > 65535 || !code.length)
         return nil;
@@ -982,6 +1173,15 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                                              roomName:room];
     _joinViaDirect = YES;
     NSString *portString = [NSString stringWithFormat:@"%ld", (long)port];
+    // getaddrinfo has no timeout; bound concurrent resolutions so
+    // repeated joins cannot pile up blocked threads.
+    static NSInteger resolving = 0;
+    if (__sync_add_and_fetch(&resolving, 1) > 4) {
+        __sync_sub_and_fetch(&resolving, 1);
+        [self failWith:L(@"正在解析地址，请稍后再试")];
+        [self finishClientSession];
+        return;
+    }
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableArray<NSData *> *addresses = [NSMutableArray array];
@@ -1003,7 +1203,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                     lan = HSLANIsPrivateIPv6(
                         &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr);
                 }
-                if (lan) {
+                if (lan && addresses.count < 16) {
                     [addresses addObject:
                         [NSData dataWithBytes:ai->ai_addr
                                        length:ai->ai_addrlen]];
@@ -1011,6 +1211,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             }
             freeaddrinfo(results);
         }
+        __sync_sub_and_fetch(&resolving, 1);
         dispatch_async(dispatch_get_main_queue(), ^{
             HSLANManager *strongSelf = weakSelf;
             if (!strongSelf ||
@@ -1029,7 +1230,23 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     });
 }
 - (int)connectToAddress:(NSData *)address timeout:(NSTimeInterval)timeout {
+    if (address.length < sizeof(sa_family_t)) return -1;
     const struct sockaddr *sa = address.bytes;
+    // Every dial path (Bonjour addresses included) is LAN-only and
+    // length-checked before the sockaddr is trusted.
+    if (sa->sa_family == AF_INET) {
+        if (address.length < sizeof(struct sockaddr_in)) return -1;
+        if (!HSLANIsPrivateIPv4(
+                &((const struct sockaddr_in *)sa)->sin_addr))
+            return -1;
+    } else if (sa->sa_family == AF_INET6) {
+        if (address.length < sizeof(struct sockaddr_in6)) return -1;
+        if (!HSLANIsPrivateIPv6(
+                &((const struct sockaddr_in6 *)sa)->sin6_addr))
+            return -1;
+    } else {
+        return -1;
+    }
     int fd = socket(sa->sa_family, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     int flags = fcntl(fd, F_GETFL, 0);
@@ -1082,6 +1299,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         // Prefer IPv4 (most home routers / Android hosts), then IPv6.
         for (int pass = 0; pass < 2 && fd < 0; pass++) {
             for (NSData *data in addresses) {
+                if (data.length < sizeof(sa_family_t)) continue;
                 const struct sockaddr *sa = data.bytes;
                 BOOL isV4 = sa->sa_family == AF_INET;
                 if ((pass == 0) != isV4) continue;
@@ -1204,7 +1422,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     }
     if (address) _joinAddress = address;
     NSString *remote = address
-        ? HSLANIPString((const struct sockaddr *)address.bytes) : @"";
+        ? HSLANIPStringLen((const struct sockaddr *)address.bytes,
+                           address.length) : @"";
     HSLANConnection *conn = [[HSLANConnection alloc]
         initWithFD:fd remoteAddress:remote];
     conn.joinGeneration = generation;
@@ -1318,7 +1537,13 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         NSUInteger discardBytes = 0;
         NSInteger oversizeStreak = 0;
         NSInteger badJSONStreak = 0;
+        NSInteger emptyStreak = 0;
+        BOOL helloDispatched = NO; // one hello per connection, ever
         NSString *fatalReason = nil;
+        // Scan offset + single compaction per recv: the old loop
+        // rescanned from byte 0 and memmoved per line, so a 1-byte
+        // drip toward a 256KiB line (or many tiny lines) was O(n^2).
+        NSUInteger scanOffset = 0;
         while (!fatalReason) {
             ssize_t n = recv(fd, chunk, sizeof(chunk), 0);
             if (n == 0) break;
@@ -1327,24 +1552,26 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                 break;
             }
             [buffer appendBytes:chunk length:(NSUInteger)n];
+            NSUInteger offset = 0; // consumed prefix, compacted once
             while (!fatalReason) {
                 const uint8_t *bytes = buffer.bytes;
                 NSUInteger len = buffer.length;
                 NSUInteger nl = NSNotFound;
-                for (NSUInteger i = 0; i < len; i++) {
+                for (NSUInteger i = MAX(scanOffset, offset); i < len; i++) {
                     if (bytes[i] == '\n') { nl = i; break; }
                 }
                 if (discarding) {
                     if (nl == NSNotFound) {
-                        discardBytes += len;
-                        [buffer setLength:0];
+                        discardBytes += len - offset;
+                        offset = len;
+                        scanOffset = len;
                         if (discardBytes > kLANMaxUnboundedLine)
                             fatalReason = @"oversize";
                         break;
                     }
-                    discardBytes += nl;
-                    [buffer replaceBytesInRange:NSMakeRange(0, nl + 1)
-                                      withBytes:NULL length:0];
+                    discardBytes += nl - offset;
+                    offset = nl + 1;
+                    scanOffset = offset;
                     discarding = NO;
                     discardBytes = 0;
                     if (++oversizeStreak >= kLANOversizeLimit)
@@ -1352,35 +1579,39 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                     continue;
                 }
                 if (nl == NSNotFound) {
+                    scanOffset = len;
                     // +1 tolerates a split CRLF at the exact cap.
-                    if (len > kLANMaxLine + 1) {
+                    if (len - offset > kLANMaxLine + 1) {
                         discarding = YES;
-                        discardBytes = len;
-                        [buffer setLength:0];
+                        discardBytes = len - offset;
+                        offset = len;
                         if (discardBytes > kLANMaxUnboundedLine)
                             fatalReason = @"oversize";
                     }
                     break;
                 }
-                NSUInteger payload = nl;
-                if (payload > 0 && bytes[payload - 1] == '\r') payload--;
-                NSData *line = [buffer subdataWithRange:NSMakeRange(0, nl)];
-                [buffer replaceBytesInRange:NSMakeRange(0, nl + 1)
-                                  withBytes:NULL length:0];
+                NSUInteger payload = nl - offset;
+                if (payload > 0 && bytes[nl - 1] == '\r') payload--;
+                NSData *line = [buffer subdataWithRange:
+                    NSMakeRange(offset, payload)];
+                offset = nl + 1;
+                scanOffset = offset;
                 if (payload > kLANMaxLine) {
                     if (++oversizeStreak >= kLANOversizeLimit)
                         fatalReason = @"oversize";
                     continue;
                 }
                 oversizeStreak = 0;
-                if (line.length &&
-                    ((const uint8_t *)line.bytes)[line.length - 1] == '\r') {
-                    line = [line subdataWithRange:
-                        NSMakeRange(0, line.length - 1)];
+                if (line.length == 0) {
+                    // Empty-line floods are still work per line.
+                    if (++emptyStreak > 10000) fatalReason = @"bad_json";
+                    continue;
                 }
-                if (line.length == 0) continue; // empty line: ignore
-                NSDictionary *packet = [NSJSONSerialization
-                    JSONObjectWithData:line options:0 error:nil];
+                emptyStreak = 0;
+                NSDictionary *packet = HSLANJSONDepthOK(line, 100)
+                    ? [NSJSONSerialization JSONObjectWithData:line
+                                                      options:0 error:nil]
+                    : nil;
                 NSString *type = [packet isKindOfClass:NSDictionary.class]
                     ? packet[@"t"] : nil;
                 if (![type isKindOfClass:NSString.class]) {
@@ -1388,9 +1619,10 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                         fatalReason = @"bad_json";
                     continue;
                 }
-                badJSONStreak = 0;
                 conn.lastSeen = NSDate.date.timeIntervalSince1970;
                 if ([type isEqualToString:@"ping"]) {
+                    badJSONStreak = 0;
+                    if (![conn consumePingToken]) continue;
                     NSMutableDictionary *pong =
                         [@{@"t": @"pong"} mutableCopy];
                     if ([packet[@"ts"] isKindOfClass:NSNumber.class])
@@ -1398,9 +1630,18 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                     [conn enqueueDictionary:pong];
                     continue;
                 }
-                if ([type isEqualToString:@"pong"]) continue;
-                if ([type isEqualToString:@"msg"] && isHostSide &&
-                    conn.authed && ![conn consumeMessageToken]) {
+                if ([type isEqualToString:@"pong"]) {
+                    badJSONStreak = 0;
+                    continue;
+                }
+                // Rate-limit application traffic on BOTH sides: a
+                // malicious host flooding a joiner with msg/peers
+                // used to pile unbounded work onto the main queue
+                // and into the page (only host-side msg was limited).
+                if (([type isEqualToString:@"msg"] ||
+                     [type isEqualToString:@"peers"]) &&
+                    (isHostSide ? conn.authed : YES) &&
+                    ![conn consumeMessageToken]) {
                     continue; // over 300/s: excess dropped, room safe
                 }
                 static NSSet *knownTypes;
@@ -1410,12 +1651,31 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                         @"welcome", @"reject", @"peers", @"msg",
                         @"bye", nil];
                 });
-                if (![knownTypes containsObject:type]) continue;
+                if (![knownTypes containsObject:type]) {
+                    // Unknown-type floods still cost a JSON parse;
+                    // count them against the bad-JSON budget.
+                    if (++badJSONStreak >= kLANBadJSONLimit * 10)
+                        fatalReason = @"bad_json";
+                    continue;
+                }
+                badJSONStreak = 0; // known type: streak resets here,
+                // not before the unknown-type check above
+                if (isHostSide && !conn.authed &&
+                    [type isEqualToString:@"hello"]) {
+                    if (helloDispatched) continue;
+                    helloDispatched = YES;
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [weakSelf handlePacket:packet
                             fromConnection:conn
                                       type:type];
                 });
+            }
+            if (offset > 0) {
+                [buffer replaceBytesInRange:NSMakeRange(0, offset)
+                                  withBytes:NULL length:0];
+                scanOffset = scanOffset > offset
+                    ? scanOffset - offset : 0;
             }
         }
         NSString *reason = fatalReason ?: @"eof";
@@ -1472,9 +1732,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         NSMutableDictionary *peer = [@{
             @"id": pid,
             @"name": HSLANSanitized(item[@"name"], kLANMaxNameLength),
-            @"host": @([item[@"host"] boolValue]),
+            @"host": @(HSLANBoolValue(item[@"host"])),
         } mutableCopy];
-        if ([item[@"away"] boolValue]) peer[@"away"] = @YES;
+        if (HSLANBoolValue(item[@"away"])) peer[@"away"] = @YES;
         [peers addObject:peer];
         if (peers.count >= (NSUInteger)kLANMaxRoomMembers) break;
     }
@@ -1496,8 +1756,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     if ([type isEqualToString:@"welcome"]) {
         if (!_awaitingWelcome) return; // duplicate welcome: ignore
         id version = packet[@"v"];
-        if ([version isKindOfClass:NSNumber.class] &&
-            [version integerValue] != 1) {
+        if (version && (![version isKindOfClass:NSNumber.class] ||
+                        [version integerValue] != 1)) {
             [self failWith:L(@"对方版本不兼容，请升级星坞")];
             [self emitErrorCode:@"bad_version"
                         message:@"Host protocol version is not supported"];
@@ -1597,7 +1857,9 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             [self rejectClient:conn reason:@"bad_hello"];
             return;
         }
-        if ([packet[@"v"] integerValue] != 1) {
+        id helloVersion = packet[@"v"];
+        if (![helloVersion isKindOfClass:NSNumber.class] ||
+            [helloVersion integerValue] != 1) {
             [self rejectClient:conn reason:@"bad_version"];
             return;
         }
@@ -1710,15 +1972,16 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             @"fromName": conn.peerName ?: @"",
         } mutableCopy];
         if (to.length) relay[@"to"] = to;
-        if (!HSLANJSONLine(relay)) return; // relay would exceed cap
+        NSData *relayLine = HSLANJSONLine(relay);
+        if (!relayLine) return; // relay would exceed cap
         if (to.length && [to isEqualToString:self.selfID]) {
             [self deliverMessage:relay];
         } else if (to.length && [to isEqualToString:conn.peerID]) {
-            [conn enqueueDictionary:relay]; // directed to self: echo
+            [conn enqueueLineData:relayLine]; // directed to self: echo
         } else if (to.length) {
             for (HSLANConnection *other in _clients) {
                 if (other.authed && [other.peerID isEqualToString:to]) {
-                    [other enqueueDictionary:relay];
+                    [other enqueueLineData:relayLine];
                     break;
                 }
             }
@@ -1726,7 +1989,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         } else {
             for (HSLANConnection *other in [_clients copy]) {
                 if (other != conn && other.authed) {
-                    [other enqueueDictionary:relay];
+                    [other enqueueLineData:relayLine];
                 }
             }
             [self deliverMessage:relay]; // host page sees broadcasts
@@ -1779,7 +2042,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         NSMutableDictionary *relay = [packet mutableCopy];
         relay[@"from"] = self.selfID;
         relay[@"fromName"] = self.selfName;
-        if (!HSLANJSONLine(relay)) {
+        NSData *relayLine = HSLANJSONLine(relay);
+        if (!relayLine) {
             [self emitErrorCode:@"message_too_large"
                         message:@"Message exceeds the 256KB line cap"];
             return NO;
@@ -1791,7 +2055,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             if (peerID.length && ![conn.peerID isEqualToString:peerID])
                 continue;
             anyTarget = YES;
-            sent = [conn enqueueDictionary:relay] || sent;
+            sent = [conn enqueueLineData:relayLine] || sent;
         }
         if (peerID.length && !anyTarget) {
             [self emitErrorCode:@"peer_not_found"
@@ -1922,6 +2186,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         [_codeFailures removeAllObjects];
         [_publishedService stop];
         _publishedService = nil;
+        _listenGeneration++; // stale accept loop must not reuse the fd
         if (_listenFD >= 0) {
             shutdown(_listenFD, SHUT_RDWR);
             close(_listenFD);
@@ -2418,12 +2683,13 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
         [statusCard addSubview:peersTitle];
         cy += 22;
         for (NSDictionary *peer in manager.peers) {
-            BOOL isSelf = [peer[@"id"] isEqualToString:manager.selfID];
+            BOOL isSelf = [peer[@"id"] isKindOfClass:NSString.class] &&
+                [peer[@"id"] isEqualToString:manager.selfID];
             NSString *line = [NSString stringWithFormat:@"%@%@%@%@",
-                [peer[@"host"] boolValue] ? L(@"房主 · ") : @"",
+                HSLANBoolValue(peer[@"host"]) ? L(@"房主 · ") : @"",
                 peer[@"name"] ?: @"",
                 isSelf ? L(@"（本机）") : @"",
-                [peer[@"away"] boolValue] ? L(@"（暂时离开）") : @""];
+                HSLANBoolValue(peer[@"away"]) ? L(@"（暂时离开）") : @""];
             UILabel *row = HSLANLabel(line, 15, UIFontWeightMedium,
                                       HSLANText());
             row.numberOfLines = 1;

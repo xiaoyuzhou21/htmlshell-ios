@@ -5,11 +5,14 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Pure-logic core of the 1.6 DevPush receiver (电脑推送接收),
@@ -19,8 +22,28 @@ import java.util.Map;
  *   desktop connects and sends one JSON header line; the phone
  *   confirms with the user BEFORE reading any file body, replies
  *   accept/reject, then receives exactly `size` bytes, verifies
- *   sha256 and replies done ok/error. hot:true + a prior per
- *   sender+project auto-sync grant skips the confirmation.
+ *   sha256 and replies done ok/error. hot:true skips the
+ *   confirmation only for a prior per sender+project auto-sync
+ *   grant that also presents its pairing token (below).
+ *
+ *   Pairing token (round-3 R3-P1-1, mirroring iOS HSDevPush):
+ *   sender+projectId are self-reported (mDNS-visible), so they
+ *   alone prove nothing — anyone on the Wi-Fi could impersonate
+ *   an authorised computer and silently overwrite its profile.
+ *   When the user authorises hot auto-sync AND the import then
+ *   succeeds, the done reply carries "pairToken" (64 hex chars,
+ *   256-bit random; the phone stores only its SHA-256). The
+ *   desktop stores it per sender+project and sends it back as
+ *   the header field "pairToken" on later hot pushes;
+ *   auto-accept requires a matching token and declared
+ *   permissions within the approved set. No/invalid token
+ *   (older desktop, lost token, pre-token legacy grant) simply
+ *   gets the manual confirmation dialog, and re-authorising
+ *   rotates the token. The token is stripped from the header
+ *   before it reaches confirmation UI, import or logs (see
+ *   DevPushManager). Residual: the channel is plaintext LAN, so
+ *   a passive sniffer could capture and replay a token; that
+ *   needs a future HMAC challenge-response protocol revision.
  *   Channel B (QR): stardock://import?url=<http://LAN-IP:port/d/token>
  *   one-time download link.
  *
@@ -66,6 +89,10 @@ final class DevPush {
         String sha256;
         String sender;
         boolean hot;
+        /** Pairing token for auto-sync (normalised 64 hex, or
+         *  null). Stripped by DevPushManager right after the
+         *  auto-sync gate so it never reaches UI/import/logs. */
+        String pairToken;
         Manifest manifest;      // may be null
     }
 
@@ -109,6 +136,7 @@ final class DevPush {
         h.fileName = sanitizeFileName(str(m, "fileName"));
         h.sender = sanitizeDisplay(str(m, "sender"), 64, "电脑");
         h.hot = Boolean.TRUE.equals(m.get("hot"));
+        h.pairToken = normalizePairToken(str(m, "pairToken"));
 
         Object sizeObj = m.get("size");
         if (!(sizeObj instanceof Number)) {
@@ -186,7 +214,25 @@ final class DevPush {
     }
 
     static String doneLine(boolean ok, String error) {
-        if (ok) return "{\"type\":\"done\",\"ok\":true}";
+        return doneLine(ok, error, null);
+    }
+
+    /**
+     * Done reply; on success after a fresh auto-sync
+     * authorisation it also carries the newly issued pairing
+     * token (the desktop stores it and presents it on later hot
+     * pushes; senders that do not understand the field simply
+     * keep getting the manual confirmation). A token is never
+     * attached to a failure reply.
+     */
+    static String doneLine(boolean ok, String error, String pairToken) {
+        if (ok) {
+            String token = normalizePairToken(pairToken);
+            return token == null
+                    ? "{\"type\":\"done\",\"ok\":true}"
+                    : "{\"type\":\"done\",\"ok\":true,\"pairToken\":"
+                            + Json.quote(token) + "}";
+        }
         return "{\"type\":\"done\",\"ok\":false,\"error\":"
                 + Json.quote(error == null ? "import_failed" : error) + "}";
     }
@@ -433,16 +479,187 @@ final class DevPush {
         return (a == null ? "" : a) + "\n" + (b == null ? "" : b);
     }
 
+    // ------------------------------------------------- pairing token
+
+    /** Authorised hot-sync pairs kept (iOS parity). */
+    static final int MAX_GRANTS = 64;
+
+    /**
+     * One persisted auto-sync authorisation. tokenHash is the
+     * SHA-256 of the issued pairing token ("" for pre-token
+     * legacy records, which no longer auto-sync until
+     * re-authorised); permissions is the declared set the user
+     * approved. The token itself is never stored.
+     */
+    static final class Grant {
+        String sender;
+        String projectId;
+        String tokenHash = "";
+        final List<String> permissions = new ArrayList<>();
+    }
+
+    /** A well-formed token/hash is exactly 64 hex chars; anything
+     *  else normalises to null (never matches, manual confirm). */
+    static String normalizePairToken(String value) {
+        if (!isSha256Hex(value)) return null;
+        return value.toLowerCase(Locale.ROOT);
+    }
+
+    /** Fresh 256-bit pairing token, 64 lowercase hex chars. */
+    static String newPairToken() {
+        byte[] raw = new byte[32];
+        new SecureRandom().nextBytes(raw);
+        return hex(raw);
+    }
+
+    /** SHA-256 hex of a token — the only form ever persisted. */
+    static String pairTokenHash(String token) {
+        String clean = normalizePairToken(token);
+        if (clean == null) return null;
+        try {
+            return hex(MessageDigest.getInstance("SHA-256").digest(
+                    clean.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return null; // SHA-256 is guaranteed on Android/JVM
+        }
+    }
+
+    /** Declared permissions, cleaned the same way on the way in
+     *  (authorise) and on later pushes (subset check): trimmed
+     *  display text, lowercased like PackageManifest, deduped,
+     *  capped. */
+    static List<String> cleanPermissions(List<String> perms) {
+        List<String> out = new ArrayList<>();
+        if (perms == null) return out;
+        for (String p : perms) {
+            if (out.size() >= 32) break;
+            String s = sanitizeDisplay(p, 40, null);
+            if (s == null) continue;
+            s = s.toLowerCase(Locale.ROOT);
+            if (!out.contains(s)) out.add(s);
+        }
+        return out;
+    }
+
+    /** Permissions the header declares (empty without a manifest). */
+    static List<String> claimedPermissions(Header header) {
+        return header == null || header.manifest == null
+                ? new ArrayList<>()
+                : cleanPermissions(header.manifest.permissions);
+    }
+
+    /**
+     * Grant record encoding for the persisted StringSet:
+     * sender \n projectId \n tokenHash \n perm \n perm...
+     * (no field can contain a newline after sanitising).
+     * Pre-token records are just sender \n projectId and decode
+     * with an empty tokenHash.
+     */
+    static String encodeGrant(String sender, String projectId,
+                              String tokenHash,
+                              List<String> permissions) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(sender == null ? "" : sender).append('\n')
+                .append(projectId == null ? "" : projectId).append('\n');
+        String hash = normalizePairToken(tokenHash);
+        sb.append(hash == null ? "" : hash);
+        for (String perm : cleanPermissions(permissions)) {
+            sb.append('\n').append(perm);
+        }
+        return sb.toString();
+    }
+
+    /** Decode one persisted grant record; null when malformed
+     *  (such records authorise nothing and only await clearing
+     *  or re-authorisation). */
+    static Grant decodeGrant(String record) {
+        if (record == null) return null;
+        String[] f = record.split("\n", -1);
+        if (f.length < 2 || f[0].isEmpty() || f[0].length() > 64
+                || f[1].isEmpty() || f[1].length() > 128) {
+            return null;
+        }
+        Grant g = new Grant();
+        g.sender = f[0];
+        g.projectId = f[1];
+        if (f.length >= 3) {
+            String hash = normalizePairToken(f[2]);
+            g.tokenHash = hash == null ? "" : hash;
+            List<String> perms = new ArrayList<>();
+            for (int i = 3; i < f.length && perms.size() < 32; i++) {
+                perms.add(f[i]);
+            }
+            g.permissions.addAll(cleanPermissions(perms));
+        }
+        return g;
+    }
+
+    /**
+     * Grant set after (re-)authorising sender+projectId: any
+     * previous record for the pair (including a legacy one) is
+     * replaced, so re-authorising rotates the token and
+     * invalidates the previously issued one. Bounded to
+     * MAX_GRANTS; the persisted set is unordered, so overflow
+     * drops an arbitrary other pair, which then simply falls
+     * back to manual confirmation (iOS drops the oldest).
+     */
+    static Set<String> updatedGrants(Set<String> existing,
+                                     String sender, String projectId,
+                                     String tokenHash,
+                                     List<String> permissions) {
+        Set<String> out = new LinkedHashSet<>();
+        if (existing != null) {
+            for (String record : existing) {
+                Grant g = decodeGrant(record);
+                if (g != null && g.sender.equals(sender)
+                        && g.projectId.equals(projectId)) {
+                    continue; // replaced below
+                }
+                out.add(record);
+            }
+        }
+        out.add(encodeGrant(sender, projectId, tokenHash, permissions));
+        // The just-authorised record is last, so trimming from
+        // the front can never evict it.
+        while (out.size() > MAX_GRANTS) {
+            out.remove(out.iterator().next());
+        }
+        return out;
+    }
+
     /**
      * Hot-sync decision (protocol): silent receive only when the
-     * push is marked hot, the global auto-sync switch is on, and
-     * the user previously granted this exact sender+projectId.
+     * push is marked hot, the global auto-sync switch is on, the
+     * user previously granted this exact sender+projectId, the
+     * header presents that grant's pairing token (compared by
+     * SHA-256, constant-time), and the declared permissions
+     * have not grown beyond what the user approved.
+     * sender/projectId alone are self-reported and prove
+     * nothing; no/invalid token (including every legacy grant)
+     * falls back to manual confirmation.
      */
     static boolean shouldAutoAccept(boolean hot, boolean autoSyncEnabled,
-                                    java.util.Set<String> grants,
-                                    String sender, String projectId) {
-        return hot && autoSyncEnabled && grants != null
-                && grants.contains(pairKey(sender, projectId));
+                                    Set<String> grants,
+                                    String sender, String projectId,
+                                    String pairToken,
+                                    List<String> claimedPermissions) {
+        if (!hot || !autoSyncEnabled || grants == null) return false;
+        String tokenHash = pairTokenHash(pairToken);
+        if (tokenHash == null) return false; // no token: confirm
+        List<String> claimed = cleanPermissions(claimedPermissions);
+        for (String record : grants) {
+            Grant g = decodeGrant(record);
+            if (g == null || !g.sender.equals(sender)
+                    || !g.projectId.equals(projectId)
+                    || g.tokenHash.isEmpty()) {
+                continue;
+            }
+            if (!constantTimeEquals(tokenHash, g.tokenHash)) continue;
+            // The token identifies this grant; its approved set
+            // bounds what may arrive silently.
+            return g.permissions.containsAll(claimed);
+        }
+        return false;
     }
 
     // --------------------------------------------------------- display
@@ -472,9 +689,18 @@ final class DevPush {
         if (id == null) return null;
         String s = id.trim();
         if (s.isEmpty() || s.length() > 128) return null;
+        // Whitelist (fuzz F14): ids are mapping keys today, but
+        // must never be usable as a path segment tomorrow, so
+        // '/', "\\" and ".." are refused outright.
+        if (s.contains("..") || s.startsWith(".")) return null;
         for (int i = 0; i < s.length(); i++) {
             char c = s.charAt(i);
-            if (c <= ' ' || c == 0x7F) return null;
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_' || c == '.'
+                    || c == ':';
+            if (!ok) return null;
         }
         return s;
     }

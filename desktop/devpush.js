@@ -18,13 +18,19 @@ const { crc32 } = require('./zip.js');
 
 const SERVICE = '_stardock-dev._tcp.local';
 const MAX_SIZE = 200 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 64 * 1024; // 接收端回行上限：超限断开，防无换行洪水撑爆主进程
+const MAX_PACK_FILES = 10000;
+const MAX_PACK_DEPTH = 32;
 
 /* ---------------- ZIP 写（.stardock 打包） ---------------- */
 function zipStore(entries) { // entries: [{name, data:Buffer}]
+  if (entries.length > 65535) throw new Error('文件数量过多（>65535）');
   const chunks = [], central = [];
   let offset = 0;
   for (const e of entries) {
     const name = Buffer.from(e.name, 'utf8');
+    if (name.length > 65535) throw new Error('文件名过长：' + e.name.slice(0, 80));
+    if (e.data.length > 0xffffffff) throw new Error('单文件过大（>4GB）：' + e.name);
     const crc = crc32(e.data);
     let method = 8, body;
     try { body = zlib.deflateRawSync(e.data, { level: 6 }); } catch (_) { method = 0; body = e.data; }
@@ -51,14 +57,30 @@ function zipStore(entries) { // entries: [{name, data:Buffer}]
   return Buffer.concat([...chunks, cenBuf, end]);
 }
 
-function listFiles(dir, base, out) {
-  out = out || []; base = base || dir;
-  for (const name of fs.readdirSync(dir)) {
-    if (name === '.DS_Store' || name === '.git' || name === 'node_modules') continue;
-    const full = path.join(dir, name), st = fs.lstatSync(full);
-    if (st.isSymbolicLink()) continue;
-    if (st.isDirectory()) listFiles(full, base, out);
-    else out.push({ rel: path.relative(base, full).split(path.sep).join('/'), full });
+/** 迭代扫描文件夹（深度/数量/总量上限），只收普通文件，跳过符号链接与 FIFO 等。 */
+function listFiles(dir, maxSize) {
+  const out = [];
+  let totalBytes = 0;
+  const stack = [{ dir, rel: '', depth: 0 }];
+  while (stack.length) {
+    const cur = stack.pop();
+    if (cur.depth > MAX_PACK_DEPTH) throw new Error('文件夹嵌套太深（>' + MAX_PACK_DEPTH + ' 层）');
+    for (const name of fs.readdirSync(cur.dir)) {
+      if (name === '.DS_Store' || name === '.git' || name === 'node_modules') continue;
+      const full = path.join(cur.dir, name);
+      const rel = cur.rel ? cur.rel + '/' + name : name;
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        stack.push({ dir: full, rel, depth: cur.depth + 1 });
+      } else if (st.isFile()) {
+        totalBytes += st.size;
+        if (totalBytes > maxSize) throw new Error('项目总量超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
+        out.push({ rel, full, size: st.size });
+        if (out.length > MAX_PACK_FILES) throw new Error('文件数量过多（>' + MAX_PACK_FILES + '）');
+      }
+      // FIFO/socket/设备文件跳过，绝不打开（打开 FIFO 无写入端会永久阻塞）
+    }
   }
   return out;
 }
@@ -77,9 +99,11 @@ function titleOf(html, fallback) {
 /** 把 HTML/ZIP/文件夹/.stardock 打成 .stardock，返回 {buffer, manifest, name, projectId} */
 function packProject(sourcePath, opts) {
   opts = opts || {};
+  const maxSize = opts.maxSize || MAX_SIZE;
   const st = fs.statSync(sourcePath);
   let entries = [], manifest = null, baseName = path.basename(sourcePath).replace(/\.(html?|zip|stardock)$/i, '');
   if (st.isFile() && /\.stardock$/i.test(sourcePath)) {
+    if (st.size > maxSize) throw new Error('包超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
     const buffer = fs.readFileSync(sourcePath);
     try {
       const { listEntries, extractEntry } = require('./zip.js');
@@ -87,23 +111,33 @@ function packProject(sourcePath, opts) {
       const man = ents.find((e) => e.name === 'manifest.json');
       if (man) manifest = JSON.parse(extractEntry(buffer, man).toString('utf8'));
     } catch (_) {}
-    return finish(buffer, manifest, baseName, sourcePath, opts);
+    return finish(buffer, manifest, baseName, sourcePath, opts, maxSize);
   }
   if (st.isDirectory()) {
-    entries = listFiles(sourcePath).map((f) => ({ name: f.rel, data: fs.readFileSync(f.full) }));
+    // 先扫描统计总量/数量，超限在读入内存前就报错
+    entries = listFiles(sourcePath, maxSize).map((f) => ({ name: f.rel, data: fs.readFileSync(f.full) }));
   } else if (/\.zip$/i.test(sourcePath)) {
+    if (st.size > maxSize) throw new Error('ZIP 超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
     const { listEntries, extractEntry } = require('./zip.js');
     const buf = fs.readFileSync(sourcePath);
-    entries = listEntries(buf).filter((e) => !e.name.endsWith('/'))
-      .map((e) => ({ name: e.name, data: extractEntry(buf, e) }));
+    const ents = listEntries(buf).filter((e) => !e.name.endsWith('/'));
+    let declared = 0;
+    for (const e of ents) {
+      declared += e.size;
+      if (declared > maxSize) throw new Error('ZIP 解压总量超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
+    }
+    entries = ents.map((e) => ({ name: e.name, data: extractEntry(buf, e) }));
   } else if (/\.html?$/i.test(sourcePath)) {
+    if (st.size > maxSize) throw new Error('HTML 超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
     entries = [{ name: 'index.html', data: fs.readFileSync(sourcePath) }];
   } else throw new Error('只支持 HTML / ZIP / 文件夹 / .stardock');
   const names = entries.map((e) => e.name);
   const entry = pickEntry(names);
   if (!entry) throw new Error('没有找到 HTML 入口文件');
   const existing = entries.find((e) => e.name === 'manifest.json');
-  if (existing) { try { manifest = JSON.parse(existing.data.toString('utf8')); } catch (_) {} }
+  if (existing && existing.data.length <= 1024 * 1024) {
+    try { manifest = JSON.parse(existing.data.toString('utf8')); } catch (_) {}
+  }
   if (!manifest) {
     const entryData = entries.find((e) => e.name === entry).data.toString('utf8');
     manifest = {
@@ -116,10 +150,10 @@ function packProject(sourcePath, opts) {
     };
     entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2)) });
   }
-  return finish(zipStore(entries), manifest, manifest.name || baseName, sourcePath, opts);
+  return finish(zipStore(entries), manifest, manifest.name || baseName, sourcePath, opts, maxSize);
 }
-function finish(buffer, manifest, name, sourcePath, opts) {
-  if (buffer.length > MAX_SIZE) throw new Error('包超过 200MB 上限');
+function finish(buffer, manifest, name, sourcePath, opts, maxSize) {
+  if (buffer.length > (maxSize || MAX_SIZE)) throw new Error('包超过 ' + Math.round((maxSize || MAX_SIZE) / 1048576) + 'MB 上限');
   const projectId = opts.projectId ||
     crypto.createHash('sha256').update(path.resolve(sourcePath)).digest('hex').slice(0, 16);
   return { buffer, manifest, name, projectId,
@@ -196,9 +230,10 @@ function discoverPhones(timeoutMs) {
     sock.on('message', (msg, rinfo) => {
       let recs; try { recs = parseDns(msg); } catch (_) { return; }
       for (const r of recs) {
-        if (r.type === 33) srvs.set(r.name, { port: r.port, target: r.target, from: rinfo.address });
-        if (r.type === 1) addrs.set(r.name, r.address);
-        if (r.type === 16) txts.set(r.name, r.txt);
+        // 发现表上限：局域网伪造实例洪水不能撑大内存
+        if (r.type === 33 && (srvs.has(r.name) || srvs.size < 128)) srvs.set(r.name, { port: r.port, target: r.target, from: rinfo.address });
+        if (r.type === 1 && (addrs.has(r.name) || addrs.size < 128)) addrs.set(r.name, r.address);
+        if (r.type === 16 && (txts.has(r.name) || txts.size < 128)) txts.set(r.name, r.txt);
       }
     });
     sock.bind(0, () => {
@@ -207,31 +242,156 @@ function discoverPhones(timeoutMs) {
         Buffer.from([0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]),
         encodeName(SERVICE), Buffer.from([0, 12, 0, 1])
       ]);
-      sock.send(q, 5353, '224.0.0.251');
+      try { sock.send(q, 5353, '224.0.0.251'); } catch (_) {}
       setTimeout(() => { try { sock.send(q, 5353, '224.0.0.251'); } catch (_) {} }, 700);
     });
     setTimeout(finish, timeoutMs || 2500);
   });
 }
 
+/* ---------------- 配对令牌（热同步自动确认凭据） ----------------
+ * 手机在用户授权自动同步且导入成功后，于 done 回复发放 pairToken
+ * （64 位小写 hex，256-bit 随机；手机只存其 SHA-256）。桌面按
+ * sender+projectId 存本地文件（权限 600），之后热推送在 header 回传
+ * pairToken，手机校验匹配才免确认；无令牌/令牌失效一律降级为手机
+ * 手动确认，不影响导入流程。令牌绝不进日志、不回传渲染层：
+ * pushOnce 解析 done 时即剥离，只经 onPairToken 交给存储层。 */
+const PAIR_TOKEN_RE = /^[0-9a-f]{64}$/;
+const MAX_PAIR_TOKENS = 64; // 与手机授权记录上限对齐
+const MAX_TOKEN_STORE_BYTES = 256 * 1024;
+
+/** 规范化令牌：字符串转小写后须恰为 64 hex，否则 null（与手机口径一致）。 */
+function normalizePairToken(value) {
+  if (typeof value !== 'string') return null;
+  const lower = value.toLowerCase();
+  return PAIR_TOKEN_RE.test(lower) ? lower : null;
+}
+
+/**
+ * 配对令牌本地存储：JSON 文件 {version, tokens:{sender\nprojectId:{token,updatedAt}}}。
+ * 写盘走唯一 tmp（mode 600）+fsync+rename，落盘文件权限恒为 600；
+ * 读盘限大小/校验形状，损坏按空表处理（降级手动确认，下次发放覆盖修复）。
+ * get/set 失败不抛错打断推送：get 返回 null、set 返回 false。
+ */
+function createPairTokenStore(filePath) {
+  const keyOf = (sender, projectId) =>
+    String(sender == null ? '' : sender).slice(0, 200) + '\n' +
+    String(projectId == null ? '' : projectId).slice(0, 200);
+  function load() {
+    try {
+      const st = fs.lstatSync(filePath);
+      if (!st.isFile() || st.size > MAX_TOKEN_STORE_BYTES) return {};
+      const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+          !raw.tokens || typeof raw.tokens !== 'object' || Array.isArray(raw.tokens)) {
+        return {};
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(raw.tokens)) {
+        if (!v || typeof v !== 'object') continue;
+        const token = normalizePairToken(v.token);
+        if (!token) continue;
+        out[k.slice(0, 512)] = {
+          token,
+          updatedAt: typeof v.updatedAt === 'number' && Number.isFinite(v.updatedAt)
+            ? v.updatedAt : 0
+        };
+      }
+      return out;
+    } catch (e) { return {}; }
+  }
+  function save(tokens) {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true });
+    const entries = Object.entries(tokens)
+      .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0))
+      .slice(0, MAX_PAIR_TOKENS);
+    const data = JSON.stringify(
+      { version: 1, tokens: Object.fromEntries(entries) }, null, 2);
+    const tmp = filePath + '.tmp-' + process.pid + '-' +
+      crypto.randomBytes(6).toString('hex');
+    try {
+      const fd = fs.openSync(tmp, 'w', 0o600);
+      try { fs.writeFileSync(fd, data); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+      fs.renameSync(tmp, filePath);
+      try { fs.chmodSync(filePath, 0o600); } catch (e) { /* Windows 等平台尽力而为 */ }
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+      throw e;
+    }
+  }
+  return {
+    get(sender, projectId) {
+      const rec = load()[keyOf(sender, projectId)];
+      return rec ? rec.token : null;
+    },
+    set(sender, projectId, token) {
+      const clean = normalizePairToken(token);
+      if (!clean) return false;
+      try {
+        const tokens = load();
+        tokens[keyOf(sender, projectId)] = { token: clean, updatedAt: Date.now() };
+        save(tokens);
+        return true;
+      } catch (e) { return false; }
+    },
+    delete(sender, projectId) {
+      try {
+        const tokens = load();
+        if (!tokens[keyOf(sender, projectId)]) return false;
+        delete tokens[keyOf(sender, projectId)];
+        save(tokens);
+        return true;
+      } catch (e) { return false; }
+    }
+  };
+}
+
 /* ---------------- TCP 直推（确认后传 + 重试） ---------------- */
 function pushOnce(target, pkg, opts) {
+  opts = opts || {};
+  const maxResponseBytes = opts.maxResponseBytes || MAX_RESPONSE_BYTES;
   return new Promise((resolve, reject) => {
     const sock = net.connect(target.port, target.host);
-    let buf = '', phase = 'wait-accept', settled = false;
-    const fail = (e) => { if (!settled) { settled = true; try { sock.destroy(); } catch (_) {} reject(e); } };
-    const ok = (v) => { if (!settled) { settled = true; try { sock.end(); } catch (_) {} resolve(v); } };
-    sock.setTimeout(opts.confirmTimeoutMs || 60000, () => fail(new Error('等待手机确认超时')));
+    let buf = '', phase = 'wait-accept', settled = false, deadline = null;
+    const fail = (e) => {
+      if (!settled) { settled = true; clearTimeout(deadline); try { sock.destroy(); } catch (_) {} reject(e); }
+    };
+    const ok = (v) => {
+      if (!settled) { settled = true; clearTimeout(deadline); try { sock.end(); } catch (_) {} resolve(v); }
+    };
+    // 绝对截止（非空闲超时）：滴漏数据不能无限续命
+    const armDeadline = (ms, msg) => {
+      clearTimeout(deadline);
+      deadline = setTimeout(() => fail(new Error(msg)), ms);
+      if (deadline.unref) deadline.unref();
+    };
+    armDeadline(opts.confirmTimeoutMs || 60000, '等待手机确认超时');
     sock.on('error', fail);
+    const sender = opts.sender || os.hostname();
     sock.on('connect', () => {
       const head = {
         type: 'dev-push', v: 1, projectId: pkg.projectId, name: pkg.name,
         fileName: pkg.name + '.stardock', size: pkg.buffer.length, sha256: pkg.sha256,
-        manifest: pkg.manifest, sender: opts.sender || os.hostname(), hot: !!opts.hot
+        manifest: pkg.manifest, sender, hot: !!opts.hot
       };
+      // 仅热推送回传配对令牌（手机据此免确认）；无令牌不带字段，
+      // 手机降级手动确认。手动推送不发令牌，减少明文信道暴露面。
+      if (opts.hot && opts.pairTokenStore) {
+        try {
+          const token = normalizePairToken(
+            opts.pairTokenStore.get(sender, pkg.projectId));
+          if (token) head.pairToken = token;
+        } catch (e) { /* 存储异常按无令牌降级 */ }
+      }
       sock.write(JSON.stringify(head) + '\n');
     });
     sock.on('data', (chunk) => {
+      // 接收缓冲上限：无换行洪水超限即断开，防主进程 OOM
+      if (buf.length + chunk.length > maxResponseBytes) {
+        return fail(Object.assign(new Error('手机响应异常（数据过长），已断开'), { rejected: true }));
+      }
       buf += chunk.toString('utf8');
       let idx;
       while ((idx = buf.indexOf('\n')) >= 0) {
@@ -240,7 +400,8 @@ function pushOnce(target, pkg, opts) {
         if (phase === 'wait-accept') {
           if (msg.type === 'reject') return fail(Object.assign(new Error('手机拒绝了导入'), { rejected: true }));
           if (msg.type !== 'accept') continue;
-          phase = 'sending'; sock.setTimeout(120000);
+          phase = 'sending';
+          armDeadline(opts.sendTimeoutMs || 120000, '发送超时');
           let sent = 0; const total = pkg.buffer.length;
           const step = () => {
             while (sent < total) {
@@ -252,7 +413,18 @@ function pushOnce(target, pkg, opts) {
           };
           step();
         } else if (phase === 'sending') {
-          if (msg.type === 'done') return msg.ok ? ok(msg) : fail(new Error(msg.error || '手机导入失败'));
+          if (msg.type === 'done') {
+            if (!msg.ok) return fail(new Error(msg.error || '手机导入失败'));
+            // 手机发放/轮换的配对令牌：校验后存本地（sender+projectId），
+            // 并从结果中剥离——令牌不进日志、不回渲染层。存储失败不算推送失败。
+            const issued = normalizePairToken(msg.pairToken);
+            delete msg.pairToken;
+            if (issued && opts.pairTokenStore) {
+              try { opts.pairTokenStore.set(sender, pkg.projectId, issued); }
+              catch (e) { /* 下次手动确认重新发放 */ }
+            }
+            return ok(msg);
+          }
         }
       }
     });
@@ -285,23 +457,31 @@ function lanIp() {
 function serveOnce(pkg, ttlMs) {
   return new Promise((resolve, reject) => {
     const token = crypto.randomBytes(12).toString('hex');
-    let used = false;
+    let used = false, timer = null, settled = false;
+    const shutdown = () => {
+      clearTimeout(timer);
+      try { server.close(); } catch (_) {}
+      try { if (server.closeAllConnections) server.closeAllConnections(); } catch (_) {}
+    };
     const server = http.createServer((req, res) => {
       if (used || req.url !== '/d/' + token) { res.writeHead(410); return res.end('gone'); }
       used = true;
+      res.on('error', shutdown);
+      res.on('close', () => { if (!res.writableFinished) shutdown(); });
       res.writeHead(200, { 'Content-Type': 'application/octet-stream',
         'Content-Length': pkg.buffer.length, 'X-StarDock-Sha256': pkg.sha256,
         'X-StarDock-Name': encodeURIComponent(pkg.name) });
-      res.end(pkg.buffer, () => { server.close(); });
+      res.end(pkg.buffer, shutdown);
     });
-    server.on('error', reject);
+    server.on('error', (e) => { if (!settled) { settled = true; reject(e); } });
     server.listen(0, '0.0.0.0', () => {
+      settled = true;
       const port = server.address().port;
       const url = 'http://' + lanIp() + ':' + port + '/d/' + token;
-      const timer = setTimeout(() => { try { server.close(); } catch (_) {} }, ttlMs || 600000);
+      timer = setTimeout(shutdown, ttlMs || 600000);
       if (timer.unref) timer.unref();
       resolve({ url, qrText: 'stardock://import?url=' + encodeURIComponent(url),
-        expiresAt: Date.now() + (ttlMs || 600000), close: () => { clearTimeout(timer); try { server.close(); } catch (_) {} } });
+        expiresAt: Date.now() + (ttlMs || 600000), close: shutdown });
     });
   });
 }
@@ -428,4 +608,6 @@ function qrSvg(text, scale) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${dim}" height="${dim}" viewBox="0 0 ${dim} ${dim}"><rect width="${dim}" height="${dim}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
 }
 
-module.exports = { packProject, discoverPhones, pushToPhone, serveOnce, qrMatrix, qrSvg, lanIp, SERVICE, MAX_SIZE };
+module.exports = { packProject, discoverPhones, pushToPhone, serveOnce, qrMatrix, qrSvg, lanIp, SERVICE, MAX_SIZE,
+  createPairTokenStore, normalizePairToken,
+  _internals: { pushOnce, listFiles, zipStore, MAX_RESPONSE_BYTES } };

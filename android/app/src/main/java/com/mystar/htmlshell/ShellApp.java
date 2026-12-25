@@ -41,7 +41,13 @@ public class ShellApp extends Application {
                 return;
             }
             SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-            String id = prefs.getString(KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
+            String id;
+            try {
+                id = prefs.getString(KEY_CURRENT_PROFILE,
+                        Profiles.DEFAULT_ID);
+            } catch (Throwable e) {
+                id = Profiles.DEFAULT_ID;
+            }
             String suffix = "p_" + Profiles.sanitize(id);
             if (Build.VERSION.SDK_INT >= 28) {
                 try {

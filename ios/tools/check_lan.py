@@ -36,8 +36,8 @@ header = (ROOT / 'HSLAN.h').read_text(encoding='utf-8')
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.9.1'
-      and info['CFBundleVersion'] == '391', 'version 3.9.1 (391)')
+check(info['CFBundleShortVersionString'] == '3.9.2'
+      and info['CFBundleVersion'] == '392', 'version 3.9.2 (392)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged (in-place upgrade keeps data)')
 check('_stardock._tcp' in info.get('NSBonjourServices', []),
@@ -48,7 +48,7 @@ check('局域网联机' in info.get('NSLocalNetworkUsageDescription', ''),
 for needle, msg in [
     ('_stardock._tcp.', 'Bonjour type _stardock._tcp.'),
     ('StarDock-%@', 'instance name StarDock-<shortid>'),
-    ('@"v": [@"1"', 'TXT v=1'),
+    ('@"v": HSLANTXTData(@"1")', 'TXT v=1'),
     ('@"room":', 'TXT room'),
     ('@"host":', 'TXT host'),
     ('256 * 1024', '256KB per-line cap [framing.exactly-256kb-passes]'),

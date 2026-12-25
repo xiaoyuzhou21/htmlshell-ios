@@ -399,4 +399,7 @@
     <string name="devpush_hot_synced">Hot-synced \"%1$s\"</string>
     <string name="devpush_synced_other">\"%1$s\" synced to its profile</string>
     <string name="devpush_busy">Another push is being processed; please retry shortly.</string>
+    <string name="import_duplicate_entry">The ZIP contains duplicate entries, so its contents cannot be confirmed. Rejected; your existing site is untouched.</string>
+    <string name="import_too_deep">The ZIP folder nesting is too deep. Rejected; your existing site is untouched.</string>
+    <string name="pkg_unknown_more">And %1$d more unknown permissions (will not be granted)</string>
 </resources>

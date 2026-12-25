@@ -104,8 +104,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <signal.h>
+#import <math.h>
 #import <execinfo.h>
 #import <fcntl.h>
+#import <sys/stat.h>
+#import <limits.h>
 #import <unistd.h>
 #import <string.h>
 #import <sys/utsname.h>
@@ -114,6 +117,141 @@
 #import "HSLAN.h"
 #import "HSDevPush.h"
 #import "zip_min.h"
+#import <ImageIO/ImageIO.h>
+
+#pragma mark - Untrusted input helpers (crash audit 2026-12-25)
+
+// Every value arriving from a web page, the LAN, an imported package
+// or a persisted file is untrusted: containers were checked, fields
+// often were not, and NSDictionary/NSArray raise on boolValue /
+// integerValue / isEqualToString:. Route field access through these.
+static NSString *HSTruncateComposed(NSString *text, NSUInteger maxLength) {
+    if (![text isKindOfClass:NSString.class]) return @"";
+    if (text.length <= maxLength) return text;
+    NSUInteger end = 0;
+    while (end < text.length) {
+        NSRange range = [text rangeOfComposedCharacterSequenceAtIndex:end];
+        if (NSMaxRange(range) > maxLength) break;
+        end = NSMaxRange(range);
+    }
+    return [text substringToIndex:end];
+}
+static NSString *HSStringValue(id value, NSUInteger maxLength) {
+    if (![value isKindOfClass:NSString.class]) return nil;
+    return HSTruncateComposed((NSString *)value, maxLength);
+}
+static BOOL HSBoolValue(id value, BOOL fallback) {
+    return [value isKindOfClass:NSNumber.class]
+        ? [value boolValue] : fallback;
+}
+static double HSDoubleValue(id value, double fallback) {
+    if (![value isKindOfClass:NSNumber.class]) return fallback;
+    double v = [value doubleValue];
+    return isfinite(v) ? v : fallback;
+}
+static NSInteger HSIntegerValue(id value, NSInteger fallback) {
+    return [value isKindOfClass:NSNumber.class]
+        ? [value integerValue] : fallback;
+}
+// Display strings from packages/peers: strip controls and bidi
+// overrides so a confirm dialog cannot be visually spoofed.
+static NSString *HSSanitizedDisplayString(id value, NSUInteger maxLength) {
+    NSString *text = HSStringValue(value, maxLength * 2);
+    if (!text) return @"";
+    NSMutableString *out = [NSMutableString string];
+    NSUInteger i = 0;
+    while (i < text.length) {
+        NSRange range = [text rangeOfComposedCharacterSequenceAtIndex:i];
+        unichar c = [text characterAtIndex:i];
+        i = NSMaxRange(range);
+        if (c < 0x20 || c == 0x7f ||
+            (c >= 0x202A && c <= 0x202E) ||
+            (c >= 0x2066 && c <= 0x2069) || c == 0xFEFF)
+            continue;
+        if (out.length + range.length > maxLength) break;
+        [out appendString:[text substringWithRange:range]];
+    }
+    return [out stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+}
+// Linear bracket-depth pre-scan so deeply nested JSON is rejected
+// before NSJSONSerialization recurses on it.
+static BOOL HSJSONDepthOK(NSData *data, NSUInteger maxDepth) {
+    const uint8_t *bytes = data.bytes;
+    NSUInteger depth = 0;
+    BOOL inString = NO, escaped = NO;
+    for (NSUInteger i = 0; i < data.length; i++) {
+        uint8_t c = bytes[i];
+        if (inString) {
+            if (escaped) escaped = NO;
+            else if (c == 0x5C) escaped = YES;
+            else if (c == '"') inString = NO;
+            continue;
+        }
+        if (c == '"') inString = YES;
+        else if (c == '{' || c == '[') {
+            if (++depth > maxDepth) return NO;
+        } else if (c == '}' || c == ']') {
+            if (depth > 0) depth--;
+        }
+    }
+    return YES;
+}
+static id HSParseJSONData(NSData *data) {
+    if (!data.length || !HSJSONDepthOK(data, 100)) return nil;
+    return [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+}
+// Read a file only when its on-disk size is within the cap (stat
+// first, never "read 2GiB then check"). nil when missing/oversize;
+// *oversizeOut distinguishes the two when non-NULL.
+static NSData *HSLimitedFileData(NSString *path,
+                                 unsigned long long maxBytes,
+                                 BOOL *oversizeOut) {
+    if (oversizeOut) *oversizeOut = NO;
+    if (!path.length) return nil;
+    NSDictionary *attrs = [NSFileManager.defaultManager
+        attributesOfItemAtPath:path error:nil];
+    if (!attrs) return nil;
+    unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+    if (size > maxBytes) {
+        if (oversizeOut) *oversizeOut = YES;
+        return nil;
+    }
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!handle) return nil;
+    NSData *data = [handle readDataOfLength:(NSUInteger)maxBytes + 1];
+    [handle closeFile];
+    if (data.length > maxBytes) { // grew between stat and read
+        if (oversizeOut) *oversizeOut = YES;
+        return nil;
+    }
+    return data;
+}
+// Decode an image with a pixel cap via ImageIO thumbnails: a small
+// file with huge pixel dimensions must not OOM on decode.
+static UIImage *HSSafeImageAtPath(NSString *path, CGFloat maxPixel) {
+    if (!path.length) return nil;
+    NSDictionary *attrs = [NSFileManager.defaultManager
+        attributesOfItemAtPath:path error:nil];
+    unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+    if (size == 0 || size > 32ULL * 1024 * 1024) return nil;
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageSourceRef source =
+        CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+    if (!source) return nil;
+    NSDictionary *options = @{
+        (NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+        (NSString *)kCGImageSourceThumbnailMaxPixelSize: @(maxPixel),
+        (NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+    };
+    CGImageRef image = CGImageSourceCreateThumbnailAtIndex(
+        source, 0, (__bridge CFDictionaryRef)options);
+    CFRelease(source);
+    if (!image) return nil;
+    UIImage *result = [UIImage imageWithCGImage:image];
+    CGImageRelease(image);
+    return result;
+}
 
 #pragma mark - Language policy (Chinese default, v3.2.1)
 
@@ -180,6 +318,14 @@ static NSString *HSLocalizedString(NSString *key) {
 #pragma mark - Theme tokens (UI 设计规格 §1.2)
 
 static UIColor *HSColor(NSString *hex) {
+    // Page theme colours reach here: nil/non-string must not become
+    // a dictionary key, and the cache is bounded (theme floods).
+    if (![hex isKindOfClass:NSString.class] || hex.length != 6 ||
+        [hex rangeOfCharacterFromSet:
+            [[NSCharacterSet characterSetWithCharactersInString:
+                @"0123456789abcdefABCDEF"] invertedSet]].location
+            != NSNotFound)
+        return UIColor.blackColor;
     // v3.4: token colours are requested on every glass refresh/layout;
     // cache parsed colours instead of re-scanning hex each time.
     static NSMutableDictionary<NSString *, UIColor *> *cache;
@@ -188,6 +334,7 @@ static UIColor *HSColor(NSString *hex) {
     @synchronized (cache) {
         UIColor *hit = cache[hex];
         if (hit) return hit;
+        if (cache.count > 256) [cache removeAllObjects];
     }
     unsigned v = 0;
     [[NSScanner scannerWithString:[hex stringByReplacingOccurrencesOfString:@"#"
@@ -338,9 +485,23 @@ static NSString *HSRecentLogText(void) {
     }
     NSString *path = [DocumentsDirectory()
         stringByAppendingPathComponent:@"HTMLShell-diagnostics.log"];
-    NSString *file = [NSString stringWithContentsOfFile:path
-                                               encoding:NSUTF8StringEncoding
-                                                  error:nil];
+    // Tail only: the log file is externally writable (file sharing)
+    // and must not be read whole into memory.
+    NSString *file = nil;
+    {
+        NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
+        if (h) {
+            unsigned long long size = [h seekToEndOfFile];
+            unsigned long long tail = MIN(size, 65536ULL);
+            [h seekToFileOffset:size - tail];
+            NSData *data = [h readDataOfLength:(NSUInteger)tail];
+            [h closeFile];
+            file = [[NSString alloc] initWithData:data
+                                         encoding:NSUTF8StringEncoding]
+                ?: [[NSString alloc] initWithData:data
+                                         encoding:NSISOLatin1StringEncoding];
+        }
+    }
     if (file.length) {
         NSArray<NSString *> *all = [file componentsSeparatedByString:@"\n"];
         NSUInteger from = all.count > 200 ? all.count - 200 : 0;
@@ -474,15 +635,27 @@ static void HSInstallCrashHandlers(void) {
     const char *utf8 = path.UTF8String;
     if (utf8) {
         strncpy(HSCrashPathC, utf8, sizeof(HSCrashPathC) - 1);
-        HSCrashPathC[sizeof(HSCrashPathC) - 1] = '\0';
+        HSCrashPathC[sizeof(HSCrashPathC) - 1] = 0;
     }
     HSPreviousExceptionHandler = NSGetUncaughtExceptionHandler();
     NSSetUncaughtExceptionHandler(HSUncaughtExceptionHandler);
-    signal(SIGABRT, HSSignalHandler);
-    signal(SIGSEGV, HSSignalHandler);
-    signal(SIGBUS, HSSignalHandler);
-    signal(SIGILL, HSSignalHandler);
-    signal(SIGFPE, HSSignalHandler);
+    // Alternate stack so the handler still runs after a stack
+    // overflow (SIGSEGV on the exhausted main stack otherwise
+    // faults again inside the handler).
+    static char altStack[65536];
+    stack_t ss = {.ss_sp = altStack, .ss_size = sizeof(altStack),
+                  .ss_flags = 0};
+    sigaltstack(&ss, NULL);
+    struct sigaction action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = HSSignalHandler;
+    action.sa_flags = SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGABRT, &action, NULL);
+    sigaction(SIGSEGV, &action, NULL);
+    sigaction(SIGBUS, &action, NULL);
+    sigaction(SIGILL, &action, NULL);
+    sigaction(SIGFPE, &action, NULL);
 }
 
 // Directory stats: file count + total bytes (recursive, follows no symlinks
@@ -493,11 +666,15 @@ static void HSDirectoryStats(NSString *dir, long long *countOut,
     unsigned long long bytes = 0;
     NSDirectoryEnumerator *en = [NSFileManager.defaultManager enumeratorAtPath:dir];
     NSString *rel;
+    long long scanned = 0;
     while ((rel = [en nextObject])) {
+        if (++scanned > 200000) break;
         NSDictionary *attrs = en.fileAttributes;
         if ([attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
             count++;
-            bytes += [attrs[NSFileSize] unsignedLongLongValue];
+            unsigned long long size =
+                [attrs[NSFileSize] unsignedLongLongValue];
+            bytes = size > ULLONG_MAX - bytes ? ULLONG_MAX : bytes + size;
         }
     }
     if (countOut) *countOut = count;
@@ -512,12 +689,18 @@ static NSString *DirectorySignature(NSString *dir) {
     NSDirectoryEnumerator *en = [NSFileManager.defaultManager enumeratorAtPath:dir];
     if (!en) return nil;
     NSString *rel;
+    long long scanned = 0;
     while ((rel = [en nextObject])) {
+        if (++scanned > 200000) break;
         NSDictionary *attrs = en.fileAttributes;
         if ([attrs[NSFileType] isEqualToString:NSFileTypeRegular]) {
             count++;
-            total += [attrs[NSFileSize] unsignedLongLongValue];
-            NSTimeInterval t = [attrs[NSFileModificationDate] timeIntervalSince1970];
+            unsigned long long size =
+                [attrs[NSFileSize] unsignedLongLongValue];
+            total = size > ULLONG_MAX - total ? ULLONG_MAX : total + size;
+            id modified = attrs[NSFileModificationDate];
+            NSTimeInterval t = [modified isKindOfClass:NSDate.class]
+                ? [modified timeIntervalSince1970] : 0;
             if (t > newest) newest = t;
         }
     }
@@ -832,15 +1015,21 @@ static void HSFeedbackNotification(UINotificationFeedbackType type) {
     // Glass under pressure: specular sheen blooms, rim brightens.
     [CATransaction begin];
     [CATransaction setAnimationDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.16];
-    _glossLayer.opacity = pressed ? 1.35 : 1.0;
+    // Opacity headroom reserved at rest (gloss .74 / tint .8, with
+    // gradient alphas scaled up in refreshGlassColors so the resting
+    // look is unchanged); pressed rises to 1.0 for a real bloom —
+    // CALayer opacity >1 would just clamp (spec 3.5 gloss +.18).
+    _glossLayer.opacity = pressed ? 1.0 : 0.74;
     _borderLayer.opacity = pressed ? 1.0 : 0.92;
-    _tintLayer.opacity = pressed ? 1.25 : 1.0;
+    _tintLayer.opacity = pressed ? 1.0 : 0.8;
     [CATransaction commit];
 }
 - (void)refreshGlassColors {
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
     CGFloat boost = _pressed ? 1.0 : 0.92;
     _borderLayer.opacity = boost;
+    _glossLayer.opacity = _pressed ? 1.0 : 0.74;
+    _tintLayer.opacity = _pressed ? 1.0 : 0.8;
     // Host shadow follows spec 3.4/3.6 (dark black .22-.28, light
     // blue-grey, never pure black in light mode).
     // Lite tier: no blur, so the surface itself carries a solid
@@ -864,12 +1053,15 @@ static void HSFeedbackNotification(UINotificationFeedbackType type) {
         // Spec 3.2 fill: white .20 -> .09 -> mint .07 -> cream .10,
         // plus a whisper of navy scrim so glass over a pure-white web
         // page keeps text readable (spec 3.6 fallback, G10).
-        _tintLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.20].CGColor,
-                              (id)[UIColor colorWithWhite:1 alpha:0.09].CGColor,
-                              (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.07].CGColor,
-                              (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.10].CGColor];
-        _glossLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.34].CGColor,
-                               (id)[UIColor colorWithWhite:1 alpha:0.10].CGColor,
+        // Alphas pre-scaled by 1/0.8 (tint) and 1/0.74 (gloss) for
+        // the pressed-bloom headroom; resting product = spec values
+        // (fill .20/.09/.07/.10, gloss peak .34).
+        _tintLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.25].CGColor,
+                              (id)[UIColor colorWithWhite:1 alpha:0.11].CGColor,
+                              (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.09].CGColor,
+                              (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.125].CGColor];
+        _glossLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.46].CGColor,
+                               (id)[UIColor colorWithWhite:1 alpha:0.135].CGColor,
                                (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
         _shadeLayer.colors = @[(id)[HSColor(@"0A0F24") colorWithAlphaComponent:0].CGColor,
                                (id)[HSColor(@"0A0F24") colorWithAlphaComponent:0.34].CGColor];
@@ -882,12 +1074,14 @@ static void HSFeedbackNotification(UINotificationFeedbackType type) {
         _innerEdge.strokeColor = [UIColor colorWithWhite:1 alpha:0.28].CGColor;
     } else {
         // Spec 3.6 light fill + rim alphas x0.8.
-        _tintLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.72].CGColor,
-                              (id)[UIColor colorWithWhite:1 alpha:0.42].CGColor,
-                              (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.20].CGColor,
-                              (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.20].CGColor];
-        _glossLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.50].CGColor,
-                               (id)[UIColor colorWithWhite:1 alpha:0.14].CGColor,
+        // Same headroom scaling; resting product = spec 3.6 light
+        // fill .72/.42/.20/.20, gloss peak .50.
+        _tintLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.90].CGColor,
+                              (id)[UIColor colorWithWhite:1 alpha:0.525].CGColor,
+                              (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.25].CGColor,
+                              (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.25].CGColor];
+        _glossLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.68].CGColor,
+                               (id)[UIColor colorWithWhite:1 alpha:0.19].CGColor,
                                (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
         _shadeLayer.colors = @[(id)[HSColor(@"1B2447") colorWithAlphaComponent:0].CGColor,
                                (id)[HSColor(@"1B2447") colorWithAlphaComponent:0.10].CGColor];
@@ -904,6 +1098,12 @@ static void HSFeedbackNotification(UINotificationFeedbackType type) {
     if (previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
         [self refreshGlassColors];
     }
+}
+- (void)didMoveToSuperview {
+    [super didMoveToSuperview];
+    // Now the host exists: paint its shadow for the current appearance
+    // (light = blue-grey, never pure black; spec 3.6).
+    if (self.superview) [self refreshGlassColors];
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -973,6 +1173,7 @@ static void HSInstallGlassBackground(UIView *host, CGFloat radius,
                              UIViewAutoresizingFlexibleHeight;
     glass.tag = 9101;
     [host insertSubview:glass atIndex:0];
+    [glass refreshGlassColors]; // host shadow per appearance, not the black default above
 }
 // Press feedback for glass hosts that are controls (import option
 // cards): bloom the glass + 0.96 squash, spring back on release.
@@ -1089,11 +1290,11 @@ static void HSStartStarBreathing(UIView *star) {
     scale.fromValue = @1.0;
     scale.toValue = @1.03; // spec 3.5
     CABasicAnimation *floatY = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
-    floatY.fromValue = @(-1.2);
-    floatY.toValue = @(1.2);
+    floatY.fromValue = @(-2.0);
+    floatY.toValue = @(2.0);
     CAAnimationGroup *group = [CAAnimationGroup animation];
     group.animations = @[scale, floatY];
-    group.duration = 3.2; // spec 3.5 breathing period
+    group.duration = 1.6; // one-way; autoreverse = spec 3.5 full 3.2s cycle
     group.autoreverses = YES;
     group.repeatCount = HUGE_VALF;
     group.timingFunction = [CAMediaTimingFunction
@@ -1301,8 +1502,14 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
             relativePath.pathExtension.length == 0 &&
             ![relativePath hasPrefix:@"/api/"]) {
             NSString *indexPath = [root stringByAppendingPathComponent:@"index.html"];
-            if ([fm fileExistsAtPath:indexPath]) {
-                filePath = indexPath;
+            // Same symlink-escape check as the direct path: an
+            // index.html symlink pointing outside the site must
+            // not be served through the fallback either.
+            NSString *real = [indexPath stringByResolvingSymlinksInPath];
+            if ([fm fileExistsAtPath:indexPath] &&
+                ([real isEqualToString:rootReal] ||
+                 [real hasPrefix:[rootReal stringByAppendingString:@"/"]])) {
+                filePath = real;
                 exists = YES;
             }
         }
@@ -1909,6 +2116,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 @interface PopupWebViewController : UIViewController
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, weak) ShellViewController *shell;
+@property (nonatomic, copy) void (^onClose)(void);
 - (instancetype)initWithConfiguration:(WKWebViewConfiguration *)configuration
                                 shell:(ShellViewController *)shell;
 @end
@@ -2136,11 +2344,11 @@ static NSDictionary *HSScreenOrientationSanitized(NSDictionary *raw, BOOL allowI
 }
 static NSDictionary *HSScreenEntrySanitized(NSDictionary *raw) {
     if (![raw isKindOfClass:NSDictionary.class]) raw = @{};
-    BOOL allow = [raw[@"allowIntrusion"] boolValue];
+    BOOL allow = HSBoolValue(raw[@"allowIntrusion"], NO);
     return @{
         @"mode": @(MAX(0, MIN(2, HSNum(raw[@"mode"], 0).integerValue))),
         @"allowIntrusion": @(allow),
-        @"dockAutoFade": raw[@"dockAutoFade"] ? @([raw[@"dockAutoFade"] boolValue]) : @YES,
+        @"dockAutoFade": @(HSBoolValue(raw[@"dockAutoFade"], YES)),
         @"portrait": HSScreenOrientationSanitized(raw[@"portrait"], allow),
         @"landscape": HSScreenOrientationSanitized(raw[@"landscape"], allow),
     };
@@ -2208,9 +2416,8 @@ static void HSScreenSaveSettings(NSDictionary *flat, NSString *pid, BOOL landsca
         ?: [NSMutableDictionary dictionary];
     NSMutableDictionary *entry = [HSScreenEntryForProfile(pid) mutableCopy];
     entry[@"mode"] = HSNum(flat[@"mode"], 0);
-    entry[@"allowIntrusion"] = @([flat[@"allowIntrusion"] boolValue]);
-    entry[@"dockAutoFade"] = flat[@"dockAutoFade"]
-        ? @([flat[@"dockAutoFade"] boolValue]) : @YES;
+    entry[@"allowIntrusion"] = @(HSBoolValue(flat[@"allowIntrusion"], NO));
+    entry[@"dockAutoFade"] = @(HSBoolValue(flat[@"dockAutoFade"], YES));
     entry[landscape ? @"landscape" : @"portrait"] = @{
         @"insetTop": HSNum(flat[@"insetTop"], 0),
         @"insetBottom": HSNum(flat[@"insetBottom"], 0),
@@ -2398,13 +2605,7 @@ static NSString *HSPackageSafeRelativePath(id value) {
     return path;
 }
 static NSString *HSPackageString(id value, NSUInteger maxLength) {
-    if (![value isKindOfClass:NSString.class]) return @"";
-    NSString *text = [(NSString *)value
-        stringByTrimmingCharactersInSet:
-            NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (text.length > maxLength)
-        text = [text substringToIndex:maxLength];
-    return text;
+    return HSSanitizedDisplayString(value, maxLength);
 }
 // Normalized manifest from <staging>/manifest.json, or nil when the
 // staging tree is not a .stardock package. When required (.stardock
@@ -2415,19 +2616,21 @@ static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
                                                 NSError **errorOut) {
     NSString *path = [staging
         stringByAppendingPathComponent:@"manifest.json"];
-    NSData *data = [NSData dataWithContentsOfFile:path];
+    // Stat first: a near-2GiB manifest.json must be rejected by
+    // size, not read whole into memory and checked afterwards.
+    BOOL oversize = NO;
+    NSData *data = HSLimitedFileData(path, 1024 * 1024, &oversize);
+    if (oversize) {
+        if (errorOut) *errorOut = ShellError(
+            NSLocalizedString(@"这个 .stardock 包的 manifest.json 太大，已取消导入，原内容未动。", nil));
+        return nil;
+    }
     if (!data.length) {
         if (required && errorOut) *errorOut = ShellError(
             NSLocalizedString(@"这个 .stardock 包里没有 manifest.json，已取消导入，原内容未动。", nil));
         return nil;
     }
-    if (data.length > 1024 * 1024) {
-        if (required && errorOut) *errorOut = ShellError(
-            NSLocalizedString(@"这个 .stardock 包的 manifest.json 太大，已取消导入，原内容未动。", nil));
-        return nil;
-    }
-    id parsed = [NSJSONSerialization JSONObjectWithData:data
-                                                options:0 error:nil];
+    id parsed = HSParseJSONData(data);
     if (![parsed isKindOfClass:NSDictionary.class]) {
         if (required && errorOut) *errorOut = ShellError(
             NSLocalizedString(@"这个 .stardock 包的 manifest.json 不是有效的 JSON，已取消导入，原内容未动。", nil));
@@ -2441,10 +2644,14 @@ static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
             NSLocalizedString(@"这个 .stardock 包的 manifest.json 缺少 formatVersion，已取消导入，原内容未动。", nil));
         return nil;
     }
-    NSInteger version = [formatVersion isKindOfClass:NSNumber.class]
-        ? [formatVersion integerValue]
-        : ([formatVersion isKindOfClass:NSString.class]
-               ? [formatVersion integerValue] : 0);
+    // Strict: the integer 1 only. "1abc", 1.9 and true were all
+    // previously accepted as version 1.
+    BOOL versionIsBool = [formatVersion isKindOfClass:NSNumber.class] &&
+        strcmp([formatVersion objCType], @encode(BOOL)) == 0;
+    NSInteger version = [formatVersion isKindOfClass:NSNumber.class] &&
+            !versionIsBool &&
+            [formatVersion doubleValue] == 1.0
+        ? 1 : 0;
     if (version != 1) {
         if (errorOut) *errorOut = ShellError([NSString stringWithFormat:
             NSLocalizedString(@"不支持的 .stardock 包格式版本（formatVersion=%ld），请升级星坞后重试。已取消导入，原内容未动。", nil),
@@ -2452,24 +2659,47 @@ static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
         return nil;
     }
     NSMutableArray<NSString *> *permissions = [NSMutableArray array];
+    NSMutableArray<NSString *> *unknownPermissions = [NSMutableArray array];
     id rawPermissions = raw[@"permissions"];
     if ([rawPermissions isKindOfClass:NSArray.class]) {
         for (id item in (NSArray *)rawPermissions) {
             if (![item isKindOfClass:NSString.class]) continue;
-            NSString *perm = [(NSString *)item lowercaseString];
-            if ([HSPackagePermissionNames() containsObject:perm] &&
-                ![permissions containsObject:perm])
-                [permissions addObject:perm];
+            NSString *perm = [[(NSString *)item
+                stringByTrimmingCharactersInSet:
+                    NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                lowercaseString];
+            if ([HSPackagePermissionNames() containsObject:perm]) {
+                if (![permissions containsObject:perm])
+                    [permissions addObject:perm];
+            } else if (perm.length && unknownPermissions.count < 32) {
+                // Surfaced in the confirm dialog (spec), never
+                // silently dropped and never granted.
+                NSString *clean = HSSanitizedDisplayString(perm, 48);
+                if (clean.length &&
+                    ![unknownPermissions containsObject:clean])
+                    [unknownPermissions addObject:clean];
+            }
         }
     }
     NSDictionary *rawLAN = [raw[@"lan"] isKindOfClass:NSDictionary.class]
         ? raw[@"lan"] : @{};
     NSDictionary *lan = @{
-        @"supported": @([rawLAN[@"supported"] boolValue]),
-        @"required": @([rawLAN[@"required"] boolValue]),
+        @"supported": @(HSBoolValue(rawLAN[@"supported"], NO)),
+        @"required": @(HSBoolValue(rawLAN[@"required"], NO)),
         @"protocol": HSPackageString(rawLAN[@"protocol"], 64),
     };
     NSString *entry = HSPackageSafeRelativePath(raw[@"entry"]);
+    if (required && [raw[@"entry"] isKindOfClass:NSString.class] &&
+        [raw[@"entry"] length] && !entry) {
+        if (errorOut) *errorOut = ShellError(
+            NSLocalizedString(@"这个 .stardock 包的入口页路径不安全，已取消导入，原内容未动。", nil));
+        return nil;
+    }
+    if (required && !HSPackageString(raw[@"name"], 80).length) {
+        if (errorOut) *errorOut = ShellError(
+            NSLocalizedString(@"这个 .stardock 包的 manifest.json 缺少名称，已取消导入，原内容未动。", nil));
+        return nil;
+    }
     return @{
         @"formatVersion": @1,
         @"name": HSPackageString(raw[@"name"], 80),
@@ -2479,6 +2709,7 @@ static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
         @"icon": HSPackageSafeRelativePath(raw[@"icon"]) ?: @"",
         @"entry": entry.length ? entry : @"index.html",
         @"permissions": permissions,
+        @"unknownPermissions": unknownPermissions,
         @"lan": lan,
         @"minAppVersion": HSPackageString(raw[@"minAppVersion"], 40),
         @"themeColor": HSPackageString(raw[@"themeColor"], 32),
@@ -2488,10 +2719,28 @@ static BOOL HSProfileIsPackage(NSDictionary *profile) {
     return [profile[@"pkgPermissions"] isKindOfClass:NSArray.class] ||
            [profile[@"pkgName"] isKindOfClass:NSString.class];
 }
+// DevPush skip-confirmation guard: the actual package permissions
+// must be a subset of what the sender declared (and the user saw)
+// before the body was received.
+static BOOL HSPermissionsSubsetOfDeclared(id actual, id declared) {
+    if (![actual isKindOfClass:NSArray.class] ||
+        ![declared isKindOfClass:NSArray.class]) return NO;
+    NSMutableSet<NSString *> *declaredSet = [NSMutableSet set];
+    for (id perm in (NSArray *)declared) {
+        if (![perm isKindOfClass:NSString.class]) return NO;
+        [declaredSet addObject:[(NSString *)perm lowercaseString]];
+    }
+    for (id perm in (NSArray *)actual) {
+        if (![perm isKindOfClass:NSString.class]) return NO;
+        if (![declaredSet containsObject:[(NSString *)perm lowercaseString]])
+            return NO;
+    }
+    return YES;
+}
 static BOOL HSProfileLANSupported(NSDictionary *profile) {
     id lan = profile[@"pkgLan"];
     return [lan isKindOfClass:NSDictionary.class] &&
-           [lan[@"supported"] boolValue];
+           HSBoolValue(lan[@"supported"], NO);
 }
 // Package icon copied next to the profile (pkgIconPath is relative to
 // the profile directory, so it survives www swaps / backup restores).
@@ -2499,8 +2748,8 @@ static UIImage *HSProfilePackageIcon(NSDictionary *profile,
                                      NSString *profileDir) {
     NSString *relative = HSPackageSafeRelativePath(profile[@"pkgIconPath"]);
     if (!relative.length || !profileDir.length) return nil;
-    return [UIImage imageWithContentsOfFile:
-        [profileDir stringByAppendingPathComponent:relative]];
+    return HSSafeImageAtPath(
+        [profileDir stringByAppendingPathComponent:relative], 256);
 }
 
 // iOS version from the Release assets: the X.Y.Z in
@@ -2535,6 +2784,79 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     return best;
 }
 
+// One sanitisation boundary for every persisted profile, whether it
+// came from profiles.json, a rebuilt profile.json, or a backup pack:
+// all fields type-checked, length-capped and defaulted here so the
+// rest of the app can trust the dictionary it is holding.
+static NSMutableDictionary *HSSanitizedProfile(NSDictionary *raw,
+                                               NSString *profileID) {
+    if (![raw isKindOfClass:NSDictionary.class]) raw = @{};
+    NSMutableDictionary *p = [NSMutableDictionary dictionary];
+    p[@"id"] = profileID;
+    NSString *name = HSSanitizedDisplayString(raw[@"name"], 120);
+    p[@"name"] = name.length ? name : NSLocalizedString(@"配置", nil);
+    p[@"created"] = @(MAX(0, HSDoubleValue(raw[@"created"], 0)));
+    struct { NSString *key; NSUInteger max; } stringFields[] = {
+        {@"siteTitle", 200}, {@"suspendedTitle", 200},
+        {@"pkgName", 80}, {@"pkgVersion", 40}, {@"pkgAuthor", 80},
+        {@"pkgDescription", 500}, {@"pkgMinAppVersion", 40},
+        {@"pkgThemeColor", 32}, {@"devProjectId", 128},
+        {@"devProjectName", 120}, {@"devSender", 80},
+    };
+    for (NSUInteger i = 0;
+         i < sizeof(stringFields) / sizeof(stringFields[0]); i++) {
+        NSString *value = HSSanitizedDisplayString(
+            raw[stringFields[i].key], stringFields[i].max);
+        if (value.length) p[stringFields[i].key] = value;
+    }
+    NSString *lastURL = HSStringValue(raw[@"lastURL"], 4096);
+    if (lastURL.length) p[@"lastURL"] = lastURL;
+    if ([raw[@"importedAt"] isKindOfClass:NSNumber.class])
+        p[@"importedAt"] = @(MAX(0, HSDoubleValue(raw[@"importedAt"], 0)));
+    if ([raw[@"lastUsed"] isKindOfClass:NSNumber.class])
+        p[@"lastUsed"] = @(MAX(0, HSDoubleValue(raw[@"lastUsed"], 0)));
+    if ([raw[@"fileCount"] isKindOfClass:NSNumber.class])
+        p[@"fileCount"] = @(MAX(0, HSIntegerValue(raw[@"fileCount"], 0)));
+    if ([raw[@"siteBytes"] isKindOfClass:NSNumber.class])
+        p[@"siteBytes"] = @(MAX(0.0, HSDoubleValue(raw[@"siteBytes"], 0)));
+    if (HSBoolValue(raw[@"suspended"], NO)) {
+        p[@"suspended"] = @YES;
+        p[@"suspendedAt"] = @(MAX(0, HSDoubleValue(raw[@"suspendedAt"], 0)));
+    }
+    if ([raw[@"pkgFormatVersion"] isKindOfClass:NSNumber.class])
+        p[@"pkgFormatVersion"] =
+            @(HSIntegerValue(raw[@"pkgFormatVersion"], 0));
+    NSString *pkgEntry = HSPackageSafeRelativePath(raw[@"pkgEntry"]);
+    if (pkgEntry.length) p[@"pkgEntry"] = pkgEntry;
+    NSString *pkgIcon = HSPackageSafeRelativePath(raw[@"pkgIconPath"]);
+    if (pkgIcon.length) p[@"pkgIconPath"] = pkgIcon;
+    if ([raw[@"pkgPermissions"] isKindOfClass:NSArray.class]) {
+        NSMutableArray<NSString *> *permissions = [NSMutableArray array];
+        for (id item in (NSArray *)raw[@"pkgPermissions"]) {
+            if ([item isKindOfClass:NSString.class] &&
+                [HSPackagePermissionNames() containsObject:item] &&
+                ![permissions containsObject:item])
+                [permissions addObject:item];
+        }
+        p[@"pkgPermissions"] = permissions;
+    }
+    if ([raw[@"pkgLan"] isKindOfClass:NSDictionary.class]) {
+        NSDictionary *lan = raw[@"pkgLan"];
+        p[@"pkgLan"] = @{
+            @"supported": @(HSBoolValue(lan[@"supported"], NO)),
+            @"required": @(HSBoolValue(lan[@"required"], NO)),
+            @"protocol": HSPackageString(lan[@"protocol"], 64),
+        };
+    }
+    if ([raw[@"interactionState"] isKindOfClass:NSData.class] &&
+        [(NSData *)raw[@"interactionState"] length] <= 4 * 1024 * 1024)
+        p[@"interactionState"] = raw[@"interactionState"];
+    return p;
+}
+
+static char HSMainKVOContext;
+static char HSPopupKVOContext;
+
 @implementation ShellViewController {
     NSString *_v1SyncSignature;
     NSString *_wwwSignature;
@@ -2546,10 +2868,13 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     CGFloat _keyboardHeight;
     CLLocationManager *_locationManager;
     NSMutableArray<void (^)(BOOL)> *_geoWaiters;
-    NSMutableDictionary<NSString *, WKDownload *> *_downloads;
-    NSMutableDictionary<NSString *, NSURL *> *_downloadDestinations;
+    NSMapTable<WKDownload *, WKDownload *> *_downloads;
+    NSMapTable<WKDownload *, NSURL *> *_downloadDestinations;
     NSInteger _contentTerminateCount;
     NSTimeInterval _lastTerminateTime;
+    BOOL _terminateCircuitOpen;
+    NSInteger _openPopupCount;
+    NSTimeInterval _lastPopupTime;
     NSTimeInterval _lastShareTime;
     NSTimeInterval _lastPrintTime;
     BOOL _pendingTeachLight;
@@ -2741,8 +3066,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
     // v3.4 cold start: identical meta is not rewritten (was one
-    // atomic write per profile on every launch).
-    NSData *existing = [NSData dataWithContentsOfFile:path];
+    // atomic write per profile on every launch). The comparison
+    // read is size-capped: an externally planted huge profile.json
+    // is replaced, never read whole.
+    NSData *existing = HSLimitedFileData(path, 1024 * 1024, NULL);
     if (data && ![existing isEqualToData:data])
         [data writeToFile:path atomically:YES];
 }
@@ -2750,29 +3077,38 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     NSFileManager *fm = NSFileManager.defaultManager;
     [fm createDirectoryAtPath:[self profilesDirectory]
         withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *data = [NSData dataWithContentsOfFile:[self profilesFilePath]];
-    NSError *jsonError = nil;
-    NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data
-                                                                options:0
-                                                                  error:&jsonError] : nil;
+    // Size-capped read: profiles.json is externally writable (file
+    // sharing) and must not OOM the launch path.
+    BOOL oversize = NO;
+    NSData *data = HSLimitedFileData([self profilesFilePath],
+                                     4 * 1024 * 1024, &oversize);
+    id parsed = data ? HSParseJSONData(data) : nil;
+    NSDictionary *root = [parsed isKindOfClass:NSDictionary.class]
+        ? parsed : nil;
     self.profiles = [NSMutableArray array];
-    if (data && (![root isKindOfClass:NSDictionary.class] || jsonError)) {
-        // Corrupt index: back it up, rebuild from profile directories below.
+    if (oversize || (data && !root)) {
+        // Corrupt/oversize index: move it aside (never copy a huge
+        // file), rebuild from profile directories below.
         NSString *backup = [[self profilesDirectory] stringByAppendingPathComponent:
             [NSString stringWithFormat:@"profiles-corrupt-%ld.json",
              (long)NSDate.date.timeIntervalSince1970]];
-        [fm copyItemAtPath:[self profilesFilePath] toPath:backup error:nil];
+        [fm moveItemAtPath:[self profilesFilePath] toPath:backup error:nil];
         HSLog(NSLocalizedString(@"profiles.json 损坏，已备份到 %@，按目录重建索引", nil), backup.lastPathComponent);
         root = nil;
     }
-    NSArray *saved = [root isKindOfClass:NSDictionary.class] ? root[@"profiles"] : nil;
+    NSArray *saved = root ? root[@"profiles"] : nil;
     if ([saved isKindOfClass:NSArray.class]) {
-        for (NSDictionary *p in saved) {
-            if ([p isKindOfClass:NSDictionary.class] &&
-                [p[@"id"] isKindOfClass:NSString.class] &&
-                [self isValidProfileID:p[@"id"]]) {
-                [self.profiles addObject:[p mutableCopy]];
-            }
+        NSMutableSet<NSString *> *seenIDs = [NSMutableSet set];
+        for (id item in (NSArray *)saved) {
+            if (self.profiles.count >= 512) break;
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSString *pid = ((NSDictionary *)item)[@"id"];
+            if (![pid isKindOfClass:NSString.class] ||
+                ![self isValidProfileID:pid] ||
+                [seenIDs containsObject:pid])
+                continue; // duplicate ids corrupt delete/switch/store
+            [seenIDs addObject:pid];
+            [self.profiles addObject:HSSanitizedProfile(item, pid)];
         }
     }
     if (self.profiles.count == 0) {
@@ -2780,30 +3116,37 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:[self profilesDirectory]
                                                             error:nil] ?: @[];
         for (NSString *dir in dirs) {
+            if (self.profiles.count >= 512) break;
             if (![self isValidProfileID:dir]) continue;
             NSString *metaPath = [[[self profilesDirectory]
                 stringByAppendingPathComponent:dir]
                 stringByAppendingPathComponent:@"profile.json"];
-            NSData *metaData = [NSData dataWithContentsOfFile:metaPath];
-            NSDictionary *meta = metaData
-                ? [NSJSONSerialization JSONObjectWithData:metaData options:0 error:nil] : nil;
-            NSMutableDictionary *p = [@{@"id": dir,
-                @"name": [meta[@"name"] isKindOfClass:NSString.class] ? meta[@"name"] : NSLocalizedString(@"配置", nil),
-                @"created": meta[@"created"] ?: @0} mutableCopy];
-            for (NSString *key in @[@"importedAt", @"siteTitle", @"fileCount", @"siteBytes",
-                                     @"pkgFormatVersion", @"pkgName", @"pkgVersion",
-                                     @"pkgAuthor", @"pkgDescription", @"pkgEntry",
-                                     @"pkgPermissions", @"pkgLan", @"pkgMinAppVersion",
-                                     @"pkgThemeColor", @"pkgIconPath",
-                                     @"devProjectId", @"devProjectName",
-                                     @"devSender"]) {
-                if (meta[key]) p[key] = meta[key];
+            BOOL metaOversize = NO;
+            NSData *metaData = HSLimitedFileData(metaPath,
+                                                 256 * 1024, &metaOversize);
+            id metaParsed = metaData ? HSParseJSONData(metaData) : nil;
+            NSDictionary *meta =
+                [metaParsed isKindOfClass:NSDictionary.class]
+                    ? metaParsed : nil;
+            if ((metaData || metaOversize) && !meta) {
+                // A non-dictionary/oversize profile.json used to
+                // crash every launch (meta[@"name"] on an NSArray).
+                // Quarantine it and rebuild with defaults instead.
+                NSString *quarantine = [metaPath stringByAppendingFormat:
+                    @".bad-%ld", (long)NSDate.date.timeIntervalSince1970];
+                [fm moveItemAtPath:metaPath toPath:quarantine error:nil];
+                HSLog(NSLocalizedString(@"profile.json 损坏，已隔离 %@ 并按默认重建", nil),
+                      quarantine.lastPathComponent);
             }
-            [self.profiles addObject:p];
+            [self.profiles addObject:HSSanitizedProfile(meta, dir)];
         }
     }
-    self.currentProfileID = [root isKindOfClass:NSDictionary.class] ? root[@"current"] : nil;
-    _v1SyncSignature = [root isKindOfClass:NSDictionary.class] ? root[@"v1Sync"] : nil;
+    self.currentProfileID =
+        [root[@"current"] isKindOfClass:NSString.class]
+            ? root[@"current"] : nil;
+    _v1SyncSignature =
+        [root[@"v1Sync"] isKindOfClass:NSString.class]
+            ? root[@"v1Sync"] : nil;
     if (self.profiles.count == 0) {
         NSMutableDictionary *def = [self createProfileWithName:NSLocalizedString(@"默认", nil)];
         self.currentProfileID = def[@"id"];
@@ -2822,7 +3165,50 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     BOOL currentExists = NO;
     for (NSDictionary *p in self.profiles) {
         if ([p[@"id"] isEqualToString:self.currentProfileID]) currentExists = YES;
+        NSString *profileDir = [self profileDirectoryForID:p[@"id"]];
         NSString *www = [self wwwDirectoryForProfileID:p[@"id"]];
+        // Crash-window recovery: an import killed between moving
+        // www aside and moving staging in leaves www missing with
+        // the only copy in .www-old-*. Restore it BEFORE the orphan
+        // cleanup below can delete it.
+        if (![fm fileExistsAtPath:
+                [www stringByAppendingPathComponent:@"index.html"]]) {
+            NSString *bestOld = nil;
+            NSDate *bestDate = nil;
+            for (NSString *entry in
+                 [fm contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
+                if (![entry hasPrefix:@".www-old-"] &&
+                    ![entry isEqualToString:@".restore-tmp"])
+                    continue;
+                NSString *candidate =
+                    [profileDir stringByAppendingPathComponent:entry];
+                if (![fm fileExistsAtPath:
+                        [candidate stringByAppendingPathComponent:@"index.html"]])
+                    continue;
+                NSDate *modified = [fm attributesOfItemAtPath:candidate
+                                                        error:nil]
+                    [NSFileModificationDate];
+                if (!bestOld || [modified compare:bestDate] ==
+                        NSOrderedDescending) {
+                    bestOld = candidate;
+                    bestDate = modified;
+                }
+            }
+            if (bestOld) {
+                [fm removeItemAtPath:www error:nil];
+                if ([fm moveItemAtPath:bestOld toPath:www error:nil])
+                    HSLog(NSLocalizedString(@"已恢复中断导入前的站点（%@）", nil),
+                          bestOld.lastPathComponent);
+            } else {
+                NSString *backupWWW = [profileDir
+                    stringByAppendingPathComponent:@"backup-www"];
+                if ([fm fileExistsAtPath:
+                        [backupWWW stringByAppendingPathComponent:@"index.html"]]) {
+                    [fm removeItemAtPath:www error:nil];
+                    [fm copyItemAtPath:backupWWW toPath:www error:nil];
+                }
+            }
+        }
         if (![fm fileExistsAtPath:www])
             [fm createDirectoryAtPath:www
                 withIntermediateDirectories:YES attributes:nil error:nil];
@@ -2837,11 +3223,16 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             NSFileManager *bg = NSFileManager.defaultManager;
             for (NSString *profileDir in dirs) {
+                BOOL wwwOK = [bg fileExistsAtPath:
+                    [[profileDir stringByAppendingPathComponent:@"www"]
+                        stringByAppendingPathComponent:@"index.html"]];
                 for (NSString *entry in
                      [bg contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
                     if ([entry hasPrefix:@".staging-"] ||
-                        [entry hasPrefix:@".www-old-"] ||
-                        [entry hasPrefix:@".sync-tmp"]) {
+                        [entry hasPrefix:@".sync-tmp"] ||
+                        // .www-old is the recovery copy until www is
+                        // verified present; only then is it an orphan.
+                        (wwwOK && [entry hasPrefix:@".www-old-"])) {
                         [bg removeItemAtPath:
                             [profileDir stringByAppendingPathComponent:entry]
                                        error:nil];
@@ -2925,7 +3316,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:root
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
-    NSData *existing = [NSData dataWithContentsOfFile:[self profilesFilePath]];
+    NSData *existing = HSLimitedFileData([self profilesFilePath],
+                                         4 * 1024 * 1024, NULL);
     if (data && ![existing isEqualToData:data])
         [data writeToFile:[self profilesFilePath] atomically:YES];
 }
@@ -3024,24 +3416,45 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     BOOL ok = NO;
     if ([fm fileExistsAtPath:[backupWWW stringByAppendingPathComponent:@"index.html"]]) {
         // Swap www <-> backup-www so restore itself is reversible.
+        // Every step is checked: if www cannot be moved aside, the
+        // backup is left untouched instead of colliding with it.
         NSString *tmp = [profileDir stringByAppendingPathComponent:@".restore-tmp"];
         [fm removeItemAtPath:tmp error:nil];
         BOOL hadWWW = [fm fileExistsAtPath:www];
-        if (hadWWW) [fm moveItemAtPath:www toPath:tmp error:nil];
-        ok = [fm moveItemAtPath:backupWWW toPath:www error:nil];
-        if (ok && hadWWW) [fm moveItemAtPath:tmp toPath:backupWWW error:nil];
-        if (!ok && hadWWW) [fm moveItemAtPath:tmp toPath:www error:nil];
+        if (hadWWW && ![fm moveItemAtPath:www toPath:tmp error:nil]) {
+            ok = NO;
+        } else {
+            ok = [fm moveItemAtPath:backupWWW toPath:www error:nil];
+            if (ok && hadWWW)
+                [fm moveItemAtPath:tmp toPath:backupWWW error:nil];
+            if (!ok && hadWWW &&
+                [fm fileExistsAtPath:tmp] &&
+                ![fm fileExistsAtPath:www])
+                [fm moveItemAtPath:tmp toPath:www error:nil];
+        }
     } else if ([fm fileExistsAtPath:backupIndex]) {
         NSString *dest = [www stringByAppendingPathComponent:@"index.html"];
         NSString *tmp = [profileDir stringByAppendingPathComponent:@".restore-index-tmp"];
+        NSString *staged = [profileDir stringByAppendingPathComponent:@".restore-index-new"];
         [fm removeItemAtPath:tmp error:nil];
-        if ([fm fileExistsAtPath:dest]) [fm copyItemAtPath:dest toPath:tmp error:nil];
-        [fm removeItemAtPath:dest error:nil];
-        ok = [fm copyItemAtPath:backupIndex toPath:dest error:nil];
-        if (ok && [fm fileExistsAtPath:tmp]) {
+        [fm removeItemAtPath:staged error:nil];
+        BOOL hadDest = [fm fileExistsAtPath:dest];
+        // Stage the restored index first; the live index is only
+        // replaced once the replacement is known-good on disk.
+        ok = [fm copyItemAtPath:backupIndex toPath:staged error:nil];
+        if (ok && hadDest)
+            ok = [fm copyItemAtPath:dest toPath:tmp error:nil];
+        if (ok) {
+            [fm removeItemAtPath:dest error:nil];
+            ok = [fm moveItemAtPath:staged toPath:dest error:nil];
+            if (!ok && hadDest && [fm fileExistsAtPath:tmp])
+                [fm copyItemAtPath:tmp toPath:dest error:nil];
+        }
+        if (ok && hadDest && [fm fileExistsAtPath:tmp]) {
             [fm removeItemAtPath:backupIndex error:nil];
             [fm moveItemAtPath:tmp toPath:backupIndex error:nil];
         }
+        [fm removeItemAtPath:staged error:nil];
     }
     if (ok) {
         for (NSMutableDictionary *p in self.profiles) {
@@ -3071,31 +3484,45 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         return;
     }
     NSString *dstWWW = [self wwwDirectoryForProfileID:copy[@"id"]];
+    // Snapshot everything the background copy needs on the main
+    // thread; profiles are main-thread-owned and the copy dict is
+    // already in the profiles array, so background mutation races
+    // with switch/delete/save.
+    NSMutableDictionary *pkgSnapshot = [NSMutableDictionary dictionary];
+    if (HSProfileIsPackage(profile)) {
+        for (NSString *key in @[@"pkgFormatVersion", @"pkgName",
+                 @"pkgVersion", @"pkgAuthor", @"pkgDescription",
+                 @"pkgEntry", @"pkgPermissions", @"pkgLan",
+                 @"pkgMinAppVersion", @"pkgThemeColor", @"pkgIconPath"]) {
+            if (profile[key]) pkgSnapshot[key] = profile[key];
+        }
+    }
+    NSString *iconName = HSPackageSafeRelativePath(profile[@"pkgIconPath"]);
+    NSString *iconSource = iconName.length
+        ? [[self profileDirectoryForID:profile[@"id"]]
+              stringByAppendingPathComponent:iconName] : nil;
+    NSString *iconDest = iconName.length
+        ? [[self profileDirectoryForID:copy[@"id"]]
+              stringByAppendingPathComponent:iconName] : nil;
+    NSString *copyID = copy[@"id"];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSFileManager *fm = NSFileManager.defaultManager;
         NSError *error = nil;
         [fm removeItemAtPath:dstWWW error:nil];
         BOOL ok = [fm copyItemAtPath:srcWWW toPath:dstWWW error:&error];
-        // v3.7: a duplicated package keeps its identity/permissions.
-        if (ok && HSProfileIsPackage(profile)) {
-            for (NSString *key in @[@"pkgFormatVersion", @"pkgName",
-                     @"pkgVersion", @"pkgAuthor", @"pkgDescription",
-                     @"pkgEntry", @"pkgPermissions", @"pkgLan",
-                     @"pkgMinAppVersion", @"pkgThemeColor", @"pkgIconPath"]) {
-                if (profile[key]) copy[key] = profile[key];
-            }
-            NSString *iconName = HSPackageSafeRelativePath(
-                profile[@"pkgIconPath"]);
-            if (iconName.length) {
-                [fm copyItemAtPath:[[self profileDirectoryForID:profile[@"id"]]
-                                        stringByAppendingPathComponent:iconName]
-                            toPath:[[self profileDirectoryForID:copy[@"id"]]
-                                        stringByAppendingPathComponent:iconName]
-                             error:nil];
-            }
+        if (ok && iconSource) {
+            [fm copyItemAtPath:iconSource toPath:iconDest error:nil];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (ok) {
+                // Apply the snapshot only if the copy still exists.
+                NSMutableDictionary *live = nil;
+                for (NSMutableDictionary *p in self.profiles)
+                    if ([p[@"id"] isEqualToString:copyID]) live = p;
+                if (live) {
+                    for (NSString *key in pkgSnapshot)
+                        live[key] = pkgSnapshot[key];
+                }
                 copy[@"importedAt"] = @(NSDate.date.timeIntervalSince1970);
                 [self writeProfileMeta:copy];
                 [self saveProfiles];
@@ -3159,7 +3586,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 
 // Files dropped into Documents/www or Documents/index.html (v1 habit) are
 // synced into the first profile when they change (kept from v2).
-- (BOOL)syncV1DocumentsIfNeeded {
+- (BOOL)syncV1DocumentsIfNeededForDefaultID:(NSString *)defaultID
+                                  currentID:(NSString *)currentID
+                             knownSignature:(NSString *)knownSignature
+                              signatureOut:(NSString **)signatureOut {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *docs = DocumentsDirectory();
     NSString *docsWWW = [docs stringByAppendingPathComponent:@"www"];
@@ -3177,28 +3607,38 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                      [attrs[NSFileModificationDate] timeIntervalSince1970]];
         sourceIndex = docsIndex;
     }
-    if (!signature || [signature isEqualToString:_v1SyncSignature]) return NO;
-    NSString *defaultID = self.profiles.firstObject[@"id"];
+    if (!signature || [signature isEqualToString:knownSignature]) return NO;
+    if (!defaultID.length) return NO;
     NSString *destWWW = [self wwwDirectoryForProfileID:defaultID];
     NSError *error = nil;
     if (sourceDir) {
         NSString *tmp = [destWWW stringByAppendingString:@".sync-tmp"];
+        NSString *old = [destWWW stringByAppendingString:@".sync-old"];
         [fm removeItemAtPath:tmp error:nil];
+        [fm removeItemAtPath:old error:nil];
         if (![fm copyItemAtPath:sourceDir toPath:tmp error:&error]) return NO;
-        [fm removeItemAtPath:destWWW error:nil];
-        if (![fm moveItemAtPath:tmp toPath:destWWW error:&error]) return NO;
+        BOOL hadDest = [fm fileExistsAtPath:destWWW];
+        if (hadDest && ![fm moveItemAtPath:destWWW toPath:old error:&error]) {
+            [fm removeItemAtPath:tmp error:nil];
+            return NO;
+        }
+        if (![fm moveItemAtPath:tmp toPath:destWWW error:&error]) {
+            if (hadDest) [fm moveItemAtPath:old toPath:destWWW error:nil];
+            return NO;
+        }
+        [fm removeItemAtPath:old error:nil];
     } else if (sourceIndex) {
         [fm createDirectoryAtPath:destWWW withIntermediateDirectories:YES
                        attributes:nil error:nil];
         NSString *dest = [destWWW stringByAppendingPathComponent:@"index.html"];
+        NSString *tmp = [dest stringByAppendingString:@".sync-tmp"];
+        [fm removeItemAtPath:tmp error:nil];
+        if (![fm copyItemAtPath:sourceIndex toPath:tmp error:&error]) return NO;
         [fm removeItemAtPath:dest error:nil];
-        if (![fm copyItemAtPath:sourceIndex toPath:dest error:&error]) return NO;
+        if (![fm moveItemAtPath:tmp toPath:dest error:&error]) return NO;
     }
-    _v1SyncSignature = signature;
-    // May run on a utility queue (v3.4); profile index writes stay
-    // on the main thread.
-    dispatch_async(dispatch_get_main_queue(), ^{ [self saveProfiles]; });
-    return [self.currentProfileID isEqualToString:defaultID];
+    if (signatureOut) *signatureOut = signature;
+    return [currentID isEqualToString:defaultID];
 }
 
 #pragma mark Lifecycle
@@ -3223,8 +3663,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     _toastQueue = [NSMutableArray array];
     _modalQueue = [NSMutableArray array];
     _geoWaiters = [NSMutableArray array];
-    _downloads = [NSMutableDictionary dictionary];
-    _downloadDestinations = [NSMutableDictionary dictionary];
+    _downloads = [NSMapTable weakToStrongObjectsMapTable];
+    _downloadDestinations = [NSMapTable weakToStrongObjectsMapTable];
     self.guideToken = [NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-"
                                                                         withString:@""];
     [self loadProfiles];
@@ -3310,6 +3750,18 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         });
     }
 }
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    @try {
+        [self.webView removeObserver:self forKeyPath:@"estimatedProgress"];
+        [self.webView removeObserver:self forKeyPath:@"canGoBack"];
+        [self.webView removeObserver:self forKeyPath:@"canGoForward"];
+        [self.webView removeObserver:self forKeyPath:@"loading"];
+        [self.webView.scrollView removeObserver:self
+                                     forKeyPath:@"contentOffset"];
+    } @catch (NSException *e) {}
+    [_dockTimer invalidate];
+}
 - (void)appWillResignActive {
     // v3.2 data safety: flush page data (save hook + localStorage
     // verify + form snapshot) whenever we might lose the foreground.
@@ -3363,11 +3815,24 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     [HSDevPushManager.sharedManager refreshBroadcast];
     [self dockWakeBright];
     if (self.importInProgress) return;
+    // Snapshot profile state on the main thread; the utility queue
+    // must not read profiles/currentProfileID while main mutates it.
+    NSString *defaultID = self.profiles.firstObject[@"id"];
+    NSString *currentID = self.currentProfileID;
+    NSString *knownSignature = _v1SyncSignature;
+    NSString *currentWWW = [self wwwDirectoryForProfileID:currentID];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        BOOL v1Changed = [self syncV1DocumentsIfNeeded];
-        NSString *sig = DirectorySignature(
-            [self wwwDirectoryForProfileID:self.currentProfileID]);
+        NSString *newSignature = nil;
+        BOOL v1Changed = [self syncV1DocumentsIfNeededForDefaultID:defaultID
+                                                         currentID:currentID
+                                                    knownSignature:knownSignature
+                                                     signatureOut:&newSignature];
+        NSString *sig = DirectorySignature(currentWWW);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (newSignature) {
+                _v1SyncSignature = newSignature;
+                [self saveProfiles];
+            }
             if (v1Changed) {
                 // Cold start must stay on Home (v3.4 async sync):
                 // refresh the guide so resume/suspended cards appear
@@ -3393,6 +3858,16 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     [NSURLCache.sharedURLCache removeAllCachedResponses];
     [HSSymbolCache() removeAllObjects];
     [_suspendedThumbCache removeAllObjects];
+    // Shed everything non-essential a page could have piled up:
+    // queued toasts beyond the first, finished download
+    // bookkeeping. Queued modals go through the cancel-aware shed:
+    // entries waiting on a completion (JS dialogs, permissions,
+    // DevPush decisions, auth challenges) are completed with
+    // cancel semantics, never silently dropped (round-2 R2-P1-2:
+    // dropping them hung the page / stalled DevPush for 60s).
+    while (_toastQueue.count > 1)
+        [_toastQueue removeLastObject];
+    [self shedModalQueueForMemoryWarning];
     HSLog(NSLocalizedString(@"内存警告：已清 URL 缓存", nil));
 }
 - (void)keyboardWillChangeFrame:(NSNotification *)note {
@@ -3852,15 +4327,15 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     [self bringChromeToFront];
 
     [self.webView addObserver:self forKeyPath:@"estimatedProgress"
-                      options:NSKeyValueObservingOptionNew context:nil];
+                      options:NSKeyValueObservingOptionNew context:&HSMainKVOContext];
     [self.webView addObserver:self forKeyPath:@"canGoBack"
-                      options:NSKeyValueObservingOptionNew context:nil];
+                      options:NSKeyValueObservingOptionNew context:&HSMainKVOContext];
     [self.webView addObserver:self forKeyPath:@"canGoForward"
-                      options:NSKeyValueObservingOptionNew context:nil];
+                      options:NSKeyValueObservingOptionNew context:&HSMainKVOContext];
     [self.webView addObserver:self forKeyPath:@"loading"
-                      options:NSKeyValueObservingOptionNew context:nil];
+                      options:NSKeyValueObservingOptionNew context:&HSMainKVOContext];
     [self.webView.scrollView addObserver:self forKeyPath:@"contentOffset"
-                                 options:NSKeyValueObservingOptionNew context:nil];
+                                 options:NSKeyValueObservingOptionNew context:&HSMainKVOContext];
     _observedScrollView = self.webView.scrollView;
     // Tap on page collapses expanded dock (does not consume the touch).
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
@@ -3911,7 +4386,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                 ([url.scheme isEqualToString:@"app"] && !self.guideShowing))) {
         profile[@"lastURL"] = url.absoluteString;
         NSData *state = self.webView.interactionState;
-        if (state) {
+        if (state && state.length <= 4 * 1024 * 1024) {
             profile[@"interactionState"] = state;
             // v3.2: persist to disk too (was memory-only, so a kill
             // lost history/scroll). Atomic write, per profile.
@@ -4023,18 +4498,19 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         NSInteger fieldCount = 0;
         BOOL lsVerified = NO;
         if ([result isKindOfClass:NSString.class]) {
-            NSDictionary *parsed = [NSJSONSerialization
-                JSONObjectWithData:[result dataUsingEncoding:NSUTF8StringEncoding]
-                           options:0 error:nil];
+            NSDictionary *parsed = HSParseJSONData(
+                [result dataUsingEncoding:NSUTF8StringEncoding]);
             if ([parsed isKindOfClass:NSDictionary.class]) {
-                lsVerified = [parsed[@"ls"] boolValue];
+                lsVerified = HSBoolValue(parsed[@"ls"], NO);
                 NSArray *fields = parsed[@"fields"];
                 if ([fields isKindOfClass:NSArray.class]) {
                     fieldCount = (NSInteger)fields.count;
                     NSDictionary *snapshot = @{
-                        @"url": parsed[@"url"] ?: @"",
+                        @"url": HSStringValue(parsed[@"url"], 4096) ?: @"",
                         @"savedAt": @(NSDate.date.timeIntervalSince1970),
-                        @"fields": fields,
+                        @"fields": fields.count > 200
+                            ? [fields subarrayWithRange:NSMakeRange(0, 200)]
+                            : fields,
                     };
                     NSData *data = [NSJSONSerialization
                         dataWithJSONObject:snapshot options:0 error:nil];
@@ -4062,14 +4538,15 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 // the site itself restored), never password/hidden/file fields.
 - (void)restoreFormSnapshotIfNeeded {
     if (!self.webView || self.guideShowing) return;
-    NSData *data = [NSData dataWithContentsOfFile:
-        [self formSnapshotPathForProfileID:self.currentProfileID]];
+    NSData *data = HSLimitedFileData(
+        [self formSnapshotPathForProfileID:self.currentProfileID],
+        1024 * 1024, NULL);
     if (!data.length) return;
-    NSDictionary *snapshot = [NSJSONSerialization JSONObjectWithData:data
-                                                             options:0 error:nil];
+    NSDictionary *snapshot = HSParseJSONData(data);
     if (![snapshot isKindOfClass:NSDictionary.class]) return;
-    if (![snapshot[@"url"] isEqualToString:self.webView.URL.absoluteString]) return;
-    NSTimeInterval savedAt = [snapshot[@"savedAt"] doubleValue];
+    NSString *snapshotURL = HSStringValue(snapshot[@"url"], 4096);
+    if (![snapshotURL isEqualToString:self.webView.URL.absoluteString]) return;
+    NSTimeInterval savedAt = HSDoubleValue(snapshot[@"savedAt"], 0);
     if (savedAt > 0 && NSDate.date.timeIntervalSince1970 - savedAt > 7 * 24 * 3600) return;
     NSArray *fields = snapshot[@"fields"];
     if (![fields isKindOfClass:NSArray.class] || fields.count == 0) return;
@@ -4117,7 +4594,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     self.schemeHandler.guideToken = hasSite ? nil : self.guideToken;
     self.schemeHandler.guideProfileName = self.currentProfile[@"name"];
     self.schemeHandler.guideHasSite = hasSite;
-    self.schemeHandler.guideSuspended = [self.currentProfile[@"suspended"] boolValue];
+    self.schemeHandler.guideSuspended = HSBoolValue(self.currentProfile[@"suspended"], NO);
     self.schemeHandler.expectedHost = [self hostForProfileID:self.currentProfileID];
     // v3.4: recursive signature scan off the main thread.
     {
@@ -4132,14 +4609,27 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     }
     NSDictionary *profile = self.currentProfile;
     NSData *state = profile[@"interactionState"];
-    if (![state isKindOfClass:NSData.class]) {
-        // v3.2: relaunch restore from the persisted copy.
-        state = [NSData dataWithContentsOfFile:
-            [self interactionStatePathForProfileID:self.currentProfileID]];
+    if (![state isKindOfClass:NSData.class] ||
+        state.length > 4 * 1024 * 1024) {
+        // v3.2: relaunch restore from the persisted copy (size-capped:
+        // the file is externally writable).
+        state = HSLimitedFileData(
+            [self interactionStatePathForProfileID:self.currentProfileID],
+            4 * 1024 * 1024, NULL);
     }
     if (hasSite && state && [state isKindOfClass:NSData.class]) {
-        self.webView.interactionState = state;
-        if (self.webView.URL) {
+        @try {
+            self.webView.interactionState = state;
+        } @catch (NSException *e) {
+            // Corrupt persisted state: drop it and fall through to a
+            // normal load instead of crashing on every launch.
+            HSLog(NSLocalizedString(@"页面恢复状态损坏，已清除并重新加载", nil));
+            [NSFileManager.defaultManager removeItemAtPath:
+                [self interactionStatePathForProfileID:self.currentProfileID]
+                                                    error:nil];
+            state = nil;
+        }
+        if (state && self.webView.URL) {
             [self dockScheduleAfterLoad];
             return;
         }
@@ -4186,7 +4676,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     self.schemeHandler.guideProfileName = self.currentProfile[@"name"];
     self.schemeHandler.guideHasSite = hasSite;
     self.schemeHandler.guideSuspended =
-        [self.currentProfile[@"suspended"] boolValue];
+        HSBoolValue(self.currentProfile[@"suspended"], NO);
     self.schemeHandler.expectedHost =
         [self hostForProfileID:self.currentProfileID];
     NSString *urlString = [NSString stringWithFormat:@"app://%@/index.html",
@@ -4309,7 +4799,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         return;
     }
     HSLog(NSLocalizedString(@"从主页打开当前站点（恢复上次页面）", nil));
-    if ([self.currentProfile[@"suspended"] boolValue]) {
+    if (HSBoolValue(self.currentProfile[@"suspended"], NO)) {
         [self clearSuspendedStateForProfileID:self.currentProfileID];
         [self saveProfiles];
     }
@@ -4393,8 +4883,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                 // Discard if the page was resumed/closed/re-suspended
                 // while the snapshot was in flight.
                 NSDictionary *profile = [self2 profileWithID:pid];
-                if (![profile[@"suspended"] boolValue] ||
-                    fabs([profile[@"suspendedAt"] doubleValue] - suspendedAt) > 0.01)
+                if (!HSBoolValue(profile[@"suspended"], NO) ||
+                    fabs(HSDoubleValue(profile[@"suspendedAt"], 0) - suspendedAt) > 0.01)
                     return;
                 if ([jpeg writeToFile:path atomically:YES]) {
                     [NSFileManager.defaultManager
@@ -4631,11 +5121,11 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 - (NSArray<NSDictionary *> *)suspendedProfiles {
     NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
     for (NSDictionary *p in self.profiles)
-        if ([p[@"suspended"] boolValue]) [list addObject:p];
+        if (HSBoolValue(p[@"suspended"], NO)) [list addObject:p];
     [list sortUsingComparator:^NSComparisonResult(NSDictionary *a,
                                                    NSDictionary *b) {
-        NSTimeInterval ta = [a[@"suspendedAt"] doubleValue];
-        NSTimeInterval tb = [b[@"suspendedAt"] doubleValue];
+        NSTimeInterval ta = HSDoubleValue(a[@"suspendedAt"], 0);
+        NSTimeInterval tb = HSDoubleValue(b[@"suspendedAt"], 0);
         return ta < tb ? NSOrderedDescending
              : (ta > tb ? NSOrderedAscending : NSOrderedSame);
     }];
@@ -4657,8 +5147,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         NSString *path = [self suspendedPreviewPathForProfileID:p[@"id"]];
         BOOL hasThumb = [NSFileManager.defaultManager fileExistsAtPath:path];
         [sig appendFormat:@"%@|%.0f|%@|%@|%d|%@|%d;", p[@"id"],
-         [p[@"suspendedAt"] doubleValue], p[@"suspendedTitle"] ?: @"",
-         p[@"name"] ?: @"", hasThumb, p[@"pkgIconPath"] ?: @"",
+         HSDoubleValue(p[@"suspendedAt"], 0),
+         HSStringValue(p[@"suspendedTitle"], 200) ?: @"",
+         HSStringValue(p[@"name"], 120) ?: @"", hasThumb,
+         HSStringValue(p[@"pkgIconPath"], 256) ?: @"",
          HSProfileLANSupported(p)];
     }
     [sig appendFormat:@"dark=%d",
@@ -4702,9 +5194,10 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             CGRectMake(x, 2, cardW, cardH)];
         HSInstallGlassBackground(card, 24,
                                  UIBlurEffectStyleSystemMaterial);
-        NSString *title = [p[@"suspendedTitle"] length]
-            ? p[@"suspendedTitle"] : (p[@"name"] ?: @"");
-        NSString *when = HSRelativeTime([p[@"suspendedAt"] doubleValue]);
+        NSString *title = HSStringValue(p[@"suspendedTitle"], 200).length
+            ? HSStringValue(p[@"suspendedTitle"], 200)
+            : (HSStringValue(p[@"name"], 120) ?: @"");
+        NSString *when = HSRelativeTime(HSDoubleValue(p[@"suspendedAt"], 0));
         card.isAccessibilityElement = NO;
         objc_setAssociatedObject(card, "suspendedProfileID", pid,
                                  OBJC_ASSOCIATION_COPY_NONATOMIC);
@@ -4721,8 +5214,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         thumbView.isAccessibilityElement = NO;
         UIImage *thumb = [_suspendedThumbCache objectForKey:pid];
         if (!thumb) {
-            thumb = [UIImage imageWithContentsOfFile:
-                        [self suspendedPreviewPathForProfileID:pid]];
+            thumb = HSSafeImageAtPath(
+                [self suspendedPreviewPathForProfileID:pid], 512);
             if (thumb) [_suspendedThumbCache setObject:thumb forKey:pid];
         }
         thumbView.image = thumb ?: HSStarImage();
@@ -5972,8 +6465,12 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 }
 - (void)showToast:(NSString *)text { [self showToast:text success:NO]; }
 - (void)showToast:(NSString *)text success:(BOOL)success {
+    NSString *capped = HSTruncateComposed(text ?: @"", 500);
     dispatch_async(dispatch_get_main_queue(), ^{
-        [_toastQueue addObject:@{@"text": text ?: @"", @"success": @(success)}];
+        // Bounded queue: a page spamming toasts drops the oldest
+        // pending ones instead of piling up UIAlert-scale work.
+        while (_toastQueue.count >= 8) [_toastQueue removeObjectAtIndex:0];
+        [_toastQueue addObject:@{@"text": capped, @"success": @(success)}];
         if (!_toastShowing) [self showNextToast];
     });
 }
@@ -6062,10 +6559,14 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     self.errorCard = nil;
 }
 - (void)errorRetry {
+    _contentTerminateCount = 0;
+    _terminateCircuitOpen = NO;
     [self hideErrorCard];
     [self reloadCurrentPage];
 }
 - (void)errorHome {
+    _contentTerminateCount = 0;
+    _terminateCircuitOpen = NO;
     [self hideErrorCard];
     [self goHome];
 }
@@ -6119,9 +6620,49 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 // Enqueue a presentation; the block receives a "done" callback it must
 // invoke when its UI is dismissed, so queued dialogs run one at a time
 // and every JS completion handler is eventually called.
-- (void)enqueueModal:(void (^)(void (^done)(void)))present {
-    [_modalQueue addObject:[present copy]];
+//
+// Entries are {present, cancel}: `cancel` (may be nil for pure
+// informational alerts) completes whatever waits on this modal with
+// cancel semantics if the entry is shed before presentation (memory
+// warning). A nil cancel marks the entry droppable; a non-nil cancel
+// marks it critical — shedding drops droppable entries first and
+// only then cancels critical ones, newest first. Cancel must be
+// idempotent-safe via the caller's own answered/finish guard, and
+// must not present UI.
+- (BOOL)enqueueModal:(void (^)(void (^done)(void)))present {
+    return [self enqueueModal:present cancel:nil];
+}
+- (BOOL)enqueueModal:(void (^)(void (^done)(void)))present
+              cancel:(void (^)(void))cancel {
+    if (_modalQueue.count >= 16) return NO; // flood cap
+    [_modalQueue addObject:@{
+        @"present": [present copy],
+        @"cancel": cancel ? (id)[cancel copy] : (id)NSNull.null,
+    }];
     [self pumpModalQueue];
+    return YES;
+}
+// Memory-warning shed: keep at most 4 queued modals. Droppable
+// (informational) entries go first; critical entries are removed
+// only if still over the cap, and each removed critical entry's
+// cancel block runs exactly once after the queue mutation, so
+// JS/permission/DevPush/auth completions always fire.
+- (void)shedModalQueueForMemoryWarning {
+    if (_modalQueue.count <= 4) return;
+    for (NSInteger i = (NSInteger)_modalQueue.count - 1;
+         i >= 0 && _modalQueue.count > 4; i--) {
+        if ([_modalQueue[(NSUInteger)i][@"cancel"]
+                isKindOfClass:NSNull.class])
+            [_modalQueue removeObjectAtIndex:(NSUInteger)i];
+    }
+    NSMutableArray<void (^)(void)> *cancels = [NSMutableArray array];
+    while (_modalQueue.count > 4) {
+        NSDictionary *entry = _modalQueue.lastObject;
+        [_modalQueue removeLastObject];
+        id cancel = entry[@"cancel"];
+        if (cancel && cancel != NSNull.null) [cancels addObject:cancel];
+    }
+    for (void (^cancel)(void) in cancels) cancel();
 }
 - (void)pumpModalQueue {
     if (_modalBusy || _modalQueue.count == 0) return;
@@ -6133,7 +6674,9 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         return;
     }
     _modalBusy = YES;
-    void (^present)(void (^)(void)) = (void (^)(void (^)(void)))_modalQueue.firstObject;
+    NSDictionary *entry = _modalQueue.firstObject;
+    void (^present)(void (^)(void)) =
+        (void (^)(void (^)(void)))entry[@"present"];
     [_modalQueue removeObjectAtIndex:0];
     __weak typeof(self) weakSelf = self;
     __block BOOL doneCalled = NO;
@@ -6147,25 +6690,53 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     });
 }
 - (void)presentAlertQueued:(UIAlertController *)alert {
-    [self enqueueModal:^(void (^done)(void)) {
-        // Wrap existing actions so dismissal advances the queue.
-        for (UIAlertAction *action in alert.actions) {
-            (void)action;
-        }
+    [self presentAlertQueued:alert onCancel:nil];
+}
+// onCancel (guarded/idempotent at the caller) completes whatever
+// waits on this alert — auth challenge, clipboard JS callback —
+// when the alert never gets answered: queue full, memory-warning
+// shed, no window, or dismissal without an action. Pure
+// informational alerts pass nil and stay droppable.
+- (void)presentAlertQueued:(UIAlertController *)alert
+                  onCancel:(void (^)(void))onCancel {
+    // Truncate runaway titles/messages from any caller.
+    if (alert.title.length > 200)
+        alert.title = HSTruncateComposed(alert.title, 200);
+    if (alert.message.length > 4000)
+        alert.message = HSTruncateComposed(alert.message, 4000);
+    BOOL queued = [self enqueueModal:^(void (^done)(void)) {
         UIViewController *top = [self topmostViewController];
+        if (!top.view.window) {
+            if (onCancel) onCancel();
+            done();
+            return;
+        }
         [top presentViewController:alert animated:YES completion:nil];
-        // Poll for dismissal as a safety net.
+        // Poll for dismissal as a safety net, capped so a stuck
+        // alert cannot wedge the modal queue forever.
+        __block NSInteger ticks = 0;
         __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
             repeats:YES block:^(NSTimer *t) {
-                if (!alert.presentingViewController && !alert.isBeingPresented) {
+                ticks++;
+                if ((!alert.presentingViewController &&
+                     !alert.isBeingPresented) || ticks > 600) {
                     [t invalidate];
+                    if (ticks > 600)
+                        [alert dismissViewControllerAnimated:YES
+                                                  completion:nil];
+                    // No-op if an action already answered (caller
+                    // guard); otherwise this is the cancel path.
+                    if (onCancel) onCancel();
                     done();
                 }
             }];
         (void)timer;
-    }];
+    } cancel:onCancel];
+    if (!queued && onCancel) onCancel(); // flood cap: never hang
 }
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
+    title = HSTruncateComposed(title ?: @"", 200);
+    message = HSTruncateComposed(message ?: @"", 4000);
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
@@ -6203,13 +6774,12 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     BOOL ok = NO;
     NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
         ? ((NSHTTPURLResponse *)response).statusCode : 0;
-    if (!error && data.length && status >= 200 && status < 300) {
-        id json = [NSJSONSerialization JSONObjectWithData:data
-                                                  options:0 error:nil];
+    if (!error && data.length && data.length <= 1024 * 1024 &&
+        status >= 200 && status < 300) {
+        id json = HSParseJSONData(data);
         if ([json isKindOfClass:NSDictionary.class]) {
             NSDictionary *release = (NSDictionary *)json;
-            if ([release[@"tag_name"] isKindOfClass:NSString.class])
-                tag = release[@"tag_name"];
+            tag = HSStringValue(release[@"tag_name"], 64);
             // Prefer the iOS asset version; fall back to the
             // repo-level tag only when no iOS asset is present.
             candidate = HSIOSVersionFromReleaseAssets(release[@"assets"]);
@@ -6219,9 +6789,9 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                     ? [tag substringFromIndex:1] : tag;
                 if (HSVersionComponents(stripped)) candidate = stripped;
             }
-            if ([release[@"html_url"] isKindOfClass:NSString.class] &&
-                [release[@"html_url"] hasPrefix:@"https://github.com/"])
-                releaseURL = release[@"html_url"];
+            NSString *htmlURL = HSStringValue(release[@"html_url"], 512);
+            if ([htmlURL hasPrefix:@"https://github.com/"])
+                releaseURL = htmlURL;
             ok = tag.length > 0 && candidate.length > 0 &&
                  HSVersionComponents(currentVersion) != nil;
         }
@@ -6342,6 +6912,11 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
+    if (context != &HSMainKVOContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object
+                               change:change context:context];
+        return;
+    }
     if ([keyPath isEqualToString:@"estimatedProgress"]) {
         double progress = self.webView.estimatedProgress;
         self.progressBar.progress = (float)progress;
@@ -6403,6 +6978,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     if (!m || m.numberOfRanges < 2) return nil;
     NSString *title = [[html substringWithRange:[m rangeAtIndex:1]]
         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    title = HSSanitizedDisplayString(title, 120);
     return title.length ? title : nil;
 }
 // Locate site root in staging. On multiple candidates, returns nil and
@@ -6443,17 +7019,26 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     NSMutableArray<NSString *> *htmlFiles = [NSMutableArray array];
     NSDirectoryEnumerator *en = [fm enumeratorAtPath:staging];
     NSString *rel;
+    long long scanned = 0;
     while ((rel = [en nextObject])) {
+        if (++scanned > 60000) break;
         if ([rel hasPrefix:@"__MACOSX"] || [rel containsString:@"/.git/"] ||
             [rel hasPrefix:@".git/"]) {
             continue;
         }
         NSString *ext = rel.pathExtension.lowercaseString;
         if (![ext isEqualToString:@"html"] && ![ext isEqualToString:@"htm"]) continue;
-        [htmlFiles addObject:rel];
+        // Symlinks never become the site entry (extraction already
+        // rejects them; this covers folder-import leftovers).
+        struct stat st;
+        NSString *full = [staging stringByAppendingPathComponent:rel];
+        if (lstat(full.fileSystemRepresentation, &st) != 0 ||
+            !S_ISREG(st.st_mode)) continue;
+        if (htmlFiles.count < 1000) [htmlFiles addObject:rel];
         if ([rel.lastPathComponent.lowercaseString isEqualToString:@"index.html"] ||
             [rel.lastPathComponent.lowercaseString isEqualToString:@"index.htm"]) {
-            [indexDirs addObject:rel.stringByDeletingLastPathComponent];
+            if (indexDirs.count < 1000)
+                [indexDirs addObject:rel.stringByDeletingLastPathComponent];
         }
     }
     if (indexDirs.count > 0) {
@@ -6517,7 +7102,48 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                     doneBytes:(unsigned long long *)doneBytes
                       skipped:(long long *)skipped
                         error:(NSError **)error {
+    NSString *rootReal = [src stringByResolvingSymlinksInPath];
+    return [self copyDirectoryContents:src to:dst job:job
+                            totalFiles:totalFiles totalBytes:totalBytes
+                                  done:doneFiles doneBytes:doneBytes
+                               skipped:skipped rootReal:rootReal
+                               visited:[NSMutableSet set] depth:0
+                                 error:error];
+}
+// Folder import hardening: lstat (never follows links implicitly),
+// symlink targets must stay inside the source root with a path-
+// separator boundary ("/site" must not bless "/site-secret"),
+// directory symlinks are never recursed into (ancestor loops),
+// visited directory inodes and hard file/byte caps bound the copy
+// even when the pre-scan stats were fooled.
+- (BOOL)copyDirectoryContents:(NSString *)src to:(NSString *)dst
+                          job:(ImportJob *)job
+                    totalFiles:(long long)totalFiles
+                    totalBytes:(unsigned long long)totalBytes
+                         done:(long long *)doneFiles
+                    doneBytes:(unsigned long long *)doneBytes
+                      skipped:(long long *)skipped
+                     rootReal:(NSString *)rootReal
+                      visited:(NSMutableSet<NSString *> *)visited
+                        depth:(NSInteger)depth
+                        error:(NSError **)error {
     NSFileManager *fm = NSFileManager.defaultManager;
+    if (depth > 32) {
+        if (error) *error = ShellError(NSLocalizedString(@"文件夹层级太深，已取消导入。", nil));
+        return NO;
+    }
+    struct stat srcStat;
+    if (lstat(src.fileSystemRepresentation, &srcStat) == 0 &&
+        S_ISDIR(srcStat.st_mode)) {
+        NSString *inodeKey = [NSString stringWithFormat:@"%llu-%llu",
+            (unsigned long long)srcStat.st_dev,
+            (unsigned long long)srcStat.st_ino];
+        if ([visited containsObject:inodeKey]) {
+            if (skipped) (*skipped)++;
+            return YES; // already copied through another path
+        }
+        [visited addObject:inodeKey];
+    }
     [fm createDirectoryAtPath:dst withIntermediateDirectories:YES
                    attributes:nil error:nil];
     NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:src error:error];
@@ -6527,6 +7153,11 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             if (error) *error = ShellError(NSLocalizedString(@"已取消导入", nil));
             return NO;
         }
+        if ((doneFiles && *doneFiles > 50000) ||
+            (doneBytes && *doneBytes > 2ULL * 1024 * 1024 * 1024)) {
+            if (error) *error = ShellError(NSLocalizedString(@"文件夹文件太多或太大（上限 50000 个 / 2GB），已取消导入。", nil));
+            return NO;
+        }
         if ([entry isEqualToString:@"__MACOSX"] || [entry isEqualToString:@".DS_Store"] ||
             [entry isEqualToString:@".git"]) {
             if (skipped) (*skipped)++;
@@ -6534,30 +7165,52 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
         }
         NSString *s = [src stringByAppendingPathComponent:entry];
         NSString *d = [dst stringByAppendingPathComponent:entry];
-        // Skip symlinks that escape the source tree.
-        NSDictionary *linkAttrs = [fm attributesOfItemAtPath:s error:nil];
-        BOOL isDir = NO;
-        [fm fileExistsAtPath:s isDirectory:&isDir];
-        if ([linkAttrs[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+        struct stat st;
+        if (lstat(s.fileSystemRepresentation, &st) != 0) {
+            if (skipped) (*skipped)++;
+            continue;
+        }
+        if (S_ISLNK(st.st_mode)) {
             NSString *resolved = [s stringByResolvingSymlinksInPath];
-            NSString *srcReal = [src stringByResolvingSymlinksInPath];
-            if (![resolved hasPrefix:srcReal]) {
+            BOOL inside = [resolved isEqualToString:rootReal] ||
+                [resolved hasPrefix:[rootReal stringByAppendingString:@"/"]];
+            struct stat targetStat;
+            BOOL targetIsDir =
+                stat(s.fileSystemRepresentation, &targetStat) == 0 &&
+                S_ISDIR(targetStat.st_mode);
+            if (!inside || targetIsDir) {
+                // Escaping links and directory links (loop risk)
+                // are skipped, never followed.
+                if (skipped) (*skipped)++;
+                continue;
+            }
+            st = targetStat; // in-tree file link: copy the content
+            if (!S_ISREG(st.st_mode)) {
                 if (skipped) (*skipped)++;
                 continue;
             }
         }
-        if (isDir) {
-            if (![self copyDirectoryContents:s to:d job:job totalFiles:totalFiles
-                                  totalBytes:totalBytes done:doneFiles
-                                   doneBytes:doneBytes skipped:skipped error:error]) {
+        if (S_ISDIR(st.st_mode)) {
+            if (![self copyDirectoryContents:s to:d job:job
+                                  totalFiles:totalFiles totalBytes:totalBytes
+                                        done:doneFiles doneBytes:doneBytes
+                                     skipped:skipped rootReal:rootReal
+                                     visited:visited depth:depth + 1
+                                       error:error]) {
                 return NO;
             }
-        } else {
+        } else if (S_ISREG(st.st_mode)) {
+            unsigned long long fileBytes = (unsigned long long)st.st_size;
+            if (doneBytes &&
+                fileBytes > 2ULL * 1024 * 1024 * 1024 - *doneBytes) {
+                if (error) *error = ShellError(NSLocalizedString(@"文件夹文件太多或太大（上限 50000 个 / 2GB），已取消导入。", nil));
+                return NO;
+            }
             [fm removeItemAtPath:d error:nil];
             if (![fm copyItemAtPath:s toPath:d error:error]) return NO;
             if (doneFiles) (*doneFiles)++;
-            if (doneBytes) *doneBytes += [linkAttrs[NSFileSize] unsignedLongLongValue];
-            if (job.progress && totalFiles > 0) {
+            if (doneBytes) *doneBytes += fileBytes;
+            if (job.progress && totalFiles > 0 && doneFiles && doneBytes) {
                 double fraction = totalBytes > 0
                     ? (double)*doneBytes / (double)totalBytes
                     : (double)*doneFiles / (double)totalFiles;
@@ -6569,6 +7222,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                     progress(MIN(fraction, 1.0), detail);
                 });
             }
+        } else {
+            if (skipped) (*skipped)++; // FIFO/device/socket: never copy
         }
     }
     return YES;
@@ -6578,6 +7233,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 - (NSString *)askEntryCandidate:(NSArray<NSString *> *)candidates
                      presenter:(UIViewController *)presenter {
     __block NSString *chosen = nil;
+    __block UIAlertController *shownAlert = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         UIAlertController *alert = [UIAlertController
@@ -6600,12 +7256,29 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             dispatch_semaphore_signal(sem);
         }]];
         UIViewController *top = presenter ?: [self topmostViewController];
+        if (!top.view.window ||
+            UIApplication.sharedApplication.applicationState !=
+                UIApplicationStateActive) {
+            dispatch_semaphore_signal(sem); // cannot present: cancel
+            return;
+        }
+        shownAlert = alert;
         alert.popoverPresentationController.sourceView = top.view;
         alert.popoverPresentationController.sourceRect =
             CGRectMake(top.view.bounds.size.width / 2, top.view.bounds.size.height / 2, 1, 1);
         [top presentViewController:alert animated:YES completion:nil];
     });
-    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    // Bounded wait: a presentation that never lands (dismissed
+    // presenter, backgrounding) must not wedge the import thread
+    // and importInProgress forever.
+    long wait = dispatch_semaphore_wait(
+        sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)));
+    if (wait != 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [shownAlert dismissViewControllerAnimated:YES completion:nil];
+        });
+        return nil;
+    }
     return chosen;
 }
 static UIButton *HSPrimaryButton(NSString *title, NSString *symbol);
@@ -6618,6 +7291,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                              staging:(NSString *)staging
                            presenter:(UIViewController *)presenter {
     __block BOOL confirmed = NO;
+    __block UIViewController *shownDialog = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
         NSString *name = [manifest[@"name"] length]
@@ -6638,6 +7312,21 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         } else {
             [lines addObject:
                 NSLocalizedString(@"申请权限：无", nil)];
+        }
+        NSArray<NSString *> *unknown =
+            [manifest[@"unknownPermissions"] isKindOfClass:NSArray.class]
+                ? manifest[@"unknownPermissions"] : @[];
+        if (unknown.count) {
+            NSMutableArray<NSString *> *safeUnknown = [NSMutableArray array];
+            for (id perm in unknown) {
+                NSString *clean = HSSanitizedDisplayString(perm, 48);
+                if (clean.length) [safeUnknown addObject:clean];
+            }
+            if (safeUnknown.count)
+                [lines addObject:[NSString stringWithFormat:
+                    NSLocalizedString(@"未知权限（不会授予）：%@", nil),
+                    [safeUnknown componentsJoinedByString:
+                        NSLocalizedString(@"、", nil)]]];
         }
         NSDictionary *lan = manifest[@"lan"] ?: @{};
         if ([lan[@"supported"] boolValue]) {
@@ -6667,10 +7356,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         card.translatesAutoresizingMaskIntoConstraints = NO;
         [dialog.view addSubview:card];
         UIImage *icon = nil;
-        NSString *iconRelative = manifest[@"icon"];
+        NSString *iconRelative =
+            HSPackageSafeRelativePath(manifest[@"icon"]);
         if (iconRelative.length)
-            icon = [UIImage imageWithContentsOfFile:
-                [staging stringByAppendingPathComponent:iconRelative]];
+            icon = HSSafeImageAtPath(
+                [staging stringByAppendingPathComponent:iconRelative], 256);
         UIImageView *iconView = [[UIImageView alloc]
             initWithImage:icon ?: HSStarImage()];
         iconView.contentMode = UIViewContentModeScaleAspectFill;
@@ -6781,10 +7471,82 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                                               constant:20],
         ]];
         UIViewController *top = presenter ?: [self topmostViewController];
+        if (!top.view.window ||
+            UIApplication.sharedApplication.applicationState !=
+                UIApplicationStateActive) {
+            dispatch_semaphore_signal(sem); // cannot present: cancel
+            return;
+        }
+        shownDialog = dialog;
         [top presentViewController:dialog animated:YES completion:nil];
     });
-    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+    long wait = dispatch_semaphore_wait(
+        sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)));
+    if (wait != 0) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [shownDialog dismissViewControllerAnimated:YES completion:nil];
+        });
+        return NO;
+    }
     return confirmed;
+}
+// Commit a staged single-file index.html without destroying the
+// current site first: clean-assets swaps whole directories with
+// the old tree retained as backup-www; otherwise the index is
+// replaced via a temp file with backup-index.html as the fallback.
+- (BOOL)commitStagedIndex:(NSString *)stagedIndex
+               profileDir:(NSString *)profileDir
+                      www:(NSString *)www
+              cleanAssets:(BOOL)cleanAssets
+                hasBackup:(BOOL *)hasBackup
+                    error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [self backupIndexForProfileDir:profileDir www:www];
+    NSString *dest = [www stringByAppendingPathComponent:@"index.html"];
+    if (!cleanAssets) {
+        [fm createDirectoryAtPath:www withIntermediateDirectories:YES
+                       attributes:nil error:nil];
+        NSString *tmp = [www stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".index-tmp-%@",
+             [NSUUID.UUID.UUIDString substringToIndex:8]]];
+        if (![fm copyItemAtPath:stagedIndex toPath:tmp error:error])
+            return NO;
+        [fm removeItemAtPath:dest error:nil];
+        if (![fm moveItemAtPath:tmp toPath:dest error:error]) {
+            NSString *backup = [profileDir
+                stringByAppendingPathComponent:@"backup-index.html"];
+            if ([fm fileExistsAtPath:backup])
+                [fm copyItemAtPath:backup toPath:dest error:nil];
+            return NO;
+        }
+        return YES;
+    }
+    NSString *oldWWW = [profileDir stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".www-old-%@",
+         [NSUUID.UUID.UUIDString substringToIndex:8]]];
+    BOOL hadWWW = [fm fileExistsAtPath:www];
+    BOOL hadSite = [fm fileExistsAtPath:dest];
+    if (hadWWW && ![fm moveItemAtPath:www toPath:oldWWW error:error])
+        return NO;
+    BOOL ok = [fm createDirectoryAtPath:www withIntermediateDirectories:YES
+                             attributes:nil error:error] &&
+              [fm moveItemAtPath:stagedIndex toPath:dest error:error];
+    if (!ok) {
+        [fm removeItemAtPath:www error:nil];
+        if (hadWWW) [fm moveItemAtPath:oldWWW toPath:www error:nil];
+        return NO;
+    }
+    if (hadSite && [fm fileExistsAtPath:oldWWW]) {
+        NSString *backupWWW = [profileDir
+            stringByAppendingPathComponent:@"backup-www"];
+        [fm removeItemAtPath:backupWWW error:nil];
+        if ([fm moveItemAtPath:oldWWW toPath:backupWWW error:nil] &&
+            hasBackup)
+            *hasBackup = YES;
+    } else {
+        [fm removeItemAtPath:oldWWW error:nil];
+    }
+    return YES;
 }
 // Core import. Runs on a background queue; progress/completion on main.
 // options: targetID (existing) or newProfileName; cleanAssets (single HTML);
@@ -6795,15 +7557,47 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                      presenter:(UIViewController *)presenter
                     completion:(void (^)(BOOL ok, NSDictionary *report,
                                          NSError *error))completion {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self runImportWithSourceURL:url options:options job:job
+                               presenter:presenter completion:completion];
+        });
+        return;
+    }
     if (self.importInProgress) {
         completion(NO, nil, ShellError(NSLocalizedString(@"已有导入正在进行，请等它完成或取消。", nil)));
         return;
     }
     self.importInProgress = YES;
     _activeImportJob = job;
-    UIBackgroundTaskIdentifier bgTask = [UIApplication.sharedApplication
+    // Snapshot the target profile on the main thread; the import
+    // thread must not read self.profiles while main mutates it.
+    NSString *snapshotTargetID = HSStringValue(options[@"targetID"], 64);
+    NSString *snapshotTargetName = nil;
+    if (snapshotTargetID.length) {
+        for (NSDictionary *profile in self.profiles)
+            if ([profile[@"id"] isEqualToString:snapshotTargetID])
+                snapshotTargetName = HSStringValue(profile[@"name"], 120);
+    }
+    NSString *snapshotNewName =
+        HSSanitizedDisplayString(options[@"newProfileName"], 120);
+    __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
+    __block BOOL bgTaskEnded = NO;
+    void (^endBgTask)(void) = ^{
+        @synchronized (job) {
+            if (!bgTaskEnded && bgTask != UIBackgroundTaskInvalid) {
+                bgTaskEnded = YES;
+                [UIApplication.sharedApplication endBackgroundTask:bgTask];
+                bgTask = UIBackgroundTaskInvalid;
+            }
+        }
+    };
+    bgTask = [UIApplication.sharedApplication
         beginBackgroundTaskWithName:@"htmlshell.import" expirationHandler:^{
+            // Expiring: cancel the work AND end the task (failing
+            // to end it gets the app killed by the watchdog).
             job.cancelled = YES;
+            endBgTask();
         }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSDate *started = NSDate.date;
@@ -6814,12 +7608,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         NSMutableDictionary *report = [NSMutableDictionary dictionary];
 
         // Resolve target profile (create if requested).
-        __block NSString *profileID = options[@"targetID"];
+        __block NSString *profileID = snapshotTargetID;
         __block NSString *profileName = nil;
         __block BOOL createdNewProfile = NO;
-        if (!profileID || ![self profileWithID:profileID]) {
+        if (!profileID.length || !snapshotTargetName) {
             createdNewProfile = YES;
-            NSString *newName = options[@"newProfileName"];
+            NSString *newName = snapshotNewName;
             dispatch_sync(dispatch_get_main_queue(), ^{
                 NSMutableDictionary *p = [self createProfileWithName:
                     newName.length ? newName : NSLocalizedString(@"新配置", nil)];
@@ -6835,16 +7629,14 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 dispatch_async(dispatch_get_main_queue(), ^{
                     self.importInProgress = NO;
                     _activeImportJob = nil;
-                    if (bgTask != UIBackgroundTaskInvalid) {
-                        [UIApplication.sharedApplication endBackgroundTask:bgTask];
-                    }
+                    endBgTask();
                     if (completion) completion(NO, report, error);
                 });
                 if (scoped) [url stopAccessingSecurityScopedResource];
                 return;
             }
         } else {
-            profileName = [self profileWithID:profileID][@"name"];
+            profileName = snapshotTargetName;
         }
         report[@"profileID"] = profileID ?: @"";
         report[@"profileName"] = profileName ?: @"";
@@ -6856,7 +7648,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         BOOL isDir = NO;
         BOOL exists = url && [fm fileExistsAtPath:url.path isDirectory:&isDir];
         NSString *ext = url.pathExtension.lowercaseString;
-        NSData *inlineData = options[@"inlineData"]; // clipboard HTML
+        NSData *inlineData = [options[@"inlineData"] isKindOfClass:NSData.class] ? options[@"inlineData"] : nil; // clipboard HTML
         long long fileCount = 0;
         unsigned long long totalBytes = 0;
         long long skipped = 0;
@@ -6865,41 +7657,61 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         NSString *pkgIconFileName = nil; // copied next to the profile
 
         if (inlineData) {
-            // Clipboard single-page import.
-            [fm createDirectoryAtPath:www withIntermediateDirectories:YES
-                           attributes:nil error:nil];
-            NSString *dest = [www stringByAppendingPathComponent:@"index.html"];
-            [self backupIndexForProfileDir:profileDir www:www];
-            if ([options[@"cleanAssets"] boolValue]) {
-                [self cleanWWW:www keepingIndex:NO];
+            // Clipboard single-page import. Stage first, commit
+            // after: the current site (and its assets) survive a
+            // failed write.
+            if (inlineData.length > 128 * 1024 * 1024) {
+                error = ShellError(NSLocalizedString(@"粘贴的代码太大了（上限 128MB）。", nil));
+            } else {
+                NSString *stageDir = [profileDir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@".staging-%@",
+                     [NSUUID.UUID.UUIDString substringToIndex:8]]];
+                [fm createDirectoryAtPath:stageDir
+              withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *staged = [stageDir
+                    stringByAppendingPathComponent:@"index.html"];
+                BOOL hasBackup = NO;
+                ok = [inlineData writeToFile:staged atomically:YES] &&
+                    [self commitStagedIndex:staged profileDir:profileDir
+                                        www:www
+                                cleanAssets:HSBoolValue(options[@"cleanAssets"], NO)
+                                  hasBackup:&hasBackup error:&error];
+                if (hasBackup) report[@"hasBackup"] = @YES;
+                [fm removeItemAtPath:stageDir error:nil];
+                if (!ok && !error)
+                    error = ShellError(NSLocalizedString(@"写入剪贴板内容失败。", nil));
+                fileCount = 1;
+                totalBytes = inlineData.length;
             }
-            ok = [inlineData writeToFile:dest atomically:YES];
-            if (!ok) error = ShellError(NSLocalizedString(@"写入剪贴板内容失败。", nil));
-            fileCount = 1;
-            totalBytes = inlineData.length;
         } else if (!exists) {
             error = ShellError(NSLocalizedString(@"选中的文件不存在或无法访问。", nil));
         } else if (!isDir && ([ext isEqualToString:@"html"] ||
                               [ext isEqualToString:@"htm"] ||
                               [ext isEqualToString:@"xhtml"])) {
-            [fm createDirectoryAtPath:www withIntermediateDirectories:YES
-                           attributes:nil error:nil];
-            NSString *dest = [www stringByAppendingPathComponent:@"index.html"];
-            [self backupIndexForProfileDir:profileDir www:www];
-            if ([options[@"cleanAssets"] boolValue]) {
-                [self cleanWWW:www keepingIndex:NO];
-            }
-            NSString *tmp = [dest stringByAppendingString:@".tmp"];
-            [fm removeItemAtPath:tmp error:nil];
-            ok = [fm copyItemAtPath:url.path toPath:tmp error:&error];
-            if (ok) {
-                [fm removeItemAtPath:dest error:nil];
-                ok = [fm moveItemAtPath:tmp toPath:dest error:&error];
-            }
-            if (!ok && !error) error = ShellError(NSLocalizedString(@"导入单个 HTML 失败。", nil));
-            fileCount = 1;
             NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
             totalBytes = [attrs[NSFileSize] unsignedLongLongValue];
+            if (totalBytes > 2ULL * 1024 * 1024 * 1024) {
+                error = ShellError(NSLocalizedString(@"这个 HTML 文件太大了（上限 2GB）。", nil));
+            } else {
+                NSString *stageDir = [profileDir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@".staging-%@",
+                     [NSUUID.UUID.UUIDString substringToIndex:8]]];
+                [fm createDirectoryAtPath:stageDir
+              withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *staged = [stageDir
+                    stringByAppendingPathComponent:@"index.html"];
+                BOOL hasBackup = NO;
+                ok = [fm copyItemAtPath:url.path toPath:staged error:&error] &&
+                    [self commitStagedIndex:staged profileDir:profileDir
+                                        www:www
+                                cleanAssets:HSBoolValue(options[@"cleanAssets"], NO)
+                                  hasBackup:&hasBackup error:&error];
+                if (hasBackup) report[@"hasBackup"] = @YES;
+                [fm removeItemAtPath:stageDir error:nil];
+                if (!ok && !error)
+                    error = ShellError(NSLocalizedString(@"导入单个 HTML 失败。", nil));
+                fileCount = 1;
+            }
         } else if (isDir || [ext isEqualToString:@"zip"] ||
                    [ext isEqualToString:@"htmlshell"] ||
                    [ext isEqualToString:@"stardock"]) {
@@ -6910,7 +7722,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 long long totalFiles = 0;
                 unsigned long long srcBytes = 0;
                 HSDirectoryStats(url.path, &totalFiles, &srcBytes);
-                if (srcBytes > HSFreeDiskBytes() && HSFreeDiskBytes() > 0) {
+                unsigned long long freeBytes = HSFreeDiskBytes();
+                if (srcBytes > 2ULL * 1024 * 1024 * 1024) {
+                    error = ShellError(NSLocalizedString(@"文件夹超过 2GB，已拒绝导入。", nil));
+                    ok = NO;
+                } else if (freeBytes > 0 &&
+                           srcBytes > freeBytes - MIN(freeBytes, 64ULL * 1024 * 1024)) {
                     error = ShellError([NSString stringWithFormat:
                         NSLocalizedString(@"文件夹大小 %@ 超过手机剩余空间 %@，已取消。", nil),
                         HSByteString(srcBytes), HSByteString(HSFreeDiskBytes())]);
@@ -6936,7 +7753,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     error = ShellError([NSString stringWithUTF8String:errBuf] ?:
                                        NSLocalizedString(@"ZIP 读取失败。", nil));
                     ok = NO;
-                } else if (declared > HSFreeDiskBytes() && HSFreeDiskBytes() > 0) {
+                } else if (declared > 2ULL * 1024 * 1024 * 1024) {
+                    error = ShellError(NSLocalizedString(@"解压后超过 2GB，已拒绝导入。", nil));
+                    ok = NO;
+                } else if (HSFreeDiskBytes() > 0 &&
+                           declared > HSFreeDiskBytes() -
+                               MIN(HSFreeDiskBytes(), 64ULL * 1024 * 1024)) {
                     error = ShellError([NSString stringWithFormat:
                         NSLocalizedString(@"ZIP 解压后约 %@，超过手机剩余空间 %@，已取消。", nil),
                         HSByteString(declared), HSByteString(HSFreeDiskBytes())]);
@@ -6981,9 +7803,15 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         error = ShellError([NSString stringWithFormat:
                             NSLocalizedString(@"这个星坞包需要星坞 %@ 或更高版本（当前 %@），已取消导入，原内容未动。", nil),
                             minVersion, appVersion]);
-                    } else if ([options[@"skipPackageConfirmation"] boolValue]) {
+                    } else if (HSBoolValue(options[@"skipPackageConfirmation"], NO) &&
+                               HSPermissionsSubsetOfDeclared(
+                                   pkgManifest[@"permissions"],
+                                   options[@"declaredPermissions"])) {
                         // DevPush confirm already showed name/source/
-                        // size/manifest permissions before receiving.
+                        // size and the declared permissions; the
+                        // actual package asks for nothing beyond
+                        // what was declared, so no second dialog.
+                        // A mismatch falls through to confirmation.
                     } else if (![self askPackageImportConfirmation:pkgManifest
                                                            staging:staging
                                                          presenter:presenter]) {
@@ -7014,9 +7842,21 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                             isEqualToString:@"index.html"]) {
                         NSString *indexPath = [siteRoot
                             stringByAppendingPathComponent:@"index.html"];
-                        [fm removeItemAtPath:indexPath error:nil];
-                        [fm copyItemAtPath:entryPath toPath:indexPath
-                                     error:nil];
+                        NSString *tmpIndex = [indexPath
+                            stringByAppendingString:@".entry-tmp"];
+                        [fm removeItemAtPath:tmpIndex error:nil];
+                        if (![fm copyItemAtPath:entryPath toPath:tmpIndex
+                                          error:&error]) {
+                            ok = NO;
+                            siteRoot = nil;
+                        } else {
+                            [fm removeItemAtPath:indexPath error:nil];
+                            if (![fm moveItemAtPath:tmpIndex
+                                             toPath:indexPath error:&error]) {
+                                ok = NO;
+                                siteRoot = nil;
+                            }
+                        }
                     }
                     entryRel = entry;
                 }
@@ -7035,8 +7875,15 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         NSString *dest = [chosenDir
                             stringByAppendingPathComponent:@"index.html"];
                         if (![src isEqualToString:dest]) {
-                            [fm removeItemAtPath:dest error:nil];
-                            [fm copyItemAtPath:src toPath:dest error:nil];
+                            NSString *tmpDest = [dest
+                                stringByAppendingString:@".entry-tmp"];
+                            [fm removeItemAtPath:tmpDest error:nil];
+                            if ([fm copyItemAtPath:src toPath:tmpDest
+                                             error:&error]) {
+                                [fm removeItemAtPath:dest error:nil];
+                                [fm moveItemAtPath:tmpDest toPath:dest
+                                             error:&error];
+                            }
                         }
                         siteRoot = chosenDir;
                         entryRel = chosen;
@@ -7060,16 +7907,20 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                      [NSUUID.UUID.UUIDString substringToIndex:8]]];
                 BOOL hadOld = [fm fileExistsAtPath:
                     [www stringByAppendingPathComponent:@"index.html"]];
-                if ([fm fileExistsAtPath:www]) {
-                    [fm moveItemAtPath:www toPath:oldWWW error:nil];
-                }
                 NSError *moveError = nil;
-                ok = [fm moveItemAtPath:siteRoot toPath:www error:&moveError];
+                if ([fm fileExistsAtPath:www] &&
+                    ![fm moveItemAtPath:www toPath:oldWWW error:&moveError]) {
+                    ok = NO;
+                    error = ShellError(NSLocalizedString(@"无法替换现有站点，已取消导入，原内容未动。", nil));
+                }
+                if (ok) ok = [fm moveItemAtPath:siteRoot toPath:www
+                                           error:&moveError];
                 if (!ok) {
-                    if ([fm fileExistsAtPath:oldWWW]) {
+                    if ([fm fileExistsAtPath:oldWWW] &&
+                        ![fm fileExistsAtPath:www]) {
                         [fm moveItemAtPath:oldWWW toPath:www error:nil];
                     }
-                    error = ShellError([NSString stringWithFormat:
+                    if (!error) error = ShellError([NSString stringWithFormat:
                         NSLocalizedString(@"替换站点目录失败：%@（原站点已恢复）", nil),
                         moveError.localizedDescription ?: NSLocalizedString(@"未知错误", nil)]);
                 } else {
@@ -7091,13 +7942,14 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 // Adopt backup package's profile name when user left it blank.
                 NSString *metaPath = [staging
                     stringByAppendingPathComponent:@"profile.json"];
-                NSData *metaData = [NSData dataWithContentsOfFile:metaPath];
-                NSDictionary *meta = metaData ? [NSJSONSerialization
-                    JSONObjectWithData:metaData options:0 error:nil] : nil;
-                NSString *backupName = meta[@"name"];
-                NSString *requested = options[@"newProfileName"];
-                if ([backupName isKindOfClass:NSString.class] &&
-                    backupName.length && requested.length == 0) {
+                NSData *metaData = HSLimitedFileData(metaPath, 256 * 1024, NULL);
+                id metaParsed = metaData ? HSParseJSONData(metaData) : nil;
+                NSDictionary *meta =
+                    [metaParsed isKindOfClass:NSDictionary.class]
+                        ? metaParsed : nil;
+                NSString *backupName =
+                    HSSanitizedDisplayString(meta[@"name"], 120);
+                if (backupName.length && snapshotNewName.length == 0) {
                     dispatch_sync(dispatch_get_main_queue(), ^{
                         [self renameProfile:[self profileWithID:profileID]
                                      toName:backupName];
@@ -7108,7 +7960,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             }
             if (ok && createdNewProfile && pkgManifest &&
                 [pkgManifest[@"name"] length] &&
-                [options[@"newProfileName"] length] == 0) {
+                snapshotNewName.length == 0) {
                 NSString *pkgName = pkgManifest[@"name"];
                 dispatch_sync(dispatch_get_main_queue(), ^{
                     [self renameProfile:[self profileWithID:profileID]
@@ -7120,13 +7972,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             if (ok && pkgManifest) {
                 // Keep the package icon beside the profile (not in
                 // www) so list/home badges survive site swaps.
-                for (NSString *old in
-                     [fm contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
-                    if ([old hasPrefix:@"pkg-icon."])
-                        [fm removeItemAtPath:[profileDir
-                            stringByAppendingPathComponent:old] error:nil];
-                }
-                NSString *iconRelative = pkgManifest[@"icon"];
+                NSString *iconRelative =
+                    HSPackageSafeRelativePath(pkgManifest[@"icon"]);
                 NSString *iconExt =
                     iconRelative.pathExtension.lowercaseString;
                 NSSet<NSString *> *iconExts = [NSSet setWithArray:
@@ -7139,14 +7986,29 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 if ([iconExts containsObject:iconExt] &&
                     [iconAttrs[NSFileSize] unsignedLongLongValue] > 0 &&
                     [iconAttrs[NSFileSize] unsignedLongLongValue] <=
-                        5 * 1024 * 1024) {
+                        5 * 1024 * 1024 &&
+                    HSSafeImageAtPath(iconSource, 256)) {
                     NSString *fileName = [@"pkg-icon."
                         stringByAppendingString:iconExt];
-                    if ([fm copyItemAtPath:iconSource
-                                    toPath:[profileDir
-                                        stringByAppendingPathComponent:fileName]
-                                     error:nil])
-                        pkgIconFileName = fileName;
+                    NSString *stagedIcon = [profileDir
+                        stringByAppendingPathComponent:@".pkg-icon-tmp"];
+                    [fm removeItemAtPath:stagedIcon error:nil];
+                    if ([fm copyItemAtPath:iconSource toPath:stagedIcon
+                                     error:nil]) {
+                        // Only now retire the previous icon files.
+                        for (NSString *old in
+                             [fm contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
+                            if ([old hasPrefix:@"pkg-icon."])
+                                [fm removeItemAtPath:[profileDir
+                                    stringByAppendingPathComponent:old] error:nil];
+                        }
+                        if ([fm moveItemAtPath:stagedIcon
+                                        toPath:[profileDir
+                                            stringByAppendingPathComponent:fileName]
+                                         error:nil])
+                            pkgIconFileName = fileName;
+                    }
+                    [fm removeItemAtPath:stagedIcon error:nil];
                 }
             }
             [fm removeItemAtPath:staging error:nil];
@@ -7232,9 +8094,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             }
             self.importInProgress = NO;
             _activeImportJob = nil;
-            if (bgTask != UIBackgroundTaskInvalid) {
-                [UIApplication.sharedApplication endBackgroundTask:bgTask];
-            }
+            endBgTask();
             if (ok) {
                 if ([profileID isEqualToString:self.currentProfileID]) {
                     [self loadCurrentProfilePage];
@@ -7273,11 +8133,20 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     cfg.URLCache = nil;
     cfg.timeoutIntervalForRequest = 60;
+    cfg.timeoutIntervalForResource = 3600;
     cfg.HTTPMaximumConnectionsPerHost = 4;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
     __weak typeof(self) weakSelf = self;
+    __block BOOL oversize = NO;
     NSURLSessionDownloadTask *task = [session downloadTaskWithURL:remoteURL
         completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+            [session finishTasksAndInvalidate];
+            if (oversize) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, nil, ShellError(NSLocalizedString(@"下载文件超过 512MB 上限，已取消导入。", nil)));
+                });
+                return;
+            }
             if (error || !location) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     completion(NO, nil, ShellError([NSString stringWithFormat:
@@ -7285,7 +8154,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 });
                 return;
             }
-            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+            NSHTTPURLResponse *http =
+                [response isKindOfClass:NSHTTPURLResponse.class]
+                    ? (NSHTTPURLResponse *)response : nil;
             if (http && (http.statusCode < 200 || http.statusCode >= 300)) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     completion(NO, nil, ShellError([NSString stringWithFormat:
@@ -7293,12 +8164,31 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 });
                 return;
             }
-            NSString *name = response.suggestedFilename;
+            unsigned long long downloadedSize =
+                [[NSFileManager.defaultManager
+                    attributesOfItemAtPath:location.path error:nil]
+                    [NSFileSize] unsignedLongLongValue];
+            if (downloadedSize > 512ULL * 1024 * 1024) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, nil, ShellError(NSLocalizedString(@"下载文件超过 512MB 上限，已取消导入。", nil)));
+                });
+                return;
+            }
+            // Suggested filenames are server-controlled: strip any
+            // path components, cap the length, whitelist the type.
+            NSString *name = response.suggestedFilename.lastPathComponent;
             if (!name.length) name = remoteURL.lastPathComponent;
-            if (!name.pathExtension.length) {
+            name = HSSanitizedDisplayString(name, 120);
+            if (!name.length) name = @"download";
+            NSSet<NSString *> *allowedExts = [NSSet setWithArray:
+                @[@"zip", @"stardock", @"htmlshell", @"html", @"htm",
+                  @"xhtml"]];
+            if (![allowedExts containsObject:name.pathExtension.lowercaseString]) {
                 NSString *mime = response.MIMEType ?: @"";
-                if ([mime containsString:@"zip"]) name = [name stringByAppendingPathExtension:@"zip"];
-                else name = [name stringByAppendingPathExtension:@"html"];
+                NSString *base = name.stringByDeletingPathExtension;
+                if (!base.length) base = @"download";
+                name = [base stringByAppendingPathExtension:
+                    [mime containsString:@"zip"] ? @"zip" : @"html"];
             }
             NSString *tmp = [NSTemporaryDirectory()
                 stringByAppendingPathComponent:
@@ -7329,6 +8219,14 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     // Poll progress (downloadTask.progress KVO alternative).
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         while (task.state == NSURLSessionTaskStateRunning && !job.cancelled) {
+            // Streaming cap: stop the transfer as soon as it
+            // passes 512MB instead of filling the disk first.
+            if (task.countOfBytesReceived > 512LL * 1024 * 1024 ||
+                task.countOfBytesExpectedToReceive > 512LL * 1024 * 1024) {
+                oversize = YES;
+                [task cancel];
+                break;
+            }
             if (job.progress) {
                 double fraction = task.progress.fractionCompleted;
                 NSString *detail = [NSString stringWithFormat:NSLocalizedString(@"正在下载… %@ / %@", nil),
@@ -7348,9 +8246,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 - (void)exportProfile:(NSDictionary *)profile
     fromViewController:(UIViewController *)presenter {
-    NSString *pid = profile[@"id"];
+    NSString *pid = HSStringValue(profile[@"id"], 64);
+    if (!pid.length) return;
     NSString *www = [self wwwDirectoryForProfileID:pid];
-    NSString *name = profile[@"name"] ?: NSLocalizedString(@"配置", nil);
+    NSString *name = HSSanitizedDisplayString(profile[@"name"], 120);
+    if (!name.length) name = NSLocalizedString(@"配置", nil);
     NSString *safeName = [[name componentsSeparatedByCharactersInSet:
         [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"]]
         componentsJoinedByString:@"-"];
@@ -7364,9 +8264,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         BOOL ok = writer != NULL;
         if (ok) {
             NSDictionary *meta = @{@"id": pid, @"name": name,
-                @"created": profile[@"created"] ?: @0,
-                @"importedAt": profile[@"importedAt"] ?: @0,
-                @"siteTitle": profile[@"siteTitle"] ?: @"",
+                @"created": @(HSDoubleValue(profile[@"created"], 0)),
+                @"importedAt": @(HSDoubleValue(profile[@"importedAt"], 0)),
+                @"siteTitle": HSSanitizedDisplayString(profile[@"siteTitle"], 120),
                 @"exportedAt": @(NSDate.date.timeIntervalSince1970),
                 @"format": @"htmlshell-backup-v1"};
             NSData *metaData = [NSJSONSerialization dataWithJSONObject:meta
@@ -7375,12 +8275,24 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                                  metaData.bytes, metaData.length) == 0;
             NSDirectoryEnumerator *en = [fm enumeratorAtPath:www];
             NSString *rel;
+            long long exportedFiles = 0;
+            unsigned long long exportedBytes = 0;
             while (ok && (rel = [en nextObject])) {
                 NSDictionary *attrs = en.fileAttributes;
                 if (![attrs[NSFileType] isEqualToString:NSFileTypeRegular]) continue;
+                exportedFiles++;
+                exportedBytes += [attrs[NSFileSize] unsignedLongLongValue];
+                if (exportedFiles > 50000 ||
+                    exportedBytes > 2ULL * 1024 * 1024 * 1024) {
+                    ok = NO;
+                    break;
+                }
                 NSString *arc = [@"www/" stringByAppendingString:rel];
-                ok = hs_zip_add_file(writer, arc.UTF8String,
-                    [www stringByAppendingPathComponent:rel].UTF8String) == 0;
+                const char *arcUTF8 = arc.UTF8String;
+                const char *pathUTF8 =
+                    [www stringByAppendingPathComponent:rel].UTF8String;
+                if (!arcUTF8 || !pathUTF8) { ok = NO; break; }
+                ok = hs_zip_add_file(writer, arcUTF8, pathUTF8) == 0;
             }
             if (ok) ok = hs_zip_finish(writer) == 0;
             else hs_zip_abort(writer);
@@ -7511,6 +8423,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     if (webView == self.webView) {
+        // Deliberately do NOT zero _contentTerminateCount here
+        // (round-2 R2-P1-3): finish -> OOM-terminate -> reload ->
+        // finish loops would never reach 3-in-60s and the circuit
+        // would never open. The count decays only via the 60s
+        // window in webViewWebContentProcessDidTerminate:, or an
+        // explicit user retry/home.
         _lastScreenSignature = nil;
         [self pushScreenInfoToPage];
         [self pushLANStateToPage]; // v3.6
@@ -7558,16 +8476,32 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     HSLog(NSLocalizedString(@"WebContent 进程终止，自动重载", nil));
+    if (webView != self.webView) {
+        // Popup crash: close the popup, never reload-loop it and
+        // never let it trip (or hide behind) the main error card.
+        UIViewController *top = [self topmostViewController];
+        if ([top isKindOfClass:PopupWebViewController.class] ||
+            [top.navigationController.viewControllers.firstObject
+                isKindOfClass:PopupWebViewController.class]) {
+            [top dismissViewControllerAnimated:YES completion:nil];
+        }
+        [self showToast:NSLocalizedString(@"弹窗页面已崩溃，已关闭", nil)];
+        return;
+    }
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if (now - _lastTerminateTime < 60) _contentTerminateCount++;
     else _contentTerminateCount = 1;
     _lastTerminateTime = now;
     if (_contentTerminateCount >= 3) {
+        // Circuit stays open until the user explicitly retries or
+        // goes home (errorRetry/errorHome reset it); the counter
+        // is not silently zeroed into another crash loop.
+        _terminateCircuitOpen = YES;
         [self showErrorCardWithTitle:NSLocalizedString(@"页面反复崩溃", nil)
                              message:NSLocalizedString(@"网页渲染进程连续终止。可能是页面太重或有缺陷，可重试、回站点首页，或在设置里清缓存后再试。", nil)];
-        _contentTerminateCount = 0;
         return;
     }
+    if (_terminateCircuitOpen) return;
     [self showToast:NSLocalizedString(@"页面进程已重启，正在恢复…", nil)];
     [webView reload];
 }
@@ -7610,7 +8544,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"仍要继续", nil)
                                                   style:UIAlertActionStyleDestructive
                                                 handler:^(UIAlertAction *a) { answer(YES); }]];
-        [self presentAlertQueued:alert];
+        [self presentAlertQueued:alert onCancel:^{ answer(NO); }];
         return;
     }
     if ([method isEqualToString:NSURLAuthenticationMethodHTTPBasic] ||
@@ -7650,7 +8584,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             answer([NSURLCredential credentialWithUser:user password:pass
                                            persistence:NSURLCredentialPersistenceForSession]);
         }]];
-        [self presentAlertQueued:alert];
+        [self presentAlertQueued:alert onCancel:^{ answer(nil); }];
         return;
     }
     completionHandler(NSURLSessionAuthChallengePerformDefaultHandling, nil);
@@ -7660,8 +8594,22 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                forNavigationAction:(WKNavigationAction *)navigationAction
                     windowFeatures:(WKWindowFeatures *)windowFeatures {
     // window.open / target=_blank: modal popup preserving opener.
+    // Bounded: at most 3 concurrent popups, at most 2 per second,
+    // so a page cannot stack unbounded WebViews.
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (_openPopupCount >= 3 || now - _lastPopupTime < 0.5) {
+        HSLog(NSLocalizedString(@"已拦截过多的弹窗请求", nil));
+        return nil;
+    }
+    _lastPopupTime = now;
+    _openPopupCount++;
     PopupWebViewController *popup = [[PopupWebViewController alloc]
         initWithConfiguration:configuration shell:self];
+    __weak typeof(self) weakSelf = self;
+    popup.onClose = ^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (self2 && self2->_openPopupCount > 0) self2->_openPopupCount--;
+    };
     UINavigationController *nav = [[UINavigationController alloc]
         initWithRootViewController:popup];
     nav.modalPresentationStyle = UIModalPresentationPageSheet;
@@ -7738,12 +8686,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     void (^finish)(void) = ^{ if (!called) { called = YES; completionHandler(); } };
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[self dialogTitleForFrame:frame]
-                         message:message
+                         message:HSTruncateComposed(message ?: @"", 2000)
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) { finish(); }]];
-    [self enqueueModal:^(void (^done)(void)) {
+    BOOL queued = [self enqueueModal:^(void (^done)(void)) {
         UIViewController *top = [self topmostViewController];
         if (!top.view.window) { finish(); done(); return; }
         [top presentViewController:alert animated:YES completion:nil];
@@ -7756,7 +8704,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 }
             }];
         (void)timer;
-    }];
+    } cancel:^{ finish(); }];
+    if (!queued) finish(); // queue full: never hang the page
 }
 - (void)webView:(WKWebView *)webView
     runJavaScriptConfirmPanelWithMessage:(NSString *)message
@@ -7768,7 +8717,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     };
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[self dialogTitleForFrame:frame]
-                         message:message
+                         message:HSTruncateComposed(message ?: @"", 2000)
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
                                               style:UIAlertActionStyleCancel
@@ -7776,7 +8725,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"确定", nil)
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *a) { finish(YES); }]];
-    [self enqueueModal:^(void (^done)(void)) {
+    BOOL queued = [self enqueueModal:^(void (^done)(void)) {
         UIViewController *top = [self topmostViewController];
         if (!top.view.window) { finish(NO); done(); return; }
         [top presentViewController:alert animated:YES completion:nil];
@@ -7789,7 +8738,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 }
             }];
         (void)timer;
-    }];
+    } cancel:^{ finish(NO); }];
+    if (!queued) finish(NO);
 }
 - (void)webView:(WKWebView *)webView
     runJavaScriptTextInputPanelWithPrompt:(NSString *)prompt
@@ -7802,7 +8752,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     };
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[self dialogTitleForFrame:frame]
-                         message:prompt
+                         message:HSTruncateComposed(prompt ?: @"", 2000)
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.text = defaultText;
@@ -7816,7 +8766,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                                             handler:^(UIAlertAction *a) {
         finish(weakAlert.textFields.firstObject.text);
     }]];
-    [self enqueueModal:^(void (^done)(void)) {
+    BOOL queued = [self enqueueModal:^(void (^done)(void)) {
         UIViewController *top = [self topmostViewController];
         if (!top.view.window) { finish(nil); done(); return; }
         [top presentViewController:alert animated:YES completion:nil];
@@ -7829,57 +8779,77 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 }
             }];
         (void)timer;
-    }];
+    } cancel:^{ finish(nil); }];
+    if (!queued) finish(nil);
 }
 
 #pragma mark Permissions (media / motion / geolocation)
 
 - (NSNumber *)rememberedPermission:(NSString *)key {
+    if (!key.length) return nil;
     NSDictionary *memory = [NSUserDefaults.standardUserDefaults
         dictionaryForKey:kPermissionMemory];
-    return memory[key];
+    id value = memory[key];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
 }
 - (void)rememberPermission:(NSString *)key granted:(BOOL)granted {
+    if (!key.length) return;
     NSMutableDictionary *memory = [[NSUserDefaults.standardUserDefaults
         dictionaryForKey:kPermissionMemory] mutableCopy] ?: [NSMutableDictionary dictionary];
+    // Keep only well-typed entries and bound the table size.
+    for (id existingKey in [memory.allKeys copy]) {
+        if (![existingKey isKindOfClass:NSString.class] ||
+            ![memory[existingKey] isKindOfClass:NSNumber.class])
+            [memory removeObjectForKey:existingKey];
+    }
+    while (memory.count >= 256) {
+        id oldest = memory.allKeys.firstObject;
+        if (!oldest) break;
+        [memory removeObjectForKey:oldest];
+    }
     memory[key] = @(granted);
     [NSUserDefaults.standardUserDefaults setObject:memory forKey:kPermissionMemory];
 }
 - (void)askPermissionWithTitle:(NSString *)title message:(NSString *)message
                            key:(NSString *)key
                     completion:(void (^)(BOOL granted))completion {
+    if (!completion) return;
     NSNumber *remembered = [self rememberedPermission:key];
     if (remembered) { completion(remembered.boolValue); return; }
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:message
                                                             preferredStyle:UIAlertControllerStyleAlert];
     __block BOOL answered = NO;
-    void (^answer)(BOOL) = ^(BOOL granted) {
+    // remember=NO for system-initiated denial (memory-warning shed,
+    // queue full, no window): the user never decided, so nothing
+    // is persisted as their refusal; they are asked again next time.
+    void (^answer)(BOOL, BOOL) = ^(BOOL granted, BOOL remember) {
         if (answered) return;
         answered = YES;
-        [self rememberPermission:key granted:granted];
+        if (remember) [self rememberPermission:key granted:granted];
         completion(granted);
     };
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"不允许", nil)
                                               style:UIAlertActionStyleCancel
-                                            handler:^(UIAlertAction *a) { answer(NO); }]];
+                                            handler:^(UIAlertAction *a) { answer(NO, YES); }]];
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"允许", nil)
                                               style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *a) { answer(YES); }]];
-    [self enqueueModal:^(void (^done)(void)) {
+                                            handler:^(UIAlertAction *a) { answer(YES, YES); }]];
+    BOOL queued = [self enqueueModal:^(void (^done)(void)) {
         UIViewController *top = [self topmostViewController];
-        if (!top.view.window) { answer(NO); done(); return; }
+        if (!top.view.window) { answer(NO, NO); done(); return; }
         [top presentViewController:alert animated:YES completion:nil];
         __block NSTimer *timer = [NSTimer scheduledTimerWithTimeInterval:0.3
             repeats:YES block:^(NSTimer *t) {
                 if (!alert.presentingViewController && !alert.isBeingPresented) {
                     [t invalidate];
-                    answer(NO);
+                    answer(NO, NO);
                     done();
                 }
             }];
         (void)timer;
-    }];
+    } cancel:^{ answer(NO, NO); }];
+    if (!queued) answer(NO, NO);
 }
 - (NSString *)originKey:(WKSecurityOrigin *)origin {
     return [NSString stringWithFormat:@"%@://%@:%ld",
@@ -7958,9 +8928,23 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         return;
     }
     // Not determined: ask the system, answer when it responds.
-    [_geoWaiters addObject:[^(BOOL granted) {
+    if (_geoWaiters.count >= 16) {
+        decisionHandler(WKPermissionDecisionDeny);
+        return;
+    }
+    void (^waiter)(BOOL) = [^(BOOL granted) {
         decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
-    } copy]];
+    } copy];
+    [_geoWaiters addObject:waiter];
+    // Never leave a decision handler unanswered: 30s timeout.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(30 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if ([_geoWaiters containsObject:waiter]) {
+            [_geoWaiters removeObject:waiter];
+            waiter(NO);
+        }
+    });
     [_locationManager requestWhenInUseAuthorization];
 }
 - (void)webView:(WKWebView *)webView
@@ -8000,7 +8984,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     return dir;
 }
 - (NSURL *)uniqueDownloadURLForFilename:(NSString *)filename {
-    NSString *safe = filename.length ? filename.lastPathComponent : @"download";
+    NSString *safe = [filename isKindOfClass:NSString.class] &&
+        filename.length ? filename.lastPathComponent : @"download";
+    safe = HSSanitizedDisplayString(safe, 200);
+    if (!safe.length || [safe isEqualToString:@"."] ||
+        [safe isEqualToString:@".."]) safe = @"download";
     NSString *dir = [self downloadsDirectory];
     NSString *path = [dir stringByAppendingPathComponent:safe];
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -8025,16 +9013,14 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         return;
     }
     NSURL *dest = [self uniqueDownloadURLForFilename:suggestedFilename];
-    NSString *key = [NSString stringWithFormat:@"%p", download];
-    _downloads[key] = download;
-    _downloadDestinations[key] = dest;
+    [_downloads setObject:download forKey:download];
+    [_downloadDestinations setObject:dest forKey:download];
     completionHandler(dest);
 }
 - (void)downloadDidFinish:(WKDownload *)download {
-    NSString *key = [NSString stringWithFormat:@"%p", download];
-    NSURL *dest = _downloadDestinations[key];
-    [_downloads removeObjectForKey:key];
-    [_downloadDestinations removeObjectForKey:key];
+    NSURL *dest = [_downloadDestinations objectForKey:download];
+    [_downloads removeObjectForKey:download];
+    [_downloadDestinations removeObjectForKey:download];
     if (!dest) return;
     [self showToast:[NSString stringWithFormat:NSLocalizedString(@"已下载 %@（在 Documents/Downloads）", nil),
                      dest.lastPathComponent] success:YES];
@@ -8048,15 +9034,26 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 - (void)download:(WKDownload *)download didFailWithError:(NSError *)error
       resumeData:(NSData *)resumeData {
-    NSString *key = [NSString stringWithFormat:@"%p", download];
-    [_downloads removeObjectForKey:key];
-    [_downloadDestinations removeObjectForKey:key];
+    [_downloads removeObjectForKey:download];
+    [_downloadDestinations removeObjectForKey:download];
     [self showAlertWithTitle:NSLocalizedString(@"下载失败", nil)
                      message:error.localizedDescription ?: NSLocalizedString(@"未知错误", nil)];
 }
 - (void)saveDownloadedData:(NSData *)data filename:(NSString *)filename {
+    if (![data isKindOfClass:NSData.class]) return;
     NSURL *dest = [self uniqueDownloadURLForFilename:filename];
-    if ([data writeToURL:dest atomically:YES]) {
+    // Large blob writes happen off the main thread; only the
+    // toast/share presentation returns to main.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL written = [data writeToURL:dest atomically:YES];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self finishSaveDownloadedData:data dest:dest written:written];
+        });
+    });
+}
+- (void)finishSaveDownloadedData:(NSData *)data dest:(NSURL *)dest
+                         written:(BOOL)written {
+    if (written) {
         [self showToast:[NSString stringWithFormat:NSLocalizedString(@"已保存 %@（%@）", nil),
                          dest.lastPathComponent, HSByteString(data.length)] success:YES];
         UIActivityViewController *share = [[UIActivityViewController alloc]
@@ -8136,10 +9133,13 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
       didReceiveScriptMessage:(WKScriptMessage *)message {
     NSDictionary *body = [message.body isKindOfClass:NSDictionary.class]
         ? message.body : nil;
-    NSString *action = body[@"action"];
+    // Every field below is page-controlled: types are validated
+    // before use, never assumed. A non-string action ends here.
+    NSString *action = HSStringValue(body[@"action"], 64);
     if (!action && [message.body isKindOfClass:NSString.class]) {
-        action = message.body; // legacy guide messages are rejected below (no token)
+        action = HSStringValue(message.body, 64); // legacy guide messages are rejected below (no token)
     }
+    if (!action) return;
     NSURL *frameURL = message.frameInfo.request.URL;
     if ([message.name isEqualToString:@"shell"]) {
         // Guide-page bridge: only the bundled guide (main frame, app scheme,
@@ -8176,22 +9176,26 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     BOOL mainFrame = message.frameInfo.isMainFrame;
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if ([action isEqualToString:@"fullscreen"]) {
-        [self setVideoFullscreen:[body[@"on"] boolValue]];
+        [self setVideoFullscreen:HSBoolValue(body[@"on"], NO)];
     } else if ([action isEqualToString:@"video"]) {
-        self.videoPlaying = [body[@"playing"] boolValue];
+        self.videoPlaying = HSBoolValue(body[@"playing"], NO);
         if (self.videoPlaying) {
             [AVAudioSession.sharedInstance setActive:YES error:nil];
         }
         if (self.dockState == DockStateBright) [self scheduleDockTimer];
     } else if ([action isEqualToString:@"theme"] && mainFrame) {
-        [self applyThemeColor:body[@"color"] background:body[@"bg"]];
+        static NSTimeInterval lastTheme = 0;
+        if (now - lastTheme < 0.1) return;
+        lastTheme = now;
+        [self applyThemeColor:HSStringValue(body[@"color"], 64)
+                   background:HSStringValue(body[@"bg"], 64)];
     } else if ([action isEqualToString:@"share"] && mainFrame) {
         if (now - _lastShareTime < 1.0 || self.presentedViewController) return;
         _lastShareTime = now;
         NSMutableArray *items = [NSMutableArray array];
-        NSString *text = body[@"text"];
-        NSString *title = body[@"title"];
-        NSString *urlString = body[@"url"];
+        NSString *text = HSStringValue(body[@"text"], 100000);
+        NSString *title = HSStringValue(body[@"title"], 500);
+        NSString *urlString = HSStringValue(body[@"url"], 4096);
         if (title.length) [items addObject:title];
         if (text.length) [items addObject:text];
         NSURL *shareURL = urlString.length ? [NSURL URLWithString:urlString] : nil;
@@ -8224,12 +9228,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             }
             return;
         }
-        NSString *text = body[@"text"];
+        NSString *text = HSStringValue(body[@"text"], 2 * 1024 * 1024);
         NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
         BOOL ok = NO;
-        if ([text isKindOfClass:NSString.class] &&
-            text.length <= 2 * 1024 * 1024) {
+        if (text.length) {
             UIPasteboard.generalPasteboard.string = text;
             ok = [UIPasteboard.generalPasteboard.string isEqualToString:text];
         }
@@ -8243,13 +9246,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     } else if ([action isEqualToString:@"clipboardRead"] && mainFrame) {
         NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
+        if (!clipID) return;
         if (![self checkPackagePermission:@"clipboard"]) {
-            if (clipID) {
-                NSString *js = [NSString stringWithFormat:
-                    @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'clipboard not declared');",
-                    clipID.longLongValue];
-                [self.webView evaluateJavaScript:js completionHandler:nil];
-            }
+            NSString *js = [NSString stringWithFormat:
+                @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'clipboard not declared');",
+                clipID.longLongValue];
+            [self.webView evaluateJavaScript:js completionHandler:nil];
             return;
         }
         UIAlertController *alert = [UIAlertController
@@ -8257,18 +9259,27 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                              message:[NSString stringWithFormat:
                                  NSLocalizedString(@"%@ 想读取剪贴板内容。", nil), frameURL.host ?: NSLocalizedString(@"网页", nil)]
                       preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"不允许", nil)
-                                                  style:UIAlertActionStyleCancel
-                                                handler:^(UIAlertAction *a) {
+        __block BOOL clipAnswered = NO;
+        void (^clipDeny)(void) = ^{
+            if (clipAnswered) return;
+            clipAnswered = YES;
             NSString *js = [NSString stringWithFormat:
                 @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'denied');",
                 clipID.longLongValue];
             [self.webView evaluateJavaScript:js completionHandler:nil];
+        };
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"不允许", nil)
+                                                  style:UIAlertActionStyleCancel
+                                                handler:^(UIAlertAction *a) {
+            clipDeny();
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"允许", nil)
                                                   style:UIAlertActionStyleDefault
                                                 handler:^(UIAlertAction *a) {
-            NSString *text = UIPasteboard.generalPasteboard.string ?: @"";
+            if (clipAnswered) return;
+            clipAnswered = YES;
+            NSString *text = HSTruncateComposed(
+                UIPasteboard.generalPasteboard.string ?: @"", 1000000);
             NSData *json = [NSJSONSerialization dataWithJSONObject:@[text]
                                                            options:0 error:nil];
             NSString *jsonString = [[NSString alloc] initWithData:json
@@ -8278,7 +9289,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 clipID.longLongValue, jsonString ?: @"[\"\"]"];
             [self.webView evaluateJavaScript:js completionHandler:nil];
         }]];
-        [self presentAlertQueued:alert];
+        [self presentAlertQueued:alert onCancel:clipDeny];
     } else if ([action isEqualToString:@"geoRequest"] && mainFrame) {
         [self handleGeolocationRequest:^(WKPermissionDecision decision) {
             // JS gate resumes via locationManagerDidChangeAuthorization;
@@ -8293,14 +9304,21 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         }];
     } else if ([action isEqualToString:@"downloadBlob"] && mainFrame) {
         if (![self checkPackagePermission:@"downloads"]) return;
-        NSString *base64 = body[@"data"];
-        NSString *name = body[@"name"];
-        if (![base64 isKindOfClass:NSString.class] || base64.length > 70 * 1024 * 1024) {
+        NSString *base64 = HSStringValue(body[@"data"], 70 * 1024 * 1024);
+        NSString *name = HSStringValue(body[@"name"], 200) ?: @"download";
+        if (!base64.length) {
             [self showToast:NSLocalizedString(@"下载文件太大，已取消", nil)];
             return;
         }
-        NSData *data = [[NSData alloc] initWithBase64EncodedString:base64 options:0];
-        if (data) [self saveDownloadedData:data filename:name ?: @"download"];
+        // Base64 decode of up to ~50MB happens off the main thread.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSData *data = [[NSData alloc]
+                initWithBase64EncodedString:base64 options:0];
+            if (!data) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [self saveDownloadedData:data filename:name];
+            });
+        });
     } else if ([action isEqualToString:@"downloadTooBig"]) {
         [self showToast:NSLocalizedString(@"下载文件超过 50MB，暂不支持网页内保存", nil)];
     } else if ([action isEqualToString:@"lanSend"] && mainFrame) {
@@ -8315,8 +9333,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         // enforced again inside HSLANManager (256KB line cap),
         // which fires a kind:'error' event on failure.
         id data = body[@"data"];
-        NSString *to = [body[@"to"] isKindOfClass:NSString.class]
-            ? body[@"to"] : nil;
+        NSString *to = HSStringValue(body[@"to"], 128);
         if (data == nil) data = NSNull.null;
         if (![HSLANManager.sharedManager sendData:data to:to]) {
             HSLog(NSLocalizedString(@"局域网消息未发送（未联机或消息过大）", nil));
@@ -8330,7 +9347,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         static NSTimeInterval lastLog = 0;
         if (now - lastLog > 5) {
             lastLog = now;
-            HSLog(NSLocalizedString(@"JS 错误 %@ %@", nil), frameURL.host ?: @"", body[@"message"] ?: @"");
+            HSLog(NSLocalizedString(@"JS 错误 %@ %@", nil), frameURL.host ?: @"",
+                  HSSanitizedDisplayString(body[@"message"], 500));
         }
     }
 }
@@ -8361,7 +9379,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     }
 }
 - (UIColor *)parseCSSColor:(NSString *)css {
-    if (![css isKindOfClass:NSString.class] || css.length == 0) return nil;
+    if (![css isKindOfClass:NSString.class] || css.length == 0 ||
+        css.length > 64) return nil;
     NSString *s = [css stringByTrimmingCharactersInSet:
                    NSCharacterSet.whitespaceCharacterSet].lowercaseString;
     if ([s hasPrefix:@"#"] && (s.length == 7 || s.length == 4)) {
@@ -8441,21 +9460,30 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         decision(NO, NO);
         return;
     }
-    NSString *name = header[@"name"] ?: @"";
-    NSString *sender = [header[@"sender"] length]
-        ? header[@"sender"] : NSLocalizedString(@"未知电脑", nil);
+    NSString *name = HSSanitizedDisplayString(header[@"name"], 120);
+    NSString *sender = HSSanitizedDisplayString(header[@"sender"], 80);
+    if (!sender.length) sender = NSLocalizedString(@"未知电脑", nil);
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     [lines addObject:[NSString stringWithFormat:
         NSLocalizedString(@"来源：%@（%@）", nil), sender, peerIP ?: @""]];
     [lines addObject:[NSString stringWithFormat:
         NSLocalizedString(@"文件：%@ · %@", nil),
-        header[@"fileName"] ?: @"",
-        HSByteString([header[@"size"] unsignedLongLongValue])]];
+        HSSanitizedDisplayString(header[@"fileName"], 120),
+        HSByteString((unsigned long long)MAX(0LL,
+            HSIntegerValue(header[@"size"], 0)))]];
     NSDictionary *manifest = [header[@"manifest"]
         isKindOfClass:NSDictionary.class] ? header[@"manifest"] : nil;
     if (manifest) {
-        NSArray<NSString *> *permissions =
-            header[@"manifestPermissions"] ?: @[];
+        NSArray *rawPermissions =
+            [header[@"manifestPermissions"] isKindOfClass:NSArray.class]
+                ? header[@"manifestPermissions"] : @[];
+        NSMutableArray<NSString *> *permissions = [NSMutableArray array];
+        for (id perm in rawPermissions) {
+            NSString *clean = HSStringValue(perm, 48);
+            if (clean.length && ![permissions containsObject:clean])
+                [permissions addObject:clean];
+            if (permissions.count >= 32) break;
+        }
         if (permissions.count) {
             NSMutableArray<NSString *> *names = [NSMutableArray array];
             for (NSString *perm in permissions)
@@ -8467,23 +9495,25 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         } else {
             [lines addObject:NSLocalizedString(@"申请权限：无", nil)];
         }
-        if ([manifest[@"version"] isKindOfClass:NSString.class] &&
-            [manifest[@"version"] length])
+        NSString *version =
+            HSSanitizedDisplayString(manifest[@"version"], 40);
+        if (version.length)
             [lines addObject:[NSString stringWithFormat:
-                NSLocalizedString(@"版本 %@", nil), manifest[@"version"]]];
+                NSLocalizedString(@"版本 %@", nil), version]];
     }
-    if ([self profileForDevProjectId:header[@"projectId"]]) {
+    if ([self profileForDevProjectId:HSStringValue(header[@"projectId"], 128)]) {
         [lines addObject:NSLocalizedString(@"这是已导入项目的更新：覆盖站点文件，配置与网页数据保留。", nil)];
     }
-    if ([header[@"hot"] boolValue]) {
-        [lines addObject:NSLocalizedString(@"电脑请求热同步：授权后该电脑+项目更新将自动接收并刷新。", nil)];
+    if (HSBoolValue(header[@"hot"], NO)) {
+        [lines addObject:NSLocalizedString(@"电脑请求热同步：授权后将向该电脑发放配对令牌，今后凭令牌自动接收并刷新；无令牌的推送仍需你确认。", nil)];
     }
     [lines addObject:NSLocalizedString(@"⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 接收敏感内容。", nil)];
     HSLog(NSLocalizedString(@"DevPush 收到推送请求「%@」来自 %@ (%@) %@",
                             nil),
           name, sender, peerIP ?: @"",
-          HSByteString([header[@"size"] unsignedLongLongValue]));
-    [self enqueueModal:^(void (^done)(void)) {
+          HSByteString((unsigned long long)MAX(0LL,
+              HSIntegerValue(header[@"size"], 0))));
+    BOOL queued = [self enqueueModal:^(void (^done)(void)) {
         __block BOOL decided = NO;
         void (^finish)(BOOL, BOOL) = ^(BOOL accept, BOOL remember) {
             if (decided) return;
@@ -8519,7 +9549,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             [alert dismissViewControllerAnimated:YES completion:nil];
             finish(NO, NO);
         });
-    }];
+    } cancel:^{ decision(NO, NO); }];
+    if (!queued) decision(NO, NO); // modal flood: refuse, never hang
 }
 // A SHA-256-verified push file: import into the same profile for a
 // known projectId (overwrite keeps config + website data), else a
@@ -8528,19 +9559,30 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 - (void)devPushFileReady:(NSString *)filePath
                   header:(NSDictionary *)header
               completion:(void (^)(BOOL, NSString *))completion {
-    NSDictionary *existing =
-        [self profileForDevProjectId:header[@"projectId"]];
+    NSString *projectId = HSStringValue(header[@"projectId"], 128);
+    NSString *pushName = HSSanitizedDisplayString(header[@"name"], 120);
+    NSString *pushSender = HSSanitizedDisplayString(header[@"sender"], 80);
+    NSDictionary *existing = [self profileForDevProjectId:projectId];
     NSMutableDictionary *options = [NSMutableDictionary dictionary];
     if (existing) options[@"targetID"] = existing[@"id"];
-    else options[@"newProfileName"] = header[@"name"] ?: @"";
-    options[@"sourceName"] = header[@"fileName"] ?: @"";
+    else options[@"newProfileName"] = pushName;
+    options[@"sourceName"] =
+        HSSanitizedDisplayString(header[@"fileName"], 120);
     // Permissions were already shown in the push confirmation when
-    // the header carried a manifest; without one, the import engine
-    // still shows the package confirmation from the file itself.
+    // the header carried a manifest. The import engine only skips
+    // its own confirmation when the actual package permissions are
+    // a subset of these declared ones; a sender that declares
+    // nothing but ships a permission-hungry package gets the full
+    // package confirmation instead.
+    NSArray *declared =
+        [header[@"manifestPermissions"] isKindOfClass:NSArray.class]
+            ? header[@"manifestPermissions"] : nil;
     options[@"skipPackageConfirmation"] =
-        @([header[@"manifest"] isKindOfClass:NSDictionary.class]);
-    BOOL hot = [header[@"hot"] boolValue];
-    BOOL autoSync = [header[@"autoSync"] boolValue];
+        @([header[@"manifest"] isKindOfClass:NSDictionary.class] &&
+          declared != nil);
+    if (declared) options[@"declaredPermissions"] = declared;
+    BOOL hot = HSBoolValue(header[@"hot"], NO);
+    BOOL autoSync = HSBoolValue(header[@"autoSync"], NO);
     NSString *currentBefore = self.currentProfileID;
     ImportJob *job = [[ImportJob alloc] init];
     __weak typeof(self) weakSelf = self;
@@ -8561,15 +9603,15 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             completion(NO, message);
             return;
         }
-        NSString *profileID = report[@"profileID"];
+        NSString *profileID = HSStringValue(report[@"profileID"], 64);
         for (NSMutableDictionary *p in self2.profiles) {
             if ([p[@"id"] isEqualToString:profileID]) {
-                p[@"devProjectId"] = header[@"projectId"] ?: @"";
-                p[@"devProjectName"] = header[@"name"] ?: @"";
-                p[@"devSender"] = header[@"sender"] ?: @"";
-                if ([header[@"name"] length] &&
-                    ![p[@"name"] isEqualToString:header[@"name"]])
-                    p[@"name"] = header[@"name"];
+                p[@"devProjectId"] = projectId ?: @"";
+                p[@"devProjectName"] = pushName;
+                p[@"devSender"] = pushSender;
+                if (pushName.length &&
+                    ![p[@"name"] isEqualToString:pushName])
+                    p[@"name"] = pushName;
                 [self2 writeProfileMeta:p];
             }
         }
@@ -8583,15 +9625,15 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             // runImport already reloaded the current profile page.
             [self2 showToast:[NSString stringWithFormat:
                 NSLocalizedString(@"已同步「%@」并刷新", nil),
-                header[@"name"]] success:YES];
+                pushName] success:YES];
         } else if (hot && autoSync) {
             [self2 showToast:[NSString stringWithFormat:
                 NSLocalizedString(@"已自动同步「%@」", nil),
-                header[@"name"]] success:YES];
+                pushName] success:YES];
         } else {
             [self2 showToast:[NSString stringWithFormat:
                 NSLocalizedString(@"已接收「%@」，正在打开", nil),
-                header[@"name"]] success:YES];
+                pushName] success:YES];
             void (^open)(void) = ^{ [self2 switchToProfileID:profileID]; };
             if (self2.presentedViewController) {
                 [self2 dismissViewControllerAnimated:YES completion:open];
@@ -8620,7 +9662,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     for (NSURLQueryItem *item in components.queryItems) {
         if ([item.name isEqualToString:@"url"]) inner = item.value;
     }
-    NSURL *downloadURL = inner.length ? [NSURL URLWithString:inner] : nil;
+    NSURL *downloadURL = (inner.length && inner.length <= 4096)
+        ? [NSURL URLWithString:inner] : nil;
     BOOL schemeOK = [downloadURL.scheme isEqualToString:@"http"] ||
                     [downloadURL.scheme isEqualToString:@"https"];
     if (![url.host isEqualToString:@"import"] || !downloadURL || !schemeOK ||
@@ -8671,6 +9714,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     cfg.timeoutIntervalForResource = 300;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
     __weak typeof(self) weakSelf = self;
+    __block BOOL oversize = NO;
     NSURLSessionDownloadTask *task = [session
         downloadTaskWithURL:downloadURL
           completionHandler:^(NSURL *location, NSURLResponse *response,
@@ -8680,8 +9724,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             __strong typeof(weakSelf) self2 = weakSelf;
             if (!self2) return;
             NSString *fail = nil;
-            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-            if (error || !location) {
+            NSHTTPURLResponse *http =
+                [response isKindOfClass:NSHTTPURLResponse.class]
+                    ? (NSHTTPURLResponse *)response : nil;
+            if (oversize) {
+                fail = NSLocalizedString(@"文件超过 200MB 上限，已取消导入。", nil);
+            } else if (error || !location) {
                 fail = [NSString stringWithFormat:
                     NSLocalizedString(@"下载失败：%@", nil),
                     error.localizedDescription
@@ -8702,8 +9750,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     fail]];
                 return;
             }
-            NSString *name = response.suggestedFilename;
+            NSString *name = response.suggestedFilename.lastPathComponent;
             if (!name.length) name = downloadURL.lastPathComponent;
+            name = HSSanitizedDisplayString(name, 120);
             NSString *ext = name.pathExtension.lowercaseString;
             if (![@[@"stardock", @"zip", @"html", @"htm"]
                     containsObject:ext]) {
@@ -8765,6 +9814,19 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         });
     }];
     [task resume];
+    // Streaming cap: cancel as soon as the body passes 200MB
+    // instead of checking only after the download completes.
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        while (task.state == NSURLSessionTaskStateRunning) {
+            if (task.countOfBytesReceived > HSDevPushMaxBytes ||
+                task.countOfBytesExpectedToReceive > HSDevPushMaxBytes) {
+                oversize = YES;
+                [task cancel];
+                break;
+            }
+            [NSThread sleepForTimeInterval:0.25];
+        }
+    });
 }
 
 #pragma mark Presentation
@@ -8788,8 +9850,31 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         sheet.prefersGrabberVisible = YES;
         sheet.preferredCornerRadius = 28;
     }
-    [[self topmostViewController] presentViewController:nav animated:YES completion:nil];
+    [self presentSheetNav:nav attempt:0];
     [_dockTimer invalidate];
+}
+- (void)presentSheetNav:(UINavigationController *)nav
+                attempt:(NSInteger)attempt {
+    UIViewController *top = [self topmostViewController];
+    BOOL busy = !top.view.window ||
+        [top isKindOfClass:UIAlertController.class] ||
+        top.isBeingPresented || top.isBeingDismissed ||
+        top.presentedViewController.isBeingDismissed;
+    if (busy && attempt < 12) {
+        // Another modal (alert/picker/transition) is in the way;
+        // retry briefly instead of UIKit silently dropping this.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.3 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self presentSheetNav:nav attempt:attempt + 1];
+        });
+        return;
+    }
+    if (!top.view.window) {
+        HSLog(NSLocalizedString(@"界面未就绪，已放弃打开面板", nil));
+        return;
+    }
+    [top presentViewController:nav animated:YES completion:nil];
 }
 - (void)presentProfileManager {
     HSLog(NSLocalizedString(@"打开多开配置列表", nil));
@@ -8971,7 +10056,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     NSString *name = [params[@"name"]
         stringByTrimmingCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if (name.length > 40) name = [name substringToIndex:40];
+    name = HSSanitizedDisplayString(name, 40);
     importVC.deepLinkName = name.length ? name : nil;
     NSString *urlParam = [params[@"url"]
         stringByTrimmingCharactersInSet:
@@ -8987,6 +10072,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         if (!remote || !okScheme || !remote.host.length) {
             [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
                 message:NSLocalizedString(@"stardock://import?url= 后面要跟 http/https 开头的 .zip、.stardock 或 .html 下载链接（记得对链接做 URL 编码）。", nil)];
+            return YES;
+        }
+        if ([HSDevPushManager isLANHost:remote.host]) {
+            // Desktop QR one-time link (also the cold-start scan
+            // path): confirm source, 200MB streaming cap, import.
+            [self handleDevPushImportURL:url];
             return YES;
         }
         importVC.deepLinkRemoteURL = remote;
@@ -9041,14 +10132,15 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             message:NSLocalizedString(@"先在局域网联机页断开当前房间，再点加入链接加入别的房间。", nil)];
         return;
     }
-    NSString *room = [params[@"room"] length]
-        ? params[@"room"] : params[@"host"];
+    NSString *room = HSSanitizedDisplayString(params[@"room"], 80);
+    if (!room.length) room = HSSanitizedDisplayString(params[@"host"], 80);
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:
             NSLocalizedString(@"加入「%@」？", nil), room]
         message:[NSString stringWithFormat:
             NSLocalizedString(@"地址 %@:%ld，配对码已自动填好。确认是房主发给你的链接再加入。", nil),
-            params[@"host"], (long)[params[@"port"] integerValue]]
+            HSSanitizedDisplayString(params[@"host"], 80),
+            (long)HSIntegerValue(params[@"port"], 0)]
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction
         actionWithTitle:NSLocalizedString(@"取消", nil)
@@ -9060,10 +10152,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 handler:^(UIAlertAction *action) {
         [NSUserDefaults.standardUserDefaults
             setObject:@"qr" forKey:@"lan.connectMethod"];
-        [HSLANManager.sharedManager joinHost:params[@"host"]
-                                        port:[params[@"port"] integerValue]
-                                        code:params[@"code"]
-                                    roomName:params[@"room"]];
+        [HSLANManager.sharedManager joinHost:HSStringValue(params[@"host"], 80)
+                                        port:HSIntegerValue(params[@"port"], 0)
+                                        code:HSStringValue(params[@"code"], 64)
+                                    roomName:HSSanitizedDisplayString(params[@"room"], 80)];
         // Let the alert finish dismissing before presenting the
         // LAN sheet, or UIKit drops the presentation.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -9122,9 +10214,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     self.navigationItem.rightBarButtonItems = @[share, reload, forward, back];
     [self.view addSubview:self.webView];
     [self.webView addObserver:self forKeyPath:@"title"
-                      options:NSKeyValueObservingOptionNew context:nil];
+                      options:NSKeyValueObservingOptionNew context:&HSPopupKVOContext];
     [self.webView addObserver:self forKeyPath:@"URL"
-                      options:NSKeyValueObservingOptionNew context:nil];
+                      options:NSKeyValueObservingOptionNew context:&HSPopupKVOContext];
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -9141,9 +10233,15 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [self.webView removeObserver:self forKeyPath:@"title"];
         [self.webView removeObserver:self forKeyPath:@"URL"];
     } @catch (NSException *e) {}
+    if (_onClose) _onClose();
 }
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
                         change:(NSDictionary *)change context:(void *)context {
+    if (context != &HSPopupKVOContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object
+                               change:change context:context];
+        return;
+    }
     NSString *title = self.webView.title;
     NSString *host = self.webView.URL.host;
     self.title = title.length ? title : (host ?: NSLocalizedString(@"网页", nil));
@@ -10450,7 +11548,8 @@ static UILabel *HSSectionTitle(NSString *title) {
 }
 - (void)promptURLImport {
     NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
-    BOOL clipIsURL = [clip hasPrefix:@"http://"] || [clip hasPrefix:@"https://"];
+    BOOL clipIsURL = clip.length <= 4096 &&
+        ([clip hasPrefix:@"http://"] || [clip hasPrefix:@"https://"]);
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:NSLocalizedString(@"从链接导入", nil)
                          message:NSLocalizedString(@"粘贴 .zip 整站包、.stardock 星坞包或 .html 文件的下载链接", nil)
@@ -10484,13 +11583,18 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)clipboardImport {
     NSString *clip = UIPasteboard.generalPasteboard.string;
     HSLog(NSLocalizedString(@"剪贴板导入：%lu 字符", nil), (unsigned long)clip.length);
+    if (clip.length > 2000000) {
+        [self showResultError:NSLocalizedString(@"剪贴板内容太长了（超过 200 万字符）。请把站点打成 .zip / .stardock 文件再导入。", nil)];
+        return;
+    }
     if (!clip.length) {
         [self showResultError:NSLocalizedString(@"剪贴板是空的。先复制一个 .zip/.stardock/.html 链接，或一段 HTML 代码，再回来导入。", nil)];
         return;
     }
     NSString *trimmed = [clip stringByTrimmingCharactersInSet:
                          NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    if ([trimmed hasPrefix:@"http://"] || [trimmed hasPrefix:@"https://"]) {
+    if (trimmed.length <= 4096 &&
+        ([trimmed hasPrefix:@"http://"] || [trimmed hasPrefix:@"https://"])) {
         NSURL *url = [NSURL URLWithString:trimmed];
         if (url) {
             [self confirmOverwriteIfNeeded:^{
@@ -11983,10 +13087,12 @@ static UILabel *HSSectionTitle(NSString *title) {
     _textView.autocapitalizationType = UITextAutocapitalizationTypeNone;
     _textView.autocorrectionType = UITextAutocorrectionTypeNo;
     NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
-    NSString *lower = clip.lowercaseString;
-    if ([lower containsString:@"<html"] || [lower containsString:@"<!doctype"] ||
-        [lower containsString:@"<body"] || [lower containsString:@"<div"]) {
-        _textView.text = clip;
+    if (clip.length <= 2000000) {
+        NSString *lower = clip.lowercaseString;
+        if ([lower containsString:@"<html"] || [lower containsString:@"<!doctype"] ||
+            [lower containsString:@"<body"] || [lower containsString:@"<div"]) {
+            _textView.text = clip;
+        }
     }
     [self.view addSubview:_textView];
 }
@@ -11999,6 +13105,17 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 - (void)importTapped {
+    if (_textView.text.length > 2000000) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"代码太长了", nil)
+                             message:NSLocalizedString(@"粘贴的 HTML 超过 200 万字符。请把站点打成 .zip / .stardock 文件再导入。", nil)
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
     NSString *html = [_textView.text
         stringByTrimmingCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -12151,11 +13268,6 @@ static UILabel *HSSectionTitle(NSString *title) {
         // install/join. Deferred so the window is on screen first.
         dispatch_async(dispatch_get_main_queue(), ^{
             [self handleIncomingURL:url];
-        });
-    } else if (url && [url.scheme isEqualToString:@"stardock"]) {
-        // QR scan cold launch: confirm + download + import (v3.7).
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self.rootViewController handleDevPushImportURL:url];
         });
     }
     return YES;

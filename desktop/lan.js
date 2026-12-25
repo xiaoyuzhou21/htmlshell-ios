@@ -67,7 +67,34 @@ function sanitizeName(name, fallback, maxChars) {
   let s = typeof name === 'string' ? name : '';
   // 去掉控制字符与首尾空白；设备名截断 32、房间名截断 48（展示用，不作身份凭据）
   s = s.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, maxChars || 32);
-  return s || fallback || '未知设备';
+  return s || (fallback !== undefined ? fallback : '未知设备');
+}
+
+/**
+ * 清洗房主下发的成员表（与 iOS sanitizedPeers 对齐）：恶意/畸形房主的
+ * peers:[null] 等输入绝不能原样存入再在 peers() 里解引用崩主进程。
+ * 只留对象条目、id 为非空字符串（截 64）、name 清洗截 32、
+ * host/away 严格布尔 true、id 去重、条数上限 maxPeers（默认 16）。
+ */
+function sanitizePeers(raw, maxPeers) {
+  if (!Array.isArray(raw)) return [];
+  const cap = Number.isInteger(maxPeers) && maxPeers > 0 ? maxPeers : DEFAULTS.maxPeers;
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const id = sanitizeName(item.id, '', 64);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: sanitizeName(item.name, '未知设备', 32),
+      host: item.host === true,
+      away: item.away === true,
+    });
+    if (out.length >= cap) break;
+  }
+  return out;
 }
 
 /** 常量时间字符串比较（配对码 / resumeToken），长度不同也走完一遍。 */
@@ -411,7 +438,11 @@ function attachLineReader(socket, opts, onLine, onOversize) {
       }
       consecutiveOversize = 0;
       const text = line.toString('utf8').replace(/\r$/, '');
-      if (text.trim()) onLine(text);
+      if (text.trim()) {
+        // 处理回调抛错（畸形入站触发的任何异常）只断开这一条连接，
+        // 绝不冒泡成主进程 uncaughtException 把整个应用带走
+        try { onLine(text); } catch (_) { socket.destroy(); return; }
+      }
     }
   });
 }
@@ -465,6 +496,9 @@ class Lan extends EventEmitter {
     this._mdns = null; // 宣告器 {socket, instance, hostname, timer}
     this._leaving = false;
     this._joining = false;
+    this._hosting = false; // host() 在途标志：与 join/leave/再次 host 互斥
+    this._hostPromise = null;
+    this._leavePromise = null;
     this._reconnecting = false;
     this._joinTarget = null; // peer 侧：{host, port, code}（仅内存，用于重连）
     this._resumeToken = null; // peer 侧：welcome 下发（仅内存）
@@ -499,6 +533,7 @@ class Lan extends EventEmitter {
       role: this.role,
       state: this._reconnecting ? 'reconnecting'
         : this._joining ? 'joining'
+        : this._hosting ? 'hosting'
         : this.role === 'host' ? 'hosting'
         : this.role === 'peer' ? 'connected' : 'idle',
       reconnecting: !!this._reconnecting,
@@ -519,9 +554,8 @@ class Lan extends EventEmitter {
       return list;
     }
     if (this.role === 'peer') {
-      return this._peers.map((p) => ({
-        id: p.id, name: p.name, host: !!p.host, away: !!p.away,
-      }));
+      // 入站已清洗，这里再过一遍：_peers 无论被谁写坏都不能让 peers() 抛错
+      return sanitizePeers(this._peers, this.opts.maxPeers);
     }
     return [];
   }
@@ -544,7 +578,21 @@ class Lan extends EventEmitter {
    * opts: { port=0（系统分配）, bind='0.0.0.0', announce=true }
    */
   async host(roomName, opts = {}) {
-    if (this.role !== 'none' || this._joining) throw new Error('already connected; call leave() first');
+    // 入口同步置 _hosting：await listen/announce 期间 role 仍为 none，
+    // 没有这个标志双击建房/建房与加入并发会起两个 server 互相覆盖。
+    if (this.role !== 'none' || this._joining || this._hosting) throw new Error('already connected; call leave() first');
+    this._hosting = true;
+    const p = this._hostImpl(roomName, opts);
+    this._hostPromise = p;
+    try {
+      return await p;
+    } finally {
+      this._hosting = false;
+      if (this._hostPromise === p) this._hostPromise = null;
+    }
+  }
+
+  async _hostImpl(roomName, opts = {}) {
     if (roomName && typeof roomName === 'object') { // 容忍 host({roomName})
       opts = { ...roomName, ...opts };
       roomName = roomName.roomName || roomName.room;
@@ -871,7 +919,7 @@ class Lan extends EventEmitter {
    * 加入成功后意外断线自动重连（退避 1/2/4/8/15s，总窗口 120s，resume 免码恢复）。
    */
   async join({ host, port, code, timeoutMs } = {}) {
-    if (this.role !== 'none' || this._joining) throw new Error('already connected; call leave() first');
+    if (this.role !== 'none' || this._joining || this._hosting) throw new Error('already connected; call leave() first');
     if (!host || !port) throw new Error('join requires {host, port, code}');
     if (!isPrivateLanAddress(host)) {
       const err = new Error('join rejected: not_lan');
@@ -970,7 +1018,7 @@ class Lan extends EventEmitter {
               this._reconnecting = false;
               this.role = 'peer';
               this.room = typeof msg.room === 'string' ? msg.room : this.room;
-              this._peers = Array.isArray(msg.peers) ? msg.peers : [];
+              this._peers = sanitizePeers(msg.peers, this.opts.maxPeers);
               if (typeof msg.resumeToken === 'string' && msg.resumeToken) {
                 this._resumeToken = msg.resumeToken;
               }
@@ -1004,7 +1052,7 @@ class Lan extends EventEmitter {
             }
             case 'peers':
               if (Array.isArray(msg.peers)) {
-                this._peers = msg.peers;
+                this._peers = sanitizePeers(msg.peers, this.opts.maxPeers);
                 this._emitStateAndPeers();
               }
               break;
@@ -1209,6 +1257,17 @@ class Lan extends EventEmitter {
   /* ---------- 离开 ---------- */
 
   async leave() {
+    if (this._leavePromise) return this._leavePromise;
+    const p = this._leaveImpl();
+    this._leavePromise = p;
+    try { return await p; } finally { if (this._leavePromise === p) this._leavePromise = null; }
+  }
+
+  async _leaveImpl() {
+    // host() 在途时等它完成再拆，避免 role=none 直接返回后房间「复活」
+    if (this._hosting && this._hostPromise) {
+      try { await this._hostPromise; } catch (_) {}
+    }
     if (this.role === 'none' && !this._joining && !this._reconnecting) return;
     this._leaving = true;
     this._stopHeartbeat();
@@ -1572,7 +1631,7 @@ module.exports = {
   DEFAULTS,
   isPrivateLanAddress,
   // 供向量认证测试的内部函数（非协议 API）
-  _internals: { writeLine, makeTokenBucket, sanitizeName, timingSafeEqualStr, roomCompatibility },
+  _internals: { writeLine, makeTokenBucket, sanitizeName, sanitizePeers, timingSafeEqualStr, roomCompatibility },
   // 供测试/调试的内部编解码（非协议 API）
   _dns: { buildPacket, parsePacket, encodeName, decodeName, encodeTxt, DNS_TYPE },
 };
