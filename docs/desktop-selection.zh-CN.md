@@ -97,7 +97,7 @@
 **框架不决定签名成本，五条路线签名现实完全相同：**
 
 - **macOS**：无免费路线。Developer ID 签名 + Apple 公证需要 Apple Developer Program（**99 美元/年**）；免费 Apple ID 的开发证书不能用于公证分发。未签名/未公证的 DMG：macOS 15 Sequoia 起右键→打开的绕过已被 Apple 移除，用户须到「系统设置 → 隐私与安全性 → 仍要打开」手动放行，且每次换新版可能再拦。注意：现有 iOS 自签用的 p12 证书**不等于** Developer ID Application 证书，不能假设可复用，须先核证书类型（只核类型，不索要密码/私钥）。
-- **Windows**：未签名 EXE 会触发 SmartScreen「Windows 已保护你的电脑」，用户点「更多信息 → 仍要运行」可装。签名路线三选一：① **SignPath Foundation 免费开源计划**——其资格要求 OSI 开源许可证；星坞现为源码开放的非商业许可（PolyForm Noncommercial，非 OSI 开源），**大概率不符合该计划资格，此路基本不通**（除非日后改回 OSI 许可证再评估）；② 传统 OV 证书（微软文档口径约 150–300 美元/年，价格随 CA 浮动，且密钥须放硬件 token 或云 HSM，CI 接入更麻烦）；③ Microsoft Artifact Signing 约 9.99 美元/月，但**个人开发者仅限美国/加拿大**，若维护者不在美加则此路不通（组织资格地区亦有限）。
+- **Windows**：未签名 EXE 会触发 SmartScreen「Windows 已保护你的电脑」，用户点「更多信息 → 仍要运行」可装。签名路线三选一：① **SignPath Foundation 免费开源计划**——其资格要求 OSI 开源许可证；星坞现为源码开放的非商业许可（PolyForm Noncommercial，非 OSI 开源），**大概率不符合该计划资格，此路基本不通**；② 传统 OV 证书（微软文档口径约 150–300 美元/年，价格随 CA 浮动，且密钥须放硬件 token 或云 HSM，CI 接入更麻烦）；③ Microsoft Artifact Signing 约 9.99 美元/月，但**个人开发者仅限美国/加拿大**，若维护者不在美加则此路不通（组织资格地区亦有限）。
 - **自动更新与签名绑定**：macOS 自动更新要求签名；未签名阶段不要承诺自动更新，改为应用内提示新版 + 跳转下载页。
 
 **标注口径（硬性，README/Release/官网下载区三处一致，中英双语）：**
