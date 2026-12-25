@@ -40,6 +40,8 @@ my-app.stardock (ZIP)
 | `icon` | 字符串 | 否 | 包内相对路径，如 `icon.png`（PNG，≤ 1 MB） |
 | `entry` | 字符串 | 否 | 入口 HTML 相对路径，默认 `index.html` |
 | `permissions` | 字符串数组 | 否 | 权限声明，见下；未声明默认拒绝 |
+| `networkAllowlist` | 字符串数组 | 否 | 联网域名白名单（精确域名或 `*.example.com` 单层通配）；声明后只许连这些域名，导入确认明示 |
+| `permissionReasons` | 对象 | 否 | 每项权限的用途说明，导入确认与权限面板展示 |
 | `lan` | 对象 | 否 | 联机标记，见下 |
 | `minAppVersion` | 字符串 | 否 | 最低星坞版本，如 `3.7` |
 | `themeColor` | 字符串 | 否 | `#RRGGBB` 主题色 |
@@ -55,7 +57,16 @@ my-app.stardock (ZIP)
 `network`（联网）· `lan`（局域网联机）· `storage`（本地存储）·
 `camera`（相机）· `microphone`（麦克风）· `location`（定位）·
 `clipboard`（剪贴板）· `downloads`（下载文件）·
-`notifications`（通知）
+`notifications`（通知）· `sensors`（运动传感器）·
+`bluetooth`（蓝牙）· `nfc`（NFC）· `secureStore`（加密存储）·
+`backgroundSync`（后台同步）· `files`（文件选取）·
+`photos`（相册）
+
+有效权限 = 声明 ∩ 用户开关：导入后可在每应用「权限」面板逐项
+撤销/恢复、改授权时效（仅一次/本次运行/始终）、看访问日志、
+一键撤销全部或全局撤销敏感权限。更新包（同 `id`）导入时展示
+权限变更对比（新增/移除/白名单放宽或收紧），既有开关保留。
+详见 [permission-audit.md](permission-audit.md)。
 
 **未声明 = 默认拒绝**：运行时页面请求未声明权限会被拦截并提示。
 未知权限字符串忽略并在导入确认中标注。
@@ -74,7 +85,8 @@ my-app.stardock (ZIP)
 | `location` 定位 | 允许† | 拒绝 | 拒绝 |
 | `clipboard` 剪贴板桥 | 允许 | 拒绝 | 拒绝 |
 | `downloads` 下载 | 允许 | 拒绝 | 拒绝 |
-| `notifications` 通知 | 桌面允许；移动端无原生能力 | 拒绝 | 拒绝 |
+| `notifications` 通知 | 允许 | 拒绝 | 拒绝 |
+| `sensors`/`bluetooth`/`nfc`/`secureStore`/`backgroundSync`/`files`/`photos` | 允许† | 拒绝 | 拒绝 |
 
 未声明内容导入前必须经用户确认（明示未声明、默认限制与下述边界），
 不静默导入；无 manifest 绝不比声明了权限的包权限更高。本模型之前

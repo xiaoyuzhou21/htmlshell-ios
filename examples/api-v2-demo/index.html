@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>StarDock API v2 示例</title></head>
+<body style="font-family:sans-serif;padding:20px">
+<h1>StarDock API v2 示例</h1>
+<pre id="out">探测中…</pre>
+<button id="notify">发通知</button>
+<button id="pick">选文件</button>
+<button id="photo">选照片</button>
+<button id="secure">加密存储计数 +1</button>
+<button id="perm">查看权限状态</button>
+<script>
+var out=document.getElementById('out');
+function show(v){out.textContent=typeof v==='string'?v:JSON.stringify(v,null,2);}
+var SD=window.StarDock;
+if(!SD||!SD.available){show('StarDock 不可用（请在星坞或 PWA 中打开）');}
+else{
+  show({version:SD.version,platform:SD.platform,appVersion:SD.appVersion,
+        capabilities:SD.capabilities(),device:SD.device()});
+  document.getElementById('notify').onclick=async function(){
+    show('notify -> '+await SD.notify({title:'星坞',body:'API v2 通知演示'}));};
+  document.getElementById('pick').onclick=async function(){
+    var f=await SD.pickFile({multiple:false});
+    show(f?f.map(function(x){return {name:x.name,size:x.size,type:x.type};}):'pickFile -> false');};
+  document.getElementById('photo').onclick=async function(){
+    var f=await SD.pickMedia({kind:'image'});
+    show(f?f.map(function(x){return {name:x.name,size:x.size,type:x.type};}):'pickMedia -> false');};
+  document.getElementById('secure').onclick=async function(){
+    var n=Number(await SD.secureStore.get('count')||0)+1;
+    var ok=await SD.secureStore.set('count',String(n));
+    show('secureStore backing='+SD.secureStore.backing+' count='+n+' ok='+ok);};
+  document.getElementById('perm').onclick=async function(){
+    show(await SD.permissionState());};
+}
+</script></body></html>

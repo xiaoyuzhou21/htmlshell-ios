@@ -1,0 +1,15 @@
+{
+  "id": "api-v2-demo",
+  "name": "StarDock API v2 示例",
+  "version": "1.0.0",
+  "entry": "index.html",
+  "permissions": ["network", "storage", "notifications", "secureStore", "files", "photos", "sensors"],
+  "networkAllowlist": ["example.com", "*.example.com"],
+  "permissionReasons": {
+    "notifications": "演示系统通知",
+    "secureStore": "演示加密存储一个计数器",
+    "files": "演示文件选取",
+    "photos": "演示相册选取",
+    "sensors": "演示运动传感器"
+  }
+}
