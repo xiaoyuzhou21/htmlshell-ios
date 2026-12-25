@@ -33,33 +33,83 @@ static NSData *HSHKDF(NSData *ikm, NSData *salt, NSData *info) {
     return HSHMAC(prk, t);
 }
 // AES-256-GCM decrypt; ct includes trailing 16B tag.
+// CommonCrypto exposes no public GCM API, so CTR+GHASH are built
+// on single-block AES (ECB) -- hardware AES still does the work.
+static BOOL HSAESBlock(NSData *key, const unsigned char in[16],
+                       unsigned char out[16]) {
+    size_t moved = 0;
+    return CCCrypt(kCCEncrypt, kCCAlgorithmAES, kCCOptionECBMode,
+                   key.bytes, key.length, NULL, in, 16, out, 16,
+                   &moved) == kCCSuccess && moved == 16;
+}
+static void HSGHASHMul(unsigned char x[16], const unsigned char h[16]) {
+    unsigned char z[16] = {0}, v[16];
+    memcpy(v, h, 16);
+    for (int i = 0; i < 16; i++) {
+        for (int j = 7; j >= 0; j--) {
+            if ((x[i] >> j) & 1)
+                for (int k = 0; k < 16; k++) z[k] ^= v[k];
+            unsigned char lsb = v[15] & 1;
+            for (int k = 15; k > 0; k--)
+                v[k] = (v[k] >> 1) | ((v[k-1] & 1) << 7);
+            v[0] >>= 1;
+            if (lsb) v[0] ^= 0xe1;
+        }
+    }
+    memcpy(x, z, 16);
+}
+static void HSGHASHUpdate(unsigned char y[16], const unsigned char *data,
+                          NSUInteger len, const unsigned char h[16]) {
+    NSUInteger off = 0;
+    while (off < len) {
+        NSUInteger take = MIN((NSUInteger)16, len - off);
+        for (NSUInteger i = 0; i < take; i++) y[i] ^= data[off + i];
+        HSGHASHMul(y, h);
+        off += take;
+    }
+}
 static NSData *HSGCMDecrypt(NSData *key, NSData *nonce,
                             NSData *ctWithTag, NSData *aad) {
     if (key.length != 32 || nonce.length != 12 || ctWithTag.length < 16)
         return nil;
-    CCCryptorRef ref = NULL;
-    if (CCCryptorCreateWithMode(kCCDecrypt, kCCModeGCM, kCCAlgorithmAES,
-            ccNoPadding, NULL, key.bytes, key.length, NULL, 0, 0, 0,
-            &ref) != kCCSuccess) return nil;
-    NSData *result = nil;
     NSUInteger ctLen = ctWithTag.length - 16;
+    const unsigned char *ct = ctWithTag.bytes;
+    unsigned char zero[16] = {0}, h[16], j0[16], s[16] = {0}, ej0[16];
+    if (!HSAESBlock(key, zero, h)) return nil;
+    memcpy(j0, nonce.bytes, 12);
+    j0[12] = j0[13] = j0[14] = 0; j0[15] = 1;
+    HSGHASHUpdate(s, aad.bytes, aad.length, h);
+    HSGHASHUpdate(s, ct, ctLen, h);
+    unsigned char lenBlock[16] = {0};
+    uint64_t aadBits = (uint64_t)aad.length * 8;
+    uint64_t ctBits = (uint64_t)ctLen * 8;
+    for (int i = 0; i < 8; i++) {
+        lenBlock[7 - i] = (unsigned char)(aadBits >> (8 * i));
+        lenBlock[15 - i] = (unsigned char)(ctBits >> (8 * i));
+    }
+    HSGHASHUpdate(s, lenBlock, 16, h);
+    if (!HSAESBlock(key, j0, ej0)) return nil;
+    unsigned char diff = 0;
+    for (int i = 0; i < 16; i++)
+        diff |= (unsigned char)((s[i] ^ ej0[i]) ^ ct[ctLen + i]);
+    if (diff) return nil;
     NSMutableData *out = [NSMutableData dataWithLength:ctLen];
-    unsigned char tag[16];
-    memcpy(tag, (const unsigned char *)ctWithTag.bytes + ctLen, 16);
-    size_t moved = 0;
-    BOOL ok = CCCryptorGCMAddIV(ref, nonce.bytes, nonce.length) == kCCSuccess;
-    if (ok && aad.length)
-        ok = CCCryptorGCMAddAAD(ref, aad.bytes, aad.length) == kCCSuccess;
-    if (ok && ctLen)
-        ok = CCCryptorGCMDecrypt(ref, ctWithTag.bytes, ctLen,
-                                 out.mutableBytes) == kCCSuccess;
-    if (ok) ok = CCCryptorGCMFinal(ref, tag, &moved) == kCCSuccess &&
-                 moved == 16;
-    // Constant-time tag compare is inside GCMFinal on Apple platforms;
-    // a mismatch surfaces as kCCDecodeError above.
-    if (ok) result = out;
-    CCCryptorRelease(ref);
-    return result;
+    unsigned char *plain = out.mutableBytes;
+    unsigned char counter[16], stream[16];
+    memcpy(counter, j0, 16);
+    for (NSUInteger off = 0; off < ctLen; off += 16) {
+        uint32_t c = ((uint32_t)counter[12] << 24) |
+            ((uint32_t)counter[13] << 16) | ((uint32_t)counter[14] << 8) |
+            counter[15];
+        c++;
+        counter[12] = c >> 24; counter[13] = c >> 16;
+        counter[14] = c >> 8; counter[15] = c;
+        if (!HSAESBlock(key, counter, stream)) return nil;
+        NSUInteger take = MIN((NSUInteger)16, ctLen - off);
+        for (NSUInteger i = 0; i < take; i++)
+            plain[off + i] = ct[off + i] ^ stream[i];
+    }
+    return out;
 }
 static NSData *HSJoinAAD(NSArray<NSString *> *parts) {
     NSMutableData *data = [NSMutableData data];
