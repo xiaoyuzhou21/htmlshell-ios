@@ -26,7 +26,7 @@ licenseSecret（32B 随机）只存在于单独交付的 .key 文件，永不进
 每份分发包唯一 distributionId ──► provenance + HTML 水印 + 每块 AAD
 ```
 
-- **算法**：AES-256-GCM（AEAD），三端原生可解——iOS CryptoKit
+- **算法**：AES-256-GCM（AEAD），三端原生可解——iOS 手写核心 HSGCMCore.h（CommonCrypto 硬件 AES + CTR/GHASH，向量钉死）
   `AES.GCM`、Android `Cipher "AES/GCM/NoPadding"`、桌面 Electron
   Node `crypto` 的 `aes-256-gcm`。选它而非 ChaCha20-Poly1305，
   是因为三端都有硬件加速的原生实现，零第三方依赖。
@@ -249,6 +249,6 @@ limit: HTML must run as plaintext in the WebView, so this raises
 the cost of casual copying/repackaging and enables leak tracing —
 it is not unbreakable, and must not be marketed as such. See the
 byte-level spec above for interoperable implementations
-(CryptoKit / Android Cipher / Node crypto) and
+(iOS HSGCMCore / Android Cipher+GcmStream / Node crypto) and
 `tools/bench-stardock-encryption.py` for measured overhead
 (~+0.03–0.15% size on realistic packages).

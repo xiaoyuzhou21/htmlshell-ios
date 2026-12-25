@@ -36,14 +36,14 @@ static void hs_gcm_gf128_mul(const uint8_t x[16], const uint8_t y[16],
     memcpy(v, y, 16);
     for (int i = 0; i < 16; i++) {
         for (int bit = 7; bit >= 0; bit--) {
-            if ((x[i] >> bit) & 1) {
-                for (int j = 0; j < 16; j++) z[j] ^= v[j];
-            }
+            // Branchless: mask is 0xff when the bit is set.
+            uint8_t mask = (uint8_t)(0 - ((x[i] >> bit) & 1));
+            for (int j = 0; j < 16; j++) z[j] ^= v[j] & mask;
             int lsb = v[15] & 1;
             for (int j = 15; j > 0; j--)
                 v[j] = (uint8_t)((v[j] >> 1) | ((v[j - 1] & 1) << 7));
             v[0] >>= 1;
-            if (lsb) v[0] ^= 0xe1;
+            v[0] ^= 0xe1 & (uint8_t)(0 - lsb);
         }
     }
     memcpy(out, z, 16);
@@ -85,6 +85,8 @@ static int hs_gcm_aes256_gcm(const uint8_t key[32],
                             const uint8_t *aad, size_t aadLen,
                             uint8_t *out, uint8_t tag[16],
                             int encrypt) {
+    // inc32 must never wrap into J0: refuse > (2^32-2) blocks.
+    if (len > (size_t)0xfffffffe * 16) return 0;
     size_t blocks = (len + 15) / 16;
     // Counter blocks: J0 = nonce||1 (tag mask), data counters
     // start at nonce||2 (inc32). One ECB batch for all of them.
@@ -136,6 +138,8 @@ static int hs_gcm_aes256_gcm(const uint8_t key[32],
         for (int i = 0; i < 16; i++)
             tag[i] = (uint8_t)(s[i] ^ stream[i]);
     }
+    explicit_bzero(counters, (blocks + 1) * 16);
+    explicit_bzero(stream, (blocks + 1) * 16);
     free(counters);
     free(stream);
     return 1;

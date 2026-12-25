@@ -145,15 +145,30 @@ static NSData *HSKeychainLoad(NSString *account) {
     NSDictionary *enc = [raw[@"encryption"] isKindOfClass:NSDictionary.class]
         ? raw[@"encryption"] : nil;
     if (!enc) return YES; // plain package: unrestricted, untouched
-    NSString *distId = enc[@"watermark"][@"distributionId"];
-    NSString *provId = raw[@"provenance"][@"distributionId"];
+    // Type-check every nested field: a malformed manifest must
+    // fail cleanly, never crash on subscripting a non-dict.
+    NSDictionary *watermark =
+        [enc[@"watermark"] isKindOfClass:NSDictionary.class]
+            ? enc[@"watermark"] : nil;
+    NSDictionary *provenance =
+        [raw[@"provenance"] isKindOfClass:NSDictionary.class]
+            ? raw[@"provenance"] : nil;
+    NSDictionary *kdf = [enc[@"kdf"] isKindOfClass:NSDictionary.class]
+        ? enc[@"kdf"] : nil;
+    NSDictionary *binding =
+        [enc[@"binding"] isKindOfClass:NSDictionary.class]
+            ? enc[@"binding"] : nil;
+    NSString *distId = watermark[@"distributionId"];
+    NSString *provId = provenance[@"distributionId"];
     NSArray *files = [enc[@"encryptedFiles"] isKindOfClass:NSArray.class]
         ? enc[@"encryptedFiles"] : nil;
-    NSData *salt = HSB64(enc[@"kdf"][@"salt"]);
+    NSData *salt = HSB64(kdf[@"salt"]);
     NSData *wrapped = HSB64(enc[@"wrappedKey"]);
     NSData *baseNonce = HSB64(enc[@"baseNonce"]);
     NSUInteger chunkSize = [enc[@"chunkSize"] unsignedIntegerValue];
-    NSString *bindingType = enc[@"binding"][@"type"] ?: @"key-file";
+    NSString *bindingType =
+        [binding[@"type"] isKindOfClass:NSString.class]
+            ? binding[@"type"] : @"key-file";
     if (![distId isKindOfClass:NSString.class] || distId.length != 32 ||
         (provId && ![provId isEqual:distId]) || !files ||
         salt.length != 16 || wrapped.length != 60 ||
@@ -173,7 +188,9 @@ static NSData *HSKeychainLoad(NSString *account) {
     unsigned char zero = 0;
     [info appendBytes:&zero length:1];
     [info appendData:[bindingType dataUsingEncoding:NSUTF8StringEncoding]];
-    NSString *fingerprintHash = enc[@"binding"][@"fingerprintHash"] ?: @"";
+    NSString *fingerprintHash =
+        [binding[@"fingerprintHash"] isKindOfClass:NSString.class]
+            ? binding[@"fingerprintHash"] : @"";
     if ([bindingType isEqualToString:@"device"]) {
         [info appendBytes:&zero length:1];
         [info appendData:[[self deviceFingerprint]
@@ -193,6 +210,20 @@ static NSData *HSKeychainLoad(NSString *account) {
             ? NSLocalizedString(@"此授权是发给另一台设备的，在这台设备上无法打开。请联系作者按本机指纹重新签发。", nil)
             : NSLocalizedString(@"授权钥匙与这个包不匹配，已取消导入。", nil));
         return NO;
+    }
+    // All entries must be unique strings before sorting/use:
+    // duplicates would half-decrypt a path then fail on retry.
+    if ([NSSet setWithArray:files].count != files.count) {
+        if (errorOut) *errorOut = HSCryptoError(
+            NSLocalizedString(@"加密包结构不完整或已被篡改，已取消导入。", nil));
+        return NO;
+    }
+    for (id entry in files) {
+        if (![entry isKindOfClass:NSString.class]) {
+            if (errorOut) *errorOut = HSCryptoError(
+                NSLocalizedString(@"加密包结构不完整或已被篡改，已取消导入。", nil));
+            return NO;
+        }
     }
     NSFileManager *fm = NSFileManager.defaultManager;
     NSArray<NSString *> *sorted = [files sortedArrayUsingSelector:
