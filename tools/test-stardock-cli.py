@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+# Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+# PolyForm Noncommercial License 1.0.0 — personal use free,
+# commercial use requires the author's written permission.
+"""stardock-cli / stardock-mcp 自测（零依赖，unittest）。
+
+运行: python3 tools/test-stardock-cli.py [-v]
+覆盖: 权限推断 / manifest 生成 / 自动检查（兼容/体积/安全）/ 打包闭环 /
+二维码与桌面实现逐格比对 / 一次性预览服务 / 分享链接 / MCP 协议。
+"""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import urllib.error
+import urllib.request
+import zipfile
+from contextlib import redirect_stdout
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+
+
+def load_cli():
+    loader = importlib.machinery.SourceFileLoader(
+        "stardock_cli", os.path.join(HERE, "stardock-cli"))
+    spec = importlib.util.spec_from_loader("stardock_cli", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+cli = load_cli()
+
+GOOD_HTML = """<!DOCTYPE html><html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="测试应用">
+<meta name="theme-color" content="#0B2A4A">
+<title>测试星</title>
+<style>body{padding-top:env(safe-area-inset-top)} button:active{opacity:.7}</style>
+</head><body><button id="b">开始</button><script>
+localStorage.setItem('k','1');
+document.getElementById('b').onclick = () => {
+  if (window.StarDockLAN) window.StarDockLAN.broadcast({hi:1});
+};
+</script></body></html>
+"""
+
+
+def make_project(tmp, html=GOOD_HTML, extra=None, manifest=None):
+    folder = os.path.join(tmp, "app")
+    os.makedirs(folder, exist_ok=True)
+    with open(os.path.join(folder, "index.html"), "w", encoding="utf-8") as f:
+        f.write(html)
+    for name, content in (extra or {}).items():
+        path = os.path.join(folder, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mode = "wb" if isinstance(content, bytes) else "w"
+        with open(path, mode) as f:
+            f.write(content)
+    if manifest is not None:
+        with open(os.path.join(folder, "manifest.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False)
+    return folder
+
+
+class InferTest(unittest.TestCase):
+    def infer(self, html):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, html)
+            return cli.infer_permissions(cli.load_project(folder))
+
+    def test_basic_permissions_with_evidence(self):
+        found = self.infer(GOOD_HTML)
+        self.assertEqual(set(found), {"lan", "storage"})
+        self.assertEqual(found["lan"][0]["file"], "index.html")
+        self.assertGreater(found["lan"][0]["line"], 1)
+
+    def test_getusermedia_video_only_is_camera(self):
+        found = self.infer("<script>navigator.mediaDevices.getUserMedia"
+                           "({video:true})</script>")
+        self.assertIn("camera", found)
+        self.assertNotIn("microphone", found)
+
+    def test_getusermedia_audio_only_is_microphone(self):
+        found = self.infer("<script>getUserMedia({audio:true})</script>")
+        self.assertIn("microphone", found)
+        self.assertNotIn("camera", found)
+
+    def test_sensitive_and_network(self):
+        found = self.infer(
+            "<script>navigator.geolocation.getCurrentPosition(()=>{});"
+            "fetch('https://example.com/api');"
+            "navigator.clipboard.writeText('x');"
+            "Notification.requestPermission();</script>")
+        self.assertTrue({"location", "network", "clipboard",
+                         "notifications"} <= set(found))
+
+    def test_readme_mentions_are_not_usage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, "<html></html>", extra={
+                "README.md": "本应用不用 localStorage 也不用 StarDockLAN"})
+            self.assertEqual(cli.infer_permissions(cli.load_project(folder)), {})
+
+
+class ManifestTest(unittest.TestCase):
+    def test_generate_from_content_no_invented_author(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, extra={"icon.png": b"\x89PNG"})
+            manifest, notes = cli.build_manifest(cli.load_project(folder))
+            self.assertEqual(manifest["name"], "测试星")
+            self.assertEqual(manifest["description"], "测试应用")
+            self.assertEqual(manifest["themeColor"], "#0B2A4A")
+            self.assertEqual(manifest["icon"], "icon.png")
+            self.assertEqual(manifest["permissions"], ["lan", "storage"])
+            self.assertTrue(manifest["lan"]["supported"])
+            self.assertNotIn("author", manifest)
+            self.assertNotIn("id", manifest)
+
+    def test_merge_preserves_declared_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, manifest={
+                "formatVersion": 1, "name": "旧名", "version": "2.0.0",
+                "author": "小明", "permissions": ["storage", "camera"]})
+            manifest, _ = cli.build_manifest(cli.load_project(folder))
+            self.assertEqual(manifest["name"], "旧名")
+            self.assertEqual(manifest["author"], "小明")
+            self.assertEqual(set(manifest["permissions"]),
+                             {"lan", "storage", "camera"})
+            exact, _ = cli.build_manifest(cli.load_project(folder),
+                                          exact_permissions=True)
+            self.assertEqual(set(exact["permissions"]), {"lan", "storage"})
+
+
+class CheckTest(unittest.TestCase):
+    def check(self, html=GOOD_HTML, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, html, **kw)
+            return cli.check_project(cli.load_project(folder))
+
+    def codes(self, report, level=None):
+        return {f["code"] for f in report["findings"]
+                if level is None or f["level"] == level}
+
+    def test_good_project_passes_after_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            proj = cli.load_project(folder)
+            manifest, _ = cli.build_manifest(proj)
+            report = cli.check_project(proj, effective_manifest=manifest)
+            self.assertTrue(report["ok"], report["findings"])
+            self.assertGreaterEqual(report["score"], 90)
+
+    def test_undeclared_sensitive_permission_is_error(self):
+        report = self.check(
+            GOOD_HTML.replace("</script>",
+                              "navigator.geolocation.getCurrentPosition(()=>{});</script>"),
+            manifest={"formatVersion": 1, "name": "x",
+                      "permissions": ["lan", "storage"]})
+        self.assertIn("permission-undeclared", self.codes(report, "error"))
+        self.assertFalse(report["ok"])
+
+    def test_compat_and_security_findings(self):
+        html = """<html><head><title>x</title>
+        <script src="https://cdn.example.com/lib.js"></script>
+        <script src="http://cdn.example.com/old.js"></script>
+        <script src="missing.js"></script></head><body>
+        <script>eval(location.hash); el.innerHTML = location.search;
+        const k = "sk-1234567890abcdefghijklmnopqrst";</script>
+        <iframe src="https://example.com"></iframe></body></html>"""
+        report = self.check(html, manifest={
+            "formatVersion": 1, "name": "x", "permissions": ["network"]})
+        codes = self.codes(report)
+        for expected in ("compat-viewport", "compat-external",
+                         "compat-mixed-content", "ref-missing",
+                         "sec-eval", "sec-innerhtml", "sec-secret",
+                         "sec-iframe", "sec-sri"):
+            self.assertIn(expected, codes, expected)
+        # 密钥不得回显在报告里
+        self.assertNotIn("sk-1234567890", json.dumps(report))
+
+    def test_oversize_icon_and_secret_file(self):
+        report = self.check(extra={"icon.png": b"x" * (1024 * 1024 + 1),
+                                   ".env": "TOKEN=abc"},
+                            manifest={"formatVersion": 1, "name": "x",
+                                      "icon": "icon.png",
+                                      "permissions": ["lan", "storage"]})
+        self.assertIn("manifest-icon", self.codes(report, "error"))
+        self.assertIn("sec-secret-file", self.codes(report, "error"))
+
+    def test_missing_manifest_baseline(self):
+        report = self.check()
+        self.assertIn("manifest-missing", self.codes(report, "warn"))
+        self.assertEqual(report["declaredPermissions"], ["network", "storage"])
+
+
+class PackTest(unittest.TestCase):
+    def test_pack_folder_without_manifest_full_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            out = os.path.join(tmp, "测试星.stardock")
+            with redirect_stdout(io.StringIO()):
+                out_path, report = cli.pack_project(
+                    folder, out=out, author="小明",
+                    provenance_source="ai-skill")
+            self.assertTrue(os.path.isfile(out_path))
+            with zipfile.ZipFile(out_path) as z:
+                manifest = json.loads(z.read("manifest.json"))
+            self.assertEqual(manifest["permissions"], ["lan", "storage"])
+            self.assertEqual(manifest["provenance"]["source"], "ai-skill")
+            self.assertEqual(manifest["provenance"]["author"], "小明")
+            self.assertEqual(len(manifest["provenance"]["packageSha256"]), 64)
+            # 官方校验工具复核
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "pack-stardock"),
+                 "--check", out_path], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            # 本工具检查打包产物也应通过
+            self.assertTrue(cli.check_project(
+                cli.load_project(out_path))["ok"])
+
+    def test_pack_single_html(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            single = os.path.join(tmp, "solo.html")
+            with open(single, "w", encoding="utf-8") as f:
+                f.write(GOOD_HTML)
+            out = os.path.join(tmp, "solo.stardock")
+            with redirect_stdout(io.StringIO()):
+                cli.pack_project(single, out=out)
+            with zipfile.ZipFile(out) as z:
+                self.assertIn("index.html", z.namelist())
+                manifest = json.loads(z.read("manifest.json"))
+            self.assertEqual(manifest["entry"], "index.html")
+
+    def test_pack_refuses_on_check_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(
+                tmp, "<html><body><script>eval('1')</script></body></html>")
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    cli.pack_project(folder, out=os.path.join(tmp, "x.stardock"))
+
+    def test_tampered_package_hash_detected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            out = os.path.join(tmp, "a.stardock")
+            with redirect_stdout(io.StringIO()):
+                cli.pack_project(folder, out=out)
+            tampered = os.path.join(tmp, "b.stardock")
+            with zipfile.ZipFile(out) as zin, \
+                    zipfile.ZipFile(tampered, "w") as zout:
+                for item in zin.infolist():
+                    data = zin.read(item.filename)
+                    if item.filename == "index.html":
+                        data += b"<!-- tampered -->"
+                    zout.writestr(item.filename, data)
+            report = cli.check_project(cli.load_project(tampered))
+            self.assertIn("provenance-hash",
+                          {f["code"] for f in report["findings"]})
+
+
+class QrTest(unittest.TestCase):
+    def test_matrix_shape_and_capacity(self):
+        m = cli.qr_matrix("stardock://import?url=http%3A%2F%2F192.168.1.2%3A8080%2Fd%2Fabc")
+        self.assertEqual(len(m), len(m[0]))
+        self.assertIn(len(m), (21, 25, 29, 33, 37, 41))
+        with self.assertRaises(ValueError):
+            cli.qr_matrix("x" * 200)
+
+    @unittest.skipUnless(shutil.which("node"), "需要 node 与桌面实现比对")
+    def test_matches_desktop_devpush_implementation(self):
+        script = (
+            "const {qrMatrix}=require(%s);"
+            "for (const t of JSON.parse(process.argv[1]))"
+            " console.log(JSON.stringify(qrMatrix(t)));"
+            % json.dumps(os.path.join(ROOT, "desktop", "devpush.js")))
+        texts = ["hello", "stardock://import?url=http%3A%2F%2F192.168.0.9%3A9%2Fd%2F0123456789abcdef01234567",
+                 "星坞 StarDock 分享", "x" * 106]
+        proc = subprocess.run(["node", "-e", script, json.dumps(texts)],
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for text, line in zip(texts, proc.stdout.strip().splitlines()):
+            self.assertEqual(cli.qr_matrix(text), json.loads(line), text[:30])
+
+
+class PreviewTest(unittest.TestCase):
+    def test_one_time_download_and_range(self):
+        server = cli.PreviewServer(b"hello-stardock" * 10, "测试星",
+                                   host="127.0.0.1", ttl=60).start()
+        try:
+            base = f"http://127.0.0.1:{server.port}"
+            req = urllib.request.Request(base + "/d/" + server.token,
+                                         headers={"Range": "bytes=0-4"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 206)
+                self.assertEqual(resp.read(), b"hello")
+                self.assertEqual(resp.headers["X-StarDock-Sha256"],
+                                 server.sha256)
+            with urllib.request.urlopen(base + "/d/" + server.token,
+                                        timeout=5) as resp:
+                self.assertEqual(len(resp.read()), 140)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(base + "/d/" + server.token, timeout=5)
+            self.assertEqual(ctx.exception.code, 410)
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(base + "/d/wrong-token", timeout=5)
+            self.assertEqual(ctx.exception.code, 410)
+        finally:
+            server.shutdown()
+
+
+class ShareTest(unittest.TestCase):
+    def test_share_link_forms(self):
+        pick = cli.build_share_link(pick_id="focus-cabin")
+        self.assertIn("?id=focus-cabin", pick["shareUrl"])
+        hosted = cli.build_share_link(
+            name="测试星", author="小明",
+            url="https://example.com/app.stardock")
+        self.assertIn("url=https%3A%2F%2Fexample.com%2Fapp.stardock",
+                      hosted["shareUrl"])
+        self.assertTrue(hosted["deepLink"].startswith("stardock://import?url="))
+        local = cli.build_share_link(name="测试星")
+        self.assertIsNone(local["deepLink"])
+        self.assertIn("不含文件本身", local["note"])
+
+    def test_share_rejects_http_and_bad_suffix(self):
+        with self.assertRaises(ValueError):
+            cli.build_share_link(url="http://example.com/app.stardock")
+        with self.assertRaises(ValueError):
+            cli.build_share_link(url="https://example.com/app.exe")
+
+
+class CliSmokeTest(unittest.TestCase):
+    def run_cli(self, *args, cwd=None):
+        return subprocess.run([sys.executable, os.path.join(HERE, "stardock-cli"),
+                               *args], capture_output=True, text=True, cwd=cwd)
+
+    def test_check_json_exit_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, manifest={
+                "formatVersion": 1, "name": "测试星",
+                "permissions": ["lan", "storage"]})
+            proc = self.run_cli("check", folder, "--json")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(json.loads(proc.stdout)["ok"])
+            bad = make_project(tmp, "<html></html>")
+            proc = self.run_cli("check", bad)
+            self.assertEqual(proc.returncode, 1)
+
+
+class McpTest(unittest.TestCase):
+    def rpc(self, messages, cwd):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "stardock-mcp")],
+            input="\n".join(json.dumps(m) for m in messages) + "\n",
+            capture_output=True, text=True, cwd=cwd, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines() if line]
+
+    def test_initialize_tools_and_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            replies = self.rpc([
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                 "params": {"protocolVersion": "2025-03-26"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "stardock_check",
+                            "arguments": {"path": folder}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "stardock_check",
+                            "arguments": {"path": "/etc"}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": {"name": "stardock_preview",
+                            "arguments": {"path": folder}}},
+            ], cwd=tmp)
+            self.assertEqual(len(replies), 5)
+            self.assertEqual(replies[0]["result"]["serverInfo"]["name"],
+                             "stardock-mcp")
+            tool_names = {t["name"] for t in replies[1]["result"]["tools"]}
+            self.assertEqual(len(tool_names), 6)
+            self.assertFalse(replies[2]["result"]["isError"])
+            self.assertIn("score", replies[2]["result"]["structuredContent"])
+            # 路径白名单外拒绝；preview 未显式确认局域网暴露拒绝
+            self.assertTrue(replies[3]["result"]["isError"])
+            self.assertTrue(replies[4]["result"]["isError"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

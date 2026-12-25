@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+# PolyForm Noncommercial License 1.0.0 — personal use free,
+# commercial use requires the author's written permission.
+"""stardock-mcp — 星坞 MCP server 雏形（stdio / JSON-RPC 2.0，零依赖）。
+
+让支持 MCP 的 AI 客户端（桌面编程助手等）直接调用星坞闭环能力：
+推断权限、生成 manifest、自动检查、打包、分享链接、局域网扫码预览。
+星坞不内置 AI：本 server 只暴露本地工具，不调用任何模型、不上传数据。
+
+安全边界（见 docs/mcp.md）:
+- 仅 stdio 本地进程，不监听网络端口；preview 工具是唯一例外，
+  须显式传 confirmLanExposure=true，且为一次性 token + TTL。
+- 所有路径必须位于允许根目录内：环境变量 STARDOCK_MCP_ROOTS
+  （os.pathsep 分隔），未设时默认为启动时工作目录。
+- 不执行 shell、不 eval 内容；pack 输出同样受根目录约束。
+
+用法: stardock-mcp            # 由 MCP 客户端以子进程方式启动
+协议与工具清单: docs/mcp.md
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sys
+import time
+
+SERVER_NAME = "stardock-mcp"
+SERVER_VERSION = "0.1.0"
+DEFAULT_PROTOCOL = "2025-03-26"
+
+_here = os.path.dirname(os.path.realpath(__file__))
+_loader = importlib.machinery.SourceFileLoader(
+    "stardock_cli", os.path.join(_here, "stardock-cli"))
+_spec = importlib.util.spec_from_loader("stardock_cli", _loader)
+cli = importlib.util.module_from_spec(_spec)
+_loader.exec_module(cli)
+
+ROOTS = [os.path.realpath(p) for p in
+         os.environ.get("STARDOCK_MCP_ROOTS", os.getcwd()).split(os.pathsep)
+         if p.strip()]
+_preview_servers = []
+
+
+def guard_path(path, must_exist=True):
+    """路径必须落在允许根目录内，防 MCP 客户端被提示注入读任意文件。"""
+    if not isinstance(path, str) or not path:
+        raise ValueError("path 必须是字符串")
+    resolved = os.path.realpath(path)
+    if not any(resolved == root or resolved.startswith(root + os.sep)
+               for root in ROOTS):
+        raise ValueError(
+            f"路径不在允许根目录内: {path}（允许: {', '.join(ROOTS)}；"
+            "用 STARDOCK_MCP_ROOTS 扩展）")
+    if must_exist and not os.path.exists(resolved):
+        raise ValueError(f"路径不存在: {path}")
+    return resolved
+
+
+TOOLS = [
+    {
+        "name": "stardock_infer_permissions",
+        "description": "扫描 HTML/文件夹/ZIP/.stardock，推断用到的星坞权限"
+                       "（network/lan/storage/camera/microphone/location/"
+                       "clipboard/downloads/notifications），附文件:行证据。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string", "description": "项目路径（允许根目录内）"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_check",
+        "description": "自动检查：结构/manifest/权限声明与推断差集/兼容"
+                       "（viewport、安全区、外部依赖、失效引用）/超大资源/"
+                       "安全风险（密钥、eval、XSS 面）。返回评分与问题清单，"
+                       "AI 应修复 error 级问题后再打包。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_generate_manifest",
+        "description": "生成/合并 manifest.json：名称取 <title>、权限按代码推断、"
+                       "图标/主题色自动识别。author/id 不编造，须调用方显式给。"
+                       "write=true 时写入文件夹（默认只返回内容）。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "name": {"type": "string"},
+            "author": {"type": "string"}, "description": {"type": "string"},
+            "version": {"type": "string"}, "id": {"type": "string"},
+            "exactPermissions": {"type": "boolean"},
+            "write": {"type": "boolean"}}},
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "stardock_pack",
+        "description": "检查通过后打包为 .stardock（含 provenance 溯源哈希）。"
+                       "检查有 error 时拒绝打包，除非 force=true。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "out": {"type": "string"},
+            "name": {"type": "string"}, "author": {"type": "string"},
+            "description": {"type": "string"}, "version": {"type": "string"},
+            "id": {"type": "string"},
+            "source": {"type": "string",
+                       "enum": ["cli", "ai-skill", "manual", "website"]},
+            "exactPermissions": {"type": "boolean"},
+            "force": {"type": "boolean"}}},
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "stardock_share_link",
+        "description": "生成分享落地页链接（精选 id / https 直链 / 本地预览卡），"
+                       "格式同 docs/share-card.md。本地内容链接不含文件本身。",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "可选 .stardock 包，自动取元数据"},
+            "name": {"type": "string"}, "author": {"type": "string"},
+            "desc": {"type": "string"}, "url": {"type": "string"},
+            "id": {"type": "string"}, "lang": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_preview",
+        "description": "局域网一次性扫码预览：起临时 HTTP 服务并返回 "
+                       "stardock://import 深链与终端二维码文本，手机扫码后"
+                       "在星坞内确认导入。明文传输，仅可信 Wi-Fi；"
+                       "须 confirmLanExposure=true 显式确认暴露局域网端口。",
+        "inputSchema": {"type": "object",
+                        "required": ["path", "confirmLanExposure"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "confirmLanExposure": {"type": "boolean"},
+                            "ttlSeconds": {"type": "integer",
+                                           "minimum": 30, "maximum": 1800}}},
+        "annotations": {"readOnlyHint": False, "openWorldHint": True},
+    },
+]
+
+
+def call_tool(name, args):
+    if name == "stardock_infer_permissions":
+        proj = cli.load_project(guard_path(args["path"]))
+        return {"source": args["path"], "kind": proj.kind,
+                "inferredPermissions": cli.infer_permissions(proj)}
+    if name == "stardock_check":
+        return cli.check_project(cli.load_project(guard_path(args["path"])))
+    if name == "stardock_generate_manifest":
+        path = guard_path(args["path"])
+        proj = cli.load_project(path)
+        manifest, notes = cli.build_manifest(
+            proj, args.get("name"), args.get("author"),
+            args.get("description"), args.get("version"), args.get("id"),
+            bool(args.get("exactPermissions")))
+        written = False
+        if args.get("write"):
+            if proj.kind != "folder":
+                raise ValueError("write=true 仅支持文件夹输入")
+            with open(os.path.join(path, "manifest.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+            written = True
+        return {"manifest": manifest, "notes": notes, "written": written}
+    if name == "stardock_pack":
+        path = guard_path(args["path"])
+        out = args.get("out")
+        if out:
+            out = guard_path(out, must_exist=False)
+        out_path, report = cli.pack_project(
+            path, out=out, name=args.get("name"), author=args.get("author"),
+            description=args.get("description"), version=args.get("version"),
+            app_id=args.get("id"),
+            provenance_source=args.get("source", "ai-skill"),
+            force=bool(args.get("force")),
+            exact_permissions=bool(args.get("exactPermissions")))
+        return {"package": out_path, "score": report["score"],
+                "grade": report["grade"], "counts": report["counts"],
+                "next": "stardock_preview 扫码手机预览，或 stardock_share_link 分享"}
+    if name == "stardock_share_link":
+        name_, author, desc = args.get("name"), args.get("author"), args.get("desc")
+        if args.get("path"):
+            proj = cli.load_project(guard_path(args["path"]))
+            m = proj.manifest or {}
+            name_ = name_ or m.get("name")
+            author = author or m.get("author")
+            desc = desc or m.get("description")
+        return cli.build_share_link(name_, author, desc, args.get("url"),
+                                    args.get("id"), args.get("lang"))
+    if name == "stardock_preview":
+        if args.get("confirmLanExposure") is not True:
+            raise ValueError(
+                "preview 会在局域网明文暴露一次性下载端口（可信 Wi-Fi 专用），"
+                "须显式传 confirmLanExposure=true")
+        path = guard_path(args["path"])
+        ttl = int(args.get("ttlSeconds") or 600)
+        ttl = max(30, min(ttl, 1800))
+        data, pkg_name = cli.load_package_bytes(path)
+        if len(data) > cli.MAX_PACKAGE_BYTES:
+            raise ValueError("包超过 200MB 推送上限")
+        server = cli.PreviewServer(data, pkg_name, ttl=ttl).start()
+        _preview_servers.append(server)
+        return {"name": pkg_name, "deepLink": server.qr_text,
+                "qrTerminal": cli.qr_terminal(server.qr_text, color=False),
+                "expiresAt": int(server.expires_at),
+                "warning": "局域网明文传输，仅可信 Wi-Fi；链接一次性，"
+                           "下载或过期即失效；手机扫码后仍须在星坞内确认导入"}
+    raise ValueError(f"未知工具: {name}")
+
+
+def handle(msg):
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method is None:
+        return None
+    if method.startswith("notifications/"):
+        return None
+    if method == "initialize":
+        params = msg.get("params") or {}
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {
+            "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL,
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+            "instructions": "星坞 AI 创作闭环：先 stardock_check 修复 error，"
+                            "再 stardock_pack 打包，stardock_preview 扫码真机验收，"
+                            "stardock_share_link 分享。星坞不内置 AI。",
+        }}
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        params = msg.get("params") or {}
+        try:
+            result = call_tool(params.get("name"), params.get("arguments") or {})
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {
+                "content": [{"type": "text",
+                             "text": json.dumps(result, ensure_ascii=False)}],
+                "structuredContent": result, "isError": False}}
+        except Exception as e:  # 工具错误按 MCP 约定回 isError，不中断会话
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {
+                "content": [{"type": "text", "text": f"✗ {cli.clean(e)}"}],
+                "isError": True}}
+    return {"jsonrpc": "2.0", "id": msg_id, "error": {
+        "code": -32601, "message": f"method not found: {method}"}}
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        response = handle(msg)
+        if response is not None:
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    for server in _preview_servers:
+        server.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

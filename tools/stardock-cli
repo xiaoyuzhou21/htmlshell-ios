@@ -1,0 +1,1378 @@
+#!/usr/bin/env python3
+# Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+# PolyForm Noncommercial License 1.0.0 — personal use free,
+# commercial use requires the author's written permission.
+"""stardock-cli — 星坞 AI 创作闭环命令行工具（雏形，零第三方依赖）。
+
+把「AI 生成的 HTML / 文件夹 / ZIP」变成可导入、可分享的 .stardock 包，
+并在打包前自动检查。星坞不内置 AI：生成由外部 AI（Skill / 万能指令包 /
+MCP 客户端）完成，本工具负责推断、检查、打包、预览与分享链接。
+
+用法:
+  stardock-cli infer    <文件夹|单文件.html|包.zip|.stardock> [--json]
+  stardock-cli manifest <路径> [--name 名称] [--author 作者] [--write] [--json]
+  stardock-cli check    <路径> [--json] [--strict]      # --check 报告
+  stardock-cli pack     <文件夹|单文件.html|包.zip> [-o 输出.stardock]
+                        [--name 名称] [--author 作者] [--source ai-skill]
+  stardock-cli preview  <包.stardock|文件夹|单文件.html> [--ttl 秒]
+                        # 局域网一次性下载 + 终端二维码，手机扫码预览
+  stardock-cli share    [包.stardock] [--url https直链] [--id 精选id] [--qr]
+  stardock-cli qr       <文本> [--svg 输出.svg]
+
+设计: docs/ai-loop.md（闭环）/ docs/mcp.md（MCP 方案）/
+      docs/stardock-package.md（包格式与权限模型）。
+退出码: 0 通过；1 有错误级问题或操作失败；2 --strict 时有警告。
+"""
+import argparse
+import hashlib
+import html as html_mod
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, urlparse
+
+CLI_VERSION = "0.1.0"
+PERMISSIONS = ["network", "lan", "storage", "camera", "microphone",
+               "location", "clipboard", "downloads", "notifications"]
+PERMISSION_LABELS = {
+    "network": "联网", "lan": "局域网联机", "storage": "本地存储",
+    "camera": "相机", "microphone": "麦克风", "location": "定位",
+    "clipboard": "剪贴板", "downloads": "下载文件", "notifications": "通知",
+}
+# 未声明内容（裸 HTML/普通 ZIP）的基线权限，见 docs/stardock-package.md
+UNDECLARED_BASELINE = {"network", "storage"}
+TEXT_EXTS = {".html", ".htm", ".js", ".mjs", ".cjs", ".css", ".json",
+             ".svg", ".txt", ".md", ".xml", ".webmanifest"}
+# 代码扫描范围：README/说明文字里提到 API 不算用法，避免误报
+CODE_EXTS = {".html", ".htm", ".js", ".mjs", ".cjs", ".css", ".svg"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp"}
+MAX_SCAN_FILE = 2 * 1024 * 1024        # 单文件文本扫描上限
+MAX_SCAN_TOTAL = 32 * 1024 * 1024      # 文本扫描总量上限
+MAX_ICON_BYTES = 1024 * 1024           # 图标 ≤1MB（包规范）
+MAX_PACKAGE_BYTES = 200 * 1024 * 1024  # DevPush 单包上限
+SHARE_BASE = "https://xiaoyuzhou21.github.io/htmlshell-ios/share/"
+
+
+def clean(text):
+    """打印前清洗控制符/bidi/ANSI，防终端转义注入（同 pack-stardock）。"""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]",
+                  "?", str(text))
+
+
+def human_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024.0
+
+
+# ---------------------------------------------------------------- 项目加载
+
+def _is_unsafe_path(name):
+    if not name or "\x00" in name:
+        return True
+    p = name.replace("\\", "/")
+    return p.startswith("/") or bool(re.match(r"^[a-zA-Z]:", p)) \
+        or ".." in p.split("/")
+
+
+def _is_hidden(path):
+    return any(seg.startswith(".") and seg not in (".", "..")
+               for seg in path.split("/"))
+
+
+class Project:
+    """统一表示文件夹 / 单 HTML / ZIP / .stardock 的待检内容。"""
+
+    def __init__(self, source):
+        self.source = source
+        self.kind = None            # folder | html | zip | stardock
+        self.entries = []           # [{path, size}]
+        self.texts = {}             # path -> str（截断扫描时注明）
+        self.truncated = []
+        self.manifest = None
+        self.manifest_error = None
+        self.duplicates = []
+        self.unsafe = []
+        self.symlinks = []
+        self._scan_budget = MAX_SCAN_TOTAL
+
+    @property
+    def paths(self):
+        return [e["path"] for e in self.entries]
+
+    @property
+    def total_bytes(self):
+        return sum(e["size"] for e in self.entries)
+
+    def add_text(self, path, raw):
+        if os.path.splitext(path)[1].lower() not in TEXT_EXTS:
+            return
+        if len(raw) > MAX_SCAN_FILE or self._scan_budget <= 0:
+            self.truncated.append(path)
+            raw = raw[:MAX_SCAN_FILE]
+        self._scan_budget -= len(raw)
+        self.texts[path] = raw.decode("utf-8", "replace")
+
+    def entry_path(self):
+        if isinstance(self.manifest, dict) and self.manifest.get("entry"):
+            return self.manifest["entry"]
+        if "index.html" in self.paths:
+            return "index.html"
+        htmls = [p for p in self.paths
+                 if p.lower().endswith((".html", ".htm")) and "/" not in p]
+        return htmls[0] if len(htmls) == 1 else None
+
+
+def load_project(source):
+    if not os.path.exists(source):
+        raise FileNotFoundError(f"路径不存在: {source}")
+    proj = Project(source)
+    if os.path.isdir(source):
+        proj.kind = "folder"
+        for root, dirs, files in os.walk(source):
+            dirs[:] = [d for d in dirs if d != ".git"]
+            for fn in sorted(files):
+                full = os.path.join(root, fn)
+                rel = os.path.relpath(full, source).replace(os.sep, "/")
+                if os.path.islink(full):
+                    proj.symlinks.append(rel)
+                    continue
+                size = os.path.getsize(full)
+                proj.entries.append({"path": rel, "size": size})
+                if os.path.splitext(rel)[1].lower() in TEXT_EXTS:
+                    with open(full, "rb") as f:
+                        proj.add_text(rel, f.read(MAX_SCAN_FILE + 1))
+    elif source.lower().endswith((".html", ".htm")):
+        proj.kind = "html"
+        name = os.path.basename(source)
+        proj.entries.append({"path": name, "size": os.path.getsize(source)})
+        with open(source, "rb") as f:
+            proj.add_text(name, f.read(MAX_SCAN_FILE + 1))
+    elif zipfile.is_zipfile(source):
+        proj.kind = "stardock" if source.lower().endswith(".stardock") else "zip"
+        with zipfile.ZipFile(source) as z:
+            seen = set()
+            for info in z.infolist():
+                if info.is_dir():
+                    continue
+                name = info.filename
+                if _is_unsafe_path(name):
+                    proj.unsafe.append(name)
+                    continue
+                if name in seen:
+                    proj.duplicates.append(name)
+                seen.add(name)
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    proj.symlinks.append(name)
+                    continue
+                proj.entries.append({"path": name, "size": info.file_size})
+                if os.path.splitext(name)[1].lower() in TEXT_EXTS:
+                    with z.open(info) as f:
+                        proj.add_text(name, f.read(MAX_SCAN_FILE + 1))
+    else:
+        raise ValueError(f"不支持的输入（需文件夹/.html/.zip/.stardock）: {source}")
+    raw_manifest = proj.texts.get("manifest.json")
+    if raw_manifest is not None:
+        try:
+            proj.manifest = json.loads(raw_manifest)
+            if not isinstance(proj.manifest, dict):
+                proj.manifest_error = "manifest.json 不是 JSON 对象"
+                proj.manifest = None
+        except json.JSONDecodeError as e:
+            proj.manifest_error = f"manifest.json 解析失败: {e}"
+    return proj
+
+
+# ---------------------------------------------------------------- 权限推断
+# 规则为启发式静态扫描：命中即给出证据（文件:行），供人/AI 复核。
+# 注释与字符串里的命中可能误报；动态拼接的调用可能漏报。推断结果是
+# 建议声明集，最终以最小权限原则人工确认（见 docs/ai-loop.md）。
+
+INFER_RULES = [
+    ("lan", r"StarDockLAN", "window.StarDockLAN 联机 API"),
+    ("storage", r"\blocalStorage\b|\bsessionStorage\b", "Web Storage"),
+    ("storage", r"\bindexedDB\b", "IndexedDB"),
+    ("storage", r"document\.cookie", "document.cookie"),
+    ("storage", r"\bcaches\s*\.\s*(open|match|has)\b", "Cache Storage"),
+    ("storage", r"navigator\.storage\s*\.\s*getDirectory", "OPFS 私有文件系统"),
+    ("network", r"\bfetch\s*\(", "fetch()"),
+    ("network", r"XMLHttpRequest", "XMLHttpRequest"),
+    ("network", r"new\s+WebSocket\s*\(", "WebSocket"),
+    ("network", r"new\s+EventSource\s*\(", "EventSource (SSE)"),
+    ("network", r"navigator\.sendBeacon", "sendBeacon"),
+    ("location", r"navigator\.geolocation|geolocation\s*\.\s*(getCurrentPosition|watchPosition)",
+     "Geolocation API"),
+    ("clipboard", r"navigator\.clipboard|execCommand\s*\(\s*['\"](copy|cut|paste)",
+     "Clipboard API"),
+    ("microphone", r"MediaRecorder|webkitSpeechRecognition|\bSpeechRecognition\b",
+     "录音/语音识别"),
+    ("notifications", r"Notification\s*\.\s*requestPermission|new\s+Notification\s*\(",
+     "Notification API"),
+    ("downloads", r"showSaveFilePicker", "showSaveFilePicker"),
+    ("downloads", r"<a\b[^>]*\bdownload\b", "<a download> 下载链接"),
+]
+
+
+def _line_of(text, pos):
+    return text.count("\n", 0, pos) + 1
+
+
+def extract_refs(proj):
+    """提取资源引用: [{file, line, url, tag}]。"""
+    refs = []
+    attr_re = re.compile(
+        r"<(script|link|img|iframe|video|audio|source|embed|form|a)\b[^>]*?"
+        r"\b(?:src|href|action|poster)\s*=\s*([\"'])(.*?)\2",
+        re.IGNORECASE | re.DOTALL)
+    css_re = re.compile(r"url\(\s*([\"']?)([^\"')]+)\1\s*\)|@import\s+([\"'])(.*?)\3",
+                        re.IGNORECASE)
+    for path, text in proj.texts.items():
+        if path.lower().endswith((".html", ".htm")):
+            for m in attr_re.finditer(text):
+                refs.append({"file": path, "line": _line_of(text, m.start()),
+                             "url": m.group(3).strip(), "tag": m.group(1).lower()})
+        css_chunks = []
+        if path.lower().endswith(".css"):
+            css_chunks = [(0, text)]
+        elif path.lower().endswith((".html", ".htm")):
+            css_chunks = [(m.start(1), m.group(1)) for m in re.finditer(
+                r"<style\b[^>]*>(.*?)</style>", text, re.I | re.S)]
+        for offset, chunk in css_chunks:
+            for m in css_re.finditer(chunk):
+                url = (m.group(2) or m.group(4) or "").strip()
+                if url:
+                    refs.append({"file": path,
+                                 "line": _line_of(text, offset + m.start()),
+                                 "url": url, "tag": "css"})
+    return refs
+
+
+def infer_permissions(proj):
+    """返回 {permission: [evidence...]}，evidence 含 file/line/rule。"""
+    found = {}
+
+    def add(perm, file, line, rule):
+        ev = found.setdefault(perm, [])
+        item = {"file": file, "line": line, "rule": rule}
+        if item not in ev and len(ev) < 20:
+            ev.append(item)
+
+    for path, text in proj.texts.items():
+        if os.path.splitext(path)[1].lower() not in CODE_EXTS:
+            continue
+        for perm, pattern, label in INFER_RULES:
+            for m in re.finditer(pattern, text):
+                add(perm, path, _line_of(text, m.start()), label)
+        # getUserMedia 按约束区分相机/麦克风，无法区分时两者都报
+        for m in re.finditer(r"getUserMedia\s*\(", text):
+            window = text[m.start():m.start() + 300]
+            line = _line_of(text, m.start())
+            has_video = bool(re.search(r"\bvideo\s*[:=]", window))
+            has_audio = bool(re.search(r"\baudio\s*[:=]", window))
+            if has_video or not has_audio:
+                add("camera", path, line,
+                    "getUserMedia(video)" if has_video else "getUserMedia（约束不明，保守报相机）")
+            if has_audio or not has_video:
+                add("microphone", path, line,
+                    "getUserMedia(audio)" if has_audio else "getUserMedia（约束不明，保守报麦克风）")
+        # createObjectURL + download 属性组合才算下载
+        if "createObjectURL" in text and re.search(r"\.download\s*=", text):
+            m = re.search(r"\.download\s*=", text)
+            add("downloads", path, _line_of(text, m.start()),
+                "createObjectURL + a.download")
+    # 外部子资源（非 <a> 导航）需要 network
+    for ref in extract_refs(proj):
+        url = ref["url"]
+        if ref["tag"] in ("a",):
+            continue
+        if re.match(r"(https?:)?//", url):
+            add("network", ref["file"], ref["line"],
+                f"外部资源 <{ref['tag']}> {url[:80]}")
+    return {p: found[p] for p in PERMISSIONS if p in found}
+
+
+# ---------------------------------------------------------------- 自动检查
+
+SECRET_RULES = [
+    (r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----", "私钥"),
+    (r"\bsk-[A-Za-z0-9_-]{20,}\b", "疑似 API Key (sk-…)"),
+    (r"\bghp_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b", "GitHub Token"),
+    (r"\bAKIA[A-Z0-9]{16}\b", "AWS Access Key"),
+    (r"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token)\b\s*[:=]\s*[\"'][^\"'\s]{12,}[\"']",
+     "硬编码密钥/口令"),
+]
+SECURITY_RULES = [
+    ("error", "sec-eval", r"\beval\s*\(", "eval() 执行字符串代码，XSS 与审计风险高"),
+    ("warn", "sec-function", r"new\s+Function\s*\(", "new Function() 动态生成代码"),
+    ("warn", "sec-docwrite", r"document\.write\s*\(", "document.write() 易注入且阻塞解析"),
+    ("warn", "sec-innerhtml", r"\.innerHTML\s*\+?=",
+     "innerHTML 赋值：拼接用户/联网数据会 XSS，优先 textContent"),
+    ("warn", "sec-postmessage", r"postMessage\s*\([^)]*,\s*[\"']\*[\"']",
+     "postMessage 目标源为 *，应限定 origin"),
+    ("warn", "sec-ws-plain", r"[\"']ws://", "明文 WebSocket (ws://)，优先 wss://"),
+    ("warn", "sec-fetch-http", r"fetch\s*\(\s*[\"']http://",
+     "fetch 明文 http://，数据可被局域网窃听/篡改"),
+]
+
+
+def _content_sha256(manifest, files):
+    """provenance.packageSha256 规范算法（docs/stardock-package.md）。"""
+    core = {k: v for k, v in manifest.items()
+            if k not in ("provenance", "sha256", "signature")}
+    canon = json.dumps(core, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False).encode("utf-8")
+    h = hashlib.sha256()
+    for path in sorted(files, key=lambda p: p.encode("utf-8")):
+        content = canon if path == "manifest.json" else files[path]
+        h.update(path.encode("utf-8")); h.update(b"\x00")
+        h.update(str(len(content)).encode("ascii")); h.update(b"\x00")
+        h.update(content); h.update(b"\x00")
+    return h.hexdigest()
+
+
+def check_project(proj, effective_manifest=None):
+    """全量检查，返回报告 dict。effective_manifest 用于 pack 前预检
+    （按将要生成的 manifest 判定权限声明，而不是源文件夹现状）。"""
+    findings = []
+
+    def add(level, code, message, file=None, line=None):
+        f = {"level": level, "code": code, "message": message}
+        if file:
+            f["file"] = file
+        if line:
+            f["line"] = line
+        findings.append(f)
+
+    manifest = effective_manifest if effective_manifest is not None else proj.manifest
+    encrypted = isinstance(manifest, dict) and "encryption" in manifest
+    entry = None
+    if isinstance(manifest, dict):
+        entry = manifest.get("entry", "index.html")
+    elif proj.entry_path():
+        entry = proj.entry_path()
+
+    # --- 结构 ---
+    for p in proj.unsafe:
+        add("error", "path-unsafe", f"非法路径条目（穿越/绝对路径）: {p}", p)
+    for p in proj.duplicates:
+        add("error", "path-duplicate", f"重复条目，内容哈希无法确定: {p}", p)
+    for p in proj.symlinks:
+        add("error", "path-symlink", f"含符号链接，打包会拒绝（防带出外部文件）: {p}", p)
+    if not proj.entries:
+        add("error", "empty", "没有任何文件")
+    if entry is None:
+        add("error", "entry-missing",
+            "找不到入口 HTML（无 index.html 且根目录 HTML 不唯一），"
+            "请在 manifest.entry 指定")
+    elif entry not in proj.paths and proj.kind != "html":
+        add("error", "entry-missing", f"入口文件不存在: {entry}", entry)
+    for p in proj.truncated:
+        add("info", "scan-truncated",
+            f"文件超过 {human_size(MAX_SCAN_FILE)}，仅扫描前段，推断可能不全", p)
+
+    # --- manifest ---
+    if proj.manifest_error:
+        add("error", "manifest-invalid", proj.manifest_error, "manifest.json")
+    declared = None
+    if manifest is None:
+        add("warn", "manifest-missing",
+            "无 manifest.json：将按未声明内容导入（仅 network+storage 基线，"
+            "敏感权限默认拒绝）。运行 stardock-cli manifest/pack 自动生成")
+        declared = set(UNDECLARED_BASELINE)
+    else:
+        fv = manifest.get("formatVersion")
+        if fv not in (1, 2):
+            add("error", "manifest-format", f"formatVersion 必须为 1（加密包 2），实际 {fv!r}",
+                "manifest.json")
+        name = manifest.get("name")
+        if not isinstance(name, str) or not name.strip():
+            add("error", "manifest-name", "manifest.name 必填且非空", "manifest.json")
+        elif len(name) > 60:
+            add("error", "manifest-name", "manifest.name 超过 60 字符", "manifest.json")
+        perms = manifest.get("permissions", [])
+        if not isinstance(perms, list) or any(not isinstance(p, str) for p in perms):
+            add("error", "manifest-permissions", "permissions 必须是字符串数组", "manifest.json")
+            perms = []
+        for p in perms:
+            if p not in PERMISSIONS:
+                add("warn", "manifest-permission-unknown",
+                    f"未知权限将被忽略: {p}", "manifest.json")
+        declared = {p for p in perms if p in PERMISSIONS}
+        if not manifest.get("author"):
+            add("info", "manifest-author",
+                "未填 author（版权归属/防冒充建议填，工具不会替你编造）", "manifest.json")
+        icon = manifest.get("icon")
+        if icon:
+            sizes = {e["path"]: e["size"] for e in proj.entries}
+            if icon not in sizes:
+                add("error", "manifest-icon", f"图标文件不存在: {icon}", icon)
+            elif sizes[icon] > MAX_ICON_BYTES:
+                add("error", "manifest-icon",
+                    f"图标 {human_size(sizes[icon])} 超过 1MB 上限", icon)
+        tc = manifest.get("themeColor")
+        if tc and not re.match(r"^#[0-9a-fA-F]{6}$", str(tc)):
+            add("warn", "manifest-theme", f"themeColor 应为 #RRGGBB，实际 {tc!r}",
+                "manifest.json")
+        if encrypted:
+            add("info", "encrypted",
+                "加密包：内容为密文，跳过权限推断/兼容扫描；"
+                "请用 tools/pack-stardock --check [--key 授权.key] 全量验签")
+
+    # --- 权限推断 vs 声明 ---
+    inferred = {} if encrypted else infer_permissions(proj)
+    if not encrypted:
+        for perm, evidence in inferred.items():
+            if perm not in declared:
+                ev = evidence[0]
+                add("error", "permission-undeclared",
+                    f"代码用到「{PERMISSION_LABELS[perm]}」({perm}) 但 manifest 未声明，"
+                    f"运行时会被默认拒绝（证据 {ev['file']}:{ev['line']} {ev['rule']}）",
+                    ev["file"], ev["line"])
+        if manifest is not None:
+            for perm in sorted(declared - set(inferred)):
+                add("warn", "permission-unused",
+                    f"声明了「{PERMISSION_LABELS[perm]}」({perm}) 但未扫描到用法，"
+                    "最小权限原则建议移除（动态调用请人工确认）", "manifest.json")
+        sensitive = {"camera", "microphone", "location"} & set(inferred)
+        if sensitive and "network" in inferred:
+            add("warn", "permission-sensitive-network",
+                "同时使用敏感权限（" + "、".join(sorted(sensitive)) +
+                "）与联网：导入确认会明示，请确认数据去向可解释")
+        lan_declared = bool(isinstance(manifest, dict)
+                            and isinstance(manifest.get("lan"), dict)
+                            and manifest["lan"].get("supported"))
+        if "lan" in inferred and manifest is not None and not lan_declared:
+            add("warn", "lan-unmarked",
+                "用到 StarDockLAN 但 manifest.lan.supported 未标记，"
+                "配置列表不会显示联机徽标", "manifest.json")
+        if lan_declared and "lan" not in inferred:
+            add("warn", "lan-marked-unused",
+                "manifest 标记支持联机但未扫描到 StarDockLAN 用法", "manifest.json")
+
+    # --- 引用完整性 / 兼容 ---
+    refs = [] if encrypted else extract_refs(proj)
+    path_set = set(proj.paths)
+    external_hosts = set()
+    for ref in refs:
+        url = ref["url"]
+        if not url or url.startswith(("#", "data:", "blob:", "mailto:", "tel:")):
+            continue
+        if url.lower().startswith("javascript:"):
+            add("error", "sec-javascript-url", "javascript: URL 已被现代容器拦截且危险",
+                ref["file"], ref["line"])
+            continue
+        if re.match(r"(https?:)?//", url):
+            host = urlparse(url if not url.startswith("//") else "https:" + url).netloc
+            if host:
+                external_hosts.add(host)
+            if ref["tag"] != "a":
+                if url.startswith("http://"):
+                    add("error", "compat-mixed-content",
+                        f"明文 http 子资源会被拦截/降级: {url[:80]}",
+                        ref["file"], ref["line"])
+                else:
+                    add("warn", "compat-external",
+                        f"外部依赖 <{ref['tag']}> {url[:80]}：离线不可用、"
+                        "供应链风险，优先内联或随包分发",
+                        ref["file"], ref["line"])
+            continue
+        if url.startswith("file://"):
+            add("error", "compat-file-url", f"file:// 引用在容器内不可用: {url[:80]}",
+                ref["file"], ref["line"])
+            continue
+        if url.startswith("/"):
+            add("warn", "compat-absolute-path",
+                f"绝对路径引用 {url[:80]} 在配置隔离目录下易失效，改相对路径",
+                ref["file"], ref["line"])
+            continue
+        target = unquote(url.split("#")[0].split("?")[0])
+        if not target:
+            continue
+        base = os.path.dirname(ref["file"])
+        resolved = os.path.normpath(os.path.join(base, target)).replace(os.sep, "/")
+        if resolved not in path_set:
+            level = "warn" if ref["tag"] == "a" else "error"
+            add(level, "ref-missing",
+                f"引用的本地文件不存在: {url[:80]}（解析为 {resolved}）",
+                ref["file"], ref["line"])
+
+    # --- 入口页兼容（移动优先/安全区） ---
+    entry_text = proj.texts.get(entry or "", "")
+    if entry_text and not encrypted:
+        if not re.search(r"<meta[^>]+charset", entry_text, re.I):
+            add("warn", "compat-charset", "入口缺 <meta charset>，中文可能乱码", entry)
+        vp = re.search(r"<meta[^>]+name=[\"']viewport[\"'][^>]*>", entry_text, re.I)
+        if not vp:
+            add("error", "compat-viewport",
+                "入口缺 viewport meta，手机上会按桌面宽度缩放", entry)
+        elif "viewport-fit=cover" not in vp.group(0):
+            add("warn", "compat-viewport-fit",
+                "viewport 未含 viewport-fit=cover，刘海/灵动岛区域留黑边", entry)
+        if "safe-area-inset" not in "".join(proj.texts.values()):
+            add("info", "compat-safe-area",
+                "未使用 safe-area-inset 安全区变量，固定顶/底栏可能被刘海遮挡", entry)
+        if re.search(r"user-scalable\s*=\s*no|maximum-scale\s*=\s*1(\.0)?\b", entry_text):
+            add("warn", "compat-zoom", "禁止缩放（user-scalable=no）损害可访问性", entry)
+        if not re.search(r"<title>[^<]+</title>", entry_text, re.I):
+            add("info", "compat-title", "入口缺 <title>，打包时无法自动取应用名", entry)
+    all_text = "\n".join(t for pth, t in proj.texts.items()
+                         if os.path.splitext(pth)[1].lower() in CODE_EXTS) \
+        if not encrypted else ""
+    if re.search(r"(?<!\d)100vh\b", all_text):
+        add("info", "compat-100vh",
+            "使用 100vh：移动浏览器地址栏伸缩会跳动，建议 100dvh/100svh")
+    if ":hover" in all_text and ":active" not in all_text \
+            and "@media (hover" not in all_text:
+        add("info", "compat-hover",
+            "只有 :hover 没有 :active/@media(hover)，触屏上反馈缺失")
+    for api in ("StarDockLAN", "StarDock"):
+        if re.search(r"window\." + api + r"\b", all_text) and not re.search(
+                r"(typeof\s+window\." + api + r"|window\." + api +
+                r"\s*&&|window\." + api + r"\?\.|if\s*\(\s*window\." + api +
+                r"|=\s*window\." + api + r"\b[^.])",
+                all_text):
+            add("warn", "compat-guard",
+                f"用到 window.{api} 但未见存在性检测，普通浏览器打开会报错")
+
+    # --- 体积 ---
+    total = proj.total_bytes
+    if total > MAX_PACKAGE_BYTES:
+        add("error", "size-total",
+            f"总量 {human_size(total)} 超过 200MB 推送上限，须精简资源")
+    elif total > 50 * 1024 * 1024:
+        add("warn", "size-total", f"总量 {human_size(total)} 偏大，分享/导入慢")
+    elif total > 10 * 1024 * 1024:
+        add("info", "size-total", f"总量 {human_size(total)}，注意分享渠道限额")
+    if len(proj.entries) > 1000:
+        add("warn", "size-count", f"文件数 {len(proj.entries)} 过多，导入解压慢")
+    for e in proj.entries:
+        ext = os.path.splitext(e["path"])[1].lower()
+        if e["size"] > 10 * 1024 * 1024:
+            add("warn", "size-file",
+                f"单文件 {human_size(e['size'])} 过大，考虑压缩/外链/分包", e["path"])
+        elif ext in IMAGE_EXTS and e["size"] > 2 * 1024 * 1024:
+            add("warn", "size-image",
+                f"图片 {human_size(e['size'])} 偏大，建议压缩或转 WebP", e["path"])
+        if _is_hidden(e["path"]):
+            add("warn", "hidden-file",
+                "隐藏文件不会被打包（pack-stardock 跳过点文件）", e["path"])
+
+    # --- 安全 ---
+    for e in proj.entries:
+        base = os.path.basename(e["path"]).lower()
+        if base in (".env",) or base.endswith((".key", ".pem", ".p12", ".pfx")) \
+                or base in ("credentials", "id_rsa", "id_ed25519"):
+            add("error", "sec-secret-file",
+                "疑似密钥/凭据文件在包内，分享即泄露，必须移除", e["path"])
+    if not encrypted:
+        for path, text in proj.texts.items():
+            if os.path.splitext(path)[1].lower() not in CODE_EXTS:
+                continue
+            for pattern, label in SECRET_RULES:
+                m = re.search(pattern, text)
+                if m:
+                    add("error", "sec-secret",
+                        f"疑似{label}硬编码在源码中（已脱敏不回显），"
+                        "分享前必须移除并轮换", path, _line_of(text, m.start()))
+            for level, code, pattern, msg in SECURITY_RULES:
+                for m in list(re.finditer(pattern, text))[:3]:
+                    add(level, code, msg, path, _line_of(text, m.start()))
+            for m in re.finditer(r"<iframe\b[^>]*>", text, re.I):
+                if "sandbox" not in m.group(0).lower():
+                    add("warn", "sec-iframe",
+                        "iframe 未设 sandbox，嵌入页权限过大",
+                        path, _line_of(text, m.start()))
+            for m in re.finditer(r"<script\b[^>]*\bsrc\s*=\s*[\"']https://[^>]*>",
+                                 text, re.I):
+                if "integrity" not in m.group(0).lower():
+                    add("info", "sec-sri",
+                        "外部脚本无 SRI integrity，CDN 被篡改即全站沦陷",
+                        path, _line_of(text, m.start()))
+            if re.search(r"[A-Za-z0-9+/=]{5000,}", text):
+                add("info", "sec-obfuscated",
+                    "存在超长 Base64 块（可能内嵌资源或混淆代码），请确认来源", path)
+
+    # --- provenance 哈希（仅完整包文件可复算） ---
+    if proj.kind in ("zip", "stardock") and isinstance(manifest, dict) \
+            and effective_manifest is None:
+        declared_hashes = []
+        prov = manifest.get("provenance")
+        if isinstance(prov, dict) and prov.get("packageSha256"):
+            declared_hashes.append(("provenance.packageSha256", prov["packageSha256"]))
+        if manifest.get("sha256"):
+            declared_hashes.append(("sha256", manifest["sha256"]))
+        if declared_hashes:
+            try:
+                with zipfile.ZipFile(proj.source) as z:
+                    files = {i.filename: z.read(i) for i in z.infolist()
+                             if not i.is_dir()}
+                actual = _content_sha256(manifest, files)
+                for label, value in declared_hashes:
+                    if isinstance(value, str) and value.lower() != actual:
+                        add("error", "provenance-hash",
+                            f"{label} 与内容哈希不一致，内容可能被篡改或改后未重新打包")
+            except (OSError, zipfile.BadZipFile) as e:
+                add("error", "package-unreadable", f"包读取失败: {e}")
+
+    counts = {lv: sum(1 for f in findings if f["level"] == lv)
+              for lv in ("error", "warn", "info")}
+    score = max(0, 100 - counts["error"] * 15 - counts["warn"] * 4 - counts["info"])
+    grade = ("A" if score >= 90 else "B" if score >= 75 else
+             "C" if score >= 60 else "D" if score >= 40 else "F")
+    order = {"error": 0, "warn": 1, "info": 2}
+    findings.sort(key=lambda f: (order[f["level"]], f["code"]))
+    return {
+        "source": proj.source, "kind": proj.kind, "entry": entry,
+        "name": manifest.get("name") if isinstance(manifest, dict) else None,
+        "files": len(proj.entries), "totalBytes": total,
+        "declaredPermissions": sorted(declared or [], key=PERMISSIONS.index),
+        "inferredPermissions": {p: inferred[p] for p in PERMISSIONS if p in inferred},
+        "externalHosts": sorted(external_hosts),
+        "findings": findings, "counts": counts, "score": score, "grade": grade,
+        "ok": counts["error"] == 0,
+    }
+
+
+def print_report(report):
+    print(f"检查 {clean(report['source'])}（{report['kind']}，"
+          f"{report['files']} 文件，{human_size(report['totalBytes'])}，"
+          f"入口 {clean(report['entry'] or '无')}）")
+    print(f"声明权限: {report['declaredPermissions'] or '无'}  "
+          f"推断权限: {list(report['inferredPermissions']) or '无'}")
+    if report["externalHosts"]:
+        print(f"外部域名: {', '.join(report['externalHosts'])}")
+    icons = {"error": "✗", "warn": "⚠", "info": "ℹ"}
+    for f in report["findings"]:
+        where = ""
+        if f.get("file"):
+            where = f" [{clean(f['file'])}" + (f":{f['line']}" if f.get("line") else "") + "]"
+        print(f"{icons[f['level']]} [{f['code']}] {clean(f['message'])}{where}")
+    c = report["counts"]
+    print(f"{'✓ 通过' if report['ok'] else '✗ 未通过'}：错误 {c['error']} / "
+          f"警告 {c['warn']} / 提示 {c['info']}，评分 {report['score']}（{report['grade']}）")
+
+
+# ---------------------------------------------------------------- manifest 生成
+
+def _meta_content(text, name):
+    for m in re.finditer(r"<meta\b[^>]*>", text, re.I):
+        tag = m.group(0)
+        if re.search(r"name\s*=\s*[\"']" + re.escape(name) + r"[\"']", tag, re.I):
+            c = re.search(r"content\s*=\s*([\"'])(.*?)\1", tag, re.I | re.S)
+            if c:
+                return html_mod.unescape(c.group(2)).strip()
+    return None
+
+
+def build_manifest(proj, name=None, author=None, description=None,
+                   version=None, app_id=None, exact_permissions=False):
+    """生成/合并 manifest。只填能从内容推断或用户显式给的字段：
+    author/id/license 等身份字段绝不编造。返回 (manifest, notes)。"""
+    notes = []
+    existing = dict(proj.manifest) if isinstance(proj.manifest, dict) else {}
+    if "encryption" in existing:
+        raise ValueError("加密包 manifest 不能在此改写，请先用 unpack-stardock 解开")
+    manifest = dict(existing)
+    entry = manifest.get("entry") or proj.entry_path() or "index.html"
+    entry_text = proj.texts.get(entry, "")
+    if not entry_text and proj.kind == "html":
+        entry_text = next(iter(proj.texts.values()), "")
+
+    title = None
+    m = re.search(r"<title>([^<]+)</title>", entry_text, re.I)
+    if m:
+        title = html_mod.unescape(m.group(1)).strip()
+    fallback = os.path.splitext(os.path.basename(
+        os.path.abspath(proj.source)))[0]
+    manifest["formatVersion"] = 1
+    manifest["name"] = (name or manifest.get("name") or title
+                        or fallback or "未命名应用")[:60]
+    if not existing.get("name") and title and not name:
+        notes.append(f"name 取自 <title>: {manifest['name']}")
+    manifest.setdefault("version", "1.0.0")
+    if version:
+        manifest["version"] = version
+    desc = description or manifest.get("description") \
+        or _meta_content(entry_text, "description")
+    if desc:
+        manifest["description"] = desc[:500]
+    if author:
+        manifest["author"] = author[:80]
+    if app_id:
+        manifest["id"] = app_id
+    manifest["entry"] = entry
+
+    inferred = infer_permissions(proj)
+    inferred_set = set(inferred)
+    old_perms = {p for p in manifest.get("permissions", []) if p in PERMISSIONS}
+    final = inferred_set if exact_permissions else (old_perms | inferred_set)
+    manifest["permissions"] = [p for p in PERMISSIONS if p in final]
+    if inferred_set - old_perms:
+        notes.append("按代码推断补声明权限: "
+                     + ", ".join(sorted(inferred_set - old_perms, key=PERMISSIONS.index)))
+    if old_perms - inferred_set and not exact_permissions:
+        notes.append("保留已声明但未扫描到用法的权限（--exact-permissions 可移除）: "
+                     + ", ".join(sorted(old_perms - inferred_set, key=PERMISSIONS.index)))
+    lan = dict(manifest.get("lan")) if isinstance(manifest.get("lan"), dict) else {}
+    if "lan" in inferred_set:
+        lan.update({"supported": True, "protocol": lan.get("protocol", 1)})
+        lan.setdefault("required", False)
+        manifest["lan"] = lan
+    elif lan:
+        manifest["lan"] = lan
+
+    if not manifest.get("icon"):
+        for cand in ("icon.png", "icon.svg", "apple-touch-icon.png",
+                     "favicon.png", "favicon.svg", "favicon.ico"):
+            if cand in proj.paths:
+                manifest["icon"] = cand
+                notes.append(f"icon 自动识别: {cand}")
+                break
+    if not manifest.get("themeColor"):
+        tc = _meta_content(entry_text, "theme-color")
+        if tc and re.match(r"^#[0-9a-fA-F]{6}$", tc):
+            manifest["themeColor"] = tc
+    # 稳定字段顺序，便于人读与 diff
+    order = ["formatVersion", "id", "name", "version", "author", "description",
+             "icon", "entry", "permissions", "lan", "minAppVersion",
+             "themeColor", "homepage", "license"]
+    ordered = {k: manifest[k] for k in order if k in manifest}
+    ordered.update({k: v for k, v in manifest.items() if k not in ordered})
+    return ordered, notes
+
+
+# ---------------------------------------------------------------- 打包
+
+def pack_project(source, out=None, name=None, author=None, description=None,
+                 version=None, app_id=None, provenance_source="cli",
+                 force=False, exact_permissions=False):
+    """检查 → 生成 manifest → 调 tools/pack-stardock 打包（含 provenance）。
+    返回 (out_path, report)。源文件夹不被修改。"""
+    proj = load_project(source)
+    if proj.kind == "stardock":
+        raise ValueError("输入已是 .stardock 包：用 check 校验、preview 预览、share 分享")
+    manifest, notes = build_manifest(proj, name, author, description,
+                                     version, app_id, exact_permissions)
+    report = check_project(proj, effective_manifest=manifest)
+    if not report["ok"] and not force:
+        print_report(report)
+        raise ValueError("检查未通过（错误级问题），修复后重试或 --force 强行打包")
+    out = out or (re.sub(r"[^\w\-]+", "-", manifest["name"]).strip("-")
+                  or "stardock-app") + ".stardock"
+    out_abs = os.path.abspath(out)
+    pack_tool = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                             "pack-stardock")
+    if not os.path.isfile(pack_tool):
+        raise FileNotFoundError(f"找不到同目录 pack-stardock: {pack_tool}")
+    with tempfile.TemporaryDirectory(prefix="stardock-cli-") as stage:
+        if proj.kind == "folder":
+            for e in proj.entries:
+                if _is_hidden(e["path"]) or e["path"] == "manifest.json":
+                    continue
+                src = os.path.join(source, *e["path"].split("/"))
+                if os.path.abspath(src) == out_abs:
+                    continue
+                dst = os.path.join(stage, *e["path"].split("/"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copyfile(src, dst)
+        elif proj.kind == "html":
+            shutil.copyfile(source, os.path.join(stage, "index.html"))
+            manifest["entry"] = "index.html"
+        elif proj.kind == "zip":
+            with zipfile.ZipFile(source) as z:
+                for e in proj.entries:
+                    if _is_hidden(e["path"]) or e["path"] == "manifest.json":
+                        continue
+                    dst = os.path.join(stage, *e["path"].split("/"))
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    with z.open(e["path"]) as fin, open(dst, "wb") as fout:
+                        shutil.copyfileobj(fin, fout)
+        with open(os.path.join(stage, "manifest.json"), "w", encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        cmd = [sys.executable, pack_tool, stage, "-o", out_abs,
+               "--provenance", f"source={provenance_source}"]
+        if author:
+            cmd += ["--provenance", f"author={author}"]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        sys.stdout.write(proc.stdout)
+        sys.stderr.write(proc.stderr)
+        if proc.returncode != 0:
+            raise ValueError("pack-stardock 打包失败（见上）")
+    for note in notes:
+        print(f"ℹ {clean(note)}")
+    return out_abs, report
+
+
+# ---------------------------------------------------------------- 二维码
+# 字节模式 / ECC M / V1–6，零依赖实现，移植自 desktop/devpush.js
+# （同一仓库同一许可），自测与桌面实现逐格比对。容量上限 106 字节。
+
+_QR_TABLE = {1: (26, 10, 1, [], 0), 2: (44, 16, 1, [6, 18], 7),
+             3: (70, 26, 1, [6, 22], 7), 4: (100, 18, 2, [6, 26], 7),
+             5: (134, 24, 2, [6, 30], 7), 6: (172, 16, 4, [6, 34], 7)}
+_GF_EXP, _GF_LOG = [], [0] * 256
+_x = 1
+for _i in range(255):
+    _GF_EXP.append(_x); _GF_LOG[_x] = _i
+    _x <<= 1
+    if _x & 0x100:
+        _x ^= 0x11d
+
+
+def _gf_mul(a, b):
+    return _GF_EXP[(_GF_LOG[a] + _GF_LOG[b]) % 255] if a and b else 0
+
+
+def _rs_ec(data, deg):
+    poly = [1]
+    for i in range(deg):
+        nxt = [0] * (len(poly) + 1)
+        for j, coef in enumerate(poly):
+            nxt[j] ^= _gf_mul(coef, _GF_EXP[i])
+            nxt[j + 1] ^= coef
+        poly = nxt
+    gen = poly[::-1]
+    res = [0] * deg
+    for b in data:
+        factor = b ^ res.pop(0)
+        res.append(0)
+        for i in range(deg):
+            res[i] ^= _gf_mul(gen[i + 1], factor)
+    return res
+
+
+def qr_matrix(text):
+    data_bytes = text.encode("utf-8")
+    version = data_cw = 0
+    for v in range(1, 7):
+        total, ec, blocks, _, _ = _QR_TABLE[v]
+        data_cw = total - ec * blocks
+        if len(data_bytes) <= data_cw - 2:
+            version = v
+            break
+    if not version:
+        raise ValueError(f"二维码内容太长（{len(data_bytes)} 字节 > 106 上限），"
+                         "请缩短链接或用电脑版生成")
+    _, ec_per, blocks, aligns, remainder = _QR_TABLE[version]
+    bits = []
+
+    def push(val, length):
+        for i in range(length - 1, -1, -1):
+            bits.append((val >> i) & 1)
+
+    push(0b0100, 4); push(len(data_bytes), 8)
+    for b in data_bytes:
+        push(b, 8)
+    push(0, min(4, data_cw * 8 - len(bits)))
+    while len(bits) % 8:
+        bits.append(0)
+    data = [int("".join(map(str, bits[i:i + 8])), 2)
+            for i in range(0, len(bits), 8)]
+    pad = 0xEC
+    while len(data) < data_cw:
+        data.append(pad); pad ^= 0xEC ^ 0x11
+    per = data_cw // blocks
+    block_data = [data[i * per:(i + 1) * per] for i in range(blocks)]
+    block_ec = [_rs_ec(blk, ec_per) for blk in block_data]
+    final = []
+    for i in range(per):
+        for blk in block_data:
+            push_final(final, blk[i])
+    for i in range(ec_per):
+        for blk in block_ec:
+            push_final(final, blk[i])
+    final.extend([0] * remainder)
+
+    size = version * 4 + 17
+    m = [[None] * size for _ in range(size)]
+
+    def setm(x, y, v):
+        if 0 <= x < size and 0 <= y < size:
+            m[y][x] = v
+
+    def finder(x0, y0):
+        for dy in range(-1, 8):
+            for dx in range(-1, 8):
+                x, y = x0 + dx, y0 + dy
+                if not (0 <= x < size and 0 <= y < size):
+                    continue
+                edge = dx in (0, 6) or dy in (0, 6)
+                core = 2 <= dx <= 4 and 2 <= dy <= 4
+                setm(x, y, 1 if (0 <= dx <= 6 and 0 <= dy <= 6
+                                 and (edge or core)) else 0)
+
+    finder(0, 0); finder(size - 7, 0); finder(0, size - 7)
+    for i in range(8, size - 8):
+        setm(i, 6, 1 if i % 2 == 0 else 0)
+        setm(6, i, 1 if i % 2 == 0 else 0)
+    for cy in aligns:
+        for cx in aligns:
+            if (cx, cy) in ((6, 6), (6, size - 7), (size - 7, 6)):
+                continue
+            for dy in range(-2, 3):
+                for dx in range(-2, 3):
+                    setm(cx + dx, cy + dy,
+                         0 if max(abs(dx), abs(dy)) == 1 else 1)
+    setm(8, size - 8, 1)
+    for i in range(9):
+        if m[8][i] is None:
+            m[8][i] = 0
+        if m[i][8] is None:
+            m[i][8] = 0
+    for i in range(8):
+        m[8][size - 1 - i] = 0
+        m[size - 1 - i][8] = 0
+    setm(8, size - 8, 1)
+    idx, upward = 0, True
+    col = size - 1
+    while col > 0:
+        if col == 6:
+            col = 5
+        for i in range(size):
+            y = size - 1 - i if upward else i
+            for x in (col, col - 1):
+                if m[y][x] is not None:
+                    continue
+                bit = final[idx] if idx < len(final) else 0
+                idx += 1
+                if (x + y) % 2 == 0:
+                    bit ^= 1
+                m[y][x] = bit
+        upward = not upward
+        col -= 2
+    # 格式信息: ECC M + 掩码 0 → BCH(15,5) 0x537, 掩码 0x5412
+    rem = 0
+    for _ in range(10):
+        rem = (rem << 1) ^ (0x537 if (rem >> 9) & 1 else 0)
+    fmt = ((0 << 10) | (rem & 0x3FF)) ^ 0x5412
+    pos1 = [(0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 8), (7, 8), (8, 8),
+            (8, 7), (8, 5), (8, 4), (8, 3), (8, 2), (8, 1), (8, 0)]
+    for i, (x, y) in enumerate(pos1):
+        setm(x, y, (fmt >> (14 - i)) & 1)
+    for i in range(7):
+        setm(size - 1 - i, 8, (fmt >> (14 - i)) & 1)
+    for i in range(7):
+        setm(8, size - 7 + i, (fmt >> (6 - i)) & 1)
+    setm(8, size - 8, 1)
+    return m
+
+
+def push_final(arr, byte):
+    for i in range(7, -1, -1):
+        arr.append((byte >> i) & 1)
+
+
+def qr_terminal(text, color=None):
+    """半块字符渲染（静区 4 格）。color 默认按 tty 决定，强制黑白
+    底色避免深色终端反色导致扫码失败。"""
+    m = qr_matrix(text)
+    size = len(m)
+    quiet = 4
+    dim = size + quiet * 2
+
+    def cell(x, y):
+        x, y = x - quiet, y - quiet
+        return m[y][x] if 0 <= x < size and 0 <= y < size else 0
+
+    if color is None:
+        color = sys.stdout.isatty()
+    lines = []
+    for y in range(0, dim, 2):
+        row = ""
+        for x in range(dim):
+            top, bottom = cell(x, y), cell(x, y + 1) if y + 1 < dim else 0
+            row += {(1, 1): "█", (1, 0): "▀", (0, 1): "▄", (0, 0): " "}[(top, bottom)]
+        lines.append(row)
+    body = "\n".join(lines)
+    if color:
+        body = "\x1b[38;5;0;48;5;15m" + body.replace("\n", "\x1b[0m\n\x1b[38;5;0;48;5;15m") + "\x1b[0m"
+    return body
+
+
+def qr_svg(text, scale=6):
+    m = qr_matrix(text)
+    size, quiet = len(m), 4
+    dim = (size + quiet * 2) * scale
+    d = "".join(f"M{(x + quiet) * scale} {(y + quiet) * scale}"
+                f"h{scale}v{scale}h{-scale}z"
+                for y in range(size) for x in range(size) if m[y][x])
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{dim}" '
+            f'height="{dim}" viewBox="0 0 {dim} {dim}">'
+            f'<rect width="{dim}" height="{dim}" fill="#fff"/>'
+            f'<path d="{d}" fill="#000"/></svg>')
+
+
+# ---------------------------------------------------------------- 手机预览
+# 与电脑版 DevPush 扫码通道同协议（docs/dev-to-phone.md）：一次性 token
+# HTTP 下载，手机经 stardock://import 深链打开并弹确认，确认后才导入。
+# ⚠ 局域网明文传输，只在可信 Wi-Fi 使用；二维码不要截图外发。
+
+def lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return "127.0.0.1"
+
+
+class PreviewServer:
+    def __init__(self, data, name, host="0.0.0.0", port=0, ttl=600):
+        self.data = data
+        self.name = name
+        self.sha256 = hashlib.sha256(data).hexdigest()
+        self.token = secrets.token_hex(12)
+        self.used = False
+        self.downloaded = threading.Event()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if outer.used or not secrets.compare_digest(
+                        self.path, "/d/" + outer.token):
+                    self.send_response(410)
+                    self.end_headers()
+                    self.wfile.write(b"gone")
+                    return
+                size = len(outer.data)
+                start, end, status = 0, size - 1, 200
+                m = re.match(r"bytes=(\d*)-(\d*)$",
+                             (self.headers.get("Range") or "").strip())
+                if m and (m.group(1) or m.group(2)):
+                    if not m.group(1):
+                        start = max(0, size - int(m.group(2)))
+                    else:
+                        start = int(m.group(1))
+                        if m.group(2):
+                            end = min(int(m.group(2)), size - 1)
+                    if start > end or start >= size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{size}")
+                        self.end_headers()
+                        return
+                    status = 206
+                if end == size - 1:
+                    outer.used = True  # 下到末尾才作废，Range 补下可多次
+                self.send_response(status)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(end - start + 1))
+                self.send_header("X-StarDock-Sha256", outer.sha256)
+                self.send_header("X-StarDock-Name", quote(outer.name))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                if status == 206:
+                    self.send_header("Content-Range",
+                                     f"bytes {start}-{end}/{size}")
+                self.end_headers()
+                try:
+                    self.wfile.write(outer.data[start:end + 1])
+                except (BrokenPipeError, ConnectionResetError):
+                    outer.used = False  # 中断不作废，可 Range 续下
+                    return
+                if outer.used:
+                    outer.downloaded.set()
+
+        self.httpd = ThreadingHTTPServer((host, port), Handler)
+        self.port = self.httpd.server_address[1]
+        self.ttl = ttl
+        self.expires_at = time.time() + ttl
+        self._timer = threading.Timer(ttl, self.shutdown)
+        self._timer.daemon = True
+
+    @property
+    def url(self):
+        return f"http://{lan_ip()}:{self.port}/d/{self.token}"
+
+    @property
+    def qr_text(self):
+        return "stardock://import?url=" + quote(self.url, safe="")
+
+    def start(self):
+        self._timer.start()
+        t = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        t.start()
+        return self
+
+    def shutdown(self):
+        self._timer.cancel()
+        try:
+            self.httpd.shutdown()
+        except Exception:
+            pass
+        self.httpd.server_close()
+
+
+def load_package_bytes(source, **pack_kwargs):
+    """preview 入参统一成 (包字节, 名称)：.stardock 原样，其余先打包。"""
+    if source.lower().endswith(".stardock") and os.path.isfile(source):
+        proj = load_project(source)
+        name = (proj.manifest or {}).get("name") or os.path.basename(source)
+        with open(source, "rb") as f:
+            return f.read(), name
+    with tempfile.TemporaryDirectory(prefix="stardock-preview-") as tmp:
+        out = os.path.join(tmp, "preview.stardock")
+        pack_project(source, out=out, **pack_kwargs)
+        proj = load_project(out)
+        name = (proj.manifest or {}).get("name") or "preview"
+        with open(out, "rb") as f:
+            return f.read(), name
+
+
+# ---------------------------------------------------------------- 分享链接
+
+def build_share_link(name=None, author=None, desc=None, url=None,
+                     pick_id=None, lang=None):
+    """与 desktop/shared.js buildShareUrl 同形（docs/share-card.md）：
+    参数限长 id/name 80、author 40、desc 200。url 须 https 直链。"""
+    if url:
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError("分享直链必须是 https:// URL")
+        if not parsed.path.lower().endswith((".html", ".htm", ".zip", ".stardock")):
+            raise ValueError("分享直链须以 .html/.htm/.zip/.stardock 结尾")
+    q = []
+
+    def add(key, val, cap):
+        val = str(val).strip()[:cap] if val else ""
+        if val:
+            q.append(f"{key}={quote(val, safe='')}")
+
+    if pick_id:
+        add("id", pick_id, 80)
+    else:
+        add("name", name, 80)
+        add("author", author, 40)
+        add("desc", desc, 200)
+        if url:
+            q.append(f"url={quote(url, safe='')}")
+    if lang:
+        add("lang", lang, 8)
+    share_url = SHARE_BASE + ("?" + "&".join(q) if q else "")
+    deep_link = None
+    if url and not pick_id:
+        deep_link = "stardock://import?url=" + quote(url, safe="")
+        if name:
+            deep_link += "&name=" + quote(str(name)[:80], safe="")
+    return {"shareUrl": share_url, "deepLink": deep_link,
+            "note": ("精选链接：落地页拉目录预览，App 内确认后导入"
+                     if pick_id else
+                     "托管直链：落地页明示来源域名，App 内确认后导入"
+                     if url else
+                     "本地内容预览卡：链接不含文件本身，须另行发送 .stardock 包")}
+
+
+# ---------------------------------------------------------------- CLI
+
+def _add_common(p):
+    p.add_argument("--json", action="store_true", help="输出 JSON（供 AI/脚本消费）")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="stardock-cli",
+        description="星坞 AI 创作闭环工具：推断权限 / 生成 manifest / 自动检查 / "
+                    "打包 / 二维码预览 / 分享链接（不内置 AI）")
+    parser.add_argument("--version", action="version",
+                        version=f"stardock-cli {CLI_VERSION}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("infer", help="推断代码用到的权限（带证据）")
+    p.add_argument("path"); _add_common(p)
+
+    p = sub.add_parser("manifest", help="生成/合并 manifest.json")
+    p.add_argument("path")
+    p.add_argument("--name"); p.add_argument("--author")
+    p.add_argument("--description"); p.add_argument("--version")
+    p.add_argument("--id", dest="app_id")
+    p.add_argument("--exact-permissions", action="store_true",
+                   help="权限严格等于推断集（移除已声明未用到的）")
+    p.add_argument("--write", action="store_true",
+                   help="写入文件夹 manifest.json（默认只打印）")
+    _add_common(p)
+
+    p = sub.add_parser("check", help="自动检查报告（结构/权限/兼容/体积/安全）")
+    p.add_argument("path")
+    p.add_argument("--strict", action="store_true", help="有警告也判失败（退出码 2）")
+    _add_common(p)
+
+    p = sub.add_parser("pack", help="检查 + 生成 manifest + 打包 .stardock")
+    p.add_argument("path")
+    p.add_argument("-o", "--out")
+    p.add_argument("--name"); p.add_argument("--author")
+    p.add_argument("--description"); p.add_argument("--version")
+    p.add_argument("--id", dest="app_id")
+    p.add_argument("--source", default="cli",
+                   choices=["cli", "ai-skill", "manual", "website"],
+                   help="provenance.source（AI 经 Skill 打包填 ai-skill）")
+    p.add_argument("--exact-permissions", action="store_true")
+    p.add_argument("--force", action="store_true", help="检查有错误也强行打包")
+
+    p = sub.add_parser("preview", help="局域网一次性二维码，手机扫码预览")
+    p.add_argument("path")
+    p.add_argument("--ttl", type=int, default=600, help="二维码有效期秒（默认 600）")
+    p.add_argument("--port", type=int, default=0)
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--name"); p.add_argument("--author")
+
+    p = sub.add_parser("share", help="生成分享落地页链接")
+    p.add_argument("path", nargs="?", help="可选 .stardock 包（自动取名称/作者/简介）")
+    p.add_argument("--name"); p.add_argument("--author"); p.add_argument("--desc")
+    p.add_argument("--url", help="https 直链（.html/.zip/.stardock）")
+    p.add_argument("--id", dest="pick_id", help="精选内容 id")
+    p.add_argument("--lang")
+    p.add_argument("--qr", action="store_true", help="同时打印终端二维码")
+    _add_common(p)
+
+    p = sub.add_parser("qr", help="文本转终端二维码 / SVG")
+    p.add_argument("text")
+    p.add_argument("--svg", help="另存 SVG 文件")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "infer":
+            proj = load_project(args.path)
+            inferred = infer_permissions(proj)
+            if args.json:
+                print(json.dumps({"source": args.path, "kind": proj.kind,
+                                  "inferredPermissions": inferred},
+                                 ensure_ascii=False, indent=2))
+            else:
+                if not inferred:
+                    print("未推断到需要声明的权限（纯本地静态内容）")
+                for perm, evidence in inferred.items():
+                    print(f"{perm}（{PERMISSION_LABELS[perm]}）")
+                    for ev in evidence[:5]:
+                        print(f"  {clean(ev['file'])}:{ev['line']}  {clean(ev['rule'])}")
+            return 0
+
+        if args.cmd == "manifest":
+            proj = load_project(args.path)
+            manifest, notes = build_manifest(
+                proj, args.name, args.author, args.description,
+                args.version, args.app_id, args.exact_permissions)
+            if args.write:
+                if proj.kind != "folder":
+                    raise ValueError("--write 仅支持文件夹输入")
+                dst = os.path.join(args.path, "manifest.json")
+                with open(dst, "w", encoding="utf-8") as f:
+                    json.dump(manifest, f, ensure_ascii=False, indent=2)
+                    f.write("\n")
+                print(f"✓ 已写入 {clean(dst)}")
+            print(json.dumps(manifest, ensure_ascii=False, indent=2))
+            for note in notes:
+                print(f"ℹ {clean(note)}", file=sys.stderr)
+            return 0
+
+        if args.cmd == "check":
+            report = check_project(load_project(args.path))
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+            else:
+                print_report(report)
+            if not report["ok"]:
+                return 1
+            if args.strict and report["counts"]["warn"]:
+                return 2
+            return 0
+
+        if args.cmd == "pack":
+            out, report = pack_project(
+                args.path, out=args.out, name=args.name, author=args.author,
+                description=args.description, version=args.version,
+                app_id=args.app_id, provenance_source=args.source,
+                force=args.force, exact_permissions=args.exact_permissions)
+            print(f"✓ 闭环打包完成: {clean(out)}"
+                  f"（检查评分 {report['score']} {report['grade']}）")
+            print("下一步: stardock-cli preview <包> 扫码手机预览；"
+                  "或 share 生成分享链接")
+            return 0
+
+        if args.cmd == "preview":
+            data, name = load_package_bytes(
+                args.path, name=args.name, author=args.author)
+            if len(data) > MAX_PACKAGE_BYTES:
+                raise ValueError(f"包 {human_size(len(data))} 超过 200MB 推送上限")
+            server = PreviewServer(data, name, host=args.host,
+                                   port=args.port, ttl=args.ttl).start()
+            # flush: 被脚本/AI 管道捕获时也要立刻拿到二维码与深链
+            print(f"📱 手机扫码预览「{clean(name)}」"
+                  f"（{human_size(len(data))}，{args.ttl} 秒内有效，下载一次失效）",
+                  flush=True)
+            print(qr_terminal(server.qr_text), flush=True)
+            print(f"深链: {server.qr_text}", flush=True)
+            print("⚠ 局域网明文传输，只在可信 Wi-Fi 使用，不要截图外发；"
+                  "手机与电脑须同一 Wi-Fi，扫码后在星坞内确认导入。Ctrl-C 取消。",
+                  flush=True)
+            try:
+                while not server.downloaded.wait(timeout=1):
+                    if time.time() > server.expires_at:
+                        print("✗ 二维码已过期，重新运行 preview 生成")
+                        server.shutdown()
+                        return 3
+            except KeyboardInterrupt:
+                print("\n已取消预览")
+                server.shutdown()
+                return 130
+            print("✓ 手机已下载，链接已失效。真机验收：首屏/点按/安全区遮挡")
+            server.shutdown()
+            return 0
+
+        if args.cmd == "share":
+            name, author, desc = args.name, args.author, args.desc
+            if args.path:
+                proj = load_project(args.path)
+                m = proj.manifest or {}
+                name = name or m.get("name")
+                author = author or m.get("author")
+                desc = desc or m.get("description")
+            result = build_share_link(name, author, desc, args.url,
+                                      args.pick_id, args.lang)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(f"分享链接: {result['shareUrl']}")
+                if result["deepLink"]:
+                    print(f"App 深链: {result['deepLink']}")
+                print(f"ℹ {result['note']}")
+            if args.qr:
+                print(qr_terminal(result["shareUrl"]))
+            return 0
+
+        if args.cmd == "qr":
+            print(qr_terminal(args.text))
+            if args.svg:
+                with open(args.svg, "w", encoding="utf-8") as f:
+                    f.write(qr_svg(args.text))
+                print(f"✓ SVG 已写入 {clean(args.svg)}")
+            return 0
+    except (OSError, ValueError, zipfile.BadZipFile) as e:
+        print(f"✗ {clean(e)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        sys.exit(1)
