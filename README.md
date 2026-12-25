@@ -120,6 +120,13 @@ docs/      自签指南（中英）、Android 社区测试清单
 assets/    README 头图、社交预览与界面设计稿
 ```
 
+## AI 助手 Skill（电脑端）
+
+为 AI 助手准备的电脑端技能包：安装放行、导入运行、手机界面模拟、
+局域网联机开发与排障。见
+[skills/stardock-desktop/SKILL.md](skills/stardock-desktop/SKILL.md)，
+下载后放入你的 AI 助手技能目录即可调用。
+
 ## 参与贡献
 
 欢迎提 bug、Android 测试反馈和 PR，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
