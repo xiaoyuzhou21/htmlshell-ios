@@ -85,6 +85,10 @@
                 <data android:scheme="content" />
                 <data android:scheme="file" />
                 <data android:host="*" />
+                <data android:pathPattern=".*\\.stardock-skill" />
+                <data android:pathPattern=".*\\..*\\.stardock-skill" />
+                <data android:pathPattern=".*\\.STARDOCK-SKILL" />
+                <data android:pathPattern=".*\\..*\\.STARDOCK-SKILL" />
                 <data android:pathPattern=".*\\.stardock" />
                 <data android:pathPattern=".*\\..*\\.stardock" />
                 <data android:pathPattern=".*\\.STARDOCK" />
@@ -98,7 +102,7 @@
             </intent-filter>
             <!-- stardock:// deep links (QR codes, chat links):
                  stardock://import?url=… / join?host=&port=&code=
-                 / lan?method=… / paste / file / scan. Every one
+                 / lan?method=… / paste / file / scan / skill/<id>. Every one
                  only opens a confirmation dialog in the app. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

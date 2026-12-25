@@ -35,6 +35,8 @@ try { devpush = require('./devpush.js'); } catch (e) {
     pushToPhone: async () => unavailable(), serveOnce: async () => unavailable(),
     qrSvg: unavailable, createPairTokenStore: null };
 }
+const provenance = require('./provenance.js');
+const skillCenter = require('./skill.js');
 
 /* LAN 模块由另一条线实现；不存在时优雅降级（UI 明确提示，不静默失败） */
 let createLan = null;
@@ -261,6 +263,11 @@ async function confirmPackageImport(filePath, peeked) {
         app.getVersion() + '），可能无法正常运行。');
     }
   }
+  // 溯源信息一并展示（旧包无溯源不拦截）；哈希不一致警告
+  try {
+    const info = /\.(zip|stardock)$/i.test(filePath) ? inspectImportProvenance(filePath) : null;
+    if (info && info.provenance) lines.push(provenance.formatProvenanceDetail(info));
+  } catch (e) {}
   lines.push('未声明的权限默认拒绝。确认导入此应用包？');
   const hasPerms = manifest.permissions.length > 0 || manifest.unknownPermissions.length > 0;
   const r = await showConfirm({
@@ -474,7 +481,7 @@ function dpTokenStore() {
 function dpEmit(payload) { sendToRenderer('evt:devpush', payload); }
 async function dpSendTo(target, hot) {
   if (!dpProjectPath) throw new Error('先选择项目');
-  const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+  const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName, sharedBy: settings.deviceName });
   dpEmit({ kind: 'sending', name: pkg.name, target });
   const result = await devpush.pushToPhone(target, pkg, {
     sender: settings.deviceName, hot: !!hot,
@@ -591,7 +598,11 @@ const handlers = {
     }
     return createProfile(guessNameFromPath(p), { kind, path: p });
   },
-  'profiles:import-path': async (filePath) => {
+  'profiles:import-path': async (arg) => {
+    // arg: 路径字符串（渲染层拖放），或 {path, confirmed}（主进程已做
+    // 通用/溯源确认；manifest 权限门控仍在此执行，不因 confirmed 豁免）
+    const filePath = typeof arg === 'string' ? arg : arg && arg.path;
+    const confirmed = !!(arg && typeof arg === 'object' && arg.confirmed);
     if (typeof filePath !== 'string' || !fs.existsSync(filePath)) throw new Error('文件不存在');
     const st = fs.statSync(filePath);
     if (st.isDirectory()) {
@@ -602,6 +613,11 @@ const handlers = {
         { kind: 'folder', path: filePath, confirmedManifest: manifest });
     }
     if (/\.(zip|stardock)$/i.test(filePath)) {
+      // 带溯源信息的包先确认并显示来源；哈希不一致警告；旧包照常。
+      if (!confirmed) {
+        const info = inspectImportProvenance(filePath);
+        if (info && info.provenance && !(await confirmProvenanceImport(filePath, info))) return null;
+      }
       const manifest = await confirmPackageImport(filePath);
       if (manifest === undefined) return null; // 用户在权限确认取消
       return createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
@@ -749,6 +765,39 @@ const handlers = {
     if (typeof inst.broadcast === 'function') return inst.broadcast(data);
     return false;
   },
+  /* ---- Skill 中心 ---- */
+  'skill:copy': (text) => {
+    const t = String(text || '');
+    if (!t || t.length > 600 * 1024) throw new Error('复制内容为空或过长');
+    clipboard.writeText(t);
+    return true;
+  },
+  'skill:open-repo': (id) => {
+    const sk = skillCenter.builtinById(String(id || ''));
+    if (!sk) return false;
+    shell.openExternal(skillCenter.repoSkillUrl(sk.id));
+    return true;
+  },
+  'skill:import-dialog': async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      filters: [{ name: 'StarDock Skill', extensions: ['stardock-skill'] }]
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return skillCenter.parseSkillPackageBuffer(
+      fs.readFileSync(res.filePaths[0]));
+  },
+  'skill:import-path': (filePath) => {
+    if (typeof filePath !== 'string' ||
+        !skillCenter.isSkillFileName(filePath) ||
+        !fs.existsSync(filePath)) throw new Error('不是 .stardock-skill 文件');
+    return skillCenter.parseSkillPackageBuffer(fs.readFileSync(filePath));
+  },
+  'skill:pending': () => {
+    const pending = pendingSkillEvent;
+    pendingSkillEvent = null;
+    return pending;
+  },
   /* ---- DevPush 一条龙 ---- */
   'devpush:state': () => ({ projectPath: dpProjectPath || settings.lastProjectPath || '',
     lastPhone: settings.lastPhone, hot: !!settings.devPushHot }),
@@ -761,7 +810,7 @@ const handlers = {
     dpProjectPath = res.filePaths[0];
     settings.lastProjectPath = dpProjectPath;
     try { saveSettings(); } catch (e) { logCrash('devpushPick:saveSettings', e); }
-    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName, sharedBy: settings.deviceName });
     if (settings.devPushHot) dpSetHot(true);
     return { path: dpProjectPath, name: pkg.name, size: pkg.buffer.length, manifest: pkg.manifest };
   },
@@ -788,7 +837,7 @@ const handlers = {
     if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
     if (!dpProjectPath) throw new Error('先选择项目');
     if (dpQr) { try { dpQr.close(); } catch (e) {} dpQr = null; }
-    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName, sharedBy: settings.deviceName });
     dpQr = await devpush.serveOnce(pkg, 600000);
     try {
       return { qrSvg: devpush.qrSvg(dpQr.qrText, 5), expiresAt: dpQr.expiresAt, name: pkg.name };
@@ -813,6 +862,50 @@ function registerIpc() {
 }
 
 
+/* Skill 中心事件：窗口未就绪（冷启动深链/打开方式）时先排队，
+ * 渲染层 init 后用 skill:pending 拉取。 */
+let pendingSkillEvent = null;
+function emitSkillEvent(channel, payload) {
+  // Always queue as pending too: if the renderer has not finished
+  // init (listener not yet bound) it pulls this via skill:pending;
+  // after init nothing pulls again, so no replay within a session.
+  pendingSkillEvent = channel === 'evt:skill-open'
+    ? { kind: 'open', id: payload.id }
+    : { kind: 'package', pkg: payload };
+  if (mainWindow && !mainWindow.isDestroyed() &&
+      !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send(channel, payload);
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+}
+function handleSkillFile(filePath) {
+  try {
+    const pkg = skillCenter.parseSkillPackageBuffer(
+      fs.readFileSync(filePath));
+    emitSkillEvent('evt:skill-package', pkg);
+  } catch (e) {
+    dialog.showErrorBox('Skill 包无法导入', String(e.message || e));
+  }
+}
+
+/* 导入确认的溯源检视：只读包内 manifest，不导入、不执行包内代码。
+ * 读不了/旧包都返回可展示的信息，照常走原导入流程。 */
+function inspectImportProvenance(filePath){
+  try{
+    if(fs.statSync(filePath).size>256*1024*1024) return null;
+    return provenance.inspectPackageBuffer(fs.readFileSync(filePath));
+  }catch(e){ return null; }
+}
+async function confirmProvenanceImport(filePath, info){
+  const r=await dialog.showMessageBox(mainWindow,{
+    type:info.hashOk===false?'warning':'question',
+    buttons:['导入并打开','取消'],defaultId:0,cancelId:1,
+    message:'导入到星坞？',
+    detail:String(filePath)+'\n\n'+provenance.formatProvenanceDetail(info)});
+  return r.response===0;
+}
+
 /* 快捷导入：深链/打开方式/全局快捷键，导入前确认，不静默安装。
  * whenReady/loadState 之前触发的先入队，建窗后再处理，避免注册表被覆盖/事件丢失。 */
 function showConfirm(opts) {
@@ -820,6 +913,7 @@ function showConfirm(opts) {
   return dialog.showMessageBox(opts);
 }
 async function confirmImportPath(filePath) {
+  if (skillCenter.isSkillFileName(filePath)) { handleSkillFile(filePath); return; }
   if (!stateReady) { pendingOpenActions.push(() => confirmImportPath(filePath)); return; }
   if (!filePath || !fs.existsSync(filePath)) return;
   try {
@@ -860,6 +954,8 @@ async function handleDeepLink(raw) {
   try {
     const u = new URL(String(raw));
     if (u.protocol !== 'stardock:') return;
+    const sk = skillCenter.parseSkillDeepLink(String(raw));
+    if (sk) { emitSkillEvent('evt:skill-open', { id: sk.id }); return; }
     const text = u.searchParams.get('text') || u.searchParams.get('html');
     if (u.hostname === 'import' && text) {
       const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'], defaultId: 0, cancelId: 1, message: '导入深链中的 HTML？' });
@@ -877,7 +973,7 @@ async function handleDeepLink(raw) {
 function scanArgv(argv) {
   for (const a of argv || []) {
     if (/^stardock:\/\//i.test(a)) handleDeepLink(a).catch((e) => logCrash('scanArgv', e));
-    else if (/\.(stardock|zip|html?)$/i.test(a) && fs.existsSync(a)) {
+    else if (/\.(stardock-skill|stardock|zip|html?)$/i.test(a) && fs.existsSync(a)) {
       confirmImportPath(a).catch((e) => logCrash('scanArgv', e));
     }
   }

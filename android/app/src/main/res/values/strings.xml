@@ -402,4 +402,23 @@
     <string name="import_duplicate_entry">ZIP 内有重复文件条目，无法确认导入内容，已拒绝，原站点未受影响。</string>
     <string name="import_too_deep">ZIP 内目录层级太深，已拒绝，原站点未受影响。</string>
     <string name="pkg_unknown_more">另有 %1$d 个未知权限（不会授予）</string>
+
+    <!-- Skill 中心 -->
+    <string name="skill_center">Skill 中心</string>
+    <string name="skill_center_desc">给 AI 助手的 Skill：一键复制安装指令 / 分享 / 打开仓库页</string>
+    <string name="skill_center_hint">一键复制安装指令，粘贴给你的 AI 助手即可；也可以分享或打开仓库 Skill 页。不会静默安装。</string>
+    <string name="skill_copy_install">复制安装指令</string>
+    <string name="skill_share">分享</string>
+    <string name="skill_open_repo">打开仓库 Skill 页</string>
+    <string name="skill_copied">安装指令已复制，粘贴给你的 AI 助手即可</string>
+    <string name="skill_unknown">深链里的 Skill 不认识，已打开 Skill 中心列表</string>
+    <string name="skill_deep_confirm">要复制「%1$s」的安装指令，还是分享它？</string>
+    <string name="skill_confirm_title">确认这个 Skill？</string>
+    <string name="skill_confirm_body">%1$s\n只展示 SKILL.md 内容供复制/分享，不执行包内代码，也不自动安装。</string>
+    <string name="skill_view">查看内容</string>
+    <string name="skill_copy_md">复制 SKILL.md</string>
+    <string name="skill_md_copied">SKILL.md 已复制</string>
+    <string name="skill_import_failed">Skill 包无法导入：%1$s</string>
+    <string name="pkg_provenance">来源：%1$s · 分享者：%2$s · %3$s · 哈希 %4$s</string>
+    <string name="pkg_provenance_unknown">来源：未知（旧包，无溯源信息）</string>
 </resources>

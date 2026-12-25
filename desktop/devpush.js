@@ -14,7 +14,8 @@ const http = require('http');
 const os = require('os');
 const crypto = require('crypto');
 const zlib = require('zlib');
-const { crc32 } = require('./zip.js');
+const { crc32, listEntries, extractEntry } = require('./zip.js');
+const provenance = require('./provenance.js');
 
 const SERVICE = '_stardock-dev._tcp.local';
 const MAX_SIZE = 200 * 1024 * 1024;
@@ -96,29 +97,24 @@ function titleOf(html, fallback) {
   return m ? m[1].trim() : fallback;
 }
 
-/** 把 HTML/ZIP/文件夹/.stardock 打成 .stardock，返回 {buffer, manifest, name, projectId} */
+/**
+ * 把 HTML/ZIP/文件夹/.stardock 打成 .stardock，返回 {buffer, manifest, name, projectId, sha256}。
+ * 这是桌面端分享/导出/发送到手机（直推 + 扫码）的统一打包入口：
+ * 默认注入 manifest.provenance 溯源信息（见 provenance.js，
+ * source 固定 "stardock-desktop"）；opts.provenance === false 时跳过
+ * （仅供内部/测试造旧包）。opts: {author, sharedBy, sharedAt, projectId}
+ */
 function packProject(sourcePath, opts) {
   opts = opts || {};
   const maxSize = opts.maxSize || MAX_SIZE;
   const st = fs.statSync(sourcePath);
   let entries = [], manifest = null, baseName = path.basename(sourcePath).replace(/\.(html?|zip|stardock)$/i, '');
-  if (st.isFile() && /\.stardock$/i.test(sourcePath)) {
-    if (st.size > maxSize) throw new Error('包超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
-    const buffer = fs.readFileSync(sourcePath);
-    try {
-      const { listEntries, extractEntry } = require('./zip.js');
-      const ents = listEntries(buffer);
-      const man = ents.find((e) => e.name === 'manifest.json');
-      if (man) manifest = JSON.parse(extractEntry(buffer, man).toString('utf8'));
-    } catch (_) {}
-    return finish(buffer, manifest, baseName, sourcePath, opts, maxSize);
-  }
   if (st.isDirectory()) {
     // 先扫描统计总量/数量，超限在读入内存前就报错
     entries = listFiles(sourcePath, maxSize).map((f) => ({ name: f.rel, data: fs.readFileSync(f.full) }));
-  } else if (/\.zip$/i.test(sourcePath)) {
-    if (st.size > maxSize) throw new Error('ZIP 超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
-    const { listEntries, extractEntry } = require('./zip.js');
+  } else if (/\.(zip|stardock)$/i.test(sourcePath)) {
+    // .stardock 转发/再分享也要重新打包注入本次溯源，不原样透传旧包
+    if (st.size > maxSize) throw new Error('包超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
     const buf = fs.readFileSync(sourcePath);
     const ents = listEntries(buf).filter((e) => !e.name.endsWith('/'));
     let declared = 0;
@@ -134,11 +130,9 @@ function packProject(sourcePath, opts) {
   const names = entries.map((e) => e.name);
   const entry = pickEntry(names);
   if (!entry) throw new Error('没有找到 HTML 入口文件');
-  const existing = entries.find((e) => e.name === 'manifest.json');
-  if (existing && existing.data.length <= 1024 * 1024) {
-    try { manifest = JSON.parse(existing.data.toString('utf8')); } catch (_) {}
-  }
-  if (!manifest) {
+  const existing = entries.find((e) => e.name.replace(/^\.\//, '') === 'manifest.json');
+  if (existing && existing.data.length <= 1024 * 1024) { try { manifest = JSON.parse(existing.data.toString('utf8')); } catch (_) {} }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     const entryData = entries.find((e) => e.name === entry).data.toString('utf8');
     manifest = {
       formatVersion: 1,
@@ -148,7 +142,18 @@ function packProject(sourcePath, opts) {
       permissions: [],
       lan: { supported: /StarDockLAN/.test(entryData), protocol: 1 }
     };
-    entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2)) });
+  }
+  if (opts.provenance === false) {
+    if (!existing) {
+      entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2)) });
+    }
+  } else {
+    const injected = provenance.injectProvenance(entries, manifest, {
+      author: opts.author, sharedBy: opts.sharedBy,
+      sharedAt: opts.sharedAt, source: provenance.SOURCE_DESKTOP, entry
+    });
+    entries = injected.entries;
+    manifest = injected.manifest;
   }
   return finish(zipStore(entries), manifest, manifest.name || baseName, sourcePath, opts, maxSize);
 }
@@ -608,6 +613,6 @@ function qrSvg(text, scale) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${dim}" height="${dim}" viewBox="0 0 ${dim} ${dim}"><rect width="${dim}" height="${dim}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
 }
 
-module.exports = { packProject, discoverPhones, pushToPhone, serveOnce, qrMatrix, qrSvg, lanIp, SERVICE, MAX_SIZE,
+module.exports = { packProject, discoverPhones, pushToPhone, serveOnce, qrMatrix, qrSvg, lanIp, zipStore, SERVICE, MAX_SIZE,
   createPairTokenStore, normalizePairToken,
   _internals: { pushOnce, listFiles, zipStore, MAX_RESPONSE_BYTES } };

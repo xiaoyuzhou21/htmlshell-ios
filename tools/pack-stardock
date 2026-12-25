@@ -5,14 +5,110 @@
 """pack-stardock — 把文件夹打成 .stardock 包 / 校验 .stardock 包。
 
 用法:
-  pack-stardock <文件夹> [-o 输出.stardock]
+  pack-stardock <文件夹> [-o 输出.stardock] [--provenance [字段]]
   pack-stardock --check <包.stardock>
+
+--provenance 写入 manifest.provenance 溯源信息（规范 docs/stardock-package.md）:
+  --provenance                                自动填 source=cli、createdAt=当前 UTC
+  --provenance author=小明 --provenance source=ai-skill   可重复，key=value
+  --provenance author=小明,source=manual       逗号分隔（值含逗号时改用 JSON）
+  --provenance '{"author":"小明","source":"ai-skill","sharedBy":"阿星"}'
+  可写字段: author / source / createdAt / sharedBy / sharedAt / parentSha256
+  packageSha256 由工具按规范自动计算写入，手填会被忽略并提示。
+  文件夹 manifest 已有 provenance 时保留其字段并刷新 packageSha256；
+  未加 --provenance 且 manifest 无 provenance 时不新增（旧行为不变）。
+--check 会校验 provenance 结构并重算 packageSha256，不一致即报错退出 1。
+
 规范: docs/stardock-package.md
 """
-import json, os, re, stat, sys, zipfile
+import hashlib, json, os, re, stat, sys, zipfile
+from datetime import datetime, timezone
 
 PERMISSIONS = {"network", "lan", "storage", "camera", "microphone",
                "location", "clipboard", "downloads", "notifications"}
+PROVENANCE_SOURCES = {"app", "stardock-desktop", "stardock-ios",
+                      "stardock-android", "ai-skill", "website", "cli",
+                      "manual", "unknown"}
+PROVENANCE_FIELDS = {"author", "source", "createdAt", "sharedBy", "sharedAt",
+                     "packageSha256", "parentSha256"}
+HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_iso8601(value):
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return False, False
+    return True, dt.tzinfo is not None
+
+
+def validate_provenance(prov):
+    errors, warnings = [], []
+    if not isinstance(prov, dict):
+        return ["provenance 必须是对象"], []
+    for k in prov:
+        if k not in PROVENANCE_FIELDS:
+            warnings.append(f"provenance 未知字段将被忽略: {k}")
+    for k in ("author", "sharedBy"):
+        v = prov.get(k)
+        if v is not None and (not isinstance(v, str) or len(v) > 60):
+            errors.append(f"provenance.{k} 必须是 ≤60 字符的字符串")
+    src = prov.get("source")
+    if src is not None:
+        if not isinstance(src, str):
+            errors.append("provenance.source 必须是字符串")
+        elif src not in PROVENANCE_SOURCES:
+            warnings.append(f"provenance.source 未知取值（接收方按原文显示）: {src}")
+    for k in ("createdAt", "sharedAt"):
+        v = prov.get(k)
+        if v is not None:
+            if not isinstance(v, str):
+                errors.append(f"provenance.{k} 必须是 ISO 8601 字符串")
+            else:
+                ok, has_tz = _is_iso8601(v)
+                if not ok:
+                    errors.append(f"provenance.{k} 不是合法 ISO 8601 时间: {v}")
+                elif not has_tz:
+                    warnings.append(f"provenance.{k} 缺时区，建议用 UTC 如 2026-12-25T06:48:00Z")
+    for k in ("packageSha256", "parentSha256"):
+        v = prov.get(k)
+        if v is not None:
+            if not isinstance(v, str) or not HEX64.match(v):
+                errors.append(f"provenance.{k} 必须是 64 位十六进制 SHA-256")
+            elif v != v.lower():
+                warnings.append(f"provenance.{k} 应为小写十六进制")
+    return errors, warnings
+
+
+def canonical_manifest_bytes(manifest):
+    """manifest 去掉 provenance/sha256/signature 后的规范化 JSON 字节。"""
+    core = {k: v for k, v in manifest.items()
+            if k not in ("provenance", "sha256", "signature")}
+    return json.dumps(core, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False).encode("utf-8")
+
+
+def content_sha256(manifest, files):
+    """provenance.packageSha256 的规范算法（docs/stardock-package.md）。
+
+    files: {包内相对路径(POSIX): 原始字节}，含 manifest.json（其内容以
+    canonical_manifest_bytes 代替，即除 provenance 等自引用字段外的
+    规范化 manifest）。按路径 UTF-8 字节序排序，逐项喂入
+    路径 + NUL + 十进制字节长 + NUL + 内容 + NUL。
+    与 ZIP 元数据（时间戳/压缩/条目顺序）无关，转分享改
+    sharedBy/sharedAt 不改变哈希。
+    """
+    h = hashlib.sha256()
+    for path in sorted(files, key=lambda p: p.encode("utf-8")):
+        content = (canonical_manifest_bytes(manifest)
+                   if path == "manifest.json" else files[path])
+        h.update(path.encode("utf-8"))
+        h.update(b"\x00")
+        h.update(str(len(content)).encode("ascii"))
+        h.update(b"\x00")
+        h.update(content)
+        h.update(b"\x00")
+    return h.hexdigest()
 
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ENTRIES = 10000
@@ -89,6 +185,13 @@ def validate(manifest, names):
                 errors.append("lan.protocol 必须是整数")
     if not manifest.get("author"):
         warnings.append("建议填写 author（版权归属/防冒充）")
+    sha = manifest.get("sha256")
+    if sha is not None and (not isinstance(sha, str) or not HEX64.match(sha)):
+        errors.append("sha256 必须是 64 位十六进制 SHA-256")
+    if "provenance" in manifest:
+        e, w = validate_provenance(manifest["provenance"])
+        errors += e
+        warnings += w
     seen = set()
     for n in names:
         if bad_path(n):
@@ -154,7 +257,25 @@ def check_package(path):
                     if actual_total > MAX_TOTAL_BYTES:
                         print(f"✗ 实际解压总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
                         return 1
+        if len(names) != len(set(names)):
+            print("✗ 包内有重复条目（重名），内容哈希无法确定")
+            return 1
+        # 总量已由上限兜底，读入内容做溯源哈希校验
+        files = {info.filename: z.read(info) for info in infos if not info.is_dir()}
     errors, warnings = validate(manifest, names)
+    # 溯源哈希校验：声明了就必须与规范化内容哈希一致
+    actual = content_sha256(manifest, files)
+    prov = manifest.get("provenance") if isinstance(manifest, dict) else None
+    declared = []
+    if isinstance(prov, dict) and prov.get("packageSha256"):
+        declared.append(("provenance.packageSha256", prov["packageSha256"]))
+    if isinstance(manifest, dict) and manifest.get("sha256"):
+        declared.append(("sha256", manifest["sha256"]))
+    for label, value in declared:
+        if isinstance(value, str) and value.lower() != actual:
+            errors.append(
+                f"{label} 与内容哈希不一致（声明 {value[:12]}…，实际 {actual[:12]}…），"
+                "内容可能已被篡改或改后未重新打包")
     for w in warnings:
         print("⚠", w)
     for e in errors:
@@ -163,13 +284,57 @@ def check_package(path):
         return 1
     print(f"✓ {clean(manifest.get('name'))} v{clean(manifest.get('version', '?'))} "
           f"权限={[clean(p) for p in manifest.get('permissions', [])]} lan={clean(manifest.get('lan'))}")
+    if isinstance(prov, dict) and prov:
+        bits = [f"{k}={prov[k]}" for k in
+                ("author", "source", "createdAt", "sharedBy", "sharedAt")
+                if prov.get(k)]
+        if prov.get("packageSha256"):
+            bits.append(f"packageSha256={prov['packageSha256'][:12]}…（已校验一致）")
+        if prov.get("parentSha256"):
+            bits.append(f"parentSha256={prov['parentSha256'][:12]}…")
+        print("  provenance: " + " ".join(bits))
+    else:
+        print("  provenance: 无（来源未知，建议打包时加 --provenance）")
     return 0
 
 
-def pack(folder, out):
-    if not os.path.isdir(folder):
-        print(f"✗ 文件夹不存在: {clean(folder)}")
-        return 1
+def _now_iso():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_provenance_args(values):
+    """values: --provenance 的取值列表，None 表示裸 --provenance。"""
+    fields, notes = {}, []
+    for v in values:
+        if v is None:
+            continue
+        if v.startswith("{"):
+            try:
+                obj = json.loads(v)
+            except json.JSONDecodeError as e:
+                return None, [f"--provenance JSON 解析失败: {e}"]
+            if not isinstance(obj, dict):
+                return None, ["--provenance JSON 必须是对象"]
+            pairs = obj.items()
+        else:
+            pairs = []
+            for part in v.split(","):
+                if "=" not in part:
+                    return None, [f"--provenance 格式应为 key=value 或 JSON: {part!r}"]
+                k, val = part.split("=", 1)
+                pairs.append((k.strip(), val))
+        for k, val in pairs:
+            if k == "packageSha256":
+                notes.append("packageSha256 由工具自动计算，手填值已忽略")
+                continue
+            if k not in PROVENANCE_FIELDS:
+                return None, [f"--provenance 未知字段: {k}（可写: "
+                              "author/source/createdAt/sharedBy/sharedAt/parentSha256）"]
+            fields[k] = val
+    return fields, notes
+
+
+def pack(folder, out, provenance_values=None):
     manifest_path = os.path.join(folder, "manifest.json")
     if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
         print("✗ 文件夹根目录缺少 manifest.json，见 docs/stardock-package.md")
@@ -225,6 +390,40 @@ def pack(folder, out):
             if len(names) > MAX_ENTRIES:
                 print(f"✗ 文件数量过多（>{MAX_ENTRIES}）")
                 return 1
+    files = {}
+    for n in names:
+        with open(os.path.join(folder, *n.split("/")), "rb") as f:
+            files[n] = f.read()
+
+    existing = manifest.get("provenance")
+    existing = existing if isinstance(existing, dict) else {}
+    prov = None
+    if provenance_values is not None:
+        supplied, notes = parse_provenance_args(provenance_values)
+        for note in notes:
+            print("⚠", note)
+        if supplied is None:
+            return 1
+        prov = dict(existing)
+        prov.update(supplied)
+        prov.setdefault("source", "cli")
+        prov.setdefault("createdAt", _now_iso())
+        if "sharedBy" in supplied and "sharedAt" not in supplied:
+            prov["sharedAt"] = _now_iso()
+    elif existing:
+        prov = dict(existing)
+    if prov is not None:
+        digest = content_sha256(manifest, files)
+        if prov.get("packageSha256") and prov["packageSha256"].lower() != digest:
+            print("⚠ 已刷新 provenance.packageSha256 为当前内容哈希")
+        prov["packageSha256"] = digest
+        manifest["provenance"] = prov
+        if manifest.get("sha256"):
+            manifest["sha256"] = digest
+        files["manifest.json"] = (
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+
     errors, warnings = validate(manifest, names)
     for w in warnings:
         print("⚠", w)
@@ -234,7 +433,7 @@ def pack(folder, out):
         return 1
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         for n in sorted(names):
-            z.write(os.path.join(folder, *n.split("/")), n)
+            z.writestr(n, files[n])
     print(f"✓ 已打包 {clean(out)}（{os.path.getsize(out)} 字节，{len(names)} 个文件）")
     return check_package(out)
 
@@ -245,21 +444,42 @@ def main(argv):
         return 0
     if argv[0] == "--check":
         if len(argv) < 2:
-            print("✗ 用法: pack-stardock --check <包.stardock>")
-            return 2
+            print("✗ --check 需要包路径")
+            return 1
         return check_package(argv[1])
-    out = None
-    if "-o" in argv:
-        i = argv.index("-o")
-        if i + 1 >= len(argv):
-            print("✗ -o 后缺少输出路径")
-            return 2
-        out = argv[i + 1]
-        argv = argv[:i] + argv[i + 2:]
-    if not argv:
-        print("✗ 用法: pack-stardock <文件夹> [-o 输出.stardock]")
-        return 2
-    return pack(argv[0], out)
+    out, folder, provenance_values = None, None, None
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "-o":
+            if i + 1 >= len(argv):
+                print("✗ -o 需要输出路径")
+                return 1
+            out = argv[i + 1]
+            i += 2
+        elif arg == "--provenance":
+            if provenance_values is None:
+                provenance_values = []
+            nxt = argv[i + 1] if i + 1 < len(argv) else None
+            if nxt is not None and (nxt.startswith("{") or "=" in nxt):
+                provenance_values.append(nxt)
+                i += 2
+            else:
+                provenance_values.append(None)
+                i += 1
+        elif arg.startswith("-"):
+            print(f"✗ 未知参数: {arg}（用法见 --help）")
+            return 1
+        elif folder is None:
+            folder = arg
+            i += 1
+        else:
+            print(f"✗ 多余参数: {arg}")
+            return 1
+    if folder is None:
+        print(__doc__)
+        return 1
+    return pack(folder, out, provenance_values)
 
 
 if __name__ == "__main__":

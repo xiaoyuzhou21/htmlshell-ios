@@ -1,8 +1,8 @@
 # 星坞 StarDock 三轮轮审汇总（2026-12-25）
 
 中文默认，英文摘要见文末。本报告汇总 2026-12-25 三轮轮审（崩溃 / 安全 /
-交互 / 桌面遮罩）的发现、修复与残留，修复随 **v3.9.2（iOS 3.9.2 /
-Android 1.7.2 / 桌面 1.2.2）** 发布。严重级：P0 = 可远程或常规触发整进程
+交互 / 桌面遮罩）的发现、修复与残留，修复随 **v3.9.4（iOS 3.9.4 /
+Android 1.7.4 / 桌面 1.2.4）** 发布。严重级：P0 = 可远程或常规触发整进程
 崩溃、挂死、数据丢失；P1 = 特定条件崩溃 / ANR / 功能砖化 / 安全绕过；
 P2 = 卡顿、泄漏、状态错乱；P3 = 小概率 / 体验。
 
@@ -85,7 +85,7 @@ modal 队列取消语义完成；熔断计数不清零；桌面 peers 清洗 + �
 
 **无 P0/P1 残留。** 三轮发现的全部 P0/P1（含修复新引入的 R2-P0-1 与
 跨端未闭环的 R3-P1-1）均已修复并有回归测试锁定；三端测试全跑通过后
-随 v3.9.2 发布。
+随 v3.9.4 发布。
 
 ### 未修 P2/P3（不阻塞发版，排入后续版本）
 
@@ -119,8 +119,8 @@ modal 队列取消语义完成；熔断计数不清零；桌面 peers 清洗 + �
 ## English summary
 
 Three audit rounds on 2026-12-25 (crash / security / interaction /
-desktop stage overlay), shipped in v3.9.2 (iOS 3.9.2 / Android 1.7.2 /
-Desktop 1.2.2). Round 1 (five parallel groups): iOS P0×9/P1×18,
+desktop stage overlay), shipped in v3.9.4 (iOS 3.9.4 / Android 1.7.4 /
+Desktop 1.2.4). Round 1 (five parallel groups): iOS P0×9/P1×18,
 Android P0×4/P1×27, desktop P0×1/P1×15, fuzzing 3 high + 6
 medium-high/medium findings over 113 malformed samples, interaction
 P1×7 — all fixed with new regression suites on every platform.

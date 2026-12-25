@@ -70,7 +70,7 @@ https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json
 不想自签可用 [PWA 轻量版](https://xiaoyuzhou21.github.io/htmlshell-ios/pwa/)。
 分发渠道与 Android 正式签名注意事项见 [docs/distribution.md](docs/distribution.md)。
 
-到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.9.2 / Android 1.7.2 / 电脑版 1.2.2**，对应 Release `v3.9.2`）：
+到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.9.4 / Android 1.7.4 / 电脑版 1.2.4**，对应 Release `v3.9.4`）：
 
 | 平台 | 系统要求 | 安装包 | 安装方式 |
 | --- | --- | --- | --- |
@@ -132,7 +132,11 @@ assets/    README 头图、社交预览与真实运行渲染图
 - **电脑端**：安装放行、导入运行、手机界面模拟、局域网联机开发与排障。
   见 [skills/stardock-desktop/SKILL.md](skills/stardock-desktop/SKILL.md)。
 
-下载后放入你的 AI 助手技能目录即可调用。
+**最便捷：一句话安装**——安装页 https://xiaoyuzhou21.github.io/htmlshell-ios/#skill
+点「复制安装指令」，粘贴发给你的 AI 即装；也可扫码直达、下载单文件包
+[stardock-mobile.stardock-skill](skills/stardock-mobile.stardock-skill) /
+[stardock-desktop.stardock-skill](skills/stardock-desktop.stardock-skill) 分享导入，
+或在星坞 App 内 Skill 中心一键复制/分享。全部方式见 [docs/skill-import.md](docs/skill-import.md)。
 
 ## 快速导入与连接方式
 
@@ -158,6 +162,14 @@ mDNS 自动发现、手动 IP、热点直连与失败自动降级决策树，见
 默认拒绝。规范见 [docs/stardock-package.md](docs/stardock-package.md)，
 示例包 [examples/stardock-hello.stardock](examples/stardock-hello.stardock)，
 打包工具 [tools/pack-stardock](tools/pack-stardock)。
+HTML 与 `.stardock` 本质一样、照常不限制，App 内分享默认打包成
+`.stardock` 并写入可溯源信息（作者、来源、分享者、时间与内容哈希，
+导入确认可查看、哈希不一致会警告），只有官方精选上架才要求 `.stardock`。
+
+## 星坞精选游戏库
+
+精选游戏与内容包收集仓库：[xiaoyuzhou21/stardock-games](https://github.com/xiaoyuzhou21/stardock-games)，
+在线展示页 https://xiaoyuzhou21.github.io/stardock-games/ 可下载 `.stardock` 包一键导入，也欢迎投稿上传你的游戏。
 
 ## 许可证与版权
 

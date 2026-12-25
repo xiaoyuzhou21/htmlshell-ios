@@ -69,4 +69,5 @@ python3 tools/check_stardock_package.py
 python3 tools/check_deeplink_connect.py
 python3 tools/check_devpush.py
 python3 tools/check_crash_audit.py
+python3 tools/check_skill_center.py
 echo "ALL TESTS OK"

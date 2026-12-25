@@ -1,6 +1,6 @@
 # Changelog
 
-## v3.9.2 — 三轮轮审修复（iOS 3.9.2 / Android 1.7.2 / 桌面 1.2.2）
+## v3.9.4 — 三轮轮审修复（iOS 3.9.4 / Android 1.7.4 / 桌面 1.2.4）
 
 - 崩溃/安全/交互/桌面遮罩三轮轮审全部 P0/P1 修复，最终无 P0/P1 残留；汇总见 `docs/crash-audit-2026-12-25.md`
 - iOS：ZIP 越界/死循环/尺寸撒谎、类型混淆（脚本桥/LAN/DevPush）、限读+净化、导入原子提交+启动恢复、队列有界、熔断、accept 背压
@@ -8,6 +8,18 @@
 - 桌面：更新站点失败保旧站、注册表净化+.bak 回退、全局异常兜底、renderer/guest 崩溃恢复、manifest 门控+权限确认、舞台遮罩/窗格偏移修复
 - DevPush 配对令牌三端闭环：自动同步免确认需令牌，冒名降级手动确认；pack-stardock 符号链接/限额收紧
 - 三端新增崩溃回归测试（含 ASan+UBSan）；未修 P2/P3 与待真机项见审计汇总
+## v3.9.3 — 官方默认 .stardock + 分享可溯源（iOS 3.9.3 / Android 1.7.3 / 桌面 1.2.3）
+
+- 格式策略定稿（六组专家研讨一致）：官方默认 .stardock；HTML 照常不限制；官方精选上架须 .stardock；App 内分享默认打包 .stardock；Skill 默认交付 .stardock
+- manifest 新增 provenance 溯源（author/source/sharedBy/sharedAt/packageSha256/parentSha256），规范全内容哈希，导入确认显示来源，哈希不一致警告，旧包来源未知照常导入
+- 桌面分享/发送注入 provenance 并校验；移动双端导入弹窗显示溯源；tools/pack-stardock --provenance
+
+## v3.9.2 — Skill 一句话安装（iOS 3.9.2 / Android 1.7.2 / 桌面 1.2.2）
+
+- 三端 App 内「Skill 中心」（设置/关于）：内置手机/电脑 Skill 列表，一键复制安装指令、分享、打开仓库 Skill 页；中文默认双语
+- 深链 `stardock://skill/stardock-mobile|stardock-desktop` 直达对应项并弹确认，不静默安装
+- `.stardock-skill` 文件导入：解析 manifest 显示名称/版本/平台确认，确认后展示 SKILL.md 并提供复制/分享，不执行代码（规范见 `docs/skill-center.md`）
+- 一句话安装指令、扫码直达、.stardock-skill 单文件包（docs/skill-import.md）
 
 ## v3.9.1 — LAN 方言收敛（iOS 3.9.1 / Android 1.7.1 / 桌面 1.2.1）
 
@@ -161,7 +173,7 @@ Performance + compatibility release. iOS app version 3.4, Android app version 1.
 
 ## [v3.3.1] - 2026-12-25
 
-iOS app version 3.3.1, Android app version 1.2.2.
+iOS app version 3.3.1, Android app version 1.2.3.
 
 - Cold start lands on Home (guide/profiles) instead of auto-jumping
   back into the last HTML page; hot resume keeps the page. Data is

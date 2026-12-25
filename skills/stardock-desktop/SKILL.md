@@ -1,6 +1,6 @@
 ---
 name: stardock-desktop
-description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windows EXE) and develop for it — importing HTML/ZIP sites, phone-interface simulation preview, LAN multiplayer via window.StarDockLAN (protocol v1), the experimental dev-to-phone pipeline (package on desktop, push/QR-import to phone, hot-sync, on-device verification), update checks, and troubleshooting Gatekeeper/SmartScreen/firewall/AP-isolation. Use when the user mentions 星坞, StarDock, running local HTML as an app, .stardock packages, LAN联机, or pushing a page from computer to phone with StarDock. Chinese by default; English on request.
+description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windows EXE) and develop for it — importing HTML/ZIP sites (unrestricted; .stardock is the official default delivery/sharing format and required for future official curated listing), phone-interface simulation preview, LAN multiplayer via window.StarDockLAN (protocol v1), the experimental dev-to-phone pipeline (package on desktop, push/QR-import to phone, hot-sync, on-device verification), update checks, and troubleshooting Gatekeeper/SmartScreen/firewall/AP-isolation. Use when the user mentions 星坞, StarDock, running local HTML as an app, .stardock packages, LAN联机, or pushing a page from computer to phone with StarDock. Chinese by default; English on request.
 ---
 
 # 星坞 StarDock 电脑端 Skill
@@ -45,20 +45,29 @@ Windows：
 
 - 支持单个 `.html`/`.htm`、整站 `.zip`（自动找 `index.html`，相对路径、
   localStorage、cookie、fetch、媒体按整站运行）、文件夹、粘贴代码、拖放。
+  HTML 本质与 `.stardock` 一样（包只是多一份 manifest），导入不限制；
+  但**官方默认格式是 `.stardock`**：AI 帮用户做页面时默认交付
+  `.stardock` 包（单文件也打包，一般不必同时附裸 HTML），App 内
+  分享默认打包成 `.stardock` 并带 provenance 溯源，将来上架官方
+  精选须用包格式。用户明确要 HTML/源码时照给，不劝阻。
 - 多开配置：一个 App 内多个配置，文件与网页数据完全隔离（独立目录+独立
   session 存储）。冷启动默认主界面，不自动跳回原页面；挂起的页面有快照
   预览，可展开/收起，点预览恢复。
 - 导入失败不破坏原有配置；ZIP 里必须有 `index.html` 或导入单文件。
 
-## 3. 制作 .stardock 包
+## 3. 制作 .stardock 包（默认交付格式）
 
-`.stardock` 格式 = ZIP + 根目录 `manifest.json`（名称、图标、入口、
-权限声明、联机标记；手机导入时显示权限确认）。一般不用手写：
-电脑版选 HTML/文件夹/ZIP 打包推送时自动生成 manifest
+`.stardock` 格式 = ZIP + 根目录 `manifest.json`（名称、图标、版本、
+入口、权限声明、联机标记、provenance 溯源；手机导入时显示权限
+确认与来源）。它和裸 HTML 本质一样，优势在元数据：图标/名称/版本
+一目了然、权限默认拒绝需确认、联机有标记、分享可溯源。所以 AI
+默认交付 `.stardock`、App 内分享默认打包、官方精选上架须用此格式；
+裸 HTML 照常可用，用户要就给。一般不用手写：电脑版选
+HTML/文件夹/ZIP 打包推送时自动生成 manifest
 （名称取文件夹/标题、entry、permissions 默认 `[]`、
 检测到 `StarDockLAN` 使用自动标记 lan、formatVersion 1）；
 已有 `.stardock` 原样发送。手写/改 manifest 时按以下结构，
-并以仓库最新规范为准：
+并以仓库 `docs/stardock-package.md` 最新规范为准：
 
 ```json
 {
@@ -69,12 +78,42 @@ Windows：
   "icon": "icon.png",
   "entry": "index.html",
   "permissions": ["lan", "storage"],
-  "lan": { "supported": true, "protocol": 1 }
+  "lan": { "supported": true, "protocol": 1 },
+  "provenance": {
+    "author": "用户同意的显示名（不知道就省略）",
+    "source": "ai-skill",
+    "createdAt": "2026-12-25T06:48:00Z",
+    "packageSha256": "<由打包工具计算，勿手填；算不了就省略>"
+  }
 }
 ```
 
-无 manifest 的普通 ZIP 照常导入。权限只声明页面真正需要的；
-手机端确认不可绕过，不要替用户预设已授权。
+provenance 溯源（推荐填）：`{author, source, createdAt, sharedBy,
+sharedAt, packageSha256, parentSha256}`。`source` 枚举
+`app`/`stardock-desktop` 等（App 内打包/分享）/`ai-skill`
+（AI 经 Skill 打包）/`website`/
+`cli`/`manual`/`unknown`；`packageSha256` 是除 provenance 外的
+规范化内容哈希（算法见规范），转分享只改 `sharedBy`/`sharedAt`
+不破哈希，改版重算并把旧哈希填 `parentSha256`。哈希只防篡改、
+不证明作者身份，不得编造作者或哈希，`sharedBy` 须经分享者同意。
+命令行打包校验：`tools/pack-stardock <文件夹> -o my-app.stardock
+--provenance source=ai-skill`（自动算哈希），
+`tools/pack-stardock --check my-app.stardock` 校验含哈希一致性。
+
+无 manifest 的普通 ZIP 与裸 HTML 照常导入。权限只声明页面真正
+需要的；手机端确认不可绕过，不要替用户预设已授权。
+
+交付话术模板（默认 .stardock 版，照此填空）：
+
+> 做好了：**《应用名》v1.0.0**，一个 `.stardock` 包。在电脑版
+> 拖进来或双击打开即可运行；发到手机就点开文件用星坞打开
+> （Android 点开不顺时在星坞 App 内选文件导入），核对名称、
+> 权限（storage、lan）和来源后确认。包里带图标、版本和溯源
+> 信息（哈希指纹 `a3ec3065…`），转分享给别人对方能看清来路，
+> 将来上架官方精选也是这个格式。想要裸 HTML/源码也行，说一声。
+
+哈希指纹只在真算出 `packageSha256` 时写前 8 位，没算就删掉该句；
+不说「官方认证/绝对安全」。
 
 ## 4. 手机界面模拟预览（开发用途）
 
@@ -108,8 +147,10 @@ AI 帮用户走一条龙的标准步骤：
    中文默认文案。用到联机才接 `window.StarDockLAN`（见 §5）。
 2. **电脑端自检**：先在电脑版手机界面模拟里预览（尺寸/横竖屏/安全区），
    看控制台报错、点一遍主要交互，修好再推，不要把明显坏的页面推上手机。
-3. **打包**：用电脑版选该 HTML/文件夹/ZIP 打包成 `.stardock`
-   （manifest 自动生成，见 §3）；单包 ≤200MB，超了先压缩图片/媒体。
+3. **打包**：默认打包成 `.stardock` 再推送/交付（单文件也打包，
+   manifest 自动生成并带 provenance，见 §3；电脑版打包
+   `source=stardock-desktop`，AI 用工具打包 `source=ai-skill`）；
+   单包 ≤200MB，超了先压缩图片/媒体。用户明确要裸 HTML 时照给。
 4. **推送，二选一**：
    - 直推：电脑与手机同一 Wi-Fi、手机星坞在前台，电脑版发现手机
      （mDNS `_stardock-dev._tcp`）后选目标发送；
@@ -160,6 +201,8 @@ App 设置页含 GitHub 仓库/Releases/Issues 链接；启动自动+手动检�
 - 试验性功能（局域网联机、一条龙推送/热同步）必须标注试验性与明文传输，不编造未实现能力（如跨网推送、加密、静默导入）。
 - 手机端导入确认与自动同步勾选永远由用户本人在手机上操作，不代点、不绕过。
 - 商业使用引导联系作者授权（仓库 Issue 模板），不公开私人联系方式。
+- provenance 如实填写：不编造作者身份与哈希，不把哈希说成身份
+  证明或官方认证；`sharedBy` 未经分享者同意不填。
 
 ## English summary
 
@@ -167,8 +210,17 @@ StarDock desktop (unsigned DMG/EXE from official Releases only) runs imported
 HTML/ZIP sites in isolated multi-profiles, simulates phone viewports for dev
 preview, offers experimental LAN multiplayer (protocol v1, mDNS + TCP
 newline-JSON + 4-digit pairing code, plaintext — trusted Wi-Fi only) via
-`window.StarDockLAN`, and an experimental dev-to-phone pipeline: package
-HTML/folder/ZIP as `.stardock` on desktop, push over LAN or QR-import to
-the phone (user confirms on-device, SHA-256 checked), opt-in hot-sync
-refresh, then verify on the real device (docs/dev-to-phone.en.md). Noncommercial license: personal use free, commercial
-use requires the author's written authorization.
+`window.StarDockLAN`, and an experimental dev-to-phone pipeline.
+`.stardock` is the official default format: AI deliverables and in-app
+sharing package as `.stardock` by default (icon/name/version, permission
+confirmation, LAN marking, provenance traceability — `source: "app"`
+or `"ai-skill"`, `packageSha256` computed by the packer, never
+fabricated; a hash proves integrity, not identity), and future
+official curated listing requires it — but it is essentially the same
+HTML site plus a manifest, so bare HTML/ZIP import unrestricted and
+is handed over whenever the user asks. Dev-to-phone: package
+HTML/folder/ZIP as `.stardock` on desktop, push over LAN or QR-import
+to the phone (user confirms on-device, SHA-256 checked), opt-in
+hot-sync refresh, then verify on the real device
+(docs/dev-to-phone.en.md). Noncommercial license: personal use free,
+commercial use requires the author's written authorization.

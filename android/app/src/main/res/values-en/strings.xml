@@ -402,4 +402,23 @@
     <string name="import_duplicate_entry">The ZIP contains duplicate entries, so its contents cannot be confirmed. Rejected; your existing site is untouched.</string>
     <string name="import_too_deep">The ZIP folder nesting is too deep. Rejected; your existing site is untouched.</string>
     <string name="pkg_unknown_more">And %1$d more unknown permissions (will not be granted)</string>
+
+    <!-- Skill Center -->
+    <string name="skill_center">Skill Center</string>
+    <string name="skill_center_desc">Skills for your AI assistant: copy install instruction / share / open repo page</string>
+    <string name="skill_center_hint">Copy the install instruction and paste it to your AI assistant, or share it / open the repo Skill page. Nothing installs silently.</string>
+    <string name="skill_copy_install">Copy install instruction</string>
+    <string name="skill_share">Share</string>
+    <string name="skill_open_repo">Open repo Skill page</string>
+    <string name="skill_copied">Install instruction copied — paste it to your AI assistant</string>
+    <string name="skill_unknown">Unknown skill in the deep link — showing the Skill Center list</string>
+    <string name="skill_deep_confirm">Copy the install instruction for “%1$s”, or share it?</string>
+    <string name="skill_confirm_title">Confirm this Skill?</string>
+    <string name="skill_confirm_body">%1$s\nOnly shows SKILL.md for copy/share. No code in the package is executed and nothing installs automatically.</string>
+    <string name="skill_view">View content</string>
+    <string name="skill_copy_md">Copy SKILL.md</string>
+    <string name="skill_md_copied">SKILL.md copied</string>
+    <string name="skill_import_failed">Cannot import this Skill package: %1$s</string>
+    <string name="pkg_provenance">Source: %1$s · Shared by: %2$s · %3$s · Hash %4$s</string>
+    <string name="pkg_provenance_unknown">Source: unknown (legacy package, no provenance)</string>
 </resources>
