@@ -6,7 +6,7 @@
 
 ## Why is the IPA unsigned?
 
-iOS only installs apps with a valid signature, and a signature is bound to the **signer's own certificate/account** — it cannot be shipped with an open-source project. Bundling a developer's certificate would be unsafe and against Apple's rules. So this project (like most open-source iOS projects) publishes an **unsigned IPA** that you sign with your own certificate or Apple ID before installing. This is called self-signing / sideloading.
+iOS only installs apps with a valid signature, and a signature is bound to the **signer's own certificate/account** — it cannot be shipped with a source-available project. Bundling a developer's certificate would be unsafe and against Apple's rules. So this project (like most source-available iOS projects) publishes an **unsigned IPA** that you sign with your own certificate or Apple ID before installing. This is called self-signing / sideloading.
 
 > This project does not provide or sell certificates and has no partnership with any certificate seller. Certificate sourcing and revocation risk are your own responsibility.
 

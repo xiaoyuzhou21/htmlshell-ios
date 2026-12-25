@@ -67,8 +67,8 @@ Installing over an existing copy keeps your profiles and data (bundle / package 
 ### iOS: signing the unsigned IPA
 
 iOS only installs signed apps, and signing is tied to *your own* certificate
-or Apple ID, so this project ships an unsigned IPA like most open-source iOS
-projects. Recommended open-source signing tools:
+or Apple ID, so this project ships an unsigned IPA like most
+source-available iOS projects. Recommended open-source signing tools:
 
 - **[Feather](https://github.com/claration/Feather)** (GPL-3.0) — you already
   have a `.p12` + `.mobileprovision` certificate: sign on-device.

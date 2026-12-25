@@ -241,7 +241,7 @@ UI 行为（选择器、星坞、玻璃材质、真机切语言）无法在 Linu
 - `Info.plist` / `PrivacyInfo.xcprivacy` — 权限声明与隐私清单。
 - `LICENSE` — PolyForm Noncommercial 1.0.0（个人自用免费，商业需作者书面授权）。`THIRD_PARTY_NOTICES.md` — 借鉴出处声明。
 
-## 开源与素材说明
+## 源码开放（非商业许可）与素材说明
 
 本项目以 PolyForm Noncommercial License 1.0.0 发布（见 `LICENSE`，
 Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock）：个人自用免费，
@@ -433,7 +433,7 @@ a real iPhone using the checklist in the bundled release notes.
 - `LICENSE` — PolyForm Noncommercial 1.0.0 (free for personal use; commercial use needs written permission). `THIRD_PARTY_NOTICES.md` — credits (with English
   summary).
 
-## Open source & assets
+## Source-available (noncommercial) & assets
 
 PolyForm Noncommercial License 1.0.0 (Copyright © 2026 xiaoyuzhou21 /
 星坞 StarDock): free for personal use; commercial use requires written

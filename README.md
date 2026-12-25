@@ -5,7 +5,7 @@
 # 星坞 StarDock
 
 **给你的 HTML，在手机上一个停靠的坞。**
-在 iPhone 与 Android 上运行本地 HTML 的源码公开的空壳 App（自用免费，商用需作者书面授权） —— 不用电脑、不用重新打包，App 内导入即可打开。
+在 iPhone 与 Android 上运行本地 HTML 的源码开放（source-available，非商业许可）空壳 App（自用免费，商用需作者书面授权） —— 不用电脑、不用重新打包，App 内导入即可打开。
 
 [简体中文](README.md) · [English](README.en.md)
 
@@ -80,7 +80,7 @@ https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json
 ### iOS：未签名 IPA 怎么自签
 
 iOS 只允许安装带签名的 App，而签名绑定的是**你自己的**证书或 Apple ID，
-无法随开源项目分发，所以本项目和绝大多数开源 iOS 项目一样只发未签名 IPA。
+无法随源码开放项目分发，所以本项目和绝大多数公开源码的 iOS 项目一样只发未签名 IPA。
 推荐的开源自签工具：
 
 - **[Feather](https://github.com/claration/Feather)**（GPL-3.0）— 已有

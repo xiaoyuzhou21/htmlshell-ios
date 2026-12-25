@@ -1,7 +1,7 @@
 # 星坞 StarDock 第五版电脑版选型报告
 
 > 调研日期：2026-12-25 · 范围：Mac DMG + Windows EXE、局域网组网（`docs/lan-protocol.md` v1：mDNS `_stardock._tcp` + TCP newline-JSON + 4 位配对码）、导入 HTML/ZIP、多开配置（存储隔离）、模拟手机界面预览。
-> 约束：本机 Linux 有 Node 24 / Python 3.12，无 Rust/Go/Swift/.NET 工具链；出包靠 GitHub Actions macos/windows runner；项目 MIT 开源、中文默认双语。
+> 约束：本机 Linux 有 Node 24 / Python 3.12，无 Rust/Go/Swift/.NET 工具链；出包靠 GitHub Actions macos/windows runner；项目源码开放（source-available，非商业许可 PolyForm Noncommercial，自用免费、商用需授权）、中文默认双语。
 > 本报告只做选型，不写应用代码。版本/许可证/价格经 web 检索核实（来源见文末），包体积为各项目官方口径或公开空应用基准，非星坞实测，落地时须以 CI 实测为准。
 
 ## 结论先行
@@ -94,7 +94,7 @@
 **框架不决定签名成本，五条路线签名现实完全相同：**
 
 - **macOS**：无免费路线。Developer ID 签名 + Apple 公证需要 Apple Developer Program（**99 美元/年**）；免费 Apple ID 的开发证书不能用于公证分发。未签名/未公证的 DMG：macOS 15 Sequoia 起右键→打开的绕过已被 Apple 移除，用户须到「系统设置 → 隐私与安全性 → 仍要打开」手动放行，且每次换新版可能再拦。注意：现有 iOS 自签用的 p12 证书**不等于** Developer ID Application 证书，不能假设可复用，须先核证书类型（只核类型，不索要密码/私钥）。
-- **Windows**：未签名 EXE 会触发 SmartScreen「Windows 已保护你的电脑」，用户点「更多信息 → 仍要运行」可装。签名路线三选一：① **SignPath Foundation 免费开源计划**——星坞是 MIT 公开仓库 + GitHub Actions 构建，符合其典型资格（OSI 许可证、公开仓库、透明 CI），发布者显示为 SignPath Foundation、每版需人工批准、须加指定致谢文案；**这是本项目最现实的零成本路线，建议第五版立项即申请**（审批需时，不要等发版前）；② 传统 OV 证书（微软文档口径约 150–300 美元/年，价格随 CA 浮动，且密钥须放硬件 token 或云 HSM，CI 接入更麻烦）；③ Microsoft Artifact Signing 约 9.99 美元/月，但**个人开发者仅限美国/加拿大**，若维护者不在美加则此路不通（组织资格地区亦有限）。
+- **Windows**：未签名 EXE 会触发 SmartScreen「Windows 已保护你的电脑」，用户点「更多信息 → 仍要运行」可装。签名路线三选一：① **SignPath Foundation 免费开源计划**——其资格要求 OSI 开源许可证；星坞现为源码开放的非商业许可（PolyForm Noncommercial，非 OSI 开源），**大概率不符合该计划资格，此路基本不通**（除非日后改回 OSI 许可证再评估）；② 传统 OV 证书（微软文档口径约 150–300 美元/年，价格随 CA 浮动，且密钥须放硬件 token 或云 HSM，CI 接入更麻烦）；③ Microsoft Artifact Signing 约 9.99 美元/月，但**个人开发者仅限美国/加拿大**，若维护者不在美加则此路不通（组织资格地区亦有限）。
 - **自动更新与签名绑定**：macOS 自动更新要求签名；未签名阶段不要承诺自动更新，改为应用内提示新版 + 跳转下载页。
 
 **标注口径（硬性，README/Release/官网下载区三处一致，中英双语）：**
