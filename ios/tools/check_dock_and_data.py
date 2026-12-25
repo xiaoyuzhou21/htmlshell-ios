@@ -59,8 +59,8 @@ for tag in range(7):
     check(f'case {tag}:' in tap, f'dockButtonTapped handles tag {tag}')
 check('exitToHome' in tap, 'Home key (tag 3) wired to exitToHome')
 check('resumeCurrentSite' in tap, 'Back on Home resumes the site')
-check('没有上一页，已保存并回到主页' in tap,
-      'Back with no history exits to Home (not a dead key)')
+check('返回键：没有上一页，弹出退出选择' in tap,
+      'Back with no history shows exit choices (not a dead key)')
 check('goBack' in tap and 'goForward' in tap, 'Back/Forward use web history')
 check('presentImportSheet' in tap and 'presentProfileManager' in tap
       and 'presentSettings' in tap, 'Import/Profiles/Settings wired')

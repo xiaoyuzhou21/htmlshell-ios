@@ -359,7 +359,6 @@
 "切到后台" = "backgrounding";
 "切换网页身份" = "switching web identity";
 "切换配置" = "switching profile";
-"已保存并回到主页，站点与数据都保留" = "Saved and back Home — your site and data are kept";
 "已回到上次页面" = "Back to your last page";
 "已在主页，先导入站点即可开始" = "Already on Home — import a site to get started";
 "已恢复表单快照 %ld 项" = "Restored %ld form fields from snapshot";
@@ -368,12 +367,10 @@
 "数据落盘（%@）：localStorage 写入验证 %@，表单快照 %ld 项，cookie %ld 个" = "Data flush (%@): localStorage write check %@, %ld form fields snapshotted, %ld cookies";
 "数据落盘（%@）：页面未及时响应，已按超时继续（数据存储本身为持久化）" = "Data flush (%@): page did not respond in time, continued after timeout (storage itself is persistent)";
 "未通过（页面可能禁用了存储）" = "failed (the page may have storage disabled)";
-"没有上一页，已保存并回到主页" = "No previous page — saved and back Home";
 "点星星展开「返回 / 主页」等按键，静置会自动淡出贴边" = "Tap the star to expand Back / Home and more; it fades to the edge when idle";
 "返回" = "Back";
 "返回上一页" = "Back to previous page";
 "返回键：主页上继续打开站点" = "Back key: resume site from Home";
-"返回键：没有上一页，回主页" = "Back key: no previous page, exit to Home";
 "返回键：网页历史后退" = "Back key: web history back";
 "还没有站点，先导入即可开始" = "No site yet — import one to get started";
 "退出到主页" = "Exit to Home";
