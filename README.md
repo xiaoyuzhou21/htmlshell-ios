@@ -5,7 +5,7 @@
 # 星坞 StarDock
 
 **给你的 HTML，在手机上一个停靠的坞。**
-在 iPhone 与 Android 上运行本地 HTML 的开源空壳 App —— 不用电脑、不用重新打包，App 内导入即可打开。
+在 iPhone 与 Android 上运行本地 HTML 的源码公开的空壳 App（自用免费，商用需作者书面授权） —— 不用电脑、不用重新打包，App 内导入即可打开。
 
 [简体中文](README.md) · [English](README.en.md)
 
@@ -66,7 +66,7 @@ https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json
 不想自签可用 [PWA 轻量版](https://xiaoyuzhou21.github.io/htmlshell-ios/pwa/)。
 分发渠道与 Android 正式签名注意事项见 [docs/distribution.md](docs/distribution.md)。
 
-到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.6 / Android 1.5 / 电脑版 1.0**，对应 Release `v3.7.0`）：
+到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.9.1 / Android 1.7.1 / 电脑版 1.2.1**，对应 Release `v3.9.1`）：
 
 | 平台 | 系统要求 | 安装包 | 安装方式 |
 | --- | --- | --- | --- |

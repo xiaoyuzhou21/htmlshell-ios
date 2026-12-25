@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.9.1 — LAN 方言收敛（iOS 3.9.1 / Android 1.7.1 / 桌面 1.2.1）
+
+- 修复桌面建房 + Android 加入必失败（welcome 缺 v）、lan-party.html 移动端发不出消息（state 形状不一致）
+- iOS 房主配对码限流、异步写 + 背压、心跳统一；三端自动重连 + resumeToken、错误码统一
+- 护城河示例库 6 精品与战略/路线图/FAQ 文档入仓；Android 边缘内滑 P1 修复
+- 协议标准文档与测试向量（53 条）入仓，桌面向量认证 55 passed
+
 ## v3.9.0 — 电脑开发→手机直接导入一条龙（iOS 3.9 / Android 1.7 / 桌面 1.2）
 
 - 桌面「发送到手机」：HTML/ZIP/文件夹/.stardock 自动打包（manifest 自动生成），mDNS 发现手机一键推送、手动 IP 与扫码一次性链接三兜底，记住上次设备/项目，文件变化热同步
@@ -11,10 +18,7 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased] - Desktop 1.0.1 (LAN convergence)
-
-Desktop app version 1.0.0 → 1.0.1 (patch). iOS / Android versions unchanged
-(coordinated separately). Not yet released; cross-device smoke pending.
+## Desktop LAN convergence detail (shipped in v3.9.1, desktop 1.2.1)
 
 - **Desktop LAN protocol convergence (v1 + v1.1 backward-compatible)**:
   `welcome` now carries `v/id/host/caps/resumeToken` (fixes desktop-host +

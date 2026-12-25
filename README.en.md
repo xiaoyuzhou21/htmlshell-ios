@@ -5,7 +5,7 @@
 # StarDock 星坞
 
 **A dock on your phone for your own HTML.**
-An open-source empty-shell app for running local HTML on iPhone & Android — no computer, no repackaging, just import inside the app.
+A source-available empty-shell app (free for personal use; commercial use requires written permission) for running local HTML on iPhone & Android — no computer, no repackaging, just import inside the app.
 
 [简体中文](README.md) · [English](README.en.md)
 
@@ -53,7 +53,7 @@ a dock where your star of a page can berth and shine.
 ## Download & install
 
 Get the latest build from [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
-(current polished-packaging release: **iOS 3.3 / Android 1.2.1**, Release `v3.3.0`):
+(current release: **iOS 3.9.1 / Android 1.7.1 / Desktop 1.2.1**, Release `v3.9.1`):
 
 | Platform | Requires | Package | Install |
 | --- | --- | --- | --- |

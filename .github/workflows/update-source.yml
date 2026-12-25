@@ -58,14 +58,18 @@ jobs:
               f.write("\n")
           print(f"apps.json -> {version} {ipa['size']} bytes {url}")
           PY
+      - name: Sync README / install-page version lines
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/sync-versions.py
       - name: Commit if changed
         run: |
-          if git diff --quiet apps.json; then
-            echo "apps.json already up to date."
+          if git diff --quiet; then
+            echo "apps.json and version lines already up to date."
           else
             git config user.name "xiaoyuzhou21"
             git config user.email "220328176+xiaoyuzhou21@users.noreply.github.com"
-            git add apps.json
-            git commit -m "chore: 自动更新 AltStore 源 apps.json"
+            git add apps.json README.md README.en.md docs/index.html
+            git commit -m "chore: 自动更新 AltStore 源与全站版本号"
             git push origin main
           fi
