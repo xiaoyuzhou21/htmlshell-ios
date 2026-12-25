@@ -1,4 +1,10 @@
-# Community testing / 社区测试说明
+<img src="../assets/hero.png" alt="星坞 StarDock" width="100%">
+
+# 星坞 StarDock Android 社区测试说明 / Community testing
+
+[简体中文](../README.md) · [English](../README.en.md) · [项目主页 / Project home](https://github.com/xiaoyuzhou21/htmlshell-ios)
+
+<sub>本页为中英双语单文件 / This page is bilingual in a single file.</sub>
 
 > ⚠️ **EXPERIMENTAL — this Android build has only been lightly verified
 > on an emulator (plus limited real-device feedback); potential issues
@@ -20,8 +26,8 @@ Please tick off what you tried / 请逐项试并反馈结果：
 - [ ] Install the APK (debug-signed) / 安装 APK（debug 签名）
 - [ ] First launch shows the guide page + experimental banner /
       首次打开显示引导页和实验版横幅
-- [ ] Language follows system (zh / en; others fall back to English) /
-      语言跟随系统（中文/英文，其他回退英文）
+- [ ] Language follows system (zh / en; others fall back to Chinese (default)) /
+      语言跟随系统（中文/英文，其他回退中文（默认））
 - [ ] Import a single `.html` via the file picker — file is selectable /
       文件选择器导入单个 `.html`，文件可选
 - [ ] Import a `.zip` whole site (css/js/images relative paths work) /
@@ -30,7 +36,7 @@ Please tick off what you tried / 请逐项试并反馈结果：
 - [ ] ZIP with `index.html` in a subfolder / `index.html` 在子目录的 ZIP
 - [ ] Paste-HTML import / 粘贴代码导入
 - [ ] URL import (.zip and .html) / 链接导入（zip 和 html）
-- [ ] Share/open an .html or .zip from another app into HTMLShell /
+- [ ] Share/open an .html or .zip from another app into StarDock /
       从其他 App 分享/打开 html 或 zip 进来
 - [ ] localStorage persists after killing and reopening the app /
       杀 App 重开后 localStorage 还在
@@ -61,7 +67,7 @@ Please tick off what you tried / 请逐项试并反馈结果：
 ```
 Device / 机型:
 Android version / Android 版本:
-HTMLShell version: 1.0 (experimental)
+StarDock Android version: 1.2 (experimental)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:

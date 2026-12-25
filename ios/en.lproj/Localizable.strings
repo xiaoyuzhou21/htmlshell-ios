@@ -394,3 +394,5 @@
 "配置数据存储创建异常，已回退默认存储：%@" = "Profile data store creation raised, fell back to default store: %@";
 "配置目录创建失败，请检查剩余空间后重试。原有配置与数据未受影响。" = "Could not create the profile directory. Check free space and retry. Existing profiles and data are unaffected.";
 "默认配置目录创建失败，使用内存配置启动" = "Default profile directory creation failed; starting with an in-memory profile";
+"没有匹配的配置" = "No matching profiles";
+"换个关键词试试，或点右上角新建配置。" = "Try another keyword, or tap + to create a profile.";

@@ -1,4 +1,4 @@
-# 星坞 StarDock v3.2.3 — 源码
+# 星坞 StarDock v3.3 — 源码
 
 **星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
@@ -7,9 +7,20 @@
 iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.2.3（build 323），
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.3（build 330），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
+
+v3.3 更新：**精致化升级，液态玻璃攻坚**。设计系统落地（深蓝
+`#0A0F24→#16204A` / 雾蓝白 `#F4F7FF→#E8EEFC` 渐变+双光晕、奶油黄
+`#FFE9A8`、薄荷 `#7FE7C4`、卡片 24/按键 18/胶囊全圆连续圆角、
+28/20/15/13 字体层级）；玻璃重做为多层材质（systemMaterial +
+vibrancy 底、135° 渐变填充透色、140° 五色标镜面描边、115° 斜向
+光泽、内暗部、柔和投影），悬浮坞展开过冲形变+按键 24ms 错峰、
+按下 0.96 受压反馈、星星呼吸（尊重减少动态效果）。iOS 15 公开
+API 近似实现，无私有滤镜；功能逻辑（按键接线/导入选择器/多开
+单独存储/退出数据保留/中文默认双语）与 3.2.3 完全一致，覆盖
+升级保留数据。
 
 v3.2.3 更新：**App 正式定名「星坞 StarDock」**（原名「HTML空壳 /
 HTML Shell」）。中文系统桌面显示「星坞」，英文系统显示「StarDock」，
@@ -122,7 +133,7 @@ v3.1 修复与升级：
 # 1) 准备 SDK（示例：theos 的 sdks 仓库，体积较大，只取需要的版本）
 git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
 # 2) 构建主包（未签名 arm64 IPA）
-SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.2.3-unsigned.ipa
+SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.3-unsigned.ipa
 # 可选：克隆包（桌面多图标，不同 Bundle ID / 独立沙盒）
 SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build_all.sh outdir
 ```
@@ -196,7 +207,7 @@ UI 行为（选择器、星坞、玻璃材质、真机切语言）无法在 Linu
 
 <a id="english"></a>
 
-# 星坞 StarDock v3.2.3 — Source
+# 星坞 StarDock v3.3 — Source
 
 **星坞 StarDock · HTML runner shell**（HTML 运行空壳）
 
@@ -207,7 +218,7 @@ ZIP / folders / links / clipboard / pasted code inside the app and the
 whole site loads fully parsed; multiple in-app profiles, each with
 separate storage. Produces an **unsigned IPA** that you sign on-device
 with your own p12 certificate (e.g. via a sideloading signer) — no
-computer needed. Bundle ID `com.mystar.htmlshell`, version 3.2.3 (build 323);
+computer needed. Bundle ID `com.mystar.htmlshell`, version 3.3 (build 330);
 installing over the old version upgrades in place and keeps all
 profiles and data. Minimum iOS 15; per-profile `WKWebsiteDataStore`
 needs iOS 17+ (older versions isolate by separate origin).
@@ -234,6 +245,16 @@ outside the app. Existing profile names are never renamed; only new
 default names follow the current language (配置N / Profile N).
 Verify completeness with `python3 tools/check_localizations.py`
 (also run by `tests/run_tests.sh`).
+
+v3.3: **polish release, liquid-glass overhaul**. Design system
+(deep-navy / mist blue-white gradients with dual glows, cream
+#FFE9A8, mint #7FE7C4, 24/18/full-round continuous corners,
+28/20/15/13 type scale); glass rebuilt as a layered material
+(systemMaterial + vibrancy, 135-degree gradient fill, 140-degree
+five-stop specular rim, 115-degree sheen, inner shade, soft
+shadow); dock expand overshoot morph with 24ms key stagger, 0.96
+press feedback, breathing star (Reduce Motion respected). iOS 15
+public APIs only; functional behaviour identical to 3.2.3.
 
 v3.2.3: **renamed 星坞 StarDock** (formerly "HTML空壳 / HTML Shell"). Chinese systems show 星坞 on the Home screen, English systems show StarDock, other languages fall back to 星坞 (Chinese base values in Info.plist + zh-Hans/en InfoPlist.strings, both CFBundleDisplayName and CFBundleName; Chinese remains the default language). In-app names (guide title, Settings/About, profiles) match, with the subtitle "HTML runner shell" (HTML 运行空壳). Bundle ID `com.mystar.htmlshell` and the internal executable name `HTMLShell` are unchanged, so installing over the old version upgrades in place and keeps all data. The v3.2.2 icon is kept: the cream-yellow origami star docked on a liquid-glass floating dock, mint scarf, deep navy — a star with a dock to moor at, matching the name. No functional change from v3.2.2.
 
@@ -316,7 +337,7 @@ commit it — see `.gitignore`).
 
 ```bash
 git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
-SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.2.3-unsigned.ipa
+SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.3-unsigned.ipa
 # Optional clone IPAs (separate bundle IDs / sandboxes):
 SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build_all.sh outdir
 ```

@@ -1,44 +1,65 @@
-# StarDock — run local HTML on iPhone & Android
+<div align="center">
+
+<img src="assets/hero.png" alt="StarDock — a cream-yellow origami star with a mint scarf, docked on a liquid-glass bar over deep navy" width="100%">
+
+# StarDock 星坞
+
+**A dock on your phone for your own HTML.**
+An open-source empty-shell app for running local HTML on iPhone & Android — no computer, no repackaging, just import inside the app.
 
 [简体中文](README.md) · [English](README.en.md)
 
-An open-source **empty-shell app** for running your own local HTML on your
-phone. It starts empty — you import HTML **inside the app**, no computer and
-no repackaging needed. Import a single `.html` file or a whole-site `.zip`
-(css/js/images included), and it is parsed and loaded in full.
+[![License: MIT](https://img.shields.io/github/license/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
+[![iOS 15+](https://img.shields.io/badge/iOS-15%2B-0b2a4a?style=flat-square&logo=apple&logoColor=white)](#download--install)
+[![Android 9+ · experimental](https://img.shields.io/badge/Android-9%2B_%C2%B7_experimental-0b2a4a?style=flat-square&logo=android&logoColor=7fe3c3)](#download--install)
+[![Chinese by default · bilingual](https://img.shields.io/badge/Chinese_by_default-bilingual_UI-0b2a4a?style=flat-square)](#features)
 
-> ⚠️ **Android build is EXPERIMENTAL — only lightly verified on an
-> emulator (plus limited real-device feedback); potential issues may
-> exist. Community real-device testing is warmly invited.**
-> Please try the checklist in [docs/testing-android.md](docs/testing-android.md)
-> and report results via [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
-> (device model / Android version / what happened).
+</div>
+
+> ⚠️ **The Android build is EXPERIMENTAL — only lightly verified on an emulator (plus limited real-device feedback); potential issues may exist. Community real-device testing is warmly invited.**
+> Please try the checklist in [docs/testing-android.md](docs/testing-android.md) and report results via
+> [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues) (device model / Android version / what happened).
+
+StarDock starts **empty**: no web content is preinstalled, and all of your HTML is
+imported **inside the app**. Import a single `.html` file or a whole-site `.zip`
+(css / js / images included) and it is parsed and loaded in full —
+a dock where your star of a page can berth and shine.
 
 ## Features
 
-- **In-app import** — `.html` / `.htm` / `.zip` whole site / folder (iOS) /
-  URL / clipboard / paste code. Automatic `index.html` discovery, Chinese
-  (GBK) filenames, path-traversal protection, staging + rollback on failure.
-- **Full parsing** — relative paths, `localStorage`, cookies, fetch, media
-  playback, JS dialogs, file upload/download, camera/mic/location prompts.
-- **Multi-open profiles, separate storage** — create / switch / rename /
-  delete profiles inside one app; each profile keeps its own files and web
-  data, fully isolated.
-- **Liquid-glass floating dock** — native buttons (back / forward / reload /
-  import / profiles / settings), auto-hide / always-show / fully-hidden
-  modes, drag to either edge, position remembered. Never blocks content.
-- **Bilingual UI** — Simplified Chinese + English, follows system language;
-  other languages fall back to English.
-
-## Download
-
-Get the latest build from
-[Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases):
-
-| Platform | File | Install |
+| | Feature | Details |
 | --- | --- | --- |
-| iOS 15+ | `HTMLShell-3.1-unsigned.ipa` | Unsigned — sign it yourself, see the [signing guide](docs/signing-guide.md) |
-| Android 9+ (API 28+) | `HTMLShell-android-1.0-debug.apk` | Debug-signed, installs directly. **Experimental, community testing invited** |
+| 📥 | **In-app import** | `.html` / `.htm` / `.zip` whole site / folder (iOS) / URL / clipboard / paste code; automatic `index.html` discovery, Chinese (GBK) filenames, path-traversal protection, staging + rollback so a failed import never breaks the existing site |
+| 🧩 | **Full parsing** | Relative paths, `localStorage`, cookies, fetch, media playback, JS dialogs, file upload / download, camera / mic / location prompts — whole sites run as-is |
+| 🗂️ | **Multi-open profiles, separate storage** | Create / switch / rename / delete profiles inside one app; each profile keeps its own files and web data, fully isolated |
+| 🫧 | **Liquid-glass floating dock** | Native buttons (back / forward / reload / home / import / profiles / settings); exiting via back or home never loses data; auto-hide / always-show / fully-hidden modes, drag to either edge, position remembered, never blocks content |
+| 🌏 | **Bilingual UI** | Simplified Chinese (default) + English, follows system language; other system languages fall back to Chinese |
+| ✍️ | **Self-signing friendly** | iOS ships as an unsigned IPA you sign with your own certificate or free Apple ID (see below); Android is a debug-signed APK that installs directly |
+
+## Screenshots
+
+> The images below are **design mockups, not device screenshots**（设计稿，非真机截图）, shown to illustrate the UI and brand. The actual interface is what you see in the app.
+
+<div align="center">
+
+| Import | Profiles | Liquid-glass dock |
+| --- | --- | --- |
+| <img src="assets/mockup-import.png" alt="Design mockup: import screen (not a device screenshot)" width="240"> | <img src="assets/mockup-profiles.png" alt="Design mockup: profiles screen (not a device screenshot)" width="240"> | <img src="assets/mockup-dock.png" alt="Design mockup: liquid-glass floating dock (not a device screenshot)" width="240"> |
+
+</div>
+
+## Download & install
+
+Get the latest build from [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
+(current polished-packaging release: **iOS 3.3 / Android 1.2.1**, Release `v3.3.0`):
+
+| Platform | Requires | Package | Install |
+| --- | --- | --- | --- |
+| iOS | iOS 15+ | Unsigned IPA | Sign it yourself — see below and the [signing guide](docs/signing-guide.md) |
+| Android | Android 9+ (API 28+) | Debug-signed APK | Installs directly. **Experimental — only lightly verified on an emulator; community real-device testing invited** |
+
+Installing over an existing copy keeps your profiles and data (bundle / package IDs unchanged).
 
 ### iOS: signing the unsigned IPA
 
@@ -55,13 +76,22 @@ projects. Recommended open-source signing tools:
 
 Step-by-step routes, limits and troubleshooting:
 **[docs/signing-guide.md](docs/signing-guide.md)**.
-Never send your certificate password to anyone.
+Never send your certificate password to anyone — this project will never ask
+for your certificate, password or tokens.
+
+### Android: experimental build
+
+The Android build is feature-aligned with iOS, but **only lightly verified on
+an emulator (plus limited real-device feedback); potential issues may exist**.
+Please run through [docs/testing-android.md](docs/testing-android.md) and
+report your device model, Android version and the failing step via
+[Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues).
 
 ## Build from source
 
 - **iOS** (Linux, no Xcode): clang + `ld64.lld` + a theos-style iPhoneOS SDK.
   See [ios/README.md](ios/README.md). CI builds the unsigned IPA on Ubuntu.
-- **Android** (no Android Studio/Gradle): JDK 17 + Android SDK 34,
+- **Android** (no Android Studio / Gradle): JDK 17 + Android SDK 34,
   `aapt2 + javac + d8 + zipalign + apksigner`. See
   [android/README.md](android/README.md). CI builds the debug APK.
 
@@ -71,13 +101,14 @@ Never send your certificate password to anyone.
 ios/       iOS app source (Objective-C, WKWebView)
 android/   Android app source (Java, WebView) — experimental
 docs/      signing guide (EN/中文), Android community testing checklist
+assets/    README hero, social preview and UI design mockups
 ```
 
 ## Contributing
 
 Bug reports, Android test reports and pull requests are welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md). Please never commit certificates,
-passwords or tokens.
+[CONTRIBUTING.md](CONTRIBUTING.md), in English or Chinese.
+Please never commit certificates, passwords or tokens.
 
 ## License
 
@@ -87,3 +118,11 @@ copied from GPL/AGPL or unlicensed projects. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 This project is not affiliated with Apple or Google.
+
+<div align="center">
+
+<img src="assets/icon-1024.png" alt="StarDock icon: cream-yellow origami star + mint scarf + liquid glass on deep navy" width="96">
+
+<sub>StarDock 星坞 · cream origami star + mint scarf · liquid glass · deep navy</sub>
+
+</div>

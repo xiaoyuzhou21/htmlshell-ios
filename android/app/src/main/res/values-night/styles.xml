@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 1.2 design system, dark: deep navy #0A0F24 -> #16204A,
+         cream #FFE9A8 primary accent, mint #7FE7C4 secondary accent.
+         On dark glass the pure accents are readable as text. -->
+    <style name="StarDockTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_bg</item>
+        <item name="android:statusBarColor">#0A0F24</item>
+        <item name="android:navigationBarColor">#101736</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">#7FE7C4</item>
+        <item name="android:textColorPrimary">#F5F7FF</item>
+        <item name="android:textColorSecondary">#9EF5F7FF</item>
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+
+    <style name="StarDockDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg</item>
+        <item name="android:windowAnimationStyle">@style/StarDockDialogAnim</item>
+        <item name="android:colorAccent">#7FE7C4</item>
+        <item name="android:textColorPrimary">#F5F7FF</item>
+        <item name="android:textColorSecondary">#9EF5F7FF</item>
+        <item name="android:buttonBarButtonStyle">@style/StarDockDialogButton</item>
+    </style>
+
+    <style name="StarDockDialogButton"
+        parent="@android:style/Widget.Material.Button.Borderless.Colored">
+        <item name="android:textColor">#7FE7C4</item>
+        <item name="android:textSize">15sp</item>
+        <item name="android:fontFamily">sans-serif-medium</item>
+    </style>
+
+    <style name="StarDockDialogAnim">
+        <item name="android:windowEnterAnimation">@anim/dialog_enter</item>
+        <item name="android:windowExitAnimation">@anim/dialog_exit</item>
+    </style>
+</resources>

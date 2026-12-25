@@ -9,9 +9,21 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.animation.Keyframe;
+import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
+import android.animation.ValueAnimator;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.Outline;
+import android.graphics.Typeface;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
@@ -22,10 +34,16 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Process;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
+import android.view.ViewOutlineProvider;
+import android.view.animation.AccelerateInterpolator;
+import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
+import android.graphics.RenderEffect;
 import android.view.View;
 import android.view.ViewGroup;
 import android.window.OnBackInvokedCallback;
@@ -70,9 +88,13 @@ import java.util.Locale;
  * emulator, may contain potential issues; community testing on real
  * devices is welcome).
  * Empty shell: import HTML/ZIP inside the app, multi-open profiles with
- * separate storage, liquid-glass style floating dock (translucent +
- * highlight stroke approximation — Android framework has no backdrop
- * blur for arbitrary views).
+ * separate storage, liquid-glass floating dock. 1.2/1.2.1 glass: on API 31+
+ * the dock gets a real RenderEffect backdrop blur + saturation boost
+ * (snapshot of what is behind it, refreshed on every expand — the
+ * framework has no live backdrop-blur API for arbitrary views); below
+ * API 31 it degrades to translucent navy glass. All glass surfaces
+ * share Glass.java: gradient rim light, specular sheen, inner
+ * shadow/highlight and continuous (squircle) corners.
  */
 public class MainActivity extends Activity {
     private static final int REQ_IMPORT = 1001;
@@ -88,7 +110,14 @@ public class MainActivity extends Activity {
     private TextView guideProfile;
     private ProgressBar progress;
     private Button dockHandle;
-    private LinearLayout dockPanel;
+    private FrameLayout dockPanel;
+    private LinearLayout dockContent;
+    private View dockBackdrop;
+    private View dockGlassOverlay;
+    private TextView guideStar;
+    private TextView guideStatus;
+    private boolean darkMode = true;
+    private boolean starBreathing = false;
     private View edgeStrip;
     private View customView;
     private WebChromeClient.CustomViewCallback customCallback;
@@ -112,6 +141,9 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         CrashLog.setLastOp("main-oncreate");
+        darkMode = (getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
         prefs = getSharedPreferences(ShellApp.PREFS, MODE_PRIVATE);
         profiles = new Profiles(this);
         String curId = prefs.getString(ShellApp.KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
@@ -128,7 +160,9 @@ public class MainActivity extends Activity {
         site = new LocalSite(profiles.wwwDir(current.id), current.entry);
 
         root = new FrameLayout(this);
-        root.setBackgroundColor(Color.rgb(16, 19, 31));
+        // Design-system gradient: deep navy (dark) / mist blue-white
+        // (light), via drawable + drawable-night.
+        root.setBackgroundResource(R.drawable.bg_gradient);
         try {
             web = buildWebView();
         } catch (Throwable e) {
@@ -146,6 +180,7 @@ public class MainActivity extends Activity {
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
+        progress.setProgressTintList(ColorStateList.valueOf(mint()));
         FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, dp(3));
         pp.gravity = Gravity.TOP;
@@ -477,7 +512,7 @@ public class MainActivity extends Activity {
             @Override
             public boolean onJsAlert(WebView view, String url, String message,
                                      final JsResult result) {
-                new AlertDialog.Builder(MainActivity.this)
+                builder()
                         .setMessage(message)
                         .setPositiveButton(R.string.ok, (d, i) -> result.confirm())
                         .setOnCancelListener(d -> result.cancel())
@@ -488,7 +523,7 @@ public class MainActivity extends Activity {
             @Override
             public boolean onJsConfirm(WebView view, String url, String message,
                                        final JsResult result) {
-                new AlertDialog.Builder(MainActivity.this)
+                builder()
                         .setMessage(message)
                         .setPositiveButton(R.string.ok, (d, i) -> result.confirm())
                         .setNegativeButton(R.string.cancel, (d, i) -> result.cancel())
@@ -500,11 +535,11 @@ public class MainActivity extends Activity {
             @Override
             public boolean onJsPrompt(WebView view, String url, String message,
                                       String defaultValue, final JsPromptResult result) {
-                final EditText input = new EditText(MainActivity.this);
+                final EditText input = glassInput(null, false);
                 input.setText(defaultValue == null ? "" : defaultValue);
-                new AlertDialog.Builder(MainActivity.this)
+                builder()
                         .setMessage(message)
-                        .setView(input)
+                        .setView(padInput(input))
                         .setPositiveButton(R.string.ok,
                                 (d, i) -> result.confirm(input.getText().toString()))
                         .setNegativeButton(R.string.cancel, (d, i) -> result.cancel())
@@ -538,7 +573,7 @@ public class MainActivity extends Activity {
             @Override
             public void onGeolocationPermissionsShowPrompt(
                     final String origin, final GeolocationPermissions.Callback callback) {
-                new AlertDialog.Builder(MainActivity.this)
+                builder()
                         .setMessage(R.string.geo_prompt)
                         .setPositiveButton(R.string.allow, (d, i) -> {
                             requestPermissionsIfNeeded(new String[]{
@@ -641,7 +676,7 @@ public class MainActivity extends Activity {
     }
 
     private void promptExternal(final Uri uri) {
-        new AlertDialog.Builder(this)
+        builder()
                 .setMessage(getString(R.string.external_link_prompt, uri.toString()))
                 .setPositiveButton(R.string.open, (d, i) -> {
                     try {
@@ -658,68 +693,169 @@ public class MainActivity extends Activity {
 
     private View buildGuide() {
         ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.rgb(16, 19, 31));
+        // Transparent: the root design-system gradient shows through,
+        // and the glass card below tints it (background colour bleed).
+        scroll.setBackgroundColor(Color.TRANSPARENT);
+        scroll.setFillViewport(true);
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(28), dp(56), dp(28), dp(40));
+        // 20dp page margin (8dp grid), generous top for the status bar.
+        col.setPadding(dp(20), dp(48), dp(20), dp(40));
         scroll.addView(col);
 
+        // Experimental banner: amber glass pill-card, 13sp, readable in
+        // both modes (deep amber text on light, cream-amber on dark).
         TextView banner = text(getString(R.string.experimental_banner), 13,
-                Color.rgb(255, 209, 102));
-        banner.setBackground(glassDrawable(Color.argb(60, 255, 209, 102)));
-        banner.setPadding(dp(14), dp(10), dp(14), dp(10));
-        col.addView(banner, matchWrap(0, 0, 0, dp(24)));
+                amberText());
+        banner.setBackground(Glass.surface(new Glass.Spec(dp(18), dp(1),
+                darkMode ? Color.argb(46, 255, 233, 168)
+                        : Color.argb(90, 255, 233, 168),
+                darkMode ? Color.argb(26, 255, 209, 102)
+                        : Color.argb(56, 255, 209, 102),
+                darkMode).gloss(darkMode ? 52 : 80, 26)));
+        banner.setPadding(dp(16), dp(12), dp(16), dp(12));
+        banner.setLineSpacing(0, 1.15f);
+        col.addView(banner, matchWrap(0, 0, 0, dp(20)));
 
-        TextView star = text("★", 64, Color.rgb(255, 233, 168));
-        star.setGravity(Gravity.CENTER);
-        col.addView(star, matchWrap(0, 0, 0, dp(8)));
+        // Hero glass card (24dp continuous corners, 20dp inner padding):
+        // breathing star, 28sp bold title, 15sp subtitle, profile chip,
+        // empty-state / site-ready status line.
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setGravity(Gravity.CENTER_HORIZONTAL);
+        hero.setBackground(Glass.surface(glassSpec(24, true)));
+        hero.setElevation(dp(10));
+        hero.setPadding(dp(20), dp(24), dp(20), dp(20));
+        col.addView(hero, matchWrap(0, 0, 0, dp(24)));
 
-        TextView title = text(getString(R.string.guide_title), 26, Color.WHITE);
+        guideStar = text("★", 56, darkMode ? cream() : Color.rgb(232, 176, 32));
+        guideStar.setGravity(Gravity.CENTER);
+        guideStar.setShadowLayer(dp(12), 0, dp(2),
+                darkMode ? Color.argb(120, 255, 209, 102)
+                        : Color.argb(70, 232, 176, 32));
+        hero.addView(guideStar, matchWrap(0, 0, 0, dp(8)));
+
+        TextView title = text(getString(R.string.guide_title), 28, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         title.setGravity(Gravity.CENTER);
-        col.addView(title, matchWrap(0, 0, 0, dp(10)));
+        hero.addView(title, matchWrap(0, 0, 0, dp(8)));
 
-        TextView sub = text(getString(R.string.guide_subtitle), 15,
-                Color.argb(200, 255, 255, 255));
+        TextView sub = text(getString(R.string.guide_subtitle), 15, ink2());
         sub.setGravity(Gravity.CENTER);
-        col.addView(sub, matchWrap(0, 0, 0, dp(16)));
+        sub.setLineSpacing(0, 1.25f);
+        hero.addView(sub, matchWrap(0, 0, 0, dp(16)));
 
-        guideProfile = text("", 14, Color.rgb(143, 227, 192));
+        guideProfile = text("", 13, accentText());
+        guideProfile.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
         guideProfile.setGravity(Gravity.CENTER);
-        col.addView(guideProfile, matchWrap(0, 0, 0, dp(24)));
+        guideProfile.setBackground(Glass.surface(new Glass.Spec(dp(999), dp(1),
+                darkMode ? Color.argb(41, 127, 231, 196)
+                        : Color.argb(120, 255, 255, 255),
+                darkMode ? Color.argb(20, 127, 231, 196)
+                        : Color.argb(56, 127, 231, 196),
+                darkMode).gloss(darkMode ? 46 : 80, 18)));
+        guideProfile.setPadding(dp(14), dp(6), dp(14), dp(6));
+        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipLp.gravity = Gravity.CENTER_HORIZONTAL;
+        chipLp.bottomMargin = dp(12);
+        hero.addView(guideProfile, chipLp);
 
-        Button importBtn = bigButton(getString(R.string.import_file), true);
-        importBtn.setOnClickListener(v -> pickImportFile());
-        col.addView(importBtn, matchWrap(0, 0, 0, dp(12)));
+        guideStatus = text("", 13, ink2());
+        guideStatus.setGravity(Gravity.CENTER);
+        hero.addView(guideStatus, matchWrap(0, 0, 0, 0));
 
-        Button pasteBtn = bigButton(getString(R.string.import_paste), false);
-        pasteBtn.setOnClickListener(v -> showPasteDialog());
-        col.addView(pasteBtn, matchWrap(0, 0, 0, dp(12)));
+        TextView section = text(getString(R.string.guide_section_actions),
+                13, ink2());
+        section.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        section.setLetterSpacing(0.08f);
+        col.addView(section, matchWrap(dp(4), 0, 0, dp(12)));
 
-        Button urlBtn = bigButton(getString(R.string.import_url), false);
-        urlBtn.setOnClickListener(v -> showUrlDialog());
-        col.addView(urlBtn, matchWrap(0, 0, 0, dp(12)));
-
-        Button profilesBtn = bigButton(getString(R.string.profiles), false);
-        profilesBtn.setOnClickListener(v -> showProfiles());
-        col.addView(profilesBtn, matchWrap(0, 0, 0, dp(12)));
-
-        guideOpenBtn = bigButton(getString(R.string.guide_open_site), true);
+        guideOpenBtn = bigButton("▶  " + getString(R.string.guide_open_site), true);
         guideOpenBtn.setOnClickListener(v -> openSite());
         col.addView(guideOpenBtn, matchWrap(0, 0, 0, dp(12)));
 
-        guideMinBtn = bigButton(getString(R.string.guide_minimize), false);
+        Button importBtn = bigButton("⬇  " + getString(R.string.import_file), true);
+        importBtn.setOnClickListener(v -> pickImportFile());
+        col.addView(importBtn, matchWrap(0, 0, 0, dp(12)));
+
+        Button pasteBtn = bigButton("✎  " + getString(R.string.import_paste), false);
+        pasteBtn.setOnClickListener(v -> showPasteDialog());
+        col.addView(pasteBtn, matchWrap(0, 0, 0, dp(12)));
+
+        Button urlBtn = bigButton("↗  " + getString(R.string.import_url), false);
+        urlBtn.setOnClickListener(v -> showUrlDialog());
+        col.addView(urlBtn, matchWrap(0, 0, 0, dp(12)));
+
+        Button profilesBtn = bigButton("⧉  " + getString(R.string.profiles), false);
+        profilesBtn.setOnClickListener(v -> showProfiles());
+        col.addView(profilesBtn, matchWrap(0, 0, 0, dp(12)));
+
+        guideMinBtn = bigButton("⌂  " + getString(R.string.guide_minimize), false);
         guideMinBtn.setOnClickListener(v -> minimizeApp());
-        col.addView(guideMinBtn, matchWrap(0, 0, 0, dp(12)));
+        col.addView(guideMinBtn, matchWrap(0, 0, 0, 0));
         return scroll;
     }
 
     private void refreshGuide() {
         boolean empty = current.entry == null;
-        guide.setVisibility(empty || homeShown ? View.VISIBLE : View.GONE);
+        boolean wasVisible = guide.getVisibility() == View.VISIBLE;
+        boolean show = empty || homeShown;
+        guide.setVisibility(show ? View.VISIBLE : View.GONE);
         if (guideOpenBtn != null) {
             guideOpenBtn.setVisibility(empty ? View.GONE : View.VISIBLE);
         }
         guideProfile.setText(getString(R.string.current_profile, displayName(current)));
+        if (guideStatus != null) {
+            guideStatus.setText(empty
+                    ? getString(R.string.guide_empty_hint)
+                    : getString(R.string.guide_site_ready, current.entry));
+        }
+        if (show && !wasVisible) {
+            // Page transition: fade in + rise (respecting system
+            // animation settings).
+            if (animationsEnabled()) {
+                guide.setAlpha(0f);
+                guide.setTranslationY(dp(8));
+                guide.animate().alpha(1f).translationY(0f)
+                        .setDuration(320)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            } else {
+                guide.setAlpha(1f);
+                guide.setTranslationY(0f);
+            }
+            startStarBreathing();
+        } else if (!show) {
+            starBreathing = false;
+            if (guideStar != null) guideStar.animate().cancel();
+        }
+    }
+
+    /** Gentle star breathing (scale + glow alpha), guide page only. */
+    private void startStarBreathing() {
+        if (guideStar == null || starBreathing || !animationsEnabled()) return;
+        starBreathing = true;
+        breatheStar(true);
+    }
+
+    private void breatheStar(final boolean up) {
+        if (!starBreathing || guideStar == null
+                || guide.getVisibility() != View.VISIBLE) {
+            starBreathing = false;
+            return;
+        }
+        guideStar.animate()
+                .scaleX(up ? 1.03f : 1f)
+                .scaleY(up ? 1.03f : 1f)
+                .alpha(up ? 1f : 0.92f)
+                .setDuration(1600)
+                .setInterpolator(new DecelerateInterpolator())
+                .withEndAction(() -> breatheStar(!up))
+                .start();
     }
 
     private String displayName(Profiles.Profile p) {
@@ -729,6 +865,16 @@ public class MainActivity extends Activity {
     }
 
     // ----------------------------------------------------------------- dock
+
+    // Dock geometry (8dp grid): 200dp panel, 48dp rows, 4dp gaps.
+    private static final int DOCK_PANEL_W = 200;
+    private static final int DOCK_ROW_H = 48;
+    private static final int DOCK_ROW_GAP = 4;
+    private static final int DOCK_ROWS = 7;
+
+    private int dockPanelHeight() {
+        return dp(16 + DOCK_ROWS * DOCK_ROW_H + (DOCK_ROWS - 1) * DOCK_ROW_GAP);
+    }
 
     private void buildDock() {
         // Edge strip to reveal a fully hidden dock.
@@ -743,10 +889,53 @@ public class MainActivity extends Activity {
             setDockExpanded(true);
         });
 
-        dockPanel = new LinearLayout(this);
-        dockPanel.setOrientation(LinearLayout.VERTICAL);
-        dockPanel.setBackground(glassDrawable(Color.argb(185, 22, 27, 45)));
-        dockPanel.setPadding(dp(8), dp(8), dp(8), dp(8));
+        // Floating glass dock. Layer stack (bottom -> top):
+        //   1. dockBackdrop — API 31+: snapshot of what is behind the
+        //      panel, RenderEffect-blurred + saturation-boosted (real
+        //      backdrop blur, refreshed on every expand);
+        //      API 28-30: empty, the translucent fill below is the
+        //      documented degradation.
+        //   2. glass overlay — translucent tint + specular sheen
+        //      + gradient rim (Glass.java), following the system mode
+        //      (1.2.1): navy glass + white labels in dark mode, milky
+        //      glass + navy labels in light mode; either way the tint
+        //      adapts to backdrop luminance so labels stay readable
+        //      over any site (dockOverlaySpec).
+        //   3. dockContent — the tappable rows.
+        dockPanel = new FrameLayout(this);
+        dockPanel.setElevation(dp(18));
+        dockPanel.setClipToOutline(true);
+        dockPanel.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(),
+                        view.getHeight(), dp(34));
+            }
+        });
+
+        dockBackdrop = new View(this);
+        dockPanel.addView(dockBackdrop, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        dockGlassOverlay = new View(this);
+        // Default (pre-capture / API 28-30 degradation): mode-matched
+        // glass at mid strength. On API 31+ captureDockBackdrop()
+        // adapts this tint to the sampled backdrop luminance (spec
+        // 3.6 extreme-background safeguard) so labels never sit on a
+        // same-tone background.
+        dockGlassOverlay.setBackground(Glass.surface(dockOverlaySpec(0.5f)));
+        dockPanel.addView(dockGlassOverlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+
+        dockContent = new LinearLayout(this);
+        dockContent.setOrientation(LinearLayout.VERTICAL);
+        dockContent.setPadding(dp(8), dp(8), dp(8), dp(8));
+        dockPanel.addView(dockContent, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
         // Back mirrors the system back key exactly (history -> home ->
         // minimize) and is therefore ALWAYS enabled — in 1.0 it greyed
         // out with no history, leaving no way out of an imported site.
@@ -780,18 +969,34 @@ public class MainActivity extends Activity {
             showSettings();
         });
         FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
-                dp(176), ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(DOCK_PANEL_W), dockPanelHeight());
         root.addView(dockPanel, panelLp);
         dockPanel.setVisibility(View.GONE);
 
+        // Star handle: circular glass capsule, cream star, soft shadow.
         dockHandle = new Button(this);
         dockHandle.setText("★");
-        dockHandle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        dockHandle.setTextColor(Color.rgb(255, 233, 168));
-        dockHandle.setBackground(glassDrawable(Color.argb(185, 22, 27, 45)));
+        dockHandle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+        // Light mode (1.2.1): milky glass capsule + deep-amber star
+        // (cream on milky would vanish); dark mode unchanged.
+        dockHandle.setTextColor(darkMode ? cream()
+                : Color.rgb(214, 158, 24));
+        dockHandle.setShadowLayer(dp(8), 0, dp(1),
+                darkMode ? Color.argb(140, 255, 209, 102)
+                        : Color.argb(90, 232, 176, 32));
+        dockHandle.setBackground(Glass.button(new Glass.Spec(dp(999),
+                dp(1),
+                darkMode ? Color.argb(120, 52, 70, 140)
+                        : Color.argb(205, 246, 249, 255),
+                darkMode ? Color.argb(160, 15, 23, 54)
+                        : Color.argb(225, 228, 236, 252),
+                darkMode).gloss(96, darkMode ? 40 : 20),
+                darkMode ? Color.argb(70, 255, 255, 255)
+                        : Color.argb(60, 60, 90, 180)));
+        dockHandle.setElevation(dp(14));
         dockHandle.setContentDescription(getString(R.string.dock_handle_desc));
         dockHandle.setPadding(0, 0, 0, 0);
-        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(dp(52), dp(52));
+        FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(dp(56), dp(56));
         root.addView(dockHandle, hp);
         installDockDrag();
         root.post(this::positionDock);
@@ -800,18 +1005,168 @@ public class MainActivity extends Activity {
 
     private Button dockRow(String glyph, int labelRes, View.OnClickListener click) {
         Button b = new Button(this);
-        b.setText(glyph + "  " + getString(labelRes));
-        b.setTextColor(Color.WHITE);
+        b.setText(glyph + "   " + getString(labelRes));
+        // White on navy glass (dark) / navy ink on milky glass
+        // (light, 1.2.1): the overlay tint adapts to the backdrop
+        // luminance either way, so contrast holds over any site.
+        b.setTextColor(darkMode ? Color.WHITE : ink());
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        b.setBackground(rippleGlass(Color.argb(70, 255, 255, 255)));
+        b.setPadding(dp(16), 0, dp(12), 0);
+        b.setAllCaps(false);
+        b.setShadowLayer(dp(8), 0, dp(1),
+                darkMode ? Color.argb(90, 0, 0, 0)
+                        : Color.argb(110, 255, 255, 255));
+        b.setBackground(Glass.button(Glass.soft(dp(18), dp(1), darkMode),
+                darkMode ? Color.argb(80, 255, 255, 255)
+                        : Color.argb(60, 60, 90, 180)));
         b.setContentDescription(getString(labelRes));
         b.setOnClickListener(click);
+        installPressScale(b);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        lp.bottomMargin = dp(6);
-        dockPanel.addView(b, lp);
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(DOCK_ROW_H));
+        if (dockContent.getChildCount() < DOCK_ROWS - 1) {
+            lp.bottomMargin = dp(DOCK_ROW_GAP);
+        }
+        dockContent.addView(b, lp);
         return b;
+    }
+
+    /**
+     * Real backdrop blur for the dock (API 31+): snapshot the root
+     * (guide / web page) at reduced scale, crop the panel's rect, and
+     * show it in the backdrop layer with a RenderEffect chain —
+     * saturation 1.85x dark / 1.6x light + brightness lift
+     * (background colours bloom through the glass, Liquid Glass
+     * style) then a 22dp-equivalent blur. The framework
+     * has no live backdrop-blur API for arbitrary views (RenderEffect
+     * blurs a view's own layer), so this is a snapshot refreshed on
+     * every expand and on snap-while-expanded; the panel auto-collapses
+     * after a few seconds, so staleness is not observable in practice.
+     * Below API 31, or if capture fails (e.g. a WebView surface that
+     * will not draw to a software canvas), the backdrop stays empty and
+     * the mode-matched translucent glass overlay at mid strength is
+     * the documented fallback — labels remain readable either way.
+     */
+    /**
+     * Dock glass tint adapted to backdrop luminance (spec 3.6) and,
+     * since 1.2.1, to the system mode. Dark mode: navy glass, white
+     * labels — colourful/dark backdrop gets a light tint so saturated
+     * colour blooms through, bright/white backdrop a stronger navy
+     * scrim. Light mode: milky-white glass, navy labels — the mirror
+     * image: bright backdrop needs only a light milky tint, while a
+     * dark backdrop needs a near-opaque milky layer or the navy
+     * labels would sink into it (colour bloom is traded for contrast
+     * there; over bright/colourful pages the milky glass stays
+     * translucent). luminance 0..1, 0.5 = unknown (pre-capture /
+     * API 28-30 default, chosen readable over black and white alike).
+     */
+    private Glass.Spec dockOverlaySpec(float luminance) {
+        if (!darkMode) {
+            int topAlpha = luminance > 0.72f ? 160
+                    : luminance > 0.45f ? 188
+                    : luminance > 0.22f ? 210 : 232;
+            int bottomAlpha = luminance > 0.72f ? 180
+                    : luminance > 0.45f ? 206
+                    : luminance > 0.22f ? 226 : 242;
+            return new Glass.Spec(dp(34), dp(1),
+                    new int[]{Color.argb(topAlpha, 255, 255, 255),
+                            Color.argb((topAlpha + bottomAlpha) / 2,
+                                    240, 246, 255),
+                            Color.argb(bottomAlpha, 228, 238, 252)},
+                    new float[]{0f, 0.45f, 1f},
+                    Glass.rimStops(false), Glass.rimPositions())
+                    .gloss(87, 26);
+        }
+        int topAlpha = luminance > 0.72f ? 168
+                : luminance > 0.5f ? 112 : 72;
+        int bottomAlpha = luminance > 0.72f ? 196
+                : luminance > 0.5f ? 140 : 100;
+        return new Glass.Spec(dp(34), dp(1),
+                new int[]{Color.argb(topAlpha, 46, 62, 120),
+                        Color.argb((topAlpha + bottomAlpha) / 2, 24, 34, 80),
+                        Color.argb(bottomAlpha, 12, 18, 46)},
+                new float[]{0f, 0.45f, 1f},
+                Glass.rimStops(true), Glass.rimPositions()).gloss(87, 64);
+    }
+
+    private void captureDockBackdrop() {
+        if (Build.VERSION.SDK_INT < 31 || dockBackdrop == null) return;
+        try {
+            int rw = root.getWidth(), rh = root.getHeight();
+            if (rw <= 0 || rh <= 0) return;
+            FrameLayout.LayoutParams pp =
+                    (FrameLayout.LayoutParams) dockPanel.getLayoutParams();
+            float scale = 0.35f;
+            Bitmap full = Bitmap.createBitmap(
+                    Math.max(1, (int) (rw * scale)),
+                    Math.max(1, (int) (rh * scale)), Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(full);
+            canvas.scale(scale, scale);
+            int panelVis = dockPanel.getVisibility();
+            dockPanel.setVisibility(View.INVISIBLE);
+            root.draw(canvas);
+            dockPanel.setVisibility(panelVis);
+            int x = clamp((int) (pp.leftMargin * scale), 0, full.getWidth() - 1);
+            int y = clamp((int) (pp.topMargin * scale), 0, full.getHeight() - 1);
+            int w = Math.min(full.getWidth() - x,
+                    Math.max(1, (int) (dp(DOCK_PANEL_W) * scale)));
+            int h = Math.min(full.getHeight() - y,
+                    Math.max(1, (int) (dockPanelHeight() * scale)));
+            Bitmap crop = Bitmap.createBitmap(full, x, y, w, h);
+            if (crop != full) full.recycle();
+            dockBackdrop.setBackground(new BitmapDrawable(
+                    getResources(), crop));
+            // Adapt tint to sampled backdrop luminance (spec 3.6).
+            float luminance = 0.5f;
+            try {
+                long sum = 0;
+                int count = 0;
+                for (int yy = 0; yy < crop.getHeight(); yy += 6) {
+                    for (int xx = 0; xx < crop.getWidth(); xx += 6) {
+                        int px = crop.getPixel(xx, yy);
+                        sum += (int) (0.299f * Color.red(px)
+                                + 0.587f * Color.green(px)
+                                + 0.114f * Color.blue(px));
+                        count++;
+                    }
+                }
+                if (count > 0) luminance = sum / (255f * count);
+            } catch (Throwable ignored) {
+            }
+            if (dockGlassOverlay != null) {
+                dockGlassOverlay.setBackground(
+                        Glass.surface(dockOverlaySpec(luminance)));
+            }
+            // Spec 3.2/3.6: saturate 185% + brightness 109% (dark),
+            // saturate 160% (light, avoids dirty colours), blur 22.
+            ColorMatrix sat = new ColorMatrix();
+            sat.setSaturation(darkMode ? 1.85f : 1.6f);
+            float bright = darkMode ? 1.09f : 1.05f;
+            ColorMatrix lift = new ColorMatrix(new float[]{
+                    bright, 0, 0, 0, 0,
+                    0, bright, 0, 0, 0,
+                    0, 0, bright, 0, 0,
+                    0, 0, 0, 1, 0});
+            sat.postConcat(lift);
+            dockBackdrop.setRenderEffect(RenderEffect.createChainEffect(
+                    RenderEffect.createColorFilterEffect(
+                            new ColorMatrixColorFilter(sat)),
+                    RenderEffect.createBlurEffect(dp(22), dp(22),
+                            android.graphics.Shader.TileMode.CLAMP)));
+        } catch (Throwable e) {
+            // Never let glass break the dock: fall back to translucent.
+            try {
+                dockBackdrop.setBackground(null);
+                if (Build.VERSION.SDK_INT >= 31) {
+                    dockBackdrop.setRenderEffect(null);
+                }
+            } catch (Throwable ignored) {
+            }
+            log("dock backdrop capture failed "
+                    + e.getClass().getSimpleName());
+        }
     }
 
     private void installDockDrag() {
@@ -832,6 +1187,11 @@ public class MainActivity extends Activity {
                         startTop = lp.topMargin;
                         moved = false;
                         v.setAlpha(1f);
+                        if (animationsEnabled()) {
+                            // Glass under pressure: compress slightly.
+                            v.animate().scaleX(0.94f).scaleY(0.94f)
+                                    .setDuration(110).start();
+                        }
                         return true;
                     case MotionEvent.ACTION_MOVE: {
                         int dx = (int) (e.getRawX() - downX);
@@ -849,6 +1209,18 @@ public class MainActivity extends Activity {
                         return true;
                     }
                     case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        if (animationsEnabled()) {
+                            v.animate().scaleX(1f).scaleY(1f)
+                                    .setDuration(240)
+                                    .setInterpolator(
+                                            new OvershootInterpolator(2.2f))
+                                    .start();
+                        }
+                        if (e.getAction() == MotionEvent.ACTION_CANCEL) {
+                            scheduleFade();
+                            return true;
+                        }
                         if (!moved) {
                             setDockExpanded(!dockExpanded);
                         } else {
@@ -868,7 +1240,7 @@ public class MainActivity extends Activity {
         boolean left = prefs.getBoolean("dockLeft", false);
         float yFrac = prefs.getFloat("dockY", 0.68f);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.leftMargin = left ? dp(10) : Math.max(dp(10), root.getWidth() - dp(62));
+        lp.leftMargin = left ? dp(12) : Math.max(dp(12), root.getWidth() - dp(68));
         lp.topMargin = (int) (root.getHeight() * yFrac);
         dockHandle.setLayoutParams(lp);
         positionPanel();
@@ -877,13 +1249,14 @@ public class MainActivity extends Activity {
     private void snapDock() {
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
         boolean left = lp.leftMargin + dockHandle.getWidth() / 2 < root.getWidth() / 2;
-        lp.leftMargin = left ? dp(10) : Math.max(dp(10), root.getWidth() - dp(62));
+        lp.leftMargin = left ? dp(12) : Math.max(dp(12), root.getWidth() - dp(68));
         dockHandle.setLayoutParams(lp);
         prefs.edit().putBoolean("dockLeft", left)
                 .putFloat("dockY", root.getHeight() == 0 ? 0.68f
                         : (float) lp.topMargin / root.getHeight())
                 .apply();
         positionPanel();
+        if (dockExpanded) captureDockBackdrop();
         log("dock snapped " + (left ? "left" : "right"));
     }
 
@@ -893,8 +1266,9 @@ public class MainActivity extends Activity {
         pp.gravity = Gravity.TOP | Gravity.START;
         boolean left = hp.leftMargin + dockHandle.getWidth() / 2 < root.getWidth() / 2;
         pp.leftMargin = left ? hp.leftMargin
-                : Math.max(dp(8), hp.leftMargin + dockHandle.getWidth() - dp(176));
-        int panelH = dp(44 * 7 + 8 * 2 + 6 * 7);
+                : Math.max(dp(8), hp.leftMargin + dockHandle.getWidth()
+                        - dp(DOCK_PANEL_W));
+        int panelH = dockPanelHeight();
         pp.topMargin = clamp(hp.topMargin + dockHandle.getHeight() - panelH,
                 dp(8), Math.max(dp(8), root.getHeight() - panelH - dp(8)));
         dockPanel.setLayoutParams(pp);
@@ -902,11 +1276,81 @@ public class MainActivity extends Activity {
 
     private void setDockExpanded(boolean expanded) {
         dockExpanded = expanded;
-        dockPanel.setVisibility(expanded ? View.VISIBLE : View.GONE);
         dockHandle.setAlpha(1f);
+        dockPanel.animate().cancel();
         if (expanded) {
             positionPanel();
             updateDockButtons();
+            // Fresh backdrop snapshot before the panel appears.
+            dockPanel.setVisibility(View.INVISIBLE);
+            captureDockBackdrop();
+            dockPanel.setVisibility(View.VISIBLE);
+            if (animationsEnabled()) {
+                // Liquid materialisation from the handle (spec 3.5):
+                // stretch overshoot scale(1.02,.94) then settle, rows
+                // stagger in 24ms apart, sheen sweeps across.
+                FrameLayout.LayoutParams hp =
+                        (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
+                boolean left = hp.leftMargin + dockHandle.getWidth() / 2
+                        < root.getWidth() / 2;
+                dockPanel.setPivotX(left ? dp(28) : dp(DOCK_PANEL_W - 28));
+                dockPanel.setPivotY(dockPanelHeight());
+                PropertyValuesHolder sx = PropertyValuesHolder.ofKeyframe(
+                        "scaleX",
+                        Keyframe.ofFloat(0f, 0.82f),
+                        Keyframe.ofFloat(0.62f, 1.02f),
+                        Keyframe.ofFloat(1f, 1f));
+                PropertyValuesHolder sy = PropertyValuesHolder.ofKeyframe(
+                        "scaleY",
+                        Keyframe.ofFloat(0f, 0.82f),
+                        Keyframe.ofFloat(0.62f, 0.94f),
+                        Keyframe.ofFloat(1f, 1f));
+                PropertyValuesHolder al = PropertyValuesHolder.ofFloat(
+                        "alpha", 0f, 1f);
+                PropertyValuesHolder ty = PropertyValuesHolder.ofFloat(
+                        "translationY", dp(14), 0f);
+                ObjectAnimator anim = ObjectAnimator.ofPropertyValuesHolder(
+                        dockPanel, sx, sy, al, ty);
+                anim.setDuration(420);
+                anim.setInterpolator(new DecelerateInterpolator());
+                anim.start();
+                for (int i = 0; i < dockContent.getChildCount(); i++) {
+                    View row = dockContent.getChildAt(i);
+                    row.setAlpha(0f);
+                    row.setTranslationY(dp(8));
+                    row.animate().alpha(1f).translationY(0f)
+                            .setStartDelay(60 + i * 24L)
+                            .setDuration(260)
+                            .setInterpolator(new DecelerateInterpolator())
+                            .start();
+                }
+                if (dockGlassOverlay != null) {
+                    final android.graphics.drawable.Drawable overlay =
+                            dockGlassOverlay.getBackground();
+                    ValueAnimator sweep = ValueAnimator.ofFloat(-1f, 1f, 0f);
+                    sweep.setDuration(420);
+                    sweep.addUpdateListener(a -> Glass.setGlossShift(
+                            overlay, (Float) a.getAnimatedValue()));
+                    sweep.start();
+                }
+            } else {
+                dockPanel.setScaleX(1f);
+                dockPanel.setScaleY(1f);
+                dockPanel.setAlpha(1f);
+                dockPanel.setTranslationY(0f);
+            }
+        } else if (dockPanel.getVisibility() == View.VISIBLE
+                && animationsEnabled()) {
+            dockPanel.animate().scaleX(0.9f).scaleY(0.9f).alpha(0f)
+                    .translationY(dp(10)).setDuration(180)
+                    .setInterpolator(new AccelerateInterpolator())
+                    .withEndAction(() -> {
+                        if (!dockExpanded) {
+                            dockPanel.setVisibility(View.GONE);
+                        }
+                    }).start();
+        } else {
+            dockPanel.setVisibility(View.GONE);
         }
         scheduleFade();
         log("dock " + (expanded ? "expanded" : "collapsed"));
@@ -924,7 +1368,7 @@ public class MainActivity extends Activity {
         boolean canFwd = web != null && web.canGoForward();
         fwdBtn.setEnabled(canFwd);
         fwdBtn.setAlpha(canFwd ? 1f : 0.4f);
-        reloadBtn.setText((loading ? "■  " : "↻  ")
+        reloadBtn.setText((loading ? "■   " : "↻   ")
                 + getString(loading ? R.string.dock_stop : R.string.dock_reload));
     }
 
@@ -960,18 +1404,17 @@ public class MainActivity extends Activity {
     // --------------------------------------------------------------- import
 
     private void showImportChooser() {
-        String[] items = {
-                getString(R.string.import_from_file),
-                getString(R.string.import_from_paste),
-                getString(R.string.import_from_url)};
-        new AlertDialog.Builder(this)
-                .setTitle(getString(R.string.import_choose_title, displayName(current)))
-                .setItems(items, (d, which) -> {
-                    if (which == 0) pickImportFile();
-                    else if (which == 1) showPasteDialog();
-                    else showUrlDialog();
-                })
-                .show();
+        showSheet(getString(R.string.import_choose_title, displayName(current)),
+                null,
+                new SheetItem("⬇", getString(R.string.import_from_file),
+                        getString(R.string.import_desc_file), false,
+                        this::pickImportFile),
+                new SheetItem("✎", getString(R.string.import_from_paste),
+                        getString(R.string.import_desc_paste), false,
+                        this::showPasteDialog),
+                new SheetItem("↗", getString(R.string.import_from_url),
+                        getString(R.string.import_desc_url), false,
+                        this::showUrlDialog));
     }
 
     private void pickImportFile() {
@@ -991,14 +1434,13 @@ public class MainActivity extends Activity {
     }
 
     private void showPasteDialog() {
-        final EditText input = new EditText(this);
-        input.setHint(R.string.paste_hint);
+        final EditText input = glassInput(getString(R.string.paste_hint), true);
         input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         input.setMinLines(8);
         input.setGravity(Gravity.TOP);
-        new AlertDialog.Builder(this)
+        builder()
                 .setTitle(R.string.paste_title)
-                .setView(input)
+                .setView(padInput(input))
                 .setPositiveButton(R.string.import_action, (d, i) -> {
                     String html = input.getText().toString();
                     if (html.trim().isEmpty()) {
@@ -1013,12 +1455,11 @@ public class MainActivity extends Activity {
     }
 
     private void showUrlDialog() {
-        final EditText input = new EditText(this);
-        input.setHint(R.string.url_hint);
+        final EditText input = glassInput(getString(R.string.url_hint), false);
         input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
-        new AlertDialog.Builder(this)
+        builder()
                 .setTitle(R.string.url_title)
-                .setView(input)
+                .setView(padInput(input))
                 .setPositiveButton(R.string.import_action, (d, i) -> {
                     String url = input.getText().toString().trim();
                     if (!url.isEmpty()) importFromUrl(url);
@@ -1093,12 +1534,16 @@ public class MainActivity extends Activity {
     private AlertDialog showProgress() {
         LinearLayout col = new LinearLayout(this);
         col.setOrientation(LinearLayout.VERTICAL);
-        col.setPadding(dp(24), dp(20), dp(24), dp(20));
-        col.addView(new ProgressBar(this));
-        TextView label = text(getString(R.string.importing), 15, Color.WHITE);
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(dp(24), dp(24), dp(24), dp(24));
+        ProgressBar spinner = new ProgressBar(this);
+        spinner.setIndeterminateTintList(
+                ColorStateList.valueOf(accentText()));
+        col.addView(spinner);
+        TextView label = text(getString(R.string.importing), 15, ink());
         label.setGravity(Gravity.CENTER);
-        col.addView(label);
-        AlertDialog dialog = new AlertDialog.Builder(this).setView(col)
+        col.addView(label, matchWrap(0, dp(16), 0, 0));
+        AlertDialog dialog = builder().setView(col)
                 .setCancelable(false).create();
         dialog.show();
         return dialog;
@@ -1145,7 +1590,7 @@ public class MainActivity extends Activity {
         }
         if (uri == null) return;
         final Uri target = uri;
-        new AlertDialog.Builder(this)
+        builder()
                 .setMessage(getString(R.string.incoming_import_prompt, displayName(current)))
                 .setPositiveButton(R.string.import_action, (d, i) -> importUri(target))
                 .setNegativeButton(R.string.cancel, null)
@@ -1158,24 +1603,23 @@ public class MainActivity extends Activity {
         CrashLog.setLastOp("show-profiles");
         try {
             final List<Profiles.Profile> items = new ArrayList<>(profiles.list);
-            String[] labels = new String[items.size() + 1];
-            for (int i = 0; i < items.size(); i++) {
-                Profiles.Profile p = items.get(i);
-                labels[i] = (p.id != null && p.id.equals(current.id) ? "\u25cf " : "\u25cb ")
-                        + displayName(p)
-                        + "\n" + (p.entry == null
-                        ? getString(R.string.profile_empty_site) : p.entry);
+            List<SheetItem> rows = new ArrayList<>();
+            for (Profiles.Profile p : items) {
+                boolean isCurrent = p.id != null && p.id.equals(current.id);
+                rows.add(new SheetItem(isCurrent ? "★" : "○",
+                        displayName(p) + (isCurrent
+                                ? "  ·  " + getString(R.string.profile_current_badge)
+                                : ""),
+                        p.entry == null
+                                ? getString(R.string.profile_empty_site) : p.entry,
+                        false, () -> profileOptions(p)));
             }
-            labels[items.size()] = getString(R.string.profile_new);
-            new AlertDialog.Builder(this)
-                    .setTitle(R.string.profiles_title)
-                    .setItems(labels, (d, which) -> {
-                        if (which == items.size()) createProfile();
-                        else if (which >= 0 && which < items.size()) {
-                            profileOptions(items.get(which));
-                        }
-                    })
-                    .show();
+            rows.add(new SheetItem("+", getString(R.string.profile_new),
+                    getString(R.string.profile_new_desc), false,
+                    this::createProfile));
+            showSheet(getString(R.string.profiles_title),
+                    getString(R.string.profiles_subtitle),
+                    rows.toArray(new SheetItem[0]));
         } catch (Throwable e) {
             log("show profiles failed " + e.getClass().getSimpleName()
                     + " " + CrashLog.scrub(e.getMessage()));
@@ -1186,12 +1630,12 @@ public class MainActivity extends Activity {
 
     private void createProfile() {
         CrashLog.setLastOp("create-profile");
-        final EditText input = new EditText(this);
-        input.setHint(R.string.profile_name_hint);
-        new AlertDialog.Builder(this)
+        final EditText input = glassInput(
+                getString(R.string.profile_name_hint), false);
+        builder()
                 .setTitle(R.string.profile_new)
                 .setMessage(R.string.profile_switch_restart)
-                .setView(input)
+                .setView(padInput(input))
                 .setPositiveButton(R.string.ok, (d, i) -> {
                     try {
                         String name = input.getText() == null ? ""
@@ -1220,42 +1664,39 @@ public class MainActivity extends Activity {
 
     private void profileOptions(final Profiles.Profile p) {
         if (p == null) return;
-        String[] items = {
-                getString(R.string.ok) + " / " + displayName(p),
-                getString(R.string.profile_rename),
-                getString(R.string.profile_delete)};
-        new AlertDialog.Builder(this)
-                .setTitle(displayName(p))
-                .setMessage(R.string.profile_switch_restart)
-                .setItems(items, (d, which) -> {
-                    try {
-                        if (which == 0) {
-                            if (p.id != null && !p.id.equals(current.id)) {
-                                switchProfile(p);
+        showSheet(displayName(p),
+                getString(R.string.profile_switch_restart),
+                new SheetItem("★", getString(R.string.profile_switch_to),
+                        p.entry == null
+                                ? getString(R.string.profile_empty_site) : p.entry,
+                        false, () -> {
+                            try {
+                                if (p.id != null && !p.id.equals(current.id)) {
+                                    switchProfile(p);
+                                }
+                            } catch (Throwable e) {
+                                log("profile option failed "
+                                        + e.getClass().getSimpleName() + " "
+                                        + CrashLog.scrub(e.getMessage()));
+                                Toast.makeText(this,
+                                        R.string.profile_switch_failed,
+                                        Toast.LENGTH_LONG).show();
                             }
-                        } else if (which == 1) {
-                            renameProfile(p);
-                        } else if (which == 2) {
-                            confirmDeleteProfile(p);
-                        }
-                    } catch (Throwable e) {
-                        log("profile option failed " + e.getClass().getSimpleName()
-                                + " " + CrashLog.scrub(e.getMessage()));
-                        Toast.makeText(this, R.string.profile_switch_failed,
-                                Toast.LENGTH_LONG).show();
-                    }
-                })
-                .show();
+                        }),
+                new SheetItem("✎", getString(R.string.profile_rename), null,
+                        false, () -> renameProfile(p)),
+                new SheetItem("✕", getString(R.string.profile_delete), null,
+                        true, () -> confirmDeleteProfile(p)));
     }
 
     private void renameProfile(final Profiles.Profile p) {
         CrashLog.setLastOp("rename-profile");
-        final EditText input = new EditText(this);
+        final EditText input = glassInput(
+                getString(R.string.profile_name_hint), false);
         input.setText(p.name == null ? "" : p.name);
-        input.setHint(R.string.profile_name_hint);
-        new AlertDialog.Builder(this)
+        builder()
                 .setTitle(R.string.profile_rename)
-                .setView(input)
+                .setView(padInput(input))
                 .setPositiveButton(R.string.ok, (d, i) -> {
                     try {
                         String name = input.getText() == null ? ""
@@ -1280,7 +1721,7 @@ public class MainActivity extends Activity {
 
     private void confirmDeleteProfile(final Profiles.Profile p) {
         CrashLog.setLastOp("delete-profile");
-        new AlertDialog.Builder(this)
+        builder()
                 .setMessage(getString(R.string.profile_delete_confirm, displayName(p)))
                 .setPositiveButton(R.string.profile_delete, (d, i) -> {
                     try {
@@ -1386,35 +1827,43 @@ public class MainActivity extends Activity {
     private void showSettings() {
         String modeName = getString(dockMode() == 1 ? R.string.dock_mode_always
                 : dockMode() == 2 ? R.string.dock_mode_hidden : R.string.dock_mode_auto);
-        String[] items = {
-                getString(R.string.settings_about),
-                getString(R.string.settings_log),
-                getString(R.string.settings_dock_mode, modeName),
-                getString(R.string.settings_clear_cache),
-                getString(R.string.settings_clear_data)};
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.settings_title)
-                .setItems(items, (d, which) -> {
-                    switch (which) {
-                        case 0:
-                            showAbout();
-                            break;
-                        case 1:
-                            showLog();
-                            break;
-                        case 2:
-                            prefs.edit().putInt("dockMode", (dockMode() + 1) % 3).apply();
+        showSheet(getString(R.string.settings_title), null,
+                new SheetItem("★", getString(R.string.settings_about),
+                        getString(R.string.settings_about_desc), false,
+                        this::showAbout),
+                new SheetItem("☰", getString(R.string.settings_log),
+                        getString(R.string.settings_log_desc), false,
+                        this::showLog),
+                new SheetItem("◐",
+                        getString(R.string.settings_dock_mode, modeName),
+                        getString(R.string.settings_dock_desc), false, () -> {
+                            prefs.edit().putInt("dockMode",
+                                    (dockMode() + 1) % 3).apply();
                             setDockExpanded(false);
                             applyDockMode();
                             log("dock mode=" + dockMode());
-                            break;
-                        case 3:
+                            String name = getString(dockMode() == 1
+                                    ? R.string.dock_mode_always
+                                    : dockMode() == 2
+                                    ? R.string.dock_mode_hidden
+                                    : R.string.dock_mode_auto);
+                            Toast.makeText(this, getString(
+                                    R.string.dock_mode_changed, name),
+                                    Toast.LENGTH_SHORT).show();
+                        }),
+                new SheetItem("↻", getString(R.string.settings_clear_cache),
+                        getString(R.string.settings_clear_cache_desc), false,
+                        () -> {
                             if (web != null) web.clearCache(true);
                             log("cache cleared");
-                            Toast.makeText(this, R.string.cleared, Toast.LENGTH_SHORT).show();
-                            break;
-                        case 4:
-                            CookieManager.getInstance().removeAllCookies(null);
+                            Toast.makeText(this, R.string.cleared,
+                                    Toast.LENGTH_SHORT).show();
+                        }),
+                new SheetItem("✕", getString(R.string.settings_clear_data),
+                        getString(R.string.settings_clear_data_desc), true,
+                        () -> {
+                            CookieManager.getInstance()
+                                    .removeAllCookies(null);
                             WebStorage.getInstance().deleteAllData();
                             if (web != null) {
                                 web.clearCache(true);
@@ -1423,20 +1872,41 @@ public class MainActivity extends Activity {
                             }
                             prefs.edit().remove(lastUrlKey()).commit();
                             log("web data cleared");
-                            Toast.makeText(this, R.string.cleared, Toast.LENGTH_SHORT).show();
+                            Toast.makeText(this, R.string.cleared,
+                                    Toast.LENGTH_SHORT).show();
                             if (web != null && current.entry != null) {
                                 web.loadUrl(site.entryUrl());
                             }
-                            break;
-                    }
-                })
-                .show();
+                        }));
     }
 
     private void showAbout() {
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.about_title)
-                .setMessage(R.string.about_body)
+        LinearLayout col = sheetColumn();
+        TextView star = text("★", 40, darkMode ? cream()
+                : Color.rgb(232, 176, 32));
+        star.setGravity(Gravity.CENTER);
+        col.addView(star, matchWrap(0, 0, 0, dp(4)));
+        TextView title = text(getString(R.string.about_title), 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        title.setGravity(Gravity.CENTER);
+        col.addView(title, matchWrap(0, 0, 0, dp(4)));
+        String version = "";
+        try {
+            version = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        TextView ver = text(getString(R.string.about_version, version),
+                13, accentText());
+        ver.setGravity(Gravity.CENTER);
+        col.addView(ver, matchWrap(0, 0, 0, dp(16)));
+        TextView body = text(getString(R.string.about_body), 15, ink2());
+        body.setLineSpacing(0, 1.3f);
+        body.setTextIsSelectable(true);
+        col.addView(body, matchWrap(0, 0, 0, 0));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        builder().setView(scroll)
                 .setPositiveButton(R.string.ok, null)
                 .show();
     }
@@ -1444,13 +1914,20 @@ public class MainActivity extends Activity {
     private void showLog() {
         String body = readLog();
         TextView tv = text(body.isEmpty() ? getString(R.string.log_empty) : body,
-                13, Color.WHITE);
-        tv.setPadding(dp(20), dp(16), dp(20), dp(16));
+                13, ink());
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setLineSpacing(0, 1.25f);
+        tv.setTextIsSelectable(true);
+        tv.setBackground(Glass.surface(glassSpec(18, false)));
+        tv.setPadding(dp(16), dp(16), dp(16), dp(16));
+        LinearLayout col = sheetColumn();
+        TextView title = text(getString(R.string.log_title), 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        col.addView(title, matchWrap(0, 0, 0, dp(16)));
+        col.addView(tv, matchWrap(0, 0, 0, 0));
         ScrollView scroll = new ScrollView(this);
-        scroll.addView(tv);
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.log_title)
-                .setView(scroll)
+        scroll.addView(col);
+        builder().setView(scroll)
                 .setPositiveButton(R.string.ok, null)
                 .show();
     }
@@ -1537,36 +2014,256 @@ public class MainActivity extends Activity {
         return lp;
     }
 
-    private Button bigButton(String label, boolean primary) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
-        b.setTextColor(primary ? Color.rgb(10, 30, 24) : Color.WHITE);
-        b.setBackground(rippleGlass(primary
-                ? Color.argb(235, 143, 227, 192)
-                : Color.argb(120, 40, 48, 75)));
-        b.setMinHeight(dp(56));
-        return b;
+    // --------------------------------------------------- design system 1.2
+    // Deep navy #0A0F24 -> #16204A (dark) / mist #F4F7FF -> #E8EEFC
+    // (light); cream #FFE9A8 primary accent, mint #7FE7C4 secondary.
+    // Pure cream/mint are fills (navy text on top) or dark-mode text;
+    // on light glass, accent text uses darkened variants so contrast
+    // and readability are never sacrificed for the glass look.
+
+    private int cream() { return Color.rgb(255, 233, 168); }
+    private int mint() { return Color.rgb(127, 231, 196); }
+    private int ink() {
+        return darkMode ? Color.rgb(245, 247, 255) : Color.rgb(27, 36, 71);
+    }
+    private int ink2() {
+        // Dark: rgba(245,247,255,.62). Light: solid #5A6585 (spec 7 —
+        // the .62-alpha version only reaches 4.32:1 on mist, fails AA).
+        return darkMode ? Color.argb(158, 245, 247, 255)
+                : Color.rgb(90, 101, 133);
+    }
+    private int accentText() {
+        return darkMode ? mint() : Color.rgb(11, 122, 92);
+    }
+    private int amberText() {
+        return darkMode ? cream() : Color.rgb(138, 109, 0);
+    }
+    private int dangerText() {
+        return darkMode ? Color.rgb(255, 107, 107) : Color.rgb(217, 45, 32);
+    }
+
+    /** Standard glass surface spec for cards/rows in the current mode. */
+    private Glass.Spec glassSpec(int radiusDp, boolean strong) {
+        // Rim width is 1dp everywhere (spec 3.3), density-converted
+        // here and at every direct Glass.Spec call site.
+        return strong ? Glass.strong(dp(radiusDp), dp(1), darkMode)
+                : Glass.soft(dp(radiusDp), dp(1), darkMode);
     }
 
     /**
-     * Liquid-glass approximation: translucent fill + bright highlight
-     * stroke + large corner radius. (True backdrop blur is not available
-     * for arbitrary views in the Android framework.)
+     * Every dialog in the app is built here, so this is the single
+     * place that gives dialogs the five-stop mirror-rim glass
+     * (Glass.dialog, 1.2.1): create() swaps the window background
+     * from the dialog_bg.xml fallback (three-stop gradient rim --
+     * XML shapes cannot express five stops) to the exact spec rim.
+     * Call sites keep the plain Builder API; show() routes through
+     * create() so no dialog can slip past with the fallback.
      */
-    private GradientDrawable glassDrawable(int fill) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(fill);
-        d.setCornerRadius(dp(24));
-        d.setStroke(Math.max(1, dp(1)), Color.argb(170, 255, 255, 255));
-        return d;
+    private AlertDialog.Builder builder() {
+        return new AlertDialog.Builder(this, R.style.StarDockDialog) {
+            @Override
+            public AlertDialog create() {
+                AlertDialog dialog = super.create();
+                if (dialog.getWindow() != null) {
+                    dialog.getWindow().setBackgroundDrawable(
+                            Glass.surface(Glass.dialog(
+                                    dp(24), dp(1), darkMode)));
+                }
+                return dialog;
+            }
+
+            @Override
+            public AlertDialog show() {
+                AlertDialog dialog = create();
+                dialog.show();
+                return dialog;
+            }
+        };
     }
 
-    /** Glass fill + ripple so every tap has visible press feedback. */
-    private RippleDrawable rippleGlass(int fill) {
-        return new RippleDrawable(
-                ColorStateList.valueOf(Color.argb(90, 255, 255, 255)),
-                glassDrawable(fill), glassDrawable(Color.WHITE));
+    /** True unless the user turned animations off system-wide. */
+    private boolean animationsEnabled() {
+        try {
+            if (!ValueAnimator.areAnimatorsEnabled()) return false;
+            return Settings.Global.getFloat(getContentResolver(),
+                    Settings.Global.ANIMATOR_DURATION_SCALE, 1f) != 0f;
+        } catch (Exception e) {
+            return true;
+        }
+    }
+
+    /**
+     * Press feedback: scale to 0.96 while held (glass compressing),
+     * elastic release. Does not consume the touch, so clicks, ripples
+     * and pressed states behave exactly as before.
+     */
+    @SuppressWarnings("ClickableViewAccessibility")
+    private void installPressScale(final View v) {
+        v.setOnTouchListener((view, e) -> {
+            if (!animationsEnabled() || !view.isEnabled()) return false;
+            if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                view.animate().scaleX(0.96f).scaleY(0.96f)
+                        .setDuration(110)
+                        .setInterpolator(new DecelerateInterpolator())
+                        .start();
+            } else if (e.getAction() == MotionEvent.ACTION_UP
+                    || e.getAction() == MotionEvent.ACTION_CANCEL) {
+                view.animate().scaleX(1f).scaleY(1f)
+                        .setDuration(260)
+                        .setInterpolator(new OvershootInterpolator(2.4f))
+                        .start();
+            }
+            return false;
+        });
+    }
+
+    private Button bigButton(String label, boolean primary) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setAllCaps(false);
+        if (primary) {
+            // Cream glass: cream fill gradient, navy text (contrast),
+            // white rim + gloss so it still reads as glass, not paint.
+            b.setTextColor(Color.rgb(35, 26, 5));
+            b.setBackground(Glass.button(new Glass.Spec(dp(18), dp(1),
+                    new int[]{Color.rgb(255, 243, 196), cream(),
+                            Color.rgb(255, 216, 115)},
+                    new float[]{0f, 0.55f, 1f},
+                    Glass.rimStops(darkMode), Glass.rimPositions())
+                    .gloss(120, 30),
+                    Color.argb(70, 120, 90, 0)));
+            b.setElevation(dp(8));
+        } else {
+            b.setTextColor(ink());
+            b.setBackground(Glass.button(glassSpec(18, false),
+                    darkMode ? Color.argb(80, 255, 255, 255)
+                            : Color.argb(60, 60, 90, 180)));
+            b.setElevation(dp(4));
+        }
+        b.setMinHeight(dp(56));
+        installPressScale(b);
+        return b;
+    }
+
+    // ------------------------------------------------------ glass sheets
+
+    private static final class SheetItem {
+        final String glyph;
+        final String title;
+        final String subtitle;
+        final boolean danger;
+        final Runnable action;
+
+        SheetItem(String glyph, String title, String subtitle,
+                  boolean danger, Runnable action) {
+            this.glyph = glyph;
+            this.title = title;
+            this.subtitle = subtitle;
+            this.danger = danger;
+            this.action = action;
+        }
+    }
+
+    private LinearLayout sheetColumn() {
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(20), dp(20), dp(20), dp(8));
+        return col;
+    }
+
+    /**
+     * Glass list sheet used for import / profiles / settings: 20sp
+     * title, optional 13sp subtitle, 18dp-radius glass rows with glyph,
+     * 15sp title and 13sp description. Row taps dismiss then run the
+     * exact same actions the old AlertDialog item lists ran.
+     */
+    private void showSheet(String title, String subtitle,
+                           SheetItem... items) {
+        LinearLayout col = sheetColumn();
+        TextView titleView = text(title, 20, ink());
+        titleView.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        col.addView(titleView, matchWrap(0, 0, 0, subtitle == null
+                ? dp(16) : dp(4)));
+        if (subtitle != null) {
+            TextView sub = text(subtitle, 13, ink2());
+            sub.setLineSpacing(0, 1.25f);
+            col.addView(sub, matchWrap(0, 0, 0, dp(16)));
+        }
+        final AlertDialog[] holder = new AlertDialog[1];
+        for (final SheetItem item : items) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setBackground(Glass.button(glassSpec(18, false),
+                    darkMode ? Color.argb(80, 255, 255, 255)
+                            : Color.argb(60, 60, 90, 180)));
+            row.setElevation(dp(3));
+            row.setPadding(dp(16), dp(12), dp(16), dp(12));
+            row.setMinimumHeight(dp(56));
+            row.setClickable(true);
+            row.setFocusable(true);
+            row.setContentDescription(item.title);
+
+            TextView glyph = text(item.glyph, 18,
+                    item.danger ? dangerText() : accentText());
+            glyph.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams glyphLp = new LinearLayout.LayoutParams(
+                    dp(32), ViewGroup.LayoutParams.WRAP_CONTENT);
+            row.addView(glyph, glyphLp);
+
+            LinearLayout texts = new LinearLayout(this);
+            texts.setOrientation(LinearLayout.VERTICAL);
+            TextView t = text(item.title, 15,
+                    item.danger ? dangerText() : ink());
+            t.setTypeface(Typeface.create("sans-serif-medium",
+                    Typeface.NORMAL));
+            texts.addView(t, matchWrap(0, 0, 0,
+                    item.subtitle == null ? 0 : dp(2)));
+            if (item.subtitle != null) {
+                TextView st = text(item.subtitle, 13, ink2());
+                st.setMaxLines(2);
+                texts.addView(st, matchWrap(0, 0, 0, 0));
+            }
+            row.addView(texts, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            row.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                if (item.action != null) item.action.run();
+            });
+            installPressScale(row);
+            col.addView(row, matchWrap(0, 0, 0, dp(8)));
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        holder[0] = builder().setView(scroll)
+                .setNegativeButton(R.string.cancel, null)
+                .create();
+        holder[0].show();
+    }
+
+    private EditText glassInput(String hint, boolean multiline) {
+        EditText input = new EditText(this);
+        if (hint != null) input.setHint(hint);
+        input.setTextColor(ink());
+        input.setHintTextColor(ink2());
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        input.setBackground(Glass.surface(glassSpec(18, false)));
+        input.setPadding(dp(16), dp(14), dp(16), dp(14));
+        if (multiline) {
+            input.setGravity(Gravity.TOP);
+        }
+        return input;
+    }
+
+    private View padInput(EditText input) {
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
+        wrap.addView(input, matchWrap(0, 0, 0, 0));
+        return wrap;
     }
 
     private File logFile() {

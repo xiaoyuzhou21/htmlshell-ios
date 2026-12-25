@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Dark page background (spec 1.1): deep navy gradient 165deg
+     (#0A0F24 -> #16204A; Android angle 285) + blue glow top-right
+     (#2A3B8F) + mint glow bottom-left (#0E4D42). -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient android:startColor="#0A0F24" android:endColor="#16204A"
+                android:angle="285" />
+        </shape>
+    </item>
+    <item android:width="460dp" android:height="460dp" android:gravity="top|end"
+        android:top="-160dp" android:right="-140dp">
+        <shape android:shape="oval">
+            <gradient android:type="radial" android:gradientRadius="230dp"
+                android:startColor="#802A3B8F" android:endColor="#002A3B8F" />
+        </shape>
+    </item>
+    <item android:width="420dp" android:height="420dp" android:gravity="bottom|start"
+        android:bottom="-150dp" android:left="-130dp">
+        <shape android:shape="oval">
+            <gradient android:type="radial" android:gradientRadius="210dp"
+                android:startColor="#730E4D42" android:endColor="#000E4D42" />
+        </shape>
+    </item>
+</layer-list>

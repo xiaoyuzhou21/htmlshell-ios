@@ -1,38 +1,63 @@
-# 星坞 StarDock — 在 iPhone 和 Android 上运行本地 HTML
+<div align="center">
+
+<img src="assets/hero.png" alt="星坞 StarDock — 奶油黄折纸星与薄荷围巾，停靠在液态玻璃悬窗上，深蓝底" width="100%">
+
+# 星坞 StarDock
+
+**给你的 HTML，在手机上一个停靠的坞。**
+在 iPhone 与 Android 上运行本地 HTML 的开源空壳 App —— 不用电脑、不用重新打包，App 内导入即可打开。
 
 [简体中文](README.md) · [English](README.en.md)
 
-开源**空壳 App**：在手机上运行你自己的本地 HTML。壳默认是空的，HTML 全部
-在 **App 内导入**，不用电脑、不用重新打包。导入单个 `.html` 或整站 `.zip`
-（含 css/js/图片），全解析直接打开。
+[![License: MIT](https://img.shields.io/github/license/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
+[![iOS 15+](https://img.shields.io/badge/iOS-15%2B-0b2a4a?style=flat-square&logo=apple&logoColor=white)](#下载与安装)
+[![Android 9+ · 实验版](https://img.shields.io/badge/Android-9%2B_%C2%B7_%E5%AE%9E%E9%AA%8C%E7%89%88-0b2a4a?style=flat-square&logo=android&logoColor=7fe3c3)](#下载与安装)
+[![中文默认 · 中英双语](https://img.shields.io/badge/%E4%B8%AD%E6%96%87%E9%BB%98%E8%AE%A4-%E4%B8%AD%E8%8B%B1%E5%8F%8C%E8%AF%AD-0b2a4a?style=flat-square)](#功能)
 
-> ⚠️ **Android 版为实验版 — 仅经模拟器轻度验证（及少量真机反馈），
-> 可能存在潜在问题。诚邀社区真机测试反馈。**请按
-> [docs/testing-android.md](docs/testing-android.md) 的清单试一遍，
-> 通过 [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
-> 反馈（机型 / Android 版本 / 问题描述）。
+</div>
+
+> ⚠️ **Android 版为实验版 — 仅经模拟器轻度验证（及少量真机反馈），可能存在潜在问题。诚邀社区真机测试反馈。**
+> 请按 [docs/testing-android.md](docs/testing-android.md) 的清单试一遍，通过
+> [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues) 反馈（机型 / Android 版本 / 问题描述）。
+
+星坞默认是**空的**：壳里不预装任何网页，你的 HTML 全部在 **App 内导入**。
+导入单个 `.html`，或整站 `.zip`（含 css / js / 图片），全解析直接打开 ——
+就像给一颗星找了个坞，停靠下来就能发光。
 
 ## 功能
 
-- **App 内导入** — `.html` / `.htm` / `.zip` 整站 / 文件夹（iOS）/ 链接 /
-  剪贴板 / 粘贴代码；自动找 `index.html`，支持中文（GBK）文件名，
-  路径穿越防护，导入失败不破坏原站点。
-- **全解析** — 相对路径、localStorage、cookie、fetch、媒体播放、JS 弹窗、
-  文件上传/下载、相机/麦克风/定位权限。
-- **App 内多开，单独存储** — 一个 App 内新建/切换/重命名/删除配置，
-  每配置文件与网页数据完全隔离，互不串。
-- **液态玻璃悬窗** — 原生按键（返回/前进/刷新/主页/导入/多开/设置），返回与主页退出不丢数据，
-  自动隐藏/常显/完全隐藏三模式，可拖动换边并记住位置，不挡内容。
-- **中英双语界面** — 简体中文 + English，跟随系统语言，其他语言回退中文。
-
-## 下载
-
-到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版：
-
-| 平台 | 文件 | 安装方式 |
+| | 功能 | 说明 |
 | --- | --- | --- |
-| iOS 15+ | `HTMLShell-3.1-unsigned.ipa` | 未签名，需自签，见[自签指南](docs/signing-guide.zh-CN.md) |
-| Android 9+（API 28+） | `HTMLShell-android-1.0-debug.apk` | debug 签名可直接安装。**实验版，仅经模拟器轻度验证，邀请社区真机测试** |
+| 📥 | **App 内导入** | `.html` / `.htm` / `.zip` 整站 / 文件夹（iOS）/ 链接 / 剪贴板 / 粘贴代码；自动找 `index.html`，支持中文（GBK）文件名，路径穿越防护，导入失败不破坏原站点（staging + 回滚） |
+| 🧩 | **全解析** | 相对路径、localStorage、cookie、fetch、媒体播放、JS 弹窗、文件上传 / 下载、相机 / 麦克风 / 定位权限，整站按原样跑 |
+| 🗂️ | **App 内多开，单独存储** | 一个 App 内新建 / 切换 / 重命名 / 删除配置，每配置文件与网页数据完全隔离，互不串 |
+| 🫧 | **液态玻璃悬窗** | 原生按键（返回 / 前进 / 刷新 / 主页 / 导入 / 多开 / 设置），返回与主页退出不丢数据；自动隐藏 / 常显 / 完全隐藏三模式，可拖动换边并记住位置，不挡内容 |
+| 🌏 | **中英双语界面** | 简体中文（默认）+ English，跟随系统语言；系统为其他语言时回退中文 |
+| ✍️ | **自签友好** | iOS 发布未签名 IPA，用你自己的证书或免费 Apple ID 自签安装（见下方指引）；Android 为 debug 签名 APK，可直接安装 |
+
+## 界面展示
+
+> 以下为**设计稿，非真机截图**（Design mockups, not device screenshots），用于示意界面与品牌视觉；实际界面以 App 内为准。
+
+<div align="center">
+
+| 导入 | 多开配置 | 液态玻璃悬窗 |
+| --- | --- | --- |
+| <img src="assets/mockup-import.png" alt="设计稿：导入界面示意（非真机截图）" width="240"> | <img src="assets/mockup-profiles.png" alt="设计稿：多开配置界面示意（非真机截图）" width="240"> | <img src="assets/mockup-dock.png" alt="设计稿：液态玻璃悬窗示意（非真机截图）" width="240"> |
+
+</div>
+
+## 下载与安装
+
+到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前精致化包装版：**iOS 3.3 / Android 1.2.1**，对应 Release `v3.3.0`）：
+
+| 平台 | 系统要求 | 安装包 | 安装方式 |
+| --- | --- | --- | --- |
+| iOS | iOS 15+ | 未签名 IPA | 需自签，见下方与[自签指南](docs/signing-guide.zh-CN.md) |
+| Android | Android 9+（API 28+） | debug 签名 APK | 可直接安装。**实验版，仅经模拟器轻度验证，邀请社区真机测试** |
+
+升级覆盖安装即保留原有配置与数据（Bundle / 包名不变）。
 
 ### iOS：未签名 IPA 怎么自签
 
@@ -49,13 +74,21 @@ iOS 只允许安装带签名的 App，而签名绑定的是**你自己的**证�
 
 三条路线的逐步操作、限制与常见报错：
 **[docs/signing-guide.zh-CN.md](docs/signing-guide.zh-CN.md)**。
-证书密码不要发给任何人。
+证书密码不要发给任何人，本项目也不会向你索要证书、密码或令牌。
+
+### Android：实验版说明
+
+Android 版与 iOS 版功能对齐，但**仅经模拟器轻度验证（及少量真机反馈），
+可能存在潜在问题**。欢迎按
+[docs/testing-android.md](docs/testing-android.md) 逐项测试，
+并通过 [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
+反馈机型、Android 版本与出问题步骤。
 
 ## 从源码构建
 
 - **iOS**（Linux，无需 Xcode）：clang + `ld64.lld` + theos 风格 iPhoneOS SDK，
   见 [ios/README.md](ios/README.md)；CI 在 Ubuntu 上构建未签名 IPA。
-- **Android**（无需 Android Studio/Gradle）：JDK 17 + Android SDK 34，
+- **Android**（无需 Android Studio / Gradle）：JDK 17 + Android SDK 34，
   `aapt2 + javac + d8 + zipalign + apksigner`，见
   [android/README.md](android/README.md)；CI 自动构建 debug APK。
 
@@ -65,12 +98,13 @@ iOS 只允许安装带签名的 App，而签名绑定的是**你自己的**证�
 ios/       iOS 源码（Objective-C，WKWebView）
 android/   Android 源码（Java，WebView）— 实验版
 docs/      自签指南（中英）、Android 社区测试清单
+assets/    README 头图、社交预览与界面设计稿
 ```
 
 ## 参与贡献
 
 欢迎提 bug、Android 测试反馈和 PR，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-请勿提交证书、密码或令牌。
+中英文均可。请勿提交证书、密码或令牌。
 
 ## 许可证
 
@@ -80,3 +114,11 @@ docs/      自签指南（中英）、Android 社区测试清单
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 本项目与 Apple、Google 无隶属关系。
+
+<div align="center">
+
+<img src="assets/icon-1024.png" alt="星坞 StarDock 图标：奶油黄折纸星 + 薄荷围巾 + 液态玻璃，深蓝底" width="96">
+
+<sub>星坞 StarDock · 奶油黄折纸星 + 薄荷围巾 · 液态玻璃 · 深蓝底</sub>
+
+</div>

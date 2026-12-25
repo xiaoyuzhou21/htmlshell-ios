@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Light page background (spec 1.1): mist gradient 165deg
+     (#F4F7FF -> #E8EEFC; Android angle 285) + blue glow top-right +
+     mint glow bottom-left, so glass always has colour to refract. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <gradient android:startColor="#F4F7FF" android:endColor="#E8EEFC"
+                android:angle="285" />
+        </shape>
+    </item>
+    <item android:width="460dp" android:height="460dp" android:gravity="top|end"
+        android:top="-160dp" android:right="-140dp">
+        <shape android:shape="oval">
+            <gradient android:type="radial" android:gradientRadius="230dp"
+                android:startColor="#66C9D8FF" android:endColor="#00C9D8FF" />
+        </shape>
+    </item>
+    <item android:width="420dp" android:height="420dp" android:gravity="bottom|start"
+        android:bottom="-150dp" android:left="-130dp">
+        <shape android:shape="oval">
+            <gradient android:type="radial" android:gradientRadius="210dp"
+                android:startColor="#59BDEEDB" android:endColor="#00BDEEDB" />
+        </shape>
+    </item>
+</layer-list>

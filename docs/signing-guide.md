@@ -1,6 +1,8 @@
-# HTMLShell Unsigned IPA: Self-Signing Installation Guide
+<img src="../assets/hero.png" alt="StarDock 星坞" width="100%">
 
-[中文](signing-guide.zh-CN.md) · [Project home](https://github.com/xiaoyuzhou21/htmlshell-ios)
+# StarDock 星坞 — Unsigned IPA Self-Signing Guide
+
+[简体中文](signing-guide.zh-CN.md) · [English](signing-guide.md) · [Project home](https://github.com/xiaoyuzhou21/htmlshell-ios)
 
 ## Why is the IPA unsigned?
 
@@ -32,7 +34,7 @@ iOS only installs apps with a valid signature, and a signature is bound to the *
 - Cons: does not provide a certificate; chicken-and-egg first install
 - Best for: people with a developer certificate who want long-term stability
 
-Steps: Open Feather → Settings → Signing → add certificate (pick `.p12` and `.mobileprovision`, enter password) → import the HTMLShell IPA → sign & install → if prompted, trust the developer in Settings → General → VPN & Device Management; on iOS 16+ also enable Developer Mode (Settings → Privacy & Security → Developer Mode) and restart.
+Steps: Open Feather → Settings → Signing → add certificate (pick `.p12` and `.mobileprovision`, enter password) → import the StarDock IPA → sign & install → if prompted, trust the developer in Settings → General → VPN & Device Management; on iOS 16+ also enable Developer Mode (Settings → Privacy & Security → Developer Mode) and restart.
 
 ### 2. KSign (open source)
 
@@ -64,7 +66,7 @@ Free Apple ID signing limits (imposed by Apple, tool-independent): **7-day expir
 - Cons: multi-step first setup (pairing file, LocalDevVPN, Wi-Fi requirement)
 - Best for: people without a certificate who'll spend one setup session for long-term convenience
 
-Outline: follow the official guide to install SideStore from a computer and place the pairing file → trust developer, enable Developer Mode → sign in with your Apple ID in SideStore → import and install the HTMLShell IPA → keep Wi-Fi and LocalDevVPN available so it refreshes within 7 days. Follow the official guide for current details.
+Outline: follow the official guide to install SideStore from a computer and place the pairing file → trust developer, enable Developer Mode → sign in with your Apple ID in SideStore → import and install the StarDock IPA → keep Wi-Fi and LocalDevVPN available so it refreshes within 7 days. Follow the official guide for current details.
 
 ### 4. AltStore Classic (open source)
 
@@ -94,7 +96,7 @@ Note: **AltStore PAL** is the official alternative marketplace for the EU and si
 
 ## Route C: You already have a signer / certificate import
 
-If you already use a signer with an imported certificate, just import the HTMLShell IPA into it and sign as usual. The two common tools below are **not open source** — labeled explicitly:
+If you already use a signer with an imported certificate, just import the StarDock IPA into it and sign as usual. The two common tools below are **not open source** — labeled explicitly:
 
 ### 全能签 / QuanNengQian (closed-source freeware, common in China)
 
@@ -144,7 +146,7 @@ If you already use a signer with an imported certificate, just import the HTMLSh
 2. Pick a tool above; import your certificate (Route A/C) or sign in with your Apple ID (Route B).
 3. Import the IPA in the tool → sign → install.
 4. Before first launch: Settings → General → VPN & Device Management → trust the developer; on iOS 16+ enable Developer Mode (Settings → Privacy & Security → Developer Mode, restart to apply).
-5. Open HTMLShell and import your HTML/ZIP.
+5. Open StarDock and import your HTML/ZIP.
 
 ## Common errors
 

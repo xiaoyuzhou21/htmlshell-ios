@@ -17,7 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Clone palettes: (background, glow, scarf, scarf_tail)
 PALETTES = [
-    ((11, 13, 20), (58, 74, 140), (140, 224, 196), (112, 205, 176)),
+    ((10, 15, 36), (22, 32, 74), (127, 231, 196), (79, 216, 174)),  # v3.3 #0A0F24/#16204A, mint #7FE7C4
     ((20, 10, 26), (110, 58, 140), (255, 183, 213), (240, 140, 190)),
     ((8, 22, 20), (40, 130, 110), (255, 233, 176), (245, 201, 92)),
     ((26, 14, 8), (150, 90, 40), (160, 220, 255), (110, 190, 240)),
@@ -85,7 +85,24 @@ def draw_star_asset(size):
 
 
 def draw_launch(w, h):
-    img = Image.new("RGB", (w, h), PALETTES[PALETTE % len(PALETTES)][0])
+    # v3.3: vertical design gradient (palette bg -> glow colour) with a
+    # soft cream aurora at the top, matching the in-app background.
+    top, bottom = PALETTES[PALETTE % len(PALETTES)][0], PALETTES[PALETTE % len(PALETTES)][1]
+    img = Image.new("RGB", (w, h), top)
+    px = img.load()
+    for yy in range(h):
+        t = yy / max(1, h - 1)
+        row = tuple(int(top[i] + (bottom[i] - top[i]) * t) for i in range(3))
+        for xx in range(0, w, 8):
+            for dx in range(8):
+                if xx + dx < w:
+                    px[xx + dx, yy] = row
+    glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    r = int(w * 0.85)
+    gd.ellipse([w // 2 - r, -r, w // 2 + r, r], fill=(255, 233, 168, 42))
+    img = Image.alpha_composite(img.convert("RGBA"),
+                                glow.filter(ImageFilter.GaussianBlur(w // 6))).convert("RGB")
     star = draw_star_asset(int(min(w, h) * 0.66))
     img.paste(star, ((w - star.width) // 2, (h - star.height) // 2), star)
     return img

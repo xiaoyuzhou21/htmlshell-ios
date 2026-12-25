@@ -1,6 +1,8 @@
-# HTMLShell 未签名 IPA 自签安装指南
+<img src="../assets/hero.png" alt="星坞 StarDock" width="100%">
 
-[English](signing-guide.md) · [项目主页](https://github.com/xiaoyuzhou21/htmlshell-ios)
+# 星坞 StarDock 未签名 IPA 自签安装指南
+
+[简体中文](signing-guide.zh-CN.md) · [English](signing-guide.md) · [项目主页](https://github.com/xiaoyuzhou21/htmlshell-ios)
 
 ## 为什么 IPA 是未签名的？
 
@@ -32,7 +34,7 @@ iOS 只允许安装带有有效签名的 App。签名绑定的是**签名者自�
 - 缺点：不提供证书；首次安装有「先有鸡还是先有蛋」的问题
 - 适合：已有开发者证书、想长期稳定用的人
 
-操作：打开 Feather → 设置 → 签名 → 添加证书（选 `.p12`、`.mobileprovision`，输入密码）→ 导入 HTMLShell 的 IPA → 签名并安装 → 首次打开如提示不受信任，去「设置 → 通用 → VPN 与设备管理」信任开发者；iOS 16+ 还需在「设置 → 隐私与安全性 → 开发者模式」开启开发者模式并重启。
+操作：打开 Feather → 设置 → 签名 → 添加证书（选 `.p12`、`.mobileprovision`，输入密码）→ 导入星坞 StarDock 的 IPA → 签名并安装 → 首次打开如提示不受信任，去「设置 → 通用 → VPN 与设备管理」信任开发者；iOS 16+ 还需在「设置 → 隐私与安全性 → 开发者模式」开启开发者模式并重启。
 
 ### 2. KSign（开源）
 
@@ -64,7 +66,7 @@ iOS 只允许安装带有有效签名的 App。签名绑定的是**签名者自�
 - 缺点：首次配置步骤多（配对文件、LocalDevVPN、Wi-Fi 要求）
 - 适合：没有证书、愿意花一次时间配置、之后想省心的人
 
-操作概要：按官网指南用电脑装好 SideStore 并导入配对文件 → 手机上信任开发者、开开发者模式 → 在 SideStore 里登录 Apple ID → 导入 HTMLShell IPA 安装 → 保持 Wi-Fi 与 LocalDevVPN 可用，让它在 7 天内自动刷新。细节以官网最新指南为准。
+操作概要：按官网指南用电脑装好 SideStore 并导入配对文件 → 手机上信任开发者、开开发者模式 → 在 SideStore 里登录 Apple ID → 导入星坞 StarDock IPA 安装 → 保持 Wi-Fi 与 LocalDevVPN 可用，让它在 7 天内自动刷新。细节以官网最新指南为准。
 
 ### 4. AltStore Classic（开源）
 
@@ -94,7 +96,7 @@ iOS 只允许安装带有有效签名的 App。签名绑定的是**签名者自�
 
 ## 路线 C：已有签名工具 / 证书导入
 
-如果你已经在用某个签名工具并导入了证书，直接把 HTMLShell 的 IPA 导入该工具签名安装即可，步骤与签其他 IPA 相同。以下两个常见工具**不是开源**，明确标注：
+如果你已经在用某个签名工具并导入了证书，直接把 星坞 StarDock 的 IPA 导入该工具签名安装即可，步骤与签其他 IPA 相同。以下两个常见工具**不是开源**，明确标注：
 
 ### 全能签（闭源免费，国内常用）
 
@@ -144,7 +146,7 @@ iOS 只允许安装带有有效签名的 App。签名绑定的是**签名者自�
 2. 按上面路线选好工具，导入证书（路线 A/C）或登录 Apple ID（路线 B）。
 3. 在工具里导入 IPA → 签名 → 安装。
 4. 首次打开前：设置 → 通用 → VPN 与设备管理 → 信任开发者；iOS 16+ 开启开发者模式（设置 → 隐私与安全性 → 开发者模式，重启生效）。
-5. 打开 HTMLShell，导入你的 HTML/ZIP 开始使用。
+5. 打开星坞 StarDock，导入你的 HTML/ZIP 开始使用。
 
 ## 常见报错
 

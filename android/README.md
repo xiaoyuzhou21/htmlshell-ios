@@ -34,7 +34,7 @@
 
 ## 安装
 
-`HTMLShell-android-1.1.3-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.2.1-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -49,7 +49,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/HTMLShell-android-1.1.3-debug.apk
+./build.sh                              # -> build/StarDock-android-1.2.1-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -116,6 +116,47 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   包名与签名不变，可覆盖安装 1.1.2 保留数据。桌面图标观感与各
   启动器遮罩效果未经真机验证，邀请社区真机测试反馈（见 TESTING.md）。
 
+## 精致化升级与液态玻璃攻坚（1.2）
+
+- **液态玻璃重做**（对照 Apple Liquid Glass 与设计规范 §3）：悬浮坞在
+  Android 12（API 31）+ 使用真实背景模糊（RenderEffect，模糊 22 +
+  饱和度 185% + 亮度 109%，背景色彩透过玻璃更鲜活）；API 28–30
+  降级为半透明深蓝玻璃 + 高光描边（无背景模糊）。全部玻璃面统一
+  135° 方向渐变填充（禁平色）、140° 五色标镜面描边（左上近白 →
+  右下薄荷/奶油）、115° 斜向光泽、内高光/内阴影体积、连续曲面
+  （squircle）圆角；坞展开有过冲拉伸回弹、按键 24ms 错峰浮现与
+  高光扫过，按下缩放 0.96 并变亮。坞会采样背景亮度自适应压暗，
+  纯白网页上文字仍可读。详见随包 `升级说明.md`（含差距清单 G1–G10
+  对照与降级策略）。
+- **设计系统**：深蓝底渐变 `#0A0F24→#16204A` + 双光晕（深色）/
+  雾蓝白 `#F4F7FF→#E8EEFC`（浅色，跟随系统深浅色）；奶油黄
+  `#FFE9A8` 主强调、薄荷 `#7FE7C4` 次强调（浅色作文字时用深色版
+  保对比度，浅色次文字实色 `#5A6585`）；卡片圆角 24 / 按键 18 /
+  胶囊全圆，8dp 网格、页边距 20dp；大标题 28 / 标题 20 / 正文 15 /
+  辅助 13。引导页、配置列表、导入菜单、设置、自检日志、关于、
+  空状态、启动图逐页精修；转场淡入上移、星星呼吸，均尊重系统
+  动画设置。
+- **功能不回退**：导入（SAF `*/*` 可选、ZIP 整站）、多开单独存储与
+  双进程重启、返回/主页退出不丢数据、崩溃日志逻辑未改动（非 UI
+  文件与 1.1.3 逐字一致）。1.2（versionCode 6）包名
+  `com.mystar.htmlshell`、minSdk 28 与 debug 签名不变，可覆盖安装
+  1.1.3 保留数据。Android 版仅经模拟器轻度验证，可能存在潜在
+  问题，邀请社区真机测试反馈（玻璃效果请按 TESTING.md 清单验收）。
+
+## QA 修复（1.2.1）
+
+- **镜面描边真 1dp**：1.2 的玻璃描边实为 1 物理像素（高密度屏
+  成发丝线），1.2.1 全部玻璃面改密度换算 `dp(1)`。
+- **弹窗镜面描边**：1.2 弹窗为单色描边，1.2.1 全部弹窗换
+  140° 五色标渐变镜面描边 + 光泽（填充仍近不透明保可读）。
+- **坞浅色适配**：1.2 坞恒深蓝，1.2.1 浅色模式坞为乳白玻璃 +
+  深蓝字，星钮同步乳白胶囊 + 深金星；亮度自适应保任意网页
+  背景可读（暗背景上乳白层近不透明，透色弱，属明示取舍）。
+- 1.2.1（versionCode 7）包名、minSdk 28 与 debug 签名不变，
+  可覆盖安装 1.2/1.1.3 保留数据，无功能变更。详见随包
+  `升级说明.md` §0。Android 版仅经模拟器轻度验证，可能存在
+  潜在问题，邀请社区真机测试反馈。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
@@ -180,7 +221,7 @@ English, any other system language falls back to Chinese (default
 
 ## Install
 
-`HTMLShell-android-1.1.3-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.2.1-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -197,7 +238,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/HTMLShell-android-1.1.3-debug.apk
+./build.sh                              # -> build/StarDock-android-1.2.1-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -285,6 +326,61 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   looks on real home screens and under each launcher's mask has not
   been verified on a real device; community testing is welcome
   (see TESTING.md).
+
+## Polish upgrade & liquid-glass rework (1.2)
+
+- **Liquid glass rebuilt** (against Apple Liquid Glass and design
+  spec section 3): on Android 12 (API 31)+ the floating dock uses real
+  backdrop blur (RenderEffect, blur 22 + saturation 185% + brightness
+  109%, so background colours bloom through the glass); on API 28-30
+  it degrades to translucent navy glass with a highlight rim (no
+  backdrop blur). Every glass surface shares a 135-degree directional
+  fill gradient (no flat fills), a 140-degree five-stop mirror rim
+  (near-white top-left to mint/cream bottom-right), a 115-degree
+  sheen, inner highlight/shadow volume and continuous (squircle)
+  corners; the dock expands with an overshoot stretch, 24 ms row
+  stagger and a highlight sweep, and presses compress to 0.96 and
+  brighten. The dock samples backdrop luminance and darkens itself
+  over bright pages so labels stay readable. See the bundled
+  upgrade notes (gap list G1-G10 and degradation strategy).
+- **Design system**: deep-navy gradient `#0A0F24 -> #16204A` with dual
+  glows (dark) / mist blue-white `#F4F7FF -> #E8EEFC` (light, follows
+  system dark mode); cream `#FFE9A8` primary accent, mint `#7FE7C4`
+  secondary (darkened variants as light-mode text for contrast, light
+  secondary text solid `#5A6585`); card radius 24 / button 18 / pill
+  fully round, 8 dp grid, 20 dp page margins; type 28/20/15/13.
+  Guide, profiles, import menu, settings, self-check log, about,
+  empty state and splash all refined; fade-rise transitions and star
+  breathing respect system animation settings.
+- **No functional regression**: import (SAF `*/*`, ZIP whole-site),
+  multi-open separate storage with two-process restart, back/home
+  data safety and crash logging are untouched (non-UI files are
+  byte-identical to 1.1.3). 1.2 (versionCode 6) keeps package
+  `com.mystar.htmlshell`, minSdk 28 and the same debug signature, so
+  it installs over 1.1.3 keeping data. The Android version has only
+  been lightly verified on an emulator and may contain potential
+  issues. Community testing on real devices is welcome (see the
+  glass checklist in TESTING.md).
+
+## QA fixes (1.2.1)
+
+- **True 1dp mirror rim**: in 1.2 the glass rim was 1 physical
+  pixel (a hairline on high-density screens); 1.2.1 density-
+  converts `dp(1)` on every glass surface.
+- **Dialog mirror rim**: 1.2 dialogs had a single-colour stroke;
+  1.2.1 gives every dialog the 140-degree five-stop gradient
+  mirror rim + sheen (fill stays near-opaque for readability).
+- **Light-mode dock**: the 1.2 dock stayed navy in both modes;
+  1.2.1 light mode uses milky glass + navy labels (handle: milky
+  capsule + deep-amber star), luminance-adapted so labels stay
+  readable over any page (over dark pages the milky layer goes
+  near-opaque and colour bleed weakens — a stated trade-off).
+- 1.2.1 (versionCode 7) keeps package, minSdk 28 and the same
+  debug signature, installs over 1.2/1.1.3 keeping data, and has
+  no functional changes. See section 0 of the bundled upgrade
+  notes. The Android version has only been lightly verified on
+  an emulator and may contain potential issues. Community
+  testing on real devices is welcome.
 
 ## Known limitations
 

@@ -3,6 +3,51 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [v3.3.0] - 2026-12-25
+
+Polished-packaging release. iOS app version 3.3, Android app version 1.2.1.
+Bundle/package IDs unchanged — installing over an existing copy keeps
+profiles and data. / 精致化包装版：iOS 3.3、Android 1.2.1，覆盖安装保留
+配置与数据。
+
+### Changed
+
+- Repository front page redesigned: brand hero, badges, feature cards and
+  UI design mockups (labeled as mockups, not device screenshots) in both
+  README.md (Chinese, default) and README.en.md; download table updated
+  to iOS 3.3 / Android 1.2. / 仓库门面焕新：中英 README 同步加入品牌头图、
+  徽章、功能卡片与界面设计稿（已标注「设计稿，非真机截图」），下载表更新
+  至 iOS 3.3 / Android 1.2.1。
+- Docs visual unification: signing guides and Android testing checklist
+  retitled to 星坞 StarDock with consistent language-switch links;
+  language-fallback wording corrected to Chinese (default). /
+  docs 视觉统一：自签指南与 Android 测试清单标题统一为星坞 StarDock，
+  语言切换链接格式一致；语言回退口径修正为回退中文（默认语言）。
+- Liquid Glass overhaul (both platforms): 135° gradient fill (no flat
+  fills), 140° five-stop specular edge, 115° sheen layer, inner
+  highlight/shadow volume, elastic dock morph with staggered buttons,
+  press feedback, deep-navy gradient + dual glow, light/dark sets.
+  Android API 31+ gets real backdrop blur + 185% saturation via
+  RenderEffect; API 28–30 degrade to translucent glass. /
+  液态玻璃攻坚：渐变透色填充、镜面渐变描边、斜向光泽、内阴影体积、
+  悬浮坞弹性形变与按键错峰、深浅两套参数逐页落地。
+
+### Fixed
+
+- Android glass edge now truly 1dp (was 1px hairline on dense screens);
+  dialogs get specular gradient edges; light-mode dock adapts.
+- No functional regressions: button wiring, import picker, data-safe
+  exit/flush, multi-profile isolation and localization verified against
+  the previous release by independent QA + regression diff.
+
+### Notes
+
+- Android build remains only lightly verified on an emulator; potential
+  issues may exist — community real-device testing invited /
+  Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。
+- iOS still ships as an unsigned IPA; sign with your own certificate or
+  free Apple ID (Feather / SideStore / KSign, see `docs/signing-guide.md`).
+
 ## [v3.2.3] - 2026-12-25
 
 Renamed to 星坞 StarDock (bundle/package IDs unchanged, upgrade keeps data).

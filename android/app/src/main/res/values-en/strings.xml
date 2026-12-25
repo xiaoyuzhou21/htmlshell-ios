@@ -80,5 +80,22 @@
     <string name="switching_profile">Switching profile…</string>
     <string name="crash_detected">The app crashed last time. Details were saved in Settings → Self-check log.</string>
     <string name="webview_unavailable">WebView is unavailable on this device, so sites cannot be displayed. Profiles and settings still work.</string>
+    <string name="guide_section_actions">Get started</string>
+    <string name="guide_empty_hint">No site yet — import an HTML file or ZIP and it will dock here.</string>
+    <string name="guide_site_ready">Site ready: %1$s</string>
+    <string name="import_desc_file">Pick an .html / .htm file or a .zip site bundle</string>
+    <string name="import_desc_paste">Paste full HTML code and run it right away</string>
+    <string name="import_desc_url">Download the linked HTML or ZIP, then import it</string>
+    <string name="profiles_subtitle">Each profile has separate storage; sites and web data never mix.</string>
+    <string name="profile_current_badge">Current</string>
+    <string name="profile_switch_to">Switch to this profile</string>
+    <string name="profile_new_desc">Create a new isolated storage space</string>
+    <string name="settings_about_desc">Version, community testing and feedback</string>
+    <string name="settings_log_desc">Recent actions and crash records for bug reports</string>
+    <string name="settings_dock_desc">Auto-hide / always show / hidden</string>
+    <string name="settings_clear_cache_desc">Cache only; logins are kept</string>
+    <string name="settings_clear_data_desc">Cookies, localStorage and more for this profile</string>
+    <string name="about_version">Version %1$s</string>
+    <string name="dock_mode_changed">Dock visibility: %1$s</string>
 </resources>
 

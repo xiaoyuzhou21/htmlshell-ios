@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Glass dialog surface, dark (1.2.1): gradient mirror rim, not a
+     single-colour stroke. Bottom layer is the rim gradient (315deg:
+     white .95 top-left -> vanishing centre -> cream .75 bottom-right,
+     spec 3.3); the fill layer is inset 1dp so exactly a 1dp rim ring
+     shows. This XML is the pre-show fallback: XML shapes only express
+     three gradient stops, so at runtime MainActivity.builder()
+     replaces the window background with the exact five-stop
+     Glass.dialog spec. Near-opaque navy fill keeps dialog text
+     readable over any page. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item>
+        <shape android:shape="rectangle">
+            <corners android:radius="24dp" />
+            <gradient android:startColor="#F2FFFFFF"
+                android:centerColor="#14FFFFFF"
+                android:endColor="#BFFFE9A8" android:angle="315" />
+        </shape>
+    </item>
+    <item android:left="1dp" android:top="1dp"
+        android:right="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <corners android:radius="23dp" />
+            <gradient android:startColor="#E61B2650"
+                android:endColor="#E60E1533" android:angle="270" />
+        </shape>
+    </item>
+</layer-list>

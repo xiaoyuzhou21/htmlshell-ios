@@ -80,5 +80,22 @@
     <string name="switching_profile">正在切换配置…</string>
     <string name="crash_detected">App 上次发生了崩溃，详情已记录在「设置 → 自检日志」。</string>
     <string name="webview_unavailable">此设备 WebView 不可用，无法显示站点；配置与设置仍可使用。</string>
+    <string name="guide_section_actions">开始使用</string>
+    <string name="guide_empty_hint">还没有站点 — 导入一个 HTML 或 ZIP，它就会停靠在这里。</string>
+    <string name="guide_site_ready">站点已就绪：%1$s</string>
+    <string name="import_desc_file">从文件管理器选择 .html / .htm / .zip 整站包</string>
+    <string name="import_desc_paste">把完整 HTML 代码粘贴进来直接运行</string>
+    <string name="import_desc_url">下载链接指向的 HTML 或 ZIP 后导入</string>
+    <string name="profiles_subtitle">每个配置单独存储，站点与网页数据互不串。</string>
+    <string name="profile_current_badge">当前</string>
+    <string name="profile_switch_to">切换到这个配置</string>
+    <string name="profile_new_desc">新建一个隔离的存储空间</string>
+    <string name="settings_about_desc">版本、社区测试与反馈方式</string>
+    <string name="settings_log_desc">最近操作与崩溃记录，方便截图反馈</string>
+    <string name="settings_dock_desc">自动隐藏 / 常显 / 完全隐藏</string>
+    <string name="settings_clear_cache_desc">只清缓存，登录状态保留</string>
+    <string name="settings_clear_data_desc">清本配置的 Cookie、localStorage 等</string>
+    <string name="about_version">版本 %1$s</string>
+    <string name="dock_mode_changed">悬窗显隐：%1$s</string>
 </resources>
 

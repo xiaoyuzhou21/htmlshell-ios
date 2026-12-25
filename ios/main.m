@@ -1,4 +1,10 @@
-// 星坞 StarDock v3.2.3 — HTML runner shell: WKWebView shell that runs your own HTML on iOS.
+// 星坞 StarDock v3.3 — HTML runner shell
+// v3.3 精致化升级：设计系统落地（深蓝/雾蓝白渐变、奶油黄 #FFE9A8、
+// 薄荷 #7FE7C4、卡片24/按键18/胶囊全圆、8pt 网格）+ 液态玻璃攻坚
+// （渐变高光描边、镜面光泽、内阴影、色彩透出、弹性形变、受压反馈，
+// iOS 15 公开 API 实现，无私有滤镜）。功能逻辑（按键接线/导入选择器/
+// 多开存储/flush 恢复/语言策略）与 v3.2.3 完全一致，未改动。
+// WKWebView shell that runs your own HTML on iOS.
 // (Internal executable/bundle name stays HTMLShell; Bundle ID unchanged for in-place upgrade.)
 // v3.2 fixes: explicit Back + Exit-to-Home keys in the StarDock
 // (7 keys; Back = web history, Home = guide/profile home, never kills
@@ -142,15 +148,18 @@ static UIColor *HSDynamic(UIColor *light, UIColor *dark) {
         return trait.userInterfaceStyle == UIUserInterfaceStyleDark ? dark : light;
     }];
 }
+// v3.3 design system: deep-navy gradient #0A0F24 -> #16204A (dark),
+// mist blue-white #F4F7FF -> #E8EEFC (light). HSBgBase is the gradient
+// start, HSBgElevated the end; HSGradientBackgroundView renders both.
 static UIColor *HSBgBase(void) {
-    return HSDynamic(HSColor(@"EEF1F8"), HSColor(@"0B0D14"));
+    return HSDynamic(HSColor(@"F4F7FF"), HSColor(@"0A0F24"));
 }
 static UIColor *HSBgElevated(void) {
-    return HSDynamic(HSColor(@"F7F8FC"), HSColor(@"161B2E"));
+    return HSDynamic(HSColor(@"E8EEFC"), HSColor(@"16204A"));
 }
 static UIColor *HSCard(void) {
-    return HSDynamic([UIColor colorWithWhite:1 alpha:0.45],
-                     [UIColor colorWithWhite:1 alpha:0.055]);
+    return HSDynamic([UIColor colorWithWhite:1 alpha:0.50],
+                     [UIColor colorWithWhite:1 alpha:0.07]);
 }
 static UIColor *HSCardStrong(void) {
     return HSDynamic([UIColor colorWithWhite:1 alpha:0.65],
@@ -160,26 +169,30 @@ static UIColor *HSHairline(void) {
     return HSDynamic([UIColor colorWithWhite:0 alpha:0.10],
                      [UIColor colorWithWhite:1 alpha:0.14]);
 }
-static UIColor *HSTextPrimary(void) {
-    return HSDynamic(HSColor(@"1B1E2B"), HSColor(@"F2EAD2"));
+static UIColor *HSTextPrimary(void) { // spec §1.1
+    return HSDynamic(HSColor(@"1B2447"), HSColor(@"F5F7FF"));
 }
 static UIColor *HSTextSecondary(void) {
-    return HSDynamic(HSColor(@"454C63"), HSColor(@"B9C0D8"));
+    // Light mode MUST be solid #5A6585 (5.39:1 AA); the .62-alpha
+    // version only reaches 4.32:1 (spec §7).
+    return HSDynamic(HSColor(@"5A6585"),
+                     [HSColor(@"F5F7FF") colorWithAlphaComponent:0.62]);
 }
 static UIColor *HSTextTertiary(void) {
-    return HSDynamic([HSColor(@"454C63") colorWithAlphaComponent:0.62],
-                     [HSColor(@"B9C0D8") colorWithAlphaComponent:0.60]);
+    return HSDynamic([HSColor(@"1B2447") colorWithAlphaComponent:0.40],
+                     [HSColor(@"F5F7FF") colorWithAlphaComponent:0.40]);
 }
-static UIColor *HSCream(void)       { return HSColor(@"F5C95C"); }
+static UIColor *HSCream(void)       { return HSColor(@"FFE9A8"); } // v3.3 primary accent
+static UIColor *HSCreamDeep(void)   { return HSColor(@"FFD873"); } // spec accentCreamDeep
 static UIColor *HSCreamInk(void)    { return HSColor(@"4A3503"); }
 static UIColor *HSAccentText(void) { // cream, darkened for light-mode text
-    return HSDynamic(HSColor(@"8A5E00"), HSColor(@"F5C95C"));
+    return HSDynamic(HSColor(@"8A6D00"), HSColor(@"FFE9A8"));
 }
 static UIColor *HSMint(void) {
-    return HSDynamic(HSColor(@"0B7A5C"), HSColor(@"8CE0C4"));
+    return HSDynamic(HSColor(@"0B7A5C"), HSColor(@"7FE7C4")); // v3.3 secondary accent
 }
 static UIColor *HSMintDeep(void) {
-    return HSDynamic(HSColor(@"0E8A68"), HSColor(@"70CDB0"));
+    return HSDynamic(HSColor(@"0E8A68"), HSColor(@"4FD8AE"));
 }
 static UIColor *HSDanger(void) {
     return HSDynamic(HSColor(@"D92D20"), HSColor(@"FF6B6B"));
@@ -465,67 +478,346 @@ static void HSApplyMaxContentSize(UIView *view) {
     }
 }
 
-// MARK: Liquid Glass material (v3.1)
-// iOS 15-safe approximation of Apple's Liquid Glass language using only
-// UIVisualEffectView + semantic UIBlurEffect styles (SystemMaterial /
-// SystemThinMaterial, iOS 13+) and UIVibrancyEffect. No iOS 26-only
-// APIs are used, so there is nothing to @available-guard; on the iOS 15
-// floor this is the native material, and newer systems render the same
-// semantic materials with their current look. Glass is ALWAYS a
-// background layer with userInteractionEnabled=NO, installed below
-// content, so it can never intercept a tap or cover a button.
-static UIVisualEffectView *HSGlassBackgroundView(CGFloat radius,
-                                                  UIBlurEffectStyle style) {
-    UIBlurEffect *blur = [UIBlurEffect effectWithStyle:style];
-    UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:blur];
-    glass.userInteractionEnabled = NO;
-    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                             UIViewAutoresizingFlexibleHeight;
-    glass.layer.cornerRadius = radius;
-    glass.layer.cornerCurve = kCACornerCurveContinuous;
-    glass.layer.masksToBounds = YES;
-    glass.layer.borderWidth = 0.5;
-    glass.layer.borderColor = HSGlassBorder().CGColor;
-    // Vibrancy layer: lets a soft highlight ride the material.
-    UIVibrancyEffect *vibrancy =
-        [UIVibrancyEffect effectForBlurEffect:blur
-                                        style:UIVibrancyEffectStyleFill];
-    UIVisualEffectView *vibrant =
-        [[UIVisualEffectView alloc] initWithEffect:vibrancy];
-    vibrant.userInteractionEnabled = NO;
-    vibrant.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                               UIViewAutoresizingFlexibleHeight;
-    vibrant.frame = glass.bounds;
-    UIView *sheen = [[UIView alloc] init];
-    sheen.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
-    sheen.userInteractionEnabled = NO;
-    sheen.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                             UIViewAutoresizingFlexibleHeight;
-    sheen.frame = vibrant.bounds;
-    [vibrant.contentView addSubview:sheen];
-    [glass.contentView addSubview:vibrant];
-    return glass;
+// MARK: Liquid Glass material (v3.3 攻坚)
+// 对照 Apple Liquid Glass 规范的 iOS 15 公开 API 近似实现。真·液态
+// 玻璃（iOS 26 UIGlassEffect）含实时折射/色散，iOS 15 无公开等价物；
+// 本实现逐项模拟其可感知的光学特征，全部只用公开 API：
+//  1) 半透明材质底：UIVisualEffectView systemMaterial/ultraThinMaterial
+//     + UIVibrancyEffect（背景透出、随深浅色自适应）；
+//  2) 背景色彩透出与饱和感：vibrancy 之上叠奶油黄->薄荷低透明对角
+//     色晕，模拟玻璃对背景色彩的增饱和透射（不用私有 CAFilter）；
+//  3) 镜面反射/光泽：左上强、向右下衰减的白色对角渐变光泽层 +
+//     顶部内高光，模拟曲面镜面反射；
+//  4) 边缘高光描边：渐变描边（左上最亮、右下最暗）+ 内侧 1pt
+//     次级折射边，模拟厚玻璃边缘的折光亮边；
+//  5) 内阴影/厚度感：底部内阴影渐变 + 顶部内阴影细线，模拟玻璃
+//     厚度与曲面下沉；
+//  6) 圆润连续曲面：kCACornerCurveContinuous 全程连续圆角；
+//  7) 交互形变：按下时光泽增强+描边增亮（受压感），配合控件
+//     0.96 缩放与弹簧回弹（见 DockButton / HSPrimaryButton 等）；
+//  8) 深浅色自适应：所有层色按 trait 解析，深浅切换自动刷新。
+// 玻璃永远是非交互背景层（userInteractionEnabled=NO），装在内容
+// 之下，绝不拦触摸；文字/图标在玻璃之上，对比度不被光泽稀释。
+@interface HSGlassSurfaceView : UIView
+@property (nonatomic, assign) CGFloat glassRadius;
+@property (nonatomic, assign) BOOL pressed;
+- (instancetype)initWithRadius:(CGFloat)radius style:(UIBlurEffectStyle)style;
+- (void)refreshGlassColors;
+@end
+@implementation HSGlassSurfaceView {
+    UIVisualEffectView *_blurView;
+    CAGradientLayer *_tintLayer;    // colour-bleed / saturation halo
+    CAGradientLayer *_glossLayer;   // specular sheen, top-left strong
+    CAGradientLayer *_shadeLayer;   // bottom inner shadow (thickness)
+    CAGradientLayer *_borderLayer;  // gradient rim, masked by stroke
+    CAShapeLayer *_borderMask;
+    CAShapeLayer *_innerEdge;       // secondary refraction edge
+    UIBlurEffectStyle _style;
 }
-// Install glass as host's background (below existing/future content
-// added after this call) plus a 1pt top highlight rim. Host keeps its
-// own interaction; the glass itself never receives touches.
+- (instancetype)initWithRadius:(CGFloat)radius style:(UIBlurEffectStyle)style {
+    if ((self = [super initWithFrame:CGRectZero])) {
+        _glassRadius = radius;
+        _style = style;
+        self.userInteractionEnabled = NO;
+        self.backgroundColor = UIColor.clearColor;
+        self.layer.cornerRadius = radius;
+        self.layer.cornerCurve = kCACornerCurveContinuous;
+        self.layer.masksToBounds = YES;
+        UIBlurEffect *blur = [UIBlurEffect effectWithStyle:style];
+        _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+        _blurView.userInteractionEnabled = NO;
+        _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                     UIViewAutoresizingFlexibleHeight;
+        // Vibrancy sheen riding the material (background colour bleed).
+        UIVibrancyEffect *vibrancy =
+            [UIVibrancyEffect effectForBlurEffect:blur
+                                            style:UIVibrancyEffectStyleFill];
+        UIVisualEffectView *vibrant =
+            [[UIVisualEffectView alloc] initWithEffect:vibrancy];
+        vibrant.userInteractionEnabled = NO;
+        vibrant.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                   UIViewAutoresizingFlexibleHeight;
+        UIView *sheen = [[UIView alloc] init];
+        sheen.backgroundColor = [UIColor colorWithWhite:1 alpha:0.08];
+        sheen.userInteractionEnabled = NO;
+        sheen.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+        [vibrant.contentView addSubview:sheen];
+        [_blurView.contentView addSubview:vibrant];
+        [self addSubview:_blurView];
+        _tintLayer = [CAGradientLayer layer];
+        _tintLayer.startPoint = CGPointMake(0, 0); // 135deg fill (spec 3.2)
+        _tintLayer.endPoint = CGPointMake(1, 1);
+        _tintLayer.locations = @[@0, @0.38, @0.72, @1];
+        [self.layer addSublayer:_tintLayer];
+        _glossLayer = [CAGradientLayer layer];
+        _glossLayer.startPoint = CGPointMake(0.08, 0); // ~115deg sheen (spec 3.4)
+        _glossLayer.endPoint = CGPointMake(0.55, 1);
+        _glossLayer.locations = @[@0, @0.26, @0.46];
+        [self.layer addSublayer:_glossLayer];
+        _shadeLayer = [CAGradientLayer layer];
+        _shadeLayer.startPoint = CGPointMake(0.5, 0.55);
+        _shadeLayer.endPoint = CGPointMake(0.5, 1);
+        [self.layer addSublayer:_shadeLayer];
+        _innerEdge = [CAShapeLayer layer];
+        _innerEdge.fillColor = UIColor.clearColor.CGColor;
+        _innerEdge.lineWidth = 1;
+        [self.layer addSublayer:_innerEdge];
+        _borderLayer = [CAGradientLayer layer];
+        _borderLayer.startPoint = CGPointMake(0, 0); // 140deg rim (spec 3.3)
+        _borderLayer.endPoint = CGPointMake(1, 1);
+        _borderLayer.locations = @[@0, @0.28, @0.52, @0.78, @1];
+        _borderMask = [CAShapeLayer layer];
+        _borderMask.fillColor = UIColor.clearColor.CGColor;
+        _borderMask.strokeColor = UIColor.whiteColor.CGColor;
+        _borderMask.lineWidth = 1.0; // spec 3.3: 1pt, never hairline
+        _borderLayer.mask = _borderMask;
+        [self.layer addSublayer:_borderLayer];
+        [self refreshGlassColors];
+    }
+    return self;
+}
+- (void)setGlassRadius:(CGFloat)radius {
+    _glassRadius = radius;
+    self.layer.cornerRadius = radius;
+    [self setNeedsLayout];
+}
+- (void)setPressed:(BOOL)pressed {
+    if (_pressed == pressed) return;
+    _pressed = pressed;
+    // Glass under pressure: specular sheen blooms, rim brightens.
+    [CATransaction begin];
+    [CATransaction setAnimationDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.16];
+    _glossLayer.opacity = pressed ? 1.35 : 1.0;
+    _borderLayer.opacity = pressed ? 1.0 : 0.92;
+    _tintLayer.opacity = pressed ? 1.25 : 1.0;
+    [CATransaction commit];
+}
+- (void)refreshGlassColors {
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    CGFloat boost = _pressed ? 1.0 : 0.92;
+    _borderLayer.opacity = boost;
+    // Host shadow follows spec 3.4/3.6 (dark black .22-.28, light
+    // blue-grey, never pure black in light mode).
+    if (self.superview && _glassRadius > 0) {
+        self.superview.layer.shadowColor = dark
+            ? [UIColor colorWithWhite:0 alpha:(_glassRadius > 26 ? 0.28 : 0.22)].CGColor
+            : [HSColor(@"26346E") colorWithAlphaComponent:0.16].CGColor;
+        self.superview.layer.shadowOpacity = 1;
+    }
+    if (dark) {
+        // Spec 3.2 fill: white .20 -> .09 -> mint .07 -> cream .10,
+        // plus a whisper of navy scrim so glass over a pure-white web
+        // page keeps text readable (spec 3.6 fallback, G10).
+        _tintLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.20].CGColor,
+                              (id)[UIColor colorWithWhite:1 alpha:0.09].CGColor,
+                              (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.07].CGColor,
+                              (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.10].CGColor];
+        _glossLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.34].CGColor,
+                               (id)[UIColor colorWithWhite:1 alpha:0.10].CGColor,
+                               (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
+        _shadeLayer.colors = @[(id)[HSColor(@"0A0F24") colorWithAlphaComponent:0].CGColor,
+                               (id)[HSColor(@"0A0F24") colorWithAlphaComponent:0.34].CGColor];
+        // Spec 3.3 five-stop specular rim.
+        _borderLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.95].CGColor,
+                                (id)[UIColor colorWithWhite:1 alpha:0.38].CGColor,
+                                (id)[UIColor colorWithWhite:1 alpha:0.08].CGColor,
+                                (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.45].CGColor,
+                                (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.75].CGColor];
+        _innerEdge.strokeColor = [UIColor colorWithWhite:1 alpha:0.28].CGColor;
+    } else {
+        // Spec 3.6 light fill + rim alphas x0.8.
+        _tintLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.72].CGColor,
+                              (id)[UIColor colorWithWhite:1 alpha:0.42].CGColor,
+                              (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.20].CGColor,
+                              (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.20].CGColor];
+        _glossLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.50].CGColor,
+                               (id)[UIColor colorWithWhite:1 alpha:0.14].CGColor,
+                               (id)[UIColor colorWithWhite:1 alpha:0].CGColor];
+        _shadeLayer.colors = @[(id)[HSColor(@"1B2447") colorWithAlphaComponent:0].CGColor,
+                               (id)[HSColor(@"1B2447") colorWithAlphaComponent:0.10].CGColor];
+        _borderLayer.colors = @[(id)[UIColor colorWithWhite:1 alpha:0.76].CGColor,
+                                (id)[UIColor colorWithWhite:1 alpha:0.30].CGColor,
+                                (id)[UIColor colorWithWhite:1 alpha:0.06].CGColor,
+                                (id)[HSColor(@"7FE7C4") colorWithAlphaComponent:0.36].CGColor,
+                                (id)[HSColor(@"FFE9A8") colorWithAlphaComponent:0.60].CGColor];
+        _innerEdge.strokeColor = [UIColor colorWithWhite:1 alpha:0.60].CGColor;
+    }
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+        [self refreshGlassColors];
+    }
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = self.bounds;
+    _blurView.frame = b;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _tintLayer.frame = b;
+    _glossLayer.frame = b;
+    _shadeLayer.frame = b;
+    _borderLayer.frame = b;
+    CGFloat r = MIN(_glassRadius, MIN(b.size.width, b.size.height) / 2);
+    if (b.size.width > 2 && b.size.height > 2 && _glassRadius > 0) {
+        _borderMask.path = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectInset(b, 0.6, 0.6) cornerRadius:MAX(0, r - 0.6)].CGPath;
+        _innerEdge.path = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectInset(b, 1.8, 1.8) cornerRadius:MAX(0, r - 1.8)].CGPath;
+        _borderLayer.hidden = NO;
+        _innerEdge.hidden = NO;
+    } else {
+        _borderLayer.hidden = YES; // full-bleed glass (log page): no rim
+        _innerEdge.hidden = YES;
+    }
+    [CATransaction commit];
+}
+@end
+
+// Install glass as host's background (below content added after this
+// call). Host keeps its own interaction and gains a soft shadow; the
+// glass surface clips itself, so the host must NOT mask to bounds
+// (that would kill the shadow). Content frames are inset by design.
 static void HSInstallGlassBackground(UIView *host, CGFloat radius,
                                      UIBlurEffectStyle style) {
     host.backgroundColor = UIColor.clearColor;
     host.layer.cornerRadius = radius;
     host.layer.cornerCurve = kCACornerCurveContinuous;
-    host.layer.masksToBounds = YES;
-    UIVisualEffectView *glass = HSGlassBackgroundView(radius, style);
+    host.layer.masksToBounds = NO;
+    if (radius > 0) {
+        host.layer.shadowColor =
+            [UIColor colorWithWhite:0 alpha:0.22].CGColor;
+        host.layer.shadowOpacity = 1;
+        host.layer.shadowRadius = 32; // spec 3.4: 0 12px 32px
+        host.layer.shadowOffset = CGSizeMake(0, 12);
+    }
+    HSGlassSurfaceView *glass =
+        [[HSGlassSurfaceView alloc] initWithRadius:radius style:style];
     glass.frame = host.bounds;
+    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                             UIViewAutoresizingFlexibleHeight;
+    glass.tag = 9101;
     [host insertSubview:glass atIndex:0];
-    UIView *rim = [[UIView alloc] initWithFrame:
-        CGRectMake(radius * 0.7, 0.5, MAX(0, host.bounds.size.width - radius * 1.4), 1)];
-    rim.backgroundColor = HSDynamic([UIColor colorWithWhite:1 alpha:0.85],
-                                    [UIColor colorWithWhite:1 alpha:0.35]);
-    rim.userInteractionEnabled = NO;
-    rim.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [host insertSubview:rim atIndex:1];
 }
+// Press feedback for glass hosts that are controls (import option
+// cards): bloom the glass + 0.96 squash, spring back on release.
+static void HSGlassSetPressed(UIView *host, BOOL pressed) {
+    HSGlassSurfaceView *glass = [host viewWithTag:9101];
+    if ([glass isKindOfClass:HSGlassSurfaceView.class]) glass.pressed = pressed;
+}
+
+// v3.3 page background: design-system gradient (dark navy / mist
+// blue-white), trait-aware. Non-interactive, always behind content.
+@interface HSGradientBackgroundView : UIView
+@end
+@implementation HSGradientBackgroundView {
+    CAGradientLayer *_gradient;
+    CAGradientLayer *_glow;  // blue glow, top-right (spec 1.1)
+    CAGradientLayer *_glow2; // mint glow, bottom-left
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.userInteractionEnabled = NO;
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                UIViewAutoresizingFlexibleHeight;
+        _gradient = [CAGradientLayer layer];
+        _gradient.startPoint = CGPointMake(0.18, 0); // ~165deg
+        _gradient.endPoint = CGPointMake(0.82, 1);
+        [self.layer addSublayer:_gradient];
+        _glow = [CAGradientLayer layer];
+        _glow.type = kCAGradientLayerRadial;
+        _glow.startPoint = CGPointMake(0.92, 0.02);
+        _glow.endPoint = CGPointMake(0.25, 0.55);
+        [self.layer addSublayer:_glow];
+        _glow2 = [CAGradientLayer layer];
+        _glow2.type = kCAGradientLayerRadial;
+        _glow2.startPoint = CGPointMake(0.05, 0.98);
+        _glow2.endPoint = CGPointMake(0.72, 0.45);
+        [self.layer addSublayer:_glow2];
+        [self refreshColors];
+    }
+    return self;
+}
+- (void)refreshColors {
+    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    if (dark) {
+        _gradient.colors = @[(id)HSColor(@"0A0F24").CGColor,
+                             (id)HSColor(@"16204A").CGColor];
+        _glow.colors = @[(id)[HSColor(@"2A3B8F") colorWithAlphaComponent:0.55].CGColor,
+                         (id)[HSColor(@"2A3B8F") colorWithAlphaComponent:0].CGColor];
+        _glow2.colors = @[(id)[HSColor(@"0E4D42") colorWithAlphaComponent:0.50].CGColor,
+                          (id)[HSColor(@"0E4D42") colorWithAlphaComponent:0].CGColor];
+    } else {
+        _gradient.colors = @[(id)HSColor(@"F4F7FF").CGColor,
+                             (id)HSColor(@"E8EEFC").CGColor];
+        _glow.colors = @[(id)[HSColor(@"C9D8FF") colorWithAlphaComponent:0.65].CGColor,
+                         (id)[HSColor(@"C9D8FF") colorWithAlphaComponent:0].CGColor];
+        _glow2.colors = @[(id)[HSColor(@"BDEEDB") colorWithAlphaComponent:0.60].CGColor,
+                          (id)[HSColor(@"BDEEDB") colorWithAlphaComponent:0].CGColor];
+    }
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    if (previous.userInterfaceStyle != self.traitCollection.userInterfaceStyle) {
+        [self refreshColors];
+    }
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _gradient.frame = self.bounds;
+    _glow.frame = self.bounds;
+    _glow2.frame = self.bounds;
+    [CATransaction commit];
+}
+@end
+static void HSInstallGradientBackground(UIView *host) {
+    HSGradientBackgroundView *bg =
+        [[HSGradientBackgroundView alloc] initWithFrame:host.bounds];
+    [host insertSubview:bg atIndex:0];
+}
+// Sheet entrance: fade + rise 12pt, spring-settled; respects the
+// Reduce Motion setting (plain fade only).
+static void HSAnimateEntrance(UIView *view) {
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        view.alpha = 0;
+        [UIView animateWithDuration:0.18 animations:^{ view.alpha = 1; }];
+        return;
+    }
+    view.alpha = 0;
+    view.transform = CGAffineTransformMakeTranslation(0, 12);
+    [UIView animateWithDuration:0.45 delay:0
+         usingSpringWithDamping:0.82 initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        view.alpha = 1;
+        view.transform = CGAffineTransformIdentity;
+    } completion:nil];
+}
+// Star breathing: gentle scale + float loop for the dock handle star.
+// No-op under Reduce Motion. Safe to call repeatedly (keyed anim).
+static void HSStartStarBreathing(UIView *star) {
+    if (UIAccessibilityIsReduceMotionEnabled()) return;
+    if ([star.layer animationForKey:@"hsBreath"]) return;
+    CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+    scale.fromValue = @1.0;
+    scale.toValue = @1.03; // spec 3.5
+    CABasicAnimation *floatY = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+    floatY.fromValue = @(-1.2);
+    floatY.toValue = @(1.2);
+    CAAnimationGroup *group = [CAAnimationGroup animation];
+    group.animations = @[scale, floatY];
+    group.duration = 3.2; // spec 3.5 breathing period
+    group.autoreverses = YES;
+    group.repeatCount = HUGE_VALF;
+    group.timingFunction = [CAMediaTimingFunction
+        functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [star.layer addAnimation:group forKey:@"hsBreath"];
+}
+
 
 #pragma mark - MIME + charset sniffing
 
@@ -967,7 +1259,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
     if ((self = [super initWithFrame:frame])) {
         _highlightView = [[UIView alloc] init];
         _highlightView.backgroundColor = HSCardStrong();
-        _highlightView.layer.cornerRadius = 14;
+        _highlightView.layer.cornerRadius = 18; // v3.3 key radius
         _highlightView.layer.cornerCurve = kCACornerCurveContinuous;
         _highlightView.layer.borderWidth = 0.5;
         _highlightView.layer.borderColor = HSGlassBorder().CGColor;
@@ -980,6 +1272,10 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
         [self addSubview:_iconView];
         _label = HSLabel(@"", 10, UIFontWeightMedium, HSTextPrimary());
         _label.textAlignment = NSTextAlignmentCenter;
+        _label.layer.shadowColor = UIColor.blackColor.CGColor;
+        _label.layer.shadowOpacity = 0.35;
+        _label.layer.shadowRadius = 4;
+        _label.layer.shadowOffset = CGSizeMake(0, 1);
         _label.userInteractionEnabled = NO;
         [self addSubview:_label];
         _badgeLabel = HSLabel(@"", 10, UIFontWeightBold, HSCreamInk());
@@ -1022,11 +1318,31 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 }
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
-    [UIView animateWithDuration:0.12 animations:^{
+    // v3.3 glass under pressure: whole key squashes to 0.96, the glass
+    // highlight blooms; release springs back with a slight overshoot.
+    // Transform-only, so the >=48pt hit area (pointInside) is unchanged
+    // and taps are never swallowed by the animation.
+    if (UIAccessibilityIsReduceMotionEnabled()) {
         self.highlightView.alpha = highlighted ? 1 : 0;
-        self.iconView.transform = highlighted
-            ? CGAffineTransformMakeScale(0.92, 0.92) : CGAffineTransformIdentity;
-    }];
+        return;
+    }
+    if (highlighted) {
+        [UIView animateWithDuration:0.12 delay:0
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.highlightView.alpha = 1;
+            self.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        } completion:nil];
+    } else {
+        [UIView animateWithDuration:0.34 delay:0
+             usingSpringWithDamping:0.82 initialSpringVelocity:0.6
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.highlightView.alpha = 0;
+            self.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
 }
 - (void)setEnabled:(BOOL)enabled {
     [super setEnabled:enabled];
@@ -1058,7 +1374,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 @interface DockHandleView : UIView
 @property (nonatomic, weak) id<DockHandleDelegate> delegate;
 @property (nonatomic, assign) BOOL longPressEnabled;
-@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) HSGlassSurfaceView *blurView;
 @property (nonatomic, strong) UIImageView *starView;
 @property (nonatomic, strong) UIView *dotView;
 @end
@@ -1076,18 +1392,10 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
         self.layer.shadowOpacity = 0.45;
         self.layer.shadowRadius = 12;
         self.layer.shadowOffset = CGSizeMake(0, 4);
-        _blurView = [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
-        _blurView.userInteractionEnabled = NO;
-        _blurView.layer.masksToBounds = YES;
-        _blurView.layer.borderWidth = 0.5;
-        _blurView.layer.borderWidth = 0.5;
-        _blurView.layer.borderColor = HSGlassBorder().CGColor;
-        UIView *tint = [[UIView alloc] init];
-        tint.backgroundColor = [HSBgBase() colorWithAlphaComponent:0.16];
-        tint.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                UIViewAutoresizingFlexibleHeight;
-        [_blurView.contentView addSubview:tint];
+        // v3.3: full liquid-glass surface (gradient rim, specular
+        // gloss, colour bleed), same material family as the capsule.
+        _blurView = [[HSGlassSurfaceView alloc] initWithRadius:24
+            style:UIBlurEffectStyleSystemMaterial];
         [self addSubview:_blurView];
         _starView = [[UIImageView alloc] initWithImage:HSStarImage()];
         _starView.contentMode = UIViewContentModeScaleAspectFit;
@@ -1109,7 +1417,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
     [super layoutSubviews];
     CGFloat d = MIN(self.bounds.size.width, self.bounds.size.height);
     self.blurView.frame = self.bounds;
-    self.blurView.layer.cornerRadius = d / 2;
+    self.blurView.glassRadius = d / 2;
     CGFloat star = d * 0.62;
     self.starView.frame = CGRectMake((self.bounds.size.width - star) / 2,
                                      (self.bounds.size.height - star) / 2, star, star);
@@ -1120,7 +1428,19 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     return CGRectContainsPoint(CGRectInset(self.bounds, -6, -6), point);
 }
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) HSStartStarBreathing(self.starView);
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    // Glass press feedback (visual only; tap/drag/long-press logic
+    // below is untouched).
+    self.blurView.pressed = YES;
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.12 animations:^{
+            self.transform = CGAffineTransformMakeScale(0.94, 0.94);
+        }];
+    }
     _touchStart = [touches.anyObject locationInView:self.superview];
     _touchStartTime = NSDate.date.timeIntervalSince1970;
     _dragging = NO;
@@ -1147,7 +1467,21 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
     }
     if (_dragging) [self.delegate dockHandleDragMovedToPoint:p];
 }
+- (void)resetPressFeedback {
+    self.blurView.pressed = NO;
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.38 delay:0
+             usingSpringWithDamping:0.5 initialSpringVelocity:0.9
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        self.transform = CGAffineTransformIdentity;
+    }
+}
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self resetPressFeedback];
     [_longPressTimer invalidate];
     CGPoint p = [touches.anyObject locationInView:self.superview];
     NSTimeInterval dt = NSDate.date.timeIntervalSince1970 - _touchStartTime;
@@ -1159,6 +1493,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
     _dragging = NO;
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self resetPressFeedback];
     [_longPressTimer invalidate];
     if (_dragging) {
         CGPoint p = [touches.anyObject locationInView:self.superview];
@@ -2721,21 +3056,15 @@ static void HSRegisterDefaults(void) {
     self.dockCapsule = [[UIView alloc] init];
     self.dockCapsule.backgroundColor = UIColor.clearColor;
     self.dockCapsule.layer.shadowColor = UIColor.blackColor.CGColor;
-    self.dockCapsule.layer.shadowOpacity = 0.45;
-    self.dockCapsule.layer.shadowRadius = 12;
+    self.dockCapsule.layer.shadowOpacity = 0.38;
+    self.dockCapsule.layer.shadowRadius = 18;
     self.dockCapsule.layer.shadowOffset = CGSizeMake(0, 4);
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:
-        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    // v3.3 liquid-glass capsule: gradient rim + specular gloss +
+    // colour bleed over systemMaterial; still userInteractionEnabled
+    // = NO so it can never intercept a key tap.
+    HSGlassSurfaceView *blur = [[HSGlassSurfaceView alloc]
+        initWithRadius:30 style:UIBlurEffectStyleSystemMaterial];
     blur.tag = 100;
-    blur.layer.masksToBounds = YES;
-    blur.layer.borderWidth = 0.5;
-    blur.layer.borderColor = HSGlassBorder().CGColor;
-    blur.userInteractionEnabled = NO; // glass never intercepts key taps
-    UIView *tint = [[UIView alloc] init];
-    tint.backgroundColor = [HSBgBase() colorWithAlphaComponent:0.16];
-    tint.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                            UIViewAutoresizingFlexibleHeight;
-    [blur.contentView addSubview:tint];
     [self.dockCapsule addSubview:blur];
     // v3.2 seven keys. Navigation group (return / forward / reload /
     // exit-to-home), separator, app group (import / profiles /
@@ -2803,9 +3132,9 @@ static void HSRegisterDefaults(void) {
         if (b.symbolName) [b setSymbol:b.symbolName];
         b.highlightView.layer.borderColor = HSGlassBorder().CGColor;
     }
-    self.dockHandle.blurView.layer.borderColor = HSGlassBorder().CGColor;
-    UIView *blur = [self.dockCapsule viewWithTag:100];
-    blur.layer.borderColor = HSGlassBorder().CGColor;
+    [self.dockHandle.blurView refreshGlassColors];
+    HSGlassSurfaceView *blur = [self.dockCapsule viewWithTag:100];
+    [blur refreshGlassColors];
     self.view.backgroundColor = HSBgBase();
     self.webView.backgroundColor = HSBgBase();
     [self layoutDockAnimated:NO];
@@ -2916,9 +3245,9 @@ static void HSRegisterDefaults(void) {
     self.dockTeachLight.frame = CGRectMake(left ? 0 : self.view.bounds.size.width - 3,
                                            centerY - lightH / 2, 3, lightH);
     // Capsule internals.
-    UIVisualEffectView *blur = [self.dockCapsule viewWithTag:100];
+    HSGlassSurfaceView *blur = [self.dockCapsule viewWithTag:100];
     blur.frame = CGRectMake(0, 0, capsuleW, capsuleH);
-    blur.layer.cornerRadius = capsuleW / 2;
+    blur.glassRadius = capsuleW / 2;
     UIView *separator = [self.dockCapsule viewWithTag:101];
     CGFloat y = 4;
     for (NSInteger i = 0; i < (NSInteger)self.dockButtons.count; i++) {
@@ -2967,18 +3296,59 @@ static void HSRegisterDefaults(void) {
     [self layoutDockAnimated:animated];
     if (state == DockStateExpanded && old != DockStateExpanded &&
         !UIAccessibilityIsReduceMotionEnabled()) {
+        // v3.3 liquid morph: capsule stretches out of the handle
+        // (scaleY 0.55 + slight scaleX swell) and springs back with
+        // overshoot, like glass being pulled then settling. Pure
+        // transform: frames/hit areas from layoutDockAnimated are
+        // untouched, keys stay tappable throughout.
+        self.dockCapsule.transform =
+            CGAffineTransformMakeScale(0.86, 0.60);
+        // Overshoot through scale(1.02, .94) then settle (spec 3.5),
+        // generic spring damping .82 / response .45.
+        [UIView animateKeyframesWithDuration:0.45 delay:0
+            options:UIViewKeyframeAnimationOptionCalculationModeCubic
+            animations:^{
+            [UIView addKeyframeWithRelativeStartTime:0 relativeDuration:0.55
+                animations:^{
+                self.dockCapsule.transform =
+                    CGAffineTransformMakeScale(1.02, 0.94);
+            }];
+            [UIView addKeyframeWithRelativeStartTime:0.55 relativeDuration:0.45
+                animations:^{
+                self.dockCapsule.transform = CGAffineTransformIdentity;
+            }];
+        } completion:nil];
         // Stagger keys in.
         for (NSInteger i = 0; i < (NSInteger)self.dockButtons.count; i++) {
             DockButton *b = self.dockButtons[i];
             // v3.1: entrance is transform-only. Alpha must never hit 0
             // (a key at alpha ~0 cannot be tapped during the stagger).
-            b.alpha = b.dimmed ? 0.45 : 1;
-            b.transform = CGAffineTransformMakeTranslation(0, 6);
+            // Stagger 24ms, translateY 8->0 (spec 3.5). Alpha starts
+            // at 0.35, not 0: a key at alpha ~0 cannot be tapped
+            // during the stagger (v3.1 tap-safety rule wins here).
+            b.alpha = b.dimmed ? 0.45 : 0.35;
+            b.transform = CGAffineTransformMakeTranslation(0, 8);
             [self.dockCapsule bringSubviewToFront:b];
-            [UIView animateWithDuration:0.22 delay:0.02 * i options:0 animations:^{
+            [UIView animateWithDuration:0.30 delay:0.024 * i
+                 usingSpringWithDamping:0.82 initialSpringVelocity:0.4
+                                options:0 animations:^{
+                b.alpha = b.dimmed ? 0.45 : 1;
                 b.transform = CGAffineTransformIdentity;
             } completion:nil];
         }
+    }
+    if (old == DockStateExpanded && state != DockStateExpanded &&
+        state != DockStateAllHidden &&
+        !UIAccessibilityIsReduceMotionEnabled()) {
+        // Collapse morph: the handle pops back with a jelly overshoot
+        // (scale 0.7 -> spring), mirroring the capsule stretch.
+        self.dockHandle.transform = CGAffineTransformMakeScale(0.7, 0.7);
+        [UIView animateWithDuration:0.46 delay:0
+             usingSpringWithDamping:0.52 initialSpringVelocity:0.8
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.dockHandle.transform = CGAffineTransformIdentity;
+        } completion:nil];
     }
     [self scheduleDockTimer];
 }
@@ -3382,7 +3752,7 @@ static void HSRegisterDefaults(void) {
     [self.view addSubview:self.progressBar];
     // Toast
     self.toastView = [[UIView alloc] init];
-    HSInstallGlassBackground(self.toastView, 18,
+    HSInstallGlassBackground(self.toastView, 24,
                              UIBlurEffectStyleSystemMaterial);
     self.toastView.alpha = 0;
     self.toastView.userInteractionEnabled = NO;
@@ -3543,7 +3913,7 @@ static void HSRegisterDefaults(void) {
                 forState:UIControlStateNormal];
         b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
         b.backgroundColor = i == 0 ? HSCream() : HSCard();
-        b.layer.cornerRadius = 13;
+        b.layer.cornerRadius = 18;
         b.frame = CGRectMake(20 + i * 108, 124, 100, 44);
         b.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                              UIViewAutoresizingFlexibleLeftMargin;
@@ -5448,8 +5818,29 @@ static UIView *HSCardView(void) {
     // Liquid Glass card: semantic material + highlight rim, installed
     // as a non-interactive background below whatever content is added.
     UIView *card = [[UIView alloc] init];
-    HSInstallGlassBackground(card, 22, UIBlurEffectStyleSystemMaterial);
+    HSInstallGlassBackground(card, 24, UIBlurEffectStyleSystemMaterial); // v3.3 card radius
     return card;
+}
+// v3.3 press feedback for configuration buttons: 0.96 squash with
+// spring release, driven by the configuration update handler so it
+// tracks highlighted state exactly (no target/action rewiring).
+static void HSInstallPressFeedback(UIButton *b) {
+    b.configurationUpdateHandler = ^(UIButton *button) {
+        if (UIAccessibilityIsReduceMotionEnabled()) return;
+        BOOL down = (button.state & UIControlStateHighlighted) != 0;
+        if (down) {
+            [UIView animateWithDuration:0.12 animations:^{
+                button.transform = CGAffineTransformMakeScale(0.96, 0.96);
+            }];
+        } else {
+            [UIView animateWithDuration:0.36 delay:0
+                 usingSpringWithDamping:0.82 initialSpringVelocity:0.6
+                                options:UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                button.transform = CGAffineTransformIdentity;
+            } completion:nil];
+        }
+    };
 }
 static UIButton *HSPrimaryButton(NSString *title, NSString *symbol) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -5457,13 +5848,20 @@ static UIButton *HSPrimaryButton(NSString *title, NSString *symbol) {
     cfg.title = title;
     cfg.baseBackgroundColor = HSCream();
     cfg.baseForegroundColor = HSCreamInk();
-    cfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    cfg.background.cornerRadius = 18; // v3.3 key radius
+    cfg.background.strokeColor = [UIColor colorWithWhite:1 alpha:0.75];
+    cfg.background.strokeWidth = 0.8;
     if (symbol) {
         cfg.image = HSSymbol(symbol, 17, HSCreamInk());
         cfg.imagePadding = 8;
     }
     b.configuration = cfg;
     b.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
+    b.layer.shadowColor = HSCreamDeep().CGColor;
+    b.layer.shadowOpacity = 0.35;
+    b.layer.shadowRadius = 14;
+    b.layer.shadowOffset = CGSizeMake(0, 6);
+    HSInstallPressFeedback(b);
     return b;
 }
 static UIButton *HSGhostButton(NSString *title, NSString *symbol) {
@@ -5471,16 +5869,17 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol) {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.title = title;
     cfg.baseForegroundColor = HSTextPrimary();
-    cfg.background.backgroundColor = HSCard();
-    cfg.background.cornerRadius = 16;
+    cfg.background.backgroundColor = HSCardStrong();
+    cfg.background.cornerRadius = 18; // v3.3 key radius
     cfg.background.strokeColor = HSGlassBorder();
-    cfg.background.strokeWidth = 0.5;
+    cfg.background.strokeWidth = 0.8;
     if (symbol) {
         cfg.image = HSSymbol(symbol, 15, HSAccentText());
         cfg.imagePadding = 7;
     }
     b.configuration = cfg;
     b.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    HSInstallPressFeedback(b);
     return b;
 }
 static UISegmentedControl *HSSegmented(NSArray<NSString *> *titles) {
@@ -5511,7 +5910,7 @@ static UIView *HSRow(NSString *title, NSString *subtitle, UIView *control) {
     label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [row addSubview:label];
     if (subtitle) {
-        UILabel *sub = HSLabel(subtitle, 12, UIFontWeightRegular, HSTextTertiary());
+        UILabel *sub = HSLabel(subtitle, 13, UIFontWeightRegular, HSTextTertiary());
         sub.frame = CGRectMake(16, 30, 260, 16);
         sub.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         [row addSubview:sub];
@@ -5566,10 +5965,11 @@ static UILabel *HSSectionTitle(NSString *title) {
         self.backgroundColor = UIColor.clearColor;
         self.selectionStyle = UITableViewCellSelectionStyleNone;
         _card = [[UIView alloc] init];
-        HSInstallGlassBackground(_card, 20, UIBlurEffectStyleSystemThinMaterial);
+        HSInstallGlassBackground(_card, 24, UIBlurEffectStyleSystemThinMaterial); // v3.3
         [self.contentView addSubview:_card];
         _avatar = [[UIView alloc] init];
-        _avatar.layer.cornerRadius = 12;
+        _avatar.layer.cornerRadius = 14;
+        _avatar.layer.cornerCurve = kCACornerCurveContinuous;
         [_card addSubview:_avatar];
         _avatarLabel = HSLabel(@"", 18, UIFontWeightBold, UIColor.whiteColor);
         _avatarLabel.textAlignment = NSTextAlignmentCenter;
@@ -5580,11 +5980,14 @@ static UILabel *HSSectionTitle(NSString *title) {
         _detailLabel = HSLabel(@"", 13, UIFontWeightRegular, HSTextSecondary());
         _detailLabel.numberOfLines = 1;
         [_card addSubview:_detailLabel];
-        _currentPill = HSLabel(NSLocalizedString(@"当前", nil), 12, UIFontWeightSemibold, HSMint());
+        // v3.3: current profile wears the cream primary accent.
+        _currentPill = HSLabel(NSLocalizedString(@"当前", nil), 12, UIFontWeightBold, HSCreamInk());
         _currentPill.textAlignment = NSTextAlignmentCenter;
+        _currentPill.backgroundColor = HSCream();
         _currentPill.layer.cornerRadius = 11;
-        _currentPill.layer.borderWidth = 1;
-        _currentPill.layer.borderColor = HSMint().CGColor;
+        _currentPill.layer.cornerCurve = kCACornerCurveContinuous;
+        _currentPill.layer.borderWidth = 0.8;
+        _currentPill.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.8].CGColor;
         _currentPill.layer.masksToBounds = YES;
         [_card addSubview:_currentPill];
         _chevron = [[UIImageView alloc] initWithImage:
@@ -5621,6 +6024,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = HSBgBase();
+    HSInstallGradientBackground(self.view); // v3.3 design gradient
     HSApplyMaxContentSize(self.view);
     self.title = NSLocalizedString(@"多开配置", nil);
     self.navigationController.navigationBar.prefersLargeTitles = YES;
@@ -5629,9 +6033,12 @@ static UILabel *HSSectionTitle(NSString *title) {
                target:self action:@selector(closeTapped)];
     UIButton *plus = [UIButton buttonWithType:UIButtonTypeSystem];
     [plus setImage:HSSymbol(@"plus", 16, HSCream()) forState:UIControlStateNormal];
-    plus.backgroundColor = HSCard();
-    plus.layer.cornerRadius = 18;
-    plus.frame = CGRectMake(0, 0, 36, 36);
+    plus.backgroundColor = HSCardStrong();
+    plus.layer.cornerRadius = 24;
+    plus.layer.cornerCurve = kCACornerCurveContinuous;
+    plus.layer.borderWidth = 0.8;
+    plus.layer.borderColor = HSGlassBorder().CGColor;
+    plus.frame = CGRectMake(0, 0, 48, 48); // >=48pt hit area
     [plus addTarget:self action:@selector(addTapped)
         forControlEvents:UIControlEventTouchUpInside];
     self.navigationItem.rightBarButtonItem =
@@ -5677,8 +6084,34 @@ static UILabel *HSSectionTitle(NSString *title) {
     footer.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                               UIViewAutoresizingFlexibleTopMargin;
     [self.view addSubview:footer];
+    // v3.3 empty state: origami star + copy (search with no match).
+    UIView *empty = [[UIView alloc] init];
+    empty.tag = 504;
+    empty.hidden = YES;
+    empty.userInteractionEnabled = NO;
+    UIImageView *emptyStar = [[UIImageView alloc] initWithImage:HSStarImage()];
+    emptyStar.contentMode = UIViewContentModeScaleAspectFit;
+    emptyStar.frame = CGRectMake(0, 0, 72, 72);
+    emptyStar.center = CGPointMake(110, 40);
+    [empty addSubview:emptyStar];
+    HSStartStarBreathing(emptyStar);
+    UILabel *emptyTitle = HSLabel(NSLocalizedString(@"没有匹配的配置", nil),
+                                  20, UIFontWeightSemibold, HSTextPrimary());
+    emptyTitle.textAlignment = NSTextAlignmentCenter;
+    emptyTitle.frame = CGRectMake(0, 88, 220, 26);
+    [empty addSubview:emptyTitle];
+    UILabel *emptySub = HSLabel(NSLocalizedString(@"换个关键词试试，或点右上角新建配置。", nil),
+                                13, UIFontWeightRegular, HSTextSecondary());
+    emptySub.textAlignment = NSTextAlignmentCenter;
+    emptySub.frame = CGRectMake(0, 118, 220, 20);
+    [empty addSubview:emptySub];
+    [self.view addSubview:empty];
     self.stats = [NSMutableDictionary dictionary];
     [self refreshStats];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    HSAnimateEntrance(self.view);
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -5698,6 +6131,10 @@ static UILabel *HSSectionTitle(NSString *title) {
     footer.frame = CGRectMake(20, self.view.bounds.size.height -
         self.view.safeAreaInsets.bottom - 32,
         self.view.bounds.size.width - 40, 28);
+    UIView *empty = [self.view viewWithTag:504];
+    empty.frame = CGRectMake((self.view.bounds.size.width - 220) / 2,
+                             top + 72, 220, 144);
+    empty.hidden = [self visibleProfiles].count > 0;
 }
 - (void)refreshStats {
     NSArray *profiles = [self.shell.profiles copy];
@@ -5727,6 +6164,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
     self.searchText = searchText;
     [self.tableView reloadData];
+    [self.view setNeedsLayout]; // refresh empty-state visibility
 }
 - (void)closeTapped {
     [self dismissViewControllerAnimated:YES completion:^{
@@ -5794,8 +6232,8 @@ static UILabel *HSSectionTitle(NSString *title) {
     static NSArray<UIColor *> *palette;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        palette = @[HSColor(@"F5C95C"), HSColor(@"70CDB0"), HSColor(@"FFB7D5"),
-                    HSColor(@"A0D8FF"), HSColor(@"FFCDA5"), HSColor(@"8CE0C4")];
+        palette = @[HSColor(@"FFE9A8"), HSColor(@"7FE7C4"), HSColor(@"FFB7D5"),
+                    HSColor(@"A0D8FF"), HSColor(@"FFCDA5"), HSColor(@"B8C6FF")];
     });
     NSInteger index = (NSInteger)[self.shell.profiles indexOfObject:(NSMutableDictionary *)p];
     if (index == NSNotFound || index < 0) index = indexPath.row;
@@ -5826,9 +6264,11 @@ static UILabel *HSSectionTitle(NSString *title) {
     }
     cell.currentPill.hidden = !isCurrent;
     cell.chevron.hidden = isCurrent;
-    cell.card.layer.borderColor = isCurrent ? HSMint().CGColor : HSHairline().CGColor;
-    cell.card.layer.borderWidth = isCurrent ? 1.5 : 1;
-    cell.card.backgroundColor = isCurrent ? HSCardStrong() : HSCard();
+    // Cream halo marks the current profile (glass rim stays beneath).
+    cell.card.layer.borderColor = isCurrent ? HSCream().CGColor
+                                            : UIColor.clearColor.CGColor;
+    cell.card.layer.borderWidth = isCurrent ? 1.5 : 0;
+    cell.card.backgroundColor = UIColor.clearColor;
     cell.accessibilityLabel = [NSString stringWithFormat:@"%@%@，%@",
         name, isCurrent ? NSLocalizedString(@"，当前配置", nil) : @"", cell.detailLabel.text];
     return cell;
@@ -6005,7 +6445,8 @@ static UILabel *HSSectionTitle(NSString *title) {
 @implementation ImportViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = HSBgElevated();
+    self.view.backgroundColor = HSBgBase();
+    HSInstallGradientBackground(self.view); // v3.3 design gradient
     HSApplyMaxContentSize(self.view);
     self.title = self.externalURL ? NSLocalizedString(@"确认导入", nil) : NSLocalizedString(@"导入到当前配置", nil);
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
@@ -6039,6 +6480,10 @@ static UILabel *HSSectionTitle(NSString *title) {
         });
     }
 }
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    HSAnimateEntrance(self.scrollView);
+}
 - (CGFloat)contentWidth {
     return MIN(self.view.bounds.size.width - 40, 560);
 }
@@ -6055,8 +6500,8 @@ static UILabel *HSSectionTitle(NSString *title) {
     UILabel *targetTitle = HSLabel(NSLocalizedString(@"导入目标", nil), 13, UIFontWeightSemibold, HSTextTertiary());
     targetTitle.frame = CGRectMake(16, 12, w - 32, 18);
     [targetCard addSubview:targetTitle];
-    self.targetLabel = HSLabel(@"", 16, UIFontWeightSemibold, HSMint());
-    self.targetLabel.frame = CGRectMake(16, 32, w - 32, 22);
+    self.targetLabel = HSLabel(@"", 20, UIFontWeightSemibold, HSMint()); // v3.3 title size
+    self.targetLabel.frame = CGRectMake(16, 30, w - 32, 26);
     [targetCard addSubview:self.targetLabel];
     self.targetModeSeg = HSSegmented(@[NSLocalizedString(@"覆盖当前配置", nil), NSLocalizedString(@"新建配置导入", nil)]);
     self.targetModeSeg.frame = CGRectMake(16, 58, w - 32, 32);
@@ -6070,10 +6515,11 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.nameFieldForNew.placeholder = NSLocalizedString(@"新配置名称（留空自动命名）", nil);
     self.nameFieldForNew.textColor = HSTextPrimary();
     self.nameFieldForNew.tintColor = HSMint();
-    self.nameFieldForNew.backgroundColor = HSCard();
-    self.nameFieldForNew.layer.cornerRadius = 13;
-    self.nameFieldForNew.layer.borderWidth = 1;
-    self.nameFieldForNew.layer.borderColor = HSHairline().CGColor;
+    self.nameFieldForNew.backgroundColor = HSCardStrong();
+    self.nameFieldForNew.layer.cornerRadius = 18; // v3.3 key radius
+    self.nameFieldForNew.layer.cornerCurve = kCACornerCurveContinuous;
+    self.nameFieldForNew.layer.borderWidth = 0.8;
+    self.nameFieldForNew.layer.borderColor = HSGlassBorder().CGColor;
     self.nameFieldForNew.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14, 1)];
     self.nameFieldForNew.leftViewMode = UITextFieldViewModeAlways;
     self.nameFieldForNew.frame = CGRectMake(0, y, w, 46);
@@ -6123,12 +6569,23 @@ static UILabel *HSSectionTitle(NSString *title) {
         for (NSInteger i = 0; i < (NSInteger)options.count; i++) {
             UIButton *card = [UIButton buttonWithType:UIButtonTypeSystem];
             card.frame = CGRectMake(0, y, w, 76);
-            HSInstallGlassBackground(card, 20,
+            HSInstallGlassBackground(card, 24, // v3.3 card radius
                                      UIBlurEffectStyleSystemThinMaterial);
+            // Glass press feedback on the option card itself.
+            [card addTarget:self action:@selector(optionCardPressDown:)
+                forControlEvents:UIControlEventTouchDown];
+            [card addTarget:self action:@selector(optionCardPressUp:)
+                forControlEvents:UIControlEventTouchUpInside |
+                                 UIControlEventTouchUpOutside |
+                                 UIControlEventTouchCancel];
             card.tag = i;
             UIView *iconBox = [[UIView alloc] initWithFrame:CGRectMake(14, 14, 48, 48)];
-            iconBox.backgroundColor = [iconColors[i] colorWithAlphaComponent:0.16];
-            iconBox.layer.cornerRadius = 13;
+            iconBox.backgroundColor = [iconColors[i] colorWithAlphaComponent:0.18];
+            iconBox.layer.cornerRadius = 16;
+            iconBox.layer.cornerCurve = kCACornerCurveContinuous;
+            iconBox.layer.borderWidth = 0.8;
+            iconBox.layer.borderColor =
+                [iconColors[i] colorWithAlphaComponent:0.35].CGColor;
             iconBox.userInteractionEnabled = NO;
             UIImageView *icon = [[UIImageView alloc] initWithImage:
                 HSSymbol(options[i][0], 22, iconColors[i])];
@@ -6177,7 +6634,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     star.frame = CGRectMake((w - 64) / 2, 40, 64, 64);
     star.contentMode = UIViewContentModeScaleAspectFit;
     [self.progressView addSubview:star];
-    self.progressTitle = HSLabel(NSLocalizedString(@"正在导入…", nil), 18, UIFontWeightSemibold, HSTextPrimary());
+    self.progressTitle = HSLabel(NSLocalizedString(@"正在导入…", nil), 20, UIFontWeightSemibold, HSTextPrimary());
     self.progressTitle.textAlignment = NSTextAlignmentCenter;
     self.progressTitle.frame = CGRectMake(0, 118, w, 24);
     [self.progressView addSubview:self.progressTitle];
@@ -6283,6 +6740,27 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self dismissViewControllerAnimated:YES completion:^{
         [self.shell sheetDidDismiss];
     }];
+}
+- (void)optionCardPressDown:(UIButton *)sender {
+    HSGlassSetPressed(sender, YES);
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.12 animations:^{
+            sender.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        }];
+    }
+}
+- (void)optionCardPressUp:(UIButton *)sender {
+    HSGlassSetPressed(sender, NO);
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.36 delay:0
+             usingSpringWithDamping:0.82 initialSpringVelocity:0.6
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            sender.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        sender.transform = CGAffineTransformIdentity;
+    }
 }
 - (void)optionCardTapped:(UIButton *)sender {
     NSArray<NSString *> *kinds = @[@"file", @"folder", @"single",
@@ -6668,6 +7146,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = HSBgBase();
+    HSInstallGradientBackground(self.view); // v3.3 design gradient
     HSApplyMaxContentSize(self.view);
     self.title = NSLocalizedString(@"设置", nil);
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
@@ -6683,6 +7162,10 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self dismissViewControllerAnimated:YES completion:^{
         [self.shell sheetDidDismiss];
     }];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    HSAnimateEntrance(self.scrollView);
 }
 - (CGFloat)contentWidth { return MIN(self.view.bounds.size.width - 40, 560); }
 - (void)buildContent {
@@ -6703,9 +7186,9 @@ static UILabel *HSSectionTitle(NSString *title) {
     CGFloat cy = 14;
     // Preview: mini web frame with real handle/capsule replica.
     self.previewFrame = [[UIView alloc] initWithFrame:CGRectMake(14, cy, w - 28, 120)];
-    HSInstallGlassBackground(self.previewFrame, 18,
+    HSInstallGlassBackground(self.previewFrame, 24,
                              UIBlurEffectStyleSystemThinMaterial);
-    self.previewFrame.layer.cornerRadius = 14;
+    self.previewFrame.layer.cornerRadius = 24; // v3.3 card radius
     self.previewFrame.layer.borderWidth = 1;
     self.previewFrame.layer.borderColor = HSHairline().CGColor;
     self.previewFrame.clipsToBounds = YES;
@@ -6721,11 +7204,8 @@ static UILabel *HSSectionTitle(NSString *title) {
     previewHint.frame = CGRectMake(16, 96, 160, 16);
     [self.previewFrame addSubview:previewHint];
     self.previewCapsule = [[UIView alloc] init];
-    HSInstallGlassBackground(self.previewCapsule, 22,
+    HSInstallGlassBackground(self.previewCapsule, 30,
                              UIBlurEffectStyleSystemMaterial);
-    self.previewCapsule.layer.borderWidth = 0.5;
-    self.previewCapsule.layer.borderColor =
-        HSGlassBorder().CGColor;
     NSArray<NSString *> *previewIcons = @[@"chevron.left", @"chevron.right",
         @"arrow.clockwise", @"house.fill", @"square.and.arrow.down",
         @"square.on.square", @"gearshape.fill"];
@@ -6739,11 +7219,8 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.previewCapsule.hidden = YES;
     [self.previewFrame addSubview:self.previewCapsule];
     self.previewHandle = [[UIView alloc] init];
-    HSInstallGlassBackground(self.previewHandle, 22,
+    HSInstallGlassBackground(self.previewHandle, 30,
                              UIBlurEffectStyleSystemMaterial);
-    self.previewHandle.layer.borderWidth = 0.5;
-    self.previewHandle.layer.borderColor =
-        HSGlassBorder().CGColor;
     UIImageView *star = [[UIImageView alloc] initWithImage:HSStarImage()];
     star.contentMode = UIViewContentModeScaleAspectFit;
     star.tag = 399;
@@ -7021,6 +7498,10 @@ static UILabel *HSSectionTitle(NSString *title) {
     CGFloat handleX = left ? 8 : frameW - 8 - d;
     self.previewHandle.frame = CGRectMake(handleX, centerY - d / 2, d, d);
     self.previewHandle.layer.cornerRadius = d / 2;
+    HSGlassSurfaceView *previewGlass = [self.previewHandle viewWithTag:9101];
+    if ([previewGlass isKindOfClass:HSGlassSurfaceView.class]) {
+        previewGlass.glassRadius = d / 2;
+    }
     UIImageView *star = [self.previewHandle viewWithTag:399];
     CGFloat starSize = d * 0.62;
     star.frame = CGRectMake((d - starSize) / 2, (d - starSize) / 2, starSize, starSize);
@@ -7192,6 +7673,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = HSBgBase();
+    HSInstallGradientBackground(self.view); // v3.3 design gradient
     self.title = NSLocalizedString(@"操作日志", nil);
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:NSLocalizedString(@"一键复制", nil) style:UIBarButtonItemStyleDone
@@ -7208,9 +7690,9 @@ static UILabel *HSSectionTitle(NSString *title) {
     _textView.editable = NO;
     _textView.backgroundColor = UIColor.clearColor;
     _textView.textColor = HSTextPrimary();
-    _textView.font = [UIFont monospacedSystemFontOfSize:12
+    _textView.font = [UIFont monospacedSystemFontOfSize:13
                                                 weight:UIFontWeightRegular];
-    _textView.textContainerInset = UIEdgeInsetsMake(16, 14, 32, 14);
+    _textView.textContainerInset = UIEdgeInsetsMake(20, 20, 40, 20); // v3.3 margins
     [self.view addSubview:_textView];
     [self refresh];
 }
@@ -7244,7 +7726,8 @@ static UILabel *HSSectionTitle(NSString *title) {
 }
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = HSBgElevated();
+    self.view.backgroundColor = HSBgBase();
+    HSInstallGradientBackground(self.view); // v3.3 design gradient
     self.title = NSLocalizedString(@"粘贴 HTML 代码", nil);
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:NSLocalizedString(@"取消", nil) style:UIBarButtonItemStylePlain
@@ -7263,14 +7746,14 @@ static UILabel *HSSectionTitle(NSString *title) {
                    self.view.bounds.size.height - 96)];
     _textView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                  UIViewAutoresizingFlexibleHeight;
-    _textView.backgroundColor = HSCard();
+    _textView.backgroundColor = HSCardStrong();
     _textView.textColor = HSTextPrimary();
     _textView.tintColor = HSMint();
     _textView.layer.cornerCurve = kCACornerCurveContinuous;
     _textView.font = [UIFont monospacedSystemFontOfSize:13
                                                 weight:UIFontWeightRegular];
-    _textView.layer.cornerRadius = 14;
-    _textView.layer.borderWidth = 1;
+    _textView.layer.cornerRadius = 18; // v3.3 key radius
+    _textView.layer.borderWidth = 0.8;
     _textView.layer.borderColor = HSGlassBorder().CGColor;
     _textView.autocapitalizationType = UITextAutocapitalizationTypeNone;
     _textView.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -7318,6 +7801,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = HSBgBase();
+    HSInstallGradientBackground(self.view); // v3.3 design gradient
     HSApplyMaxContentSize(self.view);
     self.title = NSLocalizedString(@"工具", nil);
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]

@@ -135,12 +135,62 @@ Please tick off what you tried / 请逐项试并反馈结果：
       by itself, back semantics, data kept after exit/reopen
       (icon-and-name-only release; behaviour should match 1.1.2)
 
+- [ ] (1.2 玻璃·透色) 在彩色网页（粉/紫/蓝渐变）上展开悬浮坞：
+      背景色透过玻璃且比原色更鲜活（API 31+ 模糊+饱和 185%），
+      不是灰蒙蒙一片；API 28–30 为半透明深蓝玻璃降级、无模糊，
+      请注明 Android 版本 / On a colourful page, dock glass shows
+      saturated colour through it (API 31+ blur + 185% saturation);
+      API 28-30 degrades to translucent navy glass — note your
+      Android version
+- [ ] (1.2 玻璃·镜面边) 坞边缘左上近白、右下泛薄荷/奶油、中段
+      几乎无边，不是均匀一圈白框 / Dock rim: near-white top-left,
+      mint/cream bottom-right, vanishing mid-curve
+- [ ] (1.2 玻璃·光泽) 玻璃面有斜向光泽带，顶部亮、底部沉，
+      读得出曲面厚度 / Diagonal sheen, bright top, settled bottom
+- [ ] (1.2 玻璃·形变) 展开坞：容器拉伸过冲回弹、按键错峰浮现、
+      高光扫过；收起干脆；无跳帧 / Expand overshoot + row stagger
+      + highlight sweep; no jank
+- [ ] (1.2 玻璃·按下) 按住任意键缩小变亮、松手弹回，点击不误触
+      / Press compresses and brightens, release springs back
+- [ ] (1.2 深浅色) 切浅色：雾蓝白底、乳白玻璃、文字全可读；
+      切回深色无残留；启动图与底色一致 / Light/dark switch clean,
+      splash matches background
+- [ ] (1.2 极端背景) 纯白网页上开坞文字仍可读（自适应压暗）；
+      纯黑网页上坞边缘可辨 / White page: dock labels readable;
+      black page: dock edge visible
+- [ ] (1.2 减少动态) 系统动画关闭（开发者选项动画缩放 0）时：
+      无形变/呼吸，只有淡入淡出，功能正常 / Animations off:
+      no deformation/breathing, everything still works
+- [ ] (1.2 回归) 覆盖安装 1.1.3 数据保留；导入 HTML/ZIP 可选；
+      新建/切换配置自动回来不闪退；返回/主页/最小化数据不丢；
+      引导/配置/导入/设置/自检日志逐页打开无崩溃 / Overlay install
+      keeps data; import, profiles, back/home all regress clean
+
+- [ ] (1.2.1 镜面边宽度) 高密度屏（xxhdpi 以上）看坞/卡片/
+      弹窗边缘：镜面边清晰可见（真 1dp），左上近白、右下薄荷/
+      奶油、中段近无边，不是发丝线也不是均匀白框 / On a
+      high-density screen the rim is a visible true-1dp mirror
+      edge, not a hairline
+- [ ] (1.2.1 浅色坞) 系统切浅色：坞与星钮变乳白玻璃、坞文字
+      深蓝、星钮深金星；在纯白、纯黑、彩色网页上分别开坞，
+      文字全可读（黑底上坞近乳白实底属预期取舍）；切回深色
+      坞恢复深蓝+白字 / Light mode: milky dock + navy labels,
+      readable over white/black/colourful pages; dark mode
+      restores navy + white
+- [ ] (1.2.1 弹窗) 打开导入/配置/设置/输入弹窗：边缘为渐变
+      镜面描边（左上亮、右下泛奶油），不是单色白框；弹窗文字
+      在任意网页上可读 / Dialogs show the gradient mirror rim,
+      text readable over any page
+- [ ] (1.2.1 回归) 1.2.1 覆盖安装 1.2 数据保留；导入、多开
+      切换、返回/主页与 1.2 一致 / Overlay install over 1.2
+      keeps data; behaviour matches 1.2
+
 ## Reporting / 反馈格式
 
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.1.3 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.2.1 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:
