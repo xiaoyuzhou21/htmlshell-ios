@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
 package com.mystar.htmlshell;
 
 import java.io.BufferedInputStream;
@@ -8,7 +12,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
 import java.util.zip.ZipEntry;
+import java.util.zip.ZipFile;
 import java.util.zip.ZipInputStream;
 
 /**
@@ -59,6 +65,95 @@ public class Importer {
     public static class Result {
         public int fileCount;
         public String entry;
+        /** Parsed .stardock manifest, null for a plain import. */
+        public PackageManifest manifest;
+    }
+
+    /** What peekPackage found in an archive before importing it:
+     *  the parsed manifest (null = plain ZIP, no manifest.json at
+     *  the root) plus the raw icon bytes for the confirm dialog. */
+    public static class Peek {
+        public PackageManifest manifest;
+        public byte[] iconBytes;
+    }
+
+    /** manifest.json / icon read caps for the pre-import peek. */
+    private static final int MAX_MANIFEST_BYTES = 256 * 1024;
+    private static final int MAX_ICON_BYTES = 4 * 1024 * 1024;
+
+    /**
+     * Look inside a ZIP/.stardock file WITHOUT importing it: read a
+     * root manifest.json if present, validate the declared entry
+     * exists, and fetch the icon bytes for the confirmation dialog.
+     * A plain ZIP (no root manifest.json) returns a Peek with a null
+     * manifest and imports exactly as before. An invalid manifest
+     * throws IOException with a PKG_* code so the caller can refuse
+     * the import instead of guessing.
+     */
+    public static Peek peekPackage(File archive) throws IOException {
+        Peek peek = new Peek();
+        try (ZipFile zip = new ZipFile(archive)) {
+            ZipEntry manifestEntry = null;
+            java.util.Set<String> names = new java.util.HashSet<>();
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            int seen = 0;
+            while (entries.hasMoreElements()) {
+                ZipEntry e = entries.nextElement();
+                if (++seen > MAX_ZIP_ENTRIES) {
+                    throw new IOException("ZIP_TOO_MANY_FILES");
+                }
+                String name = e.getName().replace('\\', '/');
+                names.add(name);
+                if (PackageManifest.MANIFEST_NAME.equals(name)
+                        && !e.isDirectory()) {
+                    manifestEntry = e;
+                }
+            }
+            if (manifestEntry == null) return peek;
+            byte[] manifestBytes = readEntry(zip, manifestEntry,
+                    MAX_MANIFEST_BYTES);
+            if (manifestBytes == null) {
+                throw new IOException(PackageManifest.ERR_INVALID);
+            }
+            try {
+                peek.manifest = PackageManifest.parse(new String(
+                        manifestBytes, StandardCharsets.UTF_8));
+            } catch (IllegalArgumentException e) {
+                throw new IOException(e.getMessage());
+            }
+            if (peek.manifest.entry != null
+                    && !names.contains(peek.manifest.entry)) {
+                throw new IOException("PKG_ENTRY_MISSING");
+            }
+            if (peek.manifest.icon != null
+                    && names.contains(peek.manifest.icon)) {
+                ZipEntry iconEntry = zip.getEntry(
+                        peek.manifest.icon);
+                if (iconEntry != null && !iconEntry.isDirectory()) {
+                    peek.iconBytes = readEntry(zip, iconEntry,
+                            MAX_ICON_BYTES);
+                }
+            }
+            return peek;
+        } catch (java.util.zip.ZipException e) {
+            throw new IOException("PKG_NOT_ARCHIVE");
+        }
+    }
+
+    /** Read one zip entry fully, or null when it exceeds the cap. */
+    private static byte[] readEntry(ZipFile zip, ZipEntry entry,
+                                    int maxBytes) throws IOException {
+        try (InputStream in = zip.getInputStream(entry)) {
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[32 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (out.size() + n > maxBytes) return null;
+                out.write(buf, 0, n);
+            }
+            return out.toByteArray();
+        }
     }
 
     public interface Progress {
@@ -188,6 +283,17 @@ public class Importer {
     }
 
     public Result importZip(InputStream in, Progress progress) throws IOException {
+        return importZip(in, progress, null);
+    }
+
+    /**
+     * ZIP / .stardock import. When a confirmed package manifest is
+     * given, its declared entry wins over auto-detection (and must
+     * exist in the extracted tree); the manifest rides back in the
+     * Result so the caller can store it on the profile.
+     */
+    public Result importZip(InputStream in, Progress progress,
+                            PackageManifest manifest) throws IOException {
         File staging = freshStaging();
         String stagingCanon = staging.getCanonicalPath();
         int count = 0;
@@ -272,7 +378,17 @@ public class Importer {
         } finally {
             try { zip.close(); } catch (IOException ignored) { }
         }
-        String entryPath = findEntry(staging);
+        String entryPath;
+        if (manifest != null && manifest.entry != null) {
+            File declared = new File(staging, manifest.entry);
+            if (!declared.isFile()) {
+                Profiles.deleteRecursive(staging);
+                throw new IOException("PKG_ENTRY_MISSING");
+            }
+            entryPath = manifest.entry;
+        } else {
+            entryPath = findEntry(staging);
+        }
         if (entryPath == null) {
             Profiles.deleteRecursive(staging);
             throw new IOException("NO_HTML");
@@ -280,6 +396,7 @@ public class Importer {
         Result r = new Result();
         r.fileCount = count;
         r.entry = entryPath;
+        r.manifest = manifest;
         swapIn(staging);
         return r;
     }

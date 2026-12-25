@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
 package com.mystar.htmlshell;
 
 import java.nio.charset.StandardCharsets;
@@ -17,6 +21,8 @@ import java.nio.charset.StandardCharsets;
  *        app/src/main/java/com/mystar/htmlshell/ShellBridge.java \
  *        app/src/main/java/com/mystar/htmlshell/CaptureProvider.java \
  *        app/src/main/java/com/mystar/htmlshell/Profiles.java \
+ *        app/src/main/java/com/mystar/htmlshell/PackageManifest.java \
+ *        app/src/main/java/com/mystar/htmlshell/UpdateCheck.java \
  *        app/src/main/java/com/mystar/htmlshell/CrashLog.java \
  *        tests/PerfLogicTest.java
  *      java -cp /tmp/t:<android.jar> com.mystar.htmlshell.PerfLogicTest

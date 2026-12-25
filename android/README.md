@@ -35,10 +35,17 @@
   Release / 反馈 Issue / 安装页链接行（系统浏览器打开）、安装源
   （apps.json）一键复制，以及检查更新：启动后静默检查一次，关于页
   可手动检查；有新版弹窗提醒，可去下载、稍后或关闭该版本提醒。
+- **.stardock 应用包（1.6）** — ZIP + 根目录 `manifest.json`
+  （formatVersion/name/version/author/description/icon/entry/
+  permissions/lan/minAppVersion/themeColor）。导入时先弹确认窗
+  （图标、名称、版本、作者、权限清单、联机标记），确认才导入；
+  权限未声明默认拒绝（网络/联机/存储/相机/麦克风/定位/剪贴板/
+  下载等运行时拦截），无 manifest 的普通 ZIP 照常导入。配置列表
+  显示包图标与联机标记。
 
 ## 安装
 
-`StarDock-android-1.5.1-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.6-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -53,7 +60,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.5.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.6-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -299,7 +306,7 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
 
 ## 许可证
 
-MIT — 见 `LICENSE`。第三方声明见 `THIRD_PARTY_NOTICES.md`。
+PolyForm Noncommercial License 1.0.0 — 个人自用免费，商业使用需联系作者 xiaoyuzhou21 书面授权。见 `LICENSE`。第三方声明见 `THIRD_PARTY_NOTICES.md`。
 
 ---
 
@@ -356,10 +363,19 @@ English, any other system language falls back to Chinese (default
   and checks for updates: once silently after launch, or manually
   from About. A newer build prompts with download / later / ignore
   this version.
+- **.stardock packages (1.6)** — a ZIP with a root `manifest.json`
+  (formatVersion/name/version/author/description/icon/entry/
+  permissions/lan/minAppVersion/themeColor). Import shows a
+  confirmation dialog (icon, name, version, author, permission
+  list, LAN badge) before importing; undeclared permissions are
+  denied by default at runtime (network/LAN/storage/camera/
+  microphone/location/clipboard/downloads gates), and plain ZIPs
+  without a manifest import as before. The profile list shows the
+  package icon and LAN badge.
 
 ## Install
 
-`StarDock-android-1.5.1-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.6-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -376,7 +392,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.5.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.6-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -721,4 +737,4 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
 
 ## License
 
-MIT — see `LICENSE`. Third-party notices in `THIRD_PARTY_NOTICES.md`.
+PolyForm Noncommercial License 1.0.0 — free for personal use; commercial use requires the author’s written permission (contact xiaoyuzhou21). See `LICENSE`. Third-party notices in `THIRD_PARTY_NOTICES.md`.

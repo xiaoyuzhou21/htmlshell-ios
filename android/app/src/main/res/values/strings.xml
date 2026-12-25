@@ -4,7 +4,7 @@
     <string name="experimental_banner">实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。</string>
     <string name="guide_title">在手机上运行你的 HTML</string>
     <string name="guide_subtitle">星坞 StarDock — HTML 运行空壳。空壳默认是空的。在 App 内直接导入 HTML 文件或 ZIP 整站包，不用电脑，不用重新打包。</string>
-    <string name="import_file">导入 HTML / ZIP</string>
+    <string name="import_file">导入 HTML / ZIP / .stardock</string>
     <string name="import_paste">粘贴 HTML 代码导入</string>
     <string name="import_url">从链接导入</string>
     <string name="profiles">多开配置</string>
@@ -19,7 +19,7 @@
     <string name="dock_profiles">多开</string>
     <string name="dock_settings">设置</string>
     <string name="import_choose_title">导入到配置「%1$s」</string>
-    <string name="import_from_file">选择文件（HTML / ZIP）</string>
+    <string name="import_from_file">选择文件（HTML / ZIP / .stardock）</string>
     <string name="import_from_paste">粘贴 HTML 代码</string>
     <string name="import_from_url">从链接下载导入</string>
     <string name="paste_title">粘贴 HTML 代码</string>
@@ -31,7 +31,7 @@
     <string name="importing">正在导入…</string>
     <string name="import_success">导入成功：%1$d 个文件，入口 %2$s</string>
     <string name="import_failed">导入失败：%1$s</string>
-    <string name="unsupported_file">只支持 .html / .htm / .zip 文件（收到：%1$s）</string>
+    <string name="unsupported_file">只支持 .html / .htm / .zip / .stardock 文件（收到：%1$s）</string>
     <string name="no_html_in_zip">这个 ZIP 里没有找到 HTML 文件。</string>
     <string name="empty_paste">还没有粘贴内容。</string>
     <string name="profiles_title">多开配置 — 每个单独存储</string>
@@ -55,7 +55,7 @@
     <string name="settings_clear_data">清本配置全部网页数据</string>
     <string name="cleared">已清理。</string>
     <string name="about_title">关于星坞 StarDock（Android）</string>
-    <string name="about_body">星坞 StarDock — HTML 运行空壳。\n\n实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。\n\n请通过下方「反馈 Issue」在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）。\n\nMIT 许可证开源。界面语言跟随系统语言（系统中文→中文，系统英文→英文；中英之外的语言回退中文，中文为默认语言）。</string>
+    <string name="about_body">星坞 StarDock — HTML 运行空壳。\n\n实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。\n\n请通过下方「反馈 Issue」在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）。\n\nPolyForm Noncommercial 许可证：个人自用免费，商业使用需联系作者 xiaoyuzhou21 授权。界面语言跟随系统语言（系统中文→中文，系统英文→英文；中英之外的语言回退中文，中文为默认语言）。</string>
     <string name="log_title">自检日志（最近操作）</string>
     <string name="log_empty">还没有记录。</string>
     <string name="download_started">开始下载：%1$s</string>
@@ -83,7 +83,7 @@
     <string name="guide_section_actions">开始使用</string>
     <string name="guide_empty_hint">还没有站点 — 导入一个 HTML 或 ZIP，它就会停靠在这里。</string>
     <string name="guide_site_ready">站点已就绪：%1$s</string>
-    <string name="import_desc_file">从文件管理器选择 .html / .htm / .zip 整站包</string>
+    <string name="import_desc_file">从文件管理器选择 .html / .htm / .zip 整站包或 .stardock 应用包</string>
     <string name="import_desc_paste">把完整 HTML 代码粘贴进来直接运行</string>
     <string name="import_desc_url">下载链接指向的 HTML 或 ZIP 后导入</string>
     <string name="profiles_subtitle">每个配置单独存储，站点与网页数据互不串。</string>
@@ -255,4 +255,45 @@
     <string name="update_ignore_version">关闭该版本提醒</string>
     <string name="update_unknown">未能确认最新 Android 版本号，请到 Release 页查看。</string>
     <string name="update_view_release">去 Release 页查看</string>
+
+    <!-- 1.6 .stardock package format + copyright -->
+    <string name="pkg_import_title">导入 StarDock 应用包</string>
+    <string name="pkg_version">版本 %1$s</string>
+    <string name="pkg_author">作者 %1$s</string>
+    <string name="pkg_permissions_title">申请的权限</string>
+    <string name="pkg_permissions_none">未声明任何权限 — 全部默认拒绝</string>
+    <string name="pkg_permissions_note">未声明的权限将被默认拒绝。</string>
+    <string name="pkg_unknown_permission">%1$s（未知权限，不会授予）</string>
+    <string name="pkg_lan_badge">联机</string>
+    <string name="pkg_lan_supported">支持局域网联机</string>
+    <string name="pkg_lan_required">需要局域网联机</string>
+    <string name="pkg_lan_protocol">联机协议：%1$s</string>
+    <string name="pkg_theme_color">主题色 %1$s</string>
+    <string name="pkg_min_app">这个包需要星坞 %1$s 或更高版本（当前 %2$s），无法导入。</string>
+    <string name="pkg_no_manifest">这个 .stardock 包缺少根目录 manifest.json，无法导入。</string>
+    <string name="pkg_manifest_invalid">manifest.json 无效，无法导入这个包。</string>
+    <string name="pkg_format_unsupported">这个包的 formatVersion 不受支持，请更新星坞后再试。</string>
+    <string name="pkg_entry_missing">包声明的入口文件不存在，无法导入。</string>
+    <string name="pkg_not_archive">这个文件不是有效的 ZIP / .stardock 包。</string>
+    <string name="pkg_perm_denied">此应用包未声明「%1$s」权限，已拒绝。</string>
+    <string name="pkg_perm_network">网络访问</string>
+    <string name="pkg_perm_lan">局域网联机</string>
+    <string name="pkg_perm_storage">本地存储</string>
+    <string name="pkg_perm_camera">相机</string>
+    <string name="pkg_perm_microphone">麦克风</string>
+    <string name="pkg_perm_location">定位</string>
+    <string name="pkg_perm_clipboard">剪贴板</string>
+    <string name="pkg_perm_downloads">下载文件</string>
+    <string name="pkg_perm_notifications">通知</string>
+    <string name="pkg_perm_network_desc">访问互联网，加载远程资源与接口</string>
+    <string name="pkg_perm_lan_desc">与同一局域网内的同伴联机</string>
+    <string name="pkg_perm_storage_desc">在本机保存数据（localStorage / Cookie）</string>
+    <string name="pkg_perm_camera_desc">使用相机拍照或视频</string>
+    <string name="pkg_perm_microphone_desc">使用麦克风录音</string>
+    <string name="pkg_perm_location_desc">获取你的地理位置</string>
+    <string name="pkg_perm_clipboard_desc">读取与写入剪贴板</string>
+    <string name="pkg_perm_downloads_desc">把文件保存到下载目录</string>
+    <string name="pkg_perm_notifications_desc">发送通知提醒</string>
+    <string name="about_copyright">Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock</string>
+    <string name="about_license">PolyForm Noncommercial 许可证 — 个人自用免费，商业使用需联系作者 xiaoyuzhou21 书面授权。</string>
 </resources>

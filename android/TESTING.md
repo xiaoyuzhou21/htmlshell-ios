@@ -240,7 +240,7 @@ Please tick off what you tried / 请逐项试并反馈结果：
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.5.1 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.6 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:
@@ -332,5 +332,42 @@ Self-check log screenshot / 自检日志截图:
   里的 Android 版号）/ A v3.x repo tag never triggers a phantom
   update prompt
 - [ ] (1.5.1 回归) 1.5.1 覆盖安装 1.5 数据保留；导入/多开/挂起/
+  屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps data;
+  no regressions
+
+## 1.6 .stardock 应用包 / .stardock package checklist
+
+- [ ] (1.6) 文件选择器导入 .stardock（ZIP + 根目录 manifest.json）：
+  先弹确认窗，图标/名称/版本/作者/描述/权限清单/联机标记齐全，
+  中英随系统、中文默认；点取消不导入、原站点完好；确认后按
+  manifest entry 打开 / Import a .stardock: confirmation dialog
+  shows icon/name/version/author/description/permissions/LAN
+  badge; cancel imports nothing; confirm opens the declared entry
+- [ ] (1.6) 无 manifest 的普通 ZIP 照常导入（不弹确认窗）；带
+  manifest.json 的 .zip 同样弹确认窗；.stardock 缺 manifest /
+  manifest 无效 / formatVersion 过新 / minAppVersion 高于当前版 /
+  entry 不存在均拒绝并有明确提示 / Plain ZIP imports as before;
+  ZIP with manifest prompts; missing/invalid manifest, future
+  formatVersion, newer minAppVersion and missing entry are refused
+- [ ] (1.6) 权限默认拒绝：包未声明 network 时页面远程资源/跳转被
+  拦；未声明 location/camera/microphone 时定位与 getUserMedia
+  被拒且有提示；未声明 clipboard 时读写剪贴板被拒；未声明
+  downloads 时下载被拒；未声明 lan 时联机面板与 StarDockLAN
+  发送被拒；未声明 storage 时 localStorage/cookie 不可用。
+  已声明的权限行为与普通站点一致 / Default-deny gates for
+  network/location/camera/microphone/clipboard/downloads/lan/
+  storage; declared permissions behave as before. Known limits:
+  WebSocket and notifications have no interception point in the
+  shell; IndexedDB is not separately gated
+- [ ] (1.6) 配置列表显示包图标与「◎ 联机」标记、包名/版本副标题；
+  杀进程重开后权限与图标仍在；导入普通 ZIP 覆盖包后权限限制解除
+  / Profile list shows package icon + LAN badge; survives restart;
+  importing a plain ZIP over a package clears the restrictions
+- [ ] (1.6) 设置 → 关于：版权行「Copyright © 2026 xiaoyuzhou21 /
+  星坞 StarDock」与 PolyForm Noncommercial 说明（个人自用免费，
+  商业使用需联系作者授权）常显不可隐藏，中英随系统 / About shows
+  the copyright line and PolyForm Noncommercial note, always
+  visible, bilingual
+- [ ] (1.6 回归) 1.6 覆盖安装 1.5.1 数据保留；导入/多开/挂起/
   屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps data;
   no regressions
