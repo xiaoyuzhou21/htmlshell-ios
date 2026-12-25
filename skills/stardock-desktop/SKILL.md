@@ -2,6 +2,8 @@
 name: stardock-desktop
 description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windows EXE) and develop for it — importing HTML/ZIP sites (unrestricted; .stardock is the official default delivery/sharing format and required for future official curated listing), phone-interface simulation preview, LAN multiplayer via window.StarDockLAN (protocol v1), the experimental dev-to-phone pipeline (package on desktop, push/QR-import to phone, hot-sync, on-device verification), update checks, and troubleshooting Gatekeeper/SmartScreen/firewall/AP-isolation. Use when the user mentions 星坞, StarDock, running local HTML as an app, .stardock packages, LAN联机, or pushing a page from computer to phone with StarDock. Chinese by default; English on request.
 ---
+> 聊天 AI（豆包/Kimi/通义/DeepSeek 等）不适配 Skill 时，用万能指令包 `skills/universal-prompt.md` 粘贴替代，见 `docs/ai-compat.md`。
+
 
 # 星坞 StarDock 电脑端 Skill
 

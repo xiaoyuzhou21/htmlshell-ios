@@ -35,3 +35,10 @@
 - 星坞不冒充任何平台的一键安装能力；以上均为真实可达路径。
 
 English: Copy the one-line install instruction from the install page and paste it to your AI (1 copy + 1 paste), scan the QR code, share the single-file `.stardock-skill` package, or use the in-app Skill Center / `stardock://skill/...` deep links. There is no universal one-tap Skill protocol across AI platforms; text paste, file upload, or link reading are the real paths.
+
+## 聊天 AI 不适配 Skill？用万能指令包
+
+豆包/Kimi/通义/DeepSeek 等聊天 AI 没有 Skill 机制：安装页点
+「复制万能指令包」粘贴即懂星坞（自包含，不读链接不传文件）；
+粘贴被截断用分段版；AI 发不了文件就输出 HTML 代码块，
+复制到星坞「导入 → 粘贴代码」。各 AI 适配路径见 `docs/ai-compat.md`。

@@ -2,6 +2,8 @@
 name: stardock-mobile
 description: Help users on their phone quickly write, debug and package HTML for 星坞 StarDock (iOS/Android) and get it into the app for acceptance — write single-file HTML first, but deliver a .stardock package by default (docs/stardock-package.md, formatVersion 1, with provenance; bare HTML is unrestricted and given whenever the user asks, official curated listing requires .stardock), import via share sheet / open-with / in-app import / URL / clipboard / paste, LAN room joining (mDNS _stardock._tcp + 4-digit pairing code, manual IP:port on Android/desktop). Use when the user mentions 星坞, StarDock, 在手机上写 HTML, 把网页导入星坞, .stardock 打包, or 快速导入/扫码/分享导入. Chinese by default; English summary included.
 ---
+> 聊天 AI（豆包/Kimi/通义/DeepSeek 等）不适配 Skill 时，用万能指令包 `skills/universal-prompt.md` 粘贴替代，见 `docs/ai-compat.md`。
+
 
 # 星坞 StarDock 手机端 Skill
 

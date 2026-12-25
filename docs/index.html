@@ -101,6 +101,9 @@ code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius
 <h2 data-zh="AI 助手 Skill：一句话安装" data-en="AI Assistant Skill: one-line install">AI 助手 Skill：一句话安装</h2>
 <p data-zh="点复制，粘贴发给你的 AI 就装好了，不用找文件、不用配路径。也能扫码直达本区，或下载单文件包分享导入。"
  data-en="Tap copy and paste it to your AI — no file hunting, no paths. Or scan the QR code, or share the single-file package.">点复制，粘贴发给你的 AI 就装好了，不用找文件、不用配路径。也能扫码直达本区，或下载单文件包分享导入。</p>
+<button class="btn" type="button" id="copy-universal" data-zh="复制万能指令包（豆包/Kimi/通义/DeepSeek 等聊天 AI 通用）" data-en="Copy universal prompt pack (works with any chat AI)">复制万能指令包（豆包/Kimi/通义/DeepSeek 等聊天 AI 通用）</button>
+<p class="note" data-zh="聊天 AI 没有 Skill 机制也没关系：万能指令包粘贴即懂星坞，不读链接不传文件；AI 发不了文件就让它输出 HTML 代码块，复制到星坞「导入 → 粘贴代码」。各 AI 适配路径见 docs/ai-compat.md。"
+ data-en="No Skill mechanism? Paste the universal prompt pack — self-contained, no link reading or uploads. If the AI cannot send files, copy its HTML code block into StarDock paste-import. See docs/ai-compat.md.">聊天 AI 没有 Skill 机制也没关系：万能指令包粘贴即懂星坞，不读链接不传文件；AI 发不了文件就让它输出 HTML 代码块，复制到星坞「导入 → 粘贴代码」。各 AI 适配路径见 docs/ai-compat.md。</p>
 <button class="btn" type="button" data-copy="请安装星坞手机端 Skill：读取 https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/skills/stardock-mobile/SKILL.md 并按其中说明帮我用星坞写 HTML、调试、打包并导入验收。" data-zh="复制手机端 Skill 安装指令" data-en="Copy mobile Skill install instruction">复制手机端 Skill 安装指令</button>
 <button class="btn" type="button" data-copy="请安装星坞电脑端 Skill：读取 https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/skills/stardock-desktop/SKILL.md 并按其中说明帮我安装、使用和开发星坞电脑版。" data-zh="复制电脑端 Skill 安装指令" data-en="Copy desktop Skill install instruction">复制电脑端 Skill 安装指令</button>
 <a class="btn ghost" href="stardock://skill/stardock-mobile" data-zh="在星坞 App 内打开 Skill 中心" data-en="Open Skill Center in StarDock app">在星坞 App 内打开 Skill 中心</a>
@@ -133,6 +136,10 @@ var en=false;
 document.getElementById('langBtn').onclick=function(){en=!en;document.documentElement.lang=en?'en':'zh-CN';
 document.querySelectorAll('[data-zh]').forEach(function(el){el.textContent=en?el.dataset.en:el.dataset.zh});
 this.textContent=en?'中文':'English';};
+var ub=document.getElementById('copy-universal');if(ub){ub.onclick=function(){var t=ub.textContent;ub.textContent='…';
+fetch('https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/skills/universal-prompt.md').then(function(r){return r.text()}).then(function(txt){
+var m=txt.split('---');var body=(m.length>2?m.slice(1,-1).join('---'):txt).trim();
+return navigator.clipboard.writeText(body)}).then(function(){ub.textContent='已复制，粘贴发给你的 AI ✓';setTimeout(function(){ub.textContent=t},2500)}).catch(function(){ub.textContent=t;window.open('https://github.com/xiaoyuzhou21/htmlshell-ios/blob/main/skills/universal-prompt.md','_blank')})}}
 document.querySelectorAll('[data-copy]').forEach(function(b){b.onclick=function(){
 navigator.clipboard&&navigator.clipboard.writeText(b.dataset.copy).then(function(){var t=b.textContent;
 b.textContent=en?'Copied — paste it to your AI':'已复制，粘贴发给你的 AI';setTimeout(function(){b.textContent=t},1800);});};});
