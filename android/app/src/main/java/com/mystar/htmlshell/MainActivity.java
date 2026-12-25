@@ -103,13 +103,16 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -273,6 +276,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private String lanMethodAtOpen = QuickConnect.METHOD_NSD;
     private String lanAttemptMethod = null;
     private String lanSuggestedMethod = null;
+    // 1.6 DevPush receiver （接收电脑推送，试验性） state.
+    private static final String KEY_DEVPUSH_ENABLED = "devpush_enabled";
+    private static final String KEY_DEVPUSH_AUTOSYNC = "devpush_autosync";
+    private static final String KEY_DEVPUSH_GRANTS =
+            "devpush_autosync_grants";
+    private static final String KEY_DEVPUSH_PROJECTS = "devpush_projects";
+    private DevPushManager devPush;
+    private boolean devPushListenFailed = false;
+    private AlertDialog devPushDialog;
+    private LinearLayout devPushPanelBox;
+    private AlertDialog devPushConfirmDialog;
+    /** Serialises every site import (manual, push, QR) so two
+     *  imports can never share a profile's www_staging directory. */
+    private final Object importLock = new Object();
     private long lastShareAt = 0;
     private long lastPrintAt = 0;
     // 1.5.1 GitHub links + update self-check state. The ignored
@@ -318,6 +335,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         prefs = getSharedPreferences(ShellApp.PREFS, MODE_PRIVATE);
         suspendedExpanded = prefs.getBoolean(KEY_SUSPENDED_EXPANDED, true);
         initLan();
+        initDevPush();
         profiles = new Profiles(this);
         String curId = prefs.getString(ShellApp.KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
         current = profiles.byId(curId);
@@ -840,6 +858,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         super.onResume();
         if (web != null && !isHomeVisible()) web.onResume();
         refreshPowerSave();
+        // 1.6 DevPush: foreground receiver. start() re-registers
+        // NSD on every resume — several OEM ROMs silently drop
+        // the registration while backgrounded, and re-registering
+        // is what makes the phone discoverable again.
+        startDevPushIfEnabled();
     }
 
     @Override
@@ -872,6 +895,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     protected void onStop() {
         flushWebData("stop");
+        // Foreground-only receiver: stop advertising/listening in
+        // the background; a pending confirmation is rejected so
+        // the desktop is not left hanging until the 60s timeout.
+        if (devPushConfirmDialog != null
+                && devPushConfirmDialog.isShowing()) {
+            devPushConfirmDialog.cancel();
+        }
+        if (devPush != null) devPush.stop();
         super.onStop();
     }
 
@@ -893,6 +924,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         thumbCache.clear();
         if (lan != null) lan.shutdown();
+        if (devPush != null) devPush.stop();
         if (bridge != null) bridge.shutdown();
         bgExecutor.shutdownNow();
         if (fileCallback != null) {
@@ -1592,7 +1624,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         lanBtn.setContentDescription(
                 getString(R.string.lan_settings));
         lanBtn.setOnClickListener(v -> showLanPanel());
-        col.addView(lanBtn, matchWrap(0, 0, 0, dp(8)));
+        col.addView(lanBtn, matchWrap(0, 0, 0, dp(12)));
+
+        // 1.6 DevPush receiver entry (also in Settings).
+        Button devPushBtn = bigButton("⇩  "
+                + getString(R.string.devpush_settings), false);
+        devPushBtn.setContentDescription(
+                getString(R.string.devpush_settings));
+        devPushBtn.setOnClickListener(v -> showDevPushPanel());
+        col.addView(devPushBtn, matchWrap(0, 0, 0, dp(8)));
 
         // Minimize demoted to a footer text button.
         guideMinBtn = new Button(this);
@@ -3916,7 +3956,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         final AlertDialog dialog = showProgress();
         importThread = new Thread(() -> {
             try {
-                Importer.Result r = task.run();
+                Importer.Result r;
+                // Serialise with DevPush/QR imports: one staging
+                // directory per profile, never two writers.
+                synchronized (importLock) {
+                    r = task.run();
+                }
                 runOnUiThread(() -> {
                     importing = false;
                     activeImporter = null;
@@ -4176,6 +4221,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             name = String.valueOf(uri.getLastPathSegment());
         }
         log("incoming file " + name);
+        if (uri == null) return;
+        // 1.6 DevPush QR import (stardock://import?url=...).
+        if ("stardock".equalsIgnoreCase(uri.getScheme())) {
+            handleDevPushScan(uri);
+            return;
+        }
+        final Uri target = uri;
         builder()
                 .setMessage(getString(R.string.incoming_file_prompt,
                         name, displayName(current)))
@@ -4634,6 +4686,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 new SheetItem("◎", getString(R.string.lan_settings),
                         getString(R.string.lan_settings_desc), false,
                         this::showLanPanel),
+                new SheetItem("⇩", getString(R.string.devpush_settings),
+                        getString(R.string.devpush_settings_desc), false,
+                        this::showDevPushPanel),
                 new SheetItem("↻", getString(R.string.settings_clear_cache),
                         getString(R.string.settings_clear_cache_desc), false,
                         () -> builder()
@@ -7105,6 +7160,739 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             log("capture unavailable, falling back to picker");
             return false;
         }
+    }
+
+    // --------------------------------- 1.6 DevPush receiver （试验性）
+    // 接收电脑推送： foreground NSD broadcast (_stardock-dev._tcp) +
+    // TCP listener via DevPushManager; confirmation before any file
+    // body is read; sha256 verified before import; same projectId
+    // overwrites its profile in place (data kept); hot:true with a
+    // prior auto-sync grant receives silently and refreshes; QR
+    // links (stardock://import?url=...) confirm, download once,
+    // then import. Experimental plaintext LAN transfer — the
+    // warning copy stays in every prompt and the panel.
+
+    private void initDevPush() {
+        devPush = new DevPushManager(this, new DevPushManager.Listener() {
+            @Override
+            public boolean autoSyncAllowed(DevPush.Header header) {
+                return DevPush.shouldAutoAccept(true,
+                        prefs.getBoolean(KEY_DEVPUSH_AUTOSYNC, true),
+                        devPushGrants(), header.sender, header.projectId);
+            }
+
+            @Override
+            public void requestConfirmation(DevPush.Header header,
+                                            String remoteIp,
+                                            DevPushManager.ConfirmCallback cb) {
+                showDevPushConfirmation(header, remoteIp, cb);
+            }
+
+            @Override
+            public String importPackage(File file, DevPush.Header header,
+                                        boolean silent) {
+                return importDevPushPackage(file, header, silent);
+            }
+
+            @Override
+            public void onEvent(String code, String detail) {
+                log("devpush " + code
+                        + (detail == null ? "" : " " + detail));
+                runOnUiThread(() -> onDevPushEvent(code, detail));
+            }
+        });
+    }
+
+    private void startDevPushIfEnabled() {
+        if (devPush == null || destroyed) return;
+        if (prefs.getBoolean(KEY_DEVPUSH_ENABLED, true)) {
+            String name = prefs.getString("lan_name", null);
+            if (name == null || name.trim().isEmpty()) name = Build.MODEL;
+            String id = prefs.getString("lan_id", "");
+            devPush.start(name, LanProtocol.shortId(id));
+        } else {
+            devPush.stop();
+        }
+        refreshDevPushPanel();
+    }
+
+    /** User-facing follow-ups for receiver events (main thread). */
+    private void onDevPushEvent(String code, String detail) {
+        if (destroyed) return;
+        switch (code) {
+            case "receive_failed":
+                // Explicit, retryable errors: a sha256 mismatch or
+                // a dropped connection imports nothing and says so.
+                if (detail != null && detail.startsWith("sha256_mismatch")) {
+                    Toast.makeText(this, R.string.devpush_sha_mismatch,
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    String reason = detail == null ? ""
+                            : detail.split(" ")[0];
+                    Toast.makeText(this, getString(
+                            R.string.devpush_receive_failed, reason),
+                            Toast.LENGTH_LONG).show();
+                }
+                break;
+            case "import_failed":
+                Toast.makeText(this, getString(R.string.import_failed,
+                        detail == null ? "" : detail),
+                        Toast.LENGTH_LONG).show();
+                break;
+            case "rejected_busy":
+                Toast.makeText(this, R.string.devpush_busy,
+                        Toast.LENGTH_SHORT).show();
+                break;
+            case "listen_failed":
+                devPushListenFailed = true;
+                Toast.makeText(this, R.string.devpush_status_failed,
+                        Toast.LENGTH_LONG).show();
+                break;
+            case "listening":
+                devPushListenFailed = false;
+                break;
+            default:
+                break;
+        }
+        refreshDevPushPanel();
+    }
+
+    // ---- persisted grants + project->profile mapping (StringSets
+    // of "a\nb" pairs; neither side can contain a newline after
+    // sanitising). Same projectId always lands in the same
+    // profile, so overwriting keeps that profile's web data.
+
+    private Set<String> devPushGrants() {
+        return new HashSet<>(prefs.getStringSet(
+                KEY_DEVPUSH_GRANTS, new HashSet<>()));
+    }
+
+    private void addDevPushGrant(String sender, String projectId) {
+        Set<String> grants = devPushGrants();
+        grants.add(DevPush.pairKey(sender, projectId));
+        prefs.edit().putStringSet(KEY_DEVPUSH_GRANTS, grants).apply();
+    }
+
+    private String devPushProfileForProject(String projectId) {
+        for (String pair : prefs.getStringSet(
+                KEY_DEVPUSH_PROJECTS, new HashSet<>())) {
+            int nl = pair.indexOf('\n');
+            if (nl > 0 && pair.substring(0, nl).equals(projectId)) {
+                return pair.substring(nl + 1);
+            }
+        }
+        return null;
+    }
+
+    private String devPushProjectForProfile(String profileId) {
+        for (String pair : prefs.getStringSet(
+                KEY_DEVPUSH_PROJECTS, new HashSet<>())) {
+            int nl = pair.indexOf('\n');
+            if (nl > 0 && pair.substring(nl + 1).equals(profileId)) {
+                return pair.substring(0, nl);
+            }
+        }
+        return null;
+    }
+
+    private void saveDevPushProjectMapping(String projectId,
+                                           String profileId) {
+        Set<String> map = new HashSet<>(prefs.getStringSet(
+                KEY_DEVPUSH_PROJECTS, new HashSet<>()));
+        map.removeIf(pair -> {
+            int nl = pair.indexOf('\n');
+            return nl > 0 && (pair.substring(0, nl).equals(projectId)
+                    || pair.substring(nl + 1).equals(profileId));
+        });
+        map.add(DevPush.pairKey(projectId, profileId));
+        prefs.edit().putStringSet(KEY_DEVPUSH_PROJECTS, map).apply();
+    }
+
+    // ---- confirmation prompt (glass, bilingual via strings)
+
+    private void showDevPushConfirmation(
+            final DevPush.Header header, String remoteIp,
+            final DevPushManager.ConfirmCallback callback) {
+        if (destroyed || profiles == null) {
+            callback.reject();
+            return;
+        }
+        if (devPushConfirmDialog != null
+                && devPushConfirmDialog.isShowing()) {
+            callback.reject();
+            return;
+        }
+        LinearLayout col = sheetColumn();
+        TextView title = text(getString(R.string.devpush_confirm_title),
+                20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        col.addView(title, matchWrap(0, 0, 0, dp(12)));
+        col.addView(text(getString(R.string.devpush_confirm_project,
+                header.name), 15, ink()), matchWrap(0, 0, 0, dp(6)));
+        col.addView(text(getString(R.string.devpush_confirm_from,
+                header.sender, remoteIp), 14, ink2()),
+                matchWrap(0, 0, 0, dp(6)));
+        col.addView(text(getString(R.string.devpush_confirm_size,
+                DevPush.formatSize(header.size), header.fileName),
+                14, ink2()), matchWrap(0, 0, 0, dp(6)));
+        String perms;
+        if (header.manifest == null) {
+            perms = getString(
+                    R.string.devpush_confirm_unknown_permissions);
+        } else if (header.manifest.permissions.isEmpty()) {
+            perms = getString(R.string.devpush_confirm_no_permissions);
+        } else {
+            perms = getString(R.string.devpush_confirm_permissions,
+                    joinStrings(header.manifest.permissions));
+        }
+        col.addView(text(perms, 14, ink2()), matchWrap(0, 0, 0, dp(10)));
+        TextView warn = text(getString(R.string.devpush_confirm_warning),
+                13, amberText());
+        warn.setLineSpacing(0, 1.25f);
+        col.addView(warn, matchWrap(0, 0, 0, dp(12)));
+        final CheckBox remember = new CheckBox(this);
+        remember.setText(R.string.devpush_remember_autosync);
+        remember.setTextColor(ink());
+        remember.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        col.addView(remember, matchWrap(0, 0, 0, dp(4)));
+
+        final boolean[] answered = {false};
+        final boolean[] timedOut = {false};
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        AlertDialog dialog = builder().setView(scroll)
+                .setPositiveButton(R.string.devpush_accept_open, (d, i) -> {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                    if (remember.isChecked()) {
+                        addDevPushGrant(header.sender, header.projectId);
+                        log("devpush autosync grant " + header.projectId);
+                    }
+                    callback.accept(remember.isChecked());
+                })
+                .setNegativeButton(R.string.devpush_reject, (d, i) -> {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                    callback.reject();
+                })
+                .setOnCancelListener(d -> {
+                    if (answered[0]) return;
+                    answered[0] = true;
+                    callback.reject();
+                })
+                .create();
+        dialog.setOnDismissListener(d -> {
+            if (devPushConfirmDialog == dialog) {
+                devPushConfirmDialog = null;
+            }
+            // Dismissed without an answer (e.g. backgrounded):
+            // reject so the desktop gets a reply. On the 60s
+            // protocol timeout we stay silent and let the manager
+            // report reason "timeout" instead.
+            if (!answered[0] && !timedOut[0]) {
+                answered[0] = true;
+                callback.reject();
+            }
+        });
+        devPushConfirmDialog = dialog;
+        dialog.show();
+        handler.postDelayed(() -> {
+            if (!answered[0] && dialog.isShowing()) {
+                timedOut[0] = true;
+                dialog.dismiss();
+            }
+        }, DevPush.CONFIRM_TIMEOUT_MS);
+    }
+
+    private static String joinStrings(List<String> items) {
+        StringBuilder sb = new StringBuilder();
+        for (String s : items) {
+            if (sb.length() > 0) sb.append("、");
+            sb.append(s);
+        }
+        return sb.toString();
+    }
+
+    // ---- import a verified package (background thread)
+
+    /**
+     * Import into the project's profile: the mapped profile when
+     * this projectId was seen before (overwrite, data kept), the
+     * current profile when it is still empty and unmapped, else a
+     * fresh profile named after the project. Returns null on
+     * success or a short error for the desktop done line.
+     */
+    private String importDevPushPackage(File file,
+                                        DevPush.Header header,
+                                        boolean silent) {
+        synchronized (importLock) {
+            final Profiles.Profile[] targetBox = new Profiles.Profile[1];
+            final boolean[] createdBox = {false};
+            // Profile bookkeeping on the UI thread (the list is
+            // UI-owned); file work stays on this background thread.
+            if (!runOnUiAndWait(() -> {
+                String mappedId = devPushProfileForProject(
+                        header.projectId);
+                Profiles.Profile target = mappedId == null ? null
+                        : profiles.byId(mappedId);
+                if (target == null) {
+                    if (current.entry == null
+                            && devPushProjectForProfile(current.id)
+                            == null) {
+                        target = current;
+                    } else {
+                        target = profiles.create(header.name);
+                        createdBox[0] = target != null;
+                    }
+                }
+                targetBox[0] = target;
+            })) {
+                return "ui_unavailable";
+            }
+            Profiles.Profile target = targetBox[0];
+            if (target == null) return "profile_create_failed";
+            String oldEntry = target.entry;
+
+            Importer importer = new Importer(
+                    profiles.profileDir(target.id));
+            Importer.Result result;
+            try (java.io.BufferedInputStream in =
+                         new java.io.BufferedInputStream(
+                                 new FileInputStream(file), 64 * 1024)) {
+                in.mark(4);
+                int b1 = in.read();
+                int b2 = in.read();
+                in.reset();
+                // .stardock / ZIP by magic; a bare HTML push is
+                // imported as a single page. Plain ZIPs without a
+                // manifest keep the legacy entry detection.
+                result = (b1 == 'P' && b2 == 'K')
+                        ? importer.importZip(in, null)
+                        : importer.importHtml(in);
+            } catch (Exception e) {
+                if (createdBox[0]) {
+                    runOnUiAndWait(() -> profiles.remove(target));
+                }
+                String msg = e.getMessage();
+                log("devpush import failed " + msg);
+                return msg == null ? "import_failed" : msg;
+            }
+
+            final Importer.Result r = result;
+            runOnUiAndWait(() -> {
+                target.entry = r.entry;
+                target.updatedAt = System.currentTimeMillis();
+                if (target.name == null && header.name != null) {
+                    target.name = Profiles.normalizeName(header.name);
+                }
+                profiles.save();
+                saveDevPushProjectMapping(header.projectId, target.id);
+                onDevPushImported(target, r, header, silent, oldEntry);
+            });
+            return null;
+        }
+    }
+
+    /** Open/refresh after a push import (UI thread). */
+    private void onDevPushImported(Profiles.Profile target,
+                                   Importer.Result r,
+                                   DevPush.Header header,
+                                   boolean silent, String oldEntry) {
+        boolean isCurrent = target.id != null
+                && target.id.equals(current.id);
+        log("devpush imported " + header.projectId
+                + " profile=" + target.id + " entry=" + r.entry
+                + " silent=" + silent);
+        if (!isCurrent) {
+            refreshGuide();
+            if (!silent) {
+                Toast.makeText(this, getString(
+                        R.string.devpush_imported, header.name),
+                        Toast.LENGTH_LONG).show();
+                // Brief delay so the done reply reaches the desktop
+                // before the profile-switch process restart.
+                handler.postDelayed(() -> {
+                    if (!destroyed) switchProfile(target);
+                }, 800);
+            }
+            return;
+        }
+        suspendedStore.removeForProfile(current.id);
+        suspendedSignature = "";
+        site = new LocalSite(profiles.wwwDir(current.id), current.entry);
+        refreshGuide();
+        if (silent) {
+            // Hot-sync: refresh the current page in place when the
+            // entry did not change; never yank the user off home.
+            if (!isHomeVisible() && !pageClosed && web != null) {
+                if (r.entry != null && r.entry.equals(oldEntry)) {
+                    web.reload();
+                } else {
+                    web.loadUrl(site.entryUrl());
+                }
+            }
+            return;
+        }
+        prefs.edit().remove(lastUrlKey()).remove(suspendedKey()).commit();
+        pageClosed = false;
+        homeShown = false;
+        if (ensureWebView()) web.loadUrl(site.entryUrl());
+        animatePageReveal();
+        haptic(root, confirmHaptic());
+        Toast.makeText(this, getString(R.string.devpush_imported,
+                header.name), Toast.LENGTH_LONG).show();
+        announce(getString(R.string.devpush_imported, header.name));
+    }
+
+    /** Run on the UI thread and wait (bounded); false on timeout. */
+    private boolean runOnUiAndWait(Runnable action) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run();
+            return true;
+        }
+        java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        runOnUiThread(() -> {
+            try {
+                action.run();
+            } finally {
+                latch.countDown();
+            }
+        });
+        try {
+            return latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    // ---- QR import channel (stardock://import?url=...)
+
+    private void handleDevPushScan(Uri uri) {
+        DevPush.ImportLink link = DevPush.parseImportLink(uri.toString());
+        if (link == null) {
+            log("devpush scan invalid link");
+            Toast.makeText(this, R.string.devpush_scan_invalid,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        String source = link.port == 80 ? link.host
+                : link.host + ":" + link.port;
+        builder().setTitle(R.string.devpush_scan_title)
+                .setMessage(getString(R.string.devpush_scan_body, source))
+                .setPositiveButton(R.string.devpush_accept_open,
+                        (d, i) -> downloadDevPushLink(link))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void downloadDevPushLink(final DevPush.ImportLink link) {
+        if (importing) {
+            Toast.makeText(this, R.string.importing,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        importing = true;
+        final AlertDialog dialog = showProgress();
+        if (importProgressLabel != null) {
+            importProgressLabel.setText(R.string.devpush_downloading);
+        }
+        importThread = new Thread(() -> {
+            File temp = null;
+            try {
+                File dir = new File(getCacheDir(), "devpush");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                temp = File.createTempFile("scan-", ".pkg", dir);
+                HttpURLConnection conn = (HttpURLConnection)
+                        new URL(link.url).openConnection();
+                conn.setConnectTimeout(10_000);
+                conn.setReadTimeout(60_000);
+                // One-time LAN link: never follow a redirect off it.
+                conn.setInstanceFollowRedirects(false);
+                conn.setRequestProperty("User-Agent", "StarDock-Android");
+                int code = conn.getResponseCode();
+                if (code < 200 || code >= 300) {
+                    throw new Exception("HTTP " + code);
+                }
+                if (conn.getContentLengthLong()
+                        > DevPush.MAX_PACKAGE_BYTES) {
+                    throw new Exception("TOO_LARGE");
+                }
+                long copied;
+                try (InputStream in = new java.io.BufferedInputStream(
+                        conn.getInputStream(), 64 * 1024);
+                     OutputStream out = new java.io.BufferedOutputStream(
+                             new FileOutputStream(temp), 64 * 1024)) {
+                    copied = DevPush.copyCapped(
+                            in, out, DevPush.MAX_PACKAGE_BYTES);
+                } finally {
+                    conn.disconnect();
+                }
+                if (copied < 0) throw new Exception("TOO_LARGE");
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new Exception("IMPORT_CANCELLED");
+                }
+                DevPush.Manifest manifest = peekManifest(temp);
+                DevPush.Header header = new DevPush.Header();
+                String name = manifest != null && manifest.name != null
+                        ? manifest.name : getString(R.string.devpush_title);
+                header.name = name;
+                header.projectId = manifest != null && manifest.id != null
+                        ? manifest.id : "scan:" + name;
+                header.sender = link.host;
+                header.fileName = "package.stardock";
+                header.size = temp.length();
+                header.manifest = manifest;
+                final File pkg = temp;
+                temp = null; // ownership moves to the import step
+                runOnUiThread(() -> {
+                    importing = false;
+                    dialog.dismiss();
+                    if (destroyed) {
+                        //noinspection ResultOfMethodCallIgnored
+                        pkg.delete();
+                        return;
+                    }
+                    // Permissions were not known before the download:
+                    // if the package declares any, confirm again
+                    // with the list before importing.
+                    if (manifest != null
+                            && !manifest.permissions.isEmpty()) {
+                        builder().setTitle(R.string.devpush_scan_title)
+                                .setMessage(getString(
+                                        R.string.devpush_scan_permissions_body,
+                                        name, joinStrings(
+                                                manifest.permissions)))
+                                .setPositiveButton(
+                                        R.string.devpush_accept_open,
+                                        (d, i) -> importScannedPackage(
+                                                pkg, header))
+                                .setNegativeButton(R.string.devpush_reject,
+                                        (d, i) -> {
+                                            //noinspection ResultOfMethodCallIgnored
+                                            pkg.delete();
+                                        })
+                                .setOnCancelListener(d -> {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    pkg.delete();
+                                })
+                                .show();
+                    } else {
+                        importScannedPackage(pkg, header);
+                    }
+                });
+            } catch (final Exception e) {
+                if (temp != null) {
+                    //noinspection ResultOfMethodCallIgnored
+                    temp.delete();
+                }
+                runOnUiThread(() -> {
+                    importing = false;
+                    dialog.dismiss();
+                    if (destroyed) return;
+                    boolean cancelled = "IMPORT_CANCELLED".equals(
+                            e.getMessage())
+                            || e instanceof InterruptedException;
+                    String msg = cancelled
+                            ? getString(R.string.import_cancelled)
+                            : "TOO_LARGE".equals(e.getMessage())
+                            ? getString(R.string.devpush_too_large)
+                            : getString(R.string.devpush_download_failed,
+                                    String.valueOf(e.getMessage()));
+                    log("devpush scan download failed " + e.getMessage());
+                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "devpush-scan");
+        importThread.start();
+    }
+
+    private void importScannedPackage(final File pkg,
+                                      final DevPush.Header header) {
+        new Thread(() -> {
+            String error = importDevPushPackage(pkg, header, false);
+            //noinspection ResultOfMethodCallIgnored
+            pkg.delete();
+            if (error != null) {
+                runOnUiThread(() -> {
+                    if (!destroyed) {
+                        Toast.makeText(this, getString(
+                                R.string.import_failed, error),
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "devpush-scan-import").start();
+    }
+
+    /** Read manifest.json out of a downloaded .stardock, if any. */
+    private DevPush.Manifest peekManifest(File pkg) {
+        try (java.util.zip.ZipFile zip = new java.util.zip.ZipFile(pkg)) {
+            java.util.zip.ZipEntry entry = zip.getEntry("manifest.json");
+            if (entry == null) entry = zip.getEntry("./manifest.json");
+            if (entry == null
+                    || entry.getSize() > DevPush.MAX_MANIFEST_BYTES) {
+                return null;
+            }
+            try (InputStream in = zip.getInputStream(entry)) {
+                java.io.ByteArrayOutputStream bos =
+                        new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                    if (bos.size() > DevPush.MAX_MANIFEST_BYTES) {
+                        return null;
+                    }
+                }
+                return DevPush.parseManifestJson(new String(
+                        bos.toByteArray(), StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            return null; // plain ZIP / HTML: legacy import path
+        }
+    }
+
+    // ---- settings panel
+
+    private void showDevPushPanel() {
+        if (devPushDialog != null && devPushDialog.isShowing()) return;
+        LinearLayout col = sheetColumn();
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text(getString(R.string.devpush_title), 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView badge = text(getString(R.string.devpush_badge), 12,
+                amberText());
+        badge.setBackground(Glass.surface(glassSpec(999, true)));
+        badge.setPadding(dp(10), dp(3), dp(10), dp(3));
+        titleRow.addView(badge);
+        col.addView(titleRow, matchWrap(0, 0, 0, dp(10)));
+        TextView desc = text(getString(R.string.devpush_desc), 13, ink2());
+        desc.setLineSpacing(0, 1.25f);
+        col.addView(desc, matchWrap(0, 0, 0, dp(10)));
+        TextView note = text(getString(
+                R.string.devpush_experimental_note), 13, amberText());
+        note.setLineSpacing(0, 1.25f);
+        col.addView(note, matchWrap(0, 0, 0, dp(14)));
+        devPushPanelBox = new LinearLayout(this);
+        devPushPanelBox.setOrientation(LinearLayout.VERTICAL);
+        col.addView(devPushPanelBox, matchWrap(0, 0, 0, 0));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        devPushDialog = builder().setView(scroll)
+                .setNegativeButton(R.string.lan_close, null)
+                .create();
+        devPushDialog.setOnDismissListener(d -> {
+            devPushDialog = null;
+            devPushPanelBox = null;
+        });
+        devPushDialog.show();
+        refreshDevPushPanel();
+    }
+
+    /** Rebuild the panel body: status (incl. manual IP:port),
+     *  toggles, grants, AP-isolation/permission guidance. */
+    private void refreshDevPushPanel() {
+        if (devPushPanelBox == null || devPushDialog == null
+                || !devPushDialog.isShowing() || destroyed) {
+            return;
+        }
+        LinearLayout box = devPushPanelBox;
+        box.removeAllViews();
+        boolean enabled = prefs.getBoolean(KEY_DEVPUSH_ENABLED, true);
+        boolean autoSync = prefs.getBoolean(KEY_DEVPUSH_AUTOSYNC, true);
+
+        LinearLayout statusCard = new LinearLayout(this);
+        statusCard.setOrientation(LinearLayout.VERTICAL);
+        statusCard.setBackground(Glass.surface(glassSpec(18, false)));
+        statusCard.setPadding(dp(16), dp(12), dp(16), dp(12));
+        String address = devPush == null ? null : devPush.manualAddress();
+        String status = !enabled
+                ? getString(R.string.devpush_status_off)
+                : devPush == null || !devPush.isRunning()
+                ? getString(devPushListenFailed
+                        ? R.string.devpush_status_failed
+                        : R.string.devpush_status_off)
+                : address != null
+                ? getString(R.string.devpush_status_listening, address)
+                : getString(R.string.devpush_status_listening_no_ip);
+        TextView statusText = text(status, 15, ink());
+        statusText.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        statusCard.addView(statusText, matchWrap(0, 0, 0, dp(4)));
+        String name = prefs.getString("lan_name", null);
+        if (name == null || name.trim().isEmpty()) name = Build.MODEL;
+        statusCard.addView(text(getString(R.string.devpush_device_name,
+                name), 13, ink2()), matchWrap(0, 0, 0, dp(4)));
+        if (enabled && devPush != null && devPush.isRunning()) {
+            statusCard.addView(text(getString(devPush.isNsdRegistered()
+                    ? R.string.devpush_status_nsd_ok
+                    : R.string.devpush_status_nsd_pending), 13, ink2()),
+                    matchWrap(0, 0, 0, 0));
+        }
+        box.addView(statusCard, matchWrap(0, 0, 0, dp(12)));
+
+        Button receiveBtn = bigButton(getString(
+                R.string.devpush_toggle_receive) + " · " + getString(
+                enabled ? R.string.devpush_on : R.string.devpush_off),
+                enabled);
+        receiveBtn.setContentDescription(getString(
+                R.string.devpush_toggle_receive_desc));
+        receiveBtn.setOnClickListener(v -> {
+            prefs.edit().putBoolean(KEY_DEVPUSH_ENABLED, !enabled).apply();
+            startDevPushIfEnabled();
+            refreshDevPushPanel();
+        });
+        box.addView(receiveBtn, matchWrap(0, 0, 0, dp(6)));
+        box.addView(text(getString(R.string.devpush_toggle_receive_desc),
+                12, ink2()), matchWrap(dp(4), 0, 0, dp(12)));
+
+        Button autoBtn = bigButton(getString(
+                R.string.devpush_toggle_autosync) + " · " + getString(
+                autoSync ? R.string.devpush_on : R.string.devpush_off),
+                autoSync);
+        autoBtn.setContentDescription(getString(
+                R.string.devpush_toggle_autosync_desc));
+        autoBtn.setOnClickListener(v -> {
+            prefs.edit().putBoolean(KEY_DEVPUSH_AUTOSYNC, !autoSync)
+                    .apply();
+            refreshDevPushPanel();
+        });
+        box.addView(autoBtn, matchWrap(0, 0, 0, dp(6)));
+        box.addView(text(getString(R.string.devpush_toggle_autosync_desc),
+                12, ink2()), matchWrap(dp(4), 0, 0, dp(12)));
+
+        int grants = devPushGrants().size();
+        if (grants > 0) {
+            Button clearBtn = bigButton(getString(
+                    R.string.devpush_clear_grants, grants), false);
+            clearBtn.setOnClickListener(v -> {
+                prefs.edit().remove(KEY_DEVPUSH_GRANTS).apply();
+                Toast.makeText(this, R.string.devpush_grants_cleared,
+                        Toast.LENGTH_SHORT).show();
+                refreshDevPushPanel();
+            });
+            box.addView(clearBtn, matchWrap(0, 0, 0, dp(6)));
+            box.addView(text(getString(
+                    R.string.devpush_clear_grants_desc), 12, ink2()),
+                    matchWrap(dp(4), 0, 0, dp(12)));
+        }
+
+        TextView guideTitle = text(getString(
+                R.string.devpush_guide_title), 15, ink());
+        guideTitle.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        box.addView(guideTitle, matchWrap(0, dp(4), 0, dp(6)));
+        TextView guide = text(getString(R.string.devpush_guide_body),
+                13, ink2());
+        guide.setLineSpacing(0, 1.3f);
+        box.addView(guide, matchWrap(0, 0, 0, dp(8)));
     }
 
     // ------------------------------------- 1.5 LAN multiplayer (试验性)

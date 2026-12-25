@@ -18,6 +18,7 @@ const crypto = require('crypto');
 const { extractZip } = require('./zip.js');
 const shared = require('./shared.js');
 const updates = require('./updates.js');
+const devpush = require('./devpush.js');
 
 /* LAN 模块由另一条线实现；不存在时优雅降级（UI 明确提示，不静默失败） */
 let createLan = null;
@@ -57,7 +58,7 @@ let profiles = [];
 let settings = {
   language: 'auto', theme: 'dark', autoReload: true,
   deviceName: '', defaultDevice: 'iphone-17-pro-max', deviceId: '',
-  updateCheck: true, dismissedUpdateVersion: ''
+  updateCheck: true, dismissedUpdateVersion: '', lastPhone: null, lastProjectPath: '', devPushHot: false
 };
 
 function loadState() {
@@ -276,6 +277,39 @@ app.on('web-contents-created', (event, contents) => {
   }
 });
 
+/* ---------------- DevPush 一条龙 ---------------- */
+let dpProjectPath = '', dpQr = null, dpHotWatcher = null, dpHotTimer = null;
+function dpEmit(payload) {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('evt:devpush', payload);
+}
+async function dpSendTo(target, hot) {
+  if (!dpProjectPath) throw new Error('先选择项目');
+  const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+  dpEmit({ kind: 'sending', name: pkg.name, target });
+  const result = await devpush.pushToPhone(target, pkg, {
+    sender: settings.deviceName, hot: !!hot,
+    onProgress: (sent, total) => dpEmit({ kind: 'progress', sent, total })
+  });
+  settings.lastPhone = target; settings.lastProjectPath = dpProjectPath; saveSettings();
+  dpEmit({ kind: 'done', name: pkg.name });
+  return { ok: true, name: pkg.name, result };
+}
+function dpSetHot(enabled) {
+  settings.devPushHot = !!enabled; saveSettings();
+  if (dpHotWatcher) { try { dpHotWatcher.close(); } catch (e) {} dpHotWatcher = null; }
+  if (!enabled || !dpProjectPath || !settings.lastPhone) return false;
+  try {
+    dpHotWatcher = fs.watch(dpProjectPath, { recursive: true }, () => {
+      clearTimeout(dpHotTimer);
+      dpHotTimer = setTimeout(() => {
+        dpSendTo(settings.lastPhone, true).catch((e) => dpEmit({ kind: 'error', error: String(e.message || e) }));
+      }, 600);
+    });
+  } catch (e) { return false; }
+  return true;
+}
+
+
 /* ---------------- IPC 白名单 ---------------- */
 const handlers = {
   'app:info': () => ({
@@ -423,7 +457,39 @@ const handlers = {
     else if (typeof inst.broadcast === 'function') inst.broadcast(data);
     else if (typeof inst.send === 'function') inst.send(data);
     return true;
-  }
+  },
+  /* ---- DevPush 一条龙 ---- */
+  'devpush:state': () => ({ projectPath: dpProjectPath || settings.lastProjectPath || '',
+    lastPhone: settings.lastPhone, hot: !!settings.devPushHot }),
+  'devpush:pick': async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile', 'openDirectory'],
+      filters: [{ name: 'HTML / ZIP / StarDock', extensions: ['html', 'htm', 'zip', 'stardock'] }]
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    dpProjectPath = res.filePaths[0];
+    settings.lastProjectPath = dpProjectPath; saveSettings();
+    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+    if (settings.devPushHot) dpSetHot(true);
+    return { path: dpProjectPath, name: pkg.name, size: pkg.buffer.length, manifest: pkg.manifest };
+  },
+  'devpush:discover': async () => devpush.discoverPhones(2500),
+  'devpush:send': async ({ host, port, path: projectPath }) => {
+    if (projectPath) dpProjectPath = String(projectPath);
+    if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
+    const target = host ? { host: String(host), port: Number(port) } : settings.lastPhone;
+    if (!target || !target.host || !target.port) throw new Error('先搜索或手动输入手机 IP:端口');
+    return dpSendTo(target, false);
+  },
+  'devpush:qr': async () => {
+    if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
+    if (!dpProjectPath) throw new Error('先选择项目');
+    if (dpQr) dpQr.close();
+    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+    dpQr = await devpush.serveOnce(pkg, 600000);
+    return { qrSvg: devpush.qrSvg(dpQr.qrText, 5), expiresAt: dpQr.expiresAt, name: pkg.name };
+  },
+  'devpush:hot': ({ enabled }) => ({ hot: dpSetHot(enabled) })
 };
 
 function registerIpc() {

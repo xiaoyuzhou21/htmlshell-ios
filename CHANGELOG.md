@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.9.0 — 电脑开发→手机直接导入一条龙（iOS 3.9 / Android 1.7 / 桌面 1.2）
+
+- 桌面「发送到手机」：HTML/ZIP/文件夹/.stardock 自动打包（manifest 自动生成），mDNS 发现手机一键推送、手动 IP 与扫码一次性链接三兜底，记住上次设备/项目，文件变化热同步
+- 手机接收：前台广播 `_stardock-dev._tcp`，确认（名称/来源/大小/权限）后才接收，SHA-256 校验，导入立即打开，同项目覆盖保数据；扫码 `stardock://import?url=` 同流程；已授权热同步自动刷新
+- 组网可靠性：发现失败 AP 隔离/防火墙引导、超时重试、校验失败可重试、本地网络权限引导
+- 试验性、仅局域网明文传输；真机同网推送待实测
+
+
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 

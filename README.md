@@ -137,6 +137,11 @@ assets/    README 头图、社交预览与界面设计稿
 mDNS 自动发现、手动 IP、热点直连与失败自动降级决策树，见
 [docs/quick-import.md](docs/quick-import.md)。
 
+**电脑开发 → 手机直接导入一条龙（试验性）**：电脑版点「发送到手机」
+选项目自动打包，同 Wi-Fi 发现手机一键推送（或扫码导入），手机确认后
+立即打开；文件变化可热同步刷新。记住上次设备，点一下完成。
+详见 [docs/dev-to-phone.md](docs/dev-to-phone.md)。
+
 ## 参与贡献
 
 欢迎提 bug、Android 测试反馈和 PR，见 [CONTRIBUTING.md](CONTRIBUTING.md)。

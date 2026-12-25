@@ -22,6 +22,18 @@ v3.8 更新：**快捷导入 + 多种连接方式**。注册 URL Scheme
 扫房主二维码）/ 手动输入 IP+端口+配对码 / 热点直连引导 / USB
 传文件兜底说明；记住上次方式，连接失败推荐下一种。房主建房后
 显示本机 IP:端口、联机二维码与可复制的加入链接。
+v3.7 更新：**电脑推送接收 DevPush（试验性）**（设置 →「电脑推送接收
+（试验性）」）。App 前台时 Bonjour 广播 `_stardock-dev._tcp`（TXT
+`name/platform=ios/app=StarDock/v=1`）并 TCP 监听，电脑同 Wi-Fi
+推送时先弹窗确认（名称/来源/大小/manifest 权限），确认后才接收
+文件体，SHA-256 校验后导入 .stardock/ZIP 并立即打开；同一
+projectId 覆盖更新、保留配置与网页数据。已授权 sender+project 的
+hot 热同步自动接收并刷新（权限扩大时重新确认），设置可关接收
+服务/自动同步并撤销授权；面板显示本机 IP:端口手动兜底与本地
+网络权限/AP 隔离排查引导。扫码通道：系统相机扫电脑二维码
+`stardock://import?url=`，确认来源后下载（一次性链接、200MB
+上限、仅局域网）导入打开。仅局域网、明文传输，勿在公共 Wi-Fi
+使用。实现见 `HSDevPush.h/.m`。
 
 v3.7 更新：**.stardock 星坞包格式**（ZIP + 根目录 `manifest.json`，
 `formatVersion=1`，字段 name/version/author/description/icon/entry/

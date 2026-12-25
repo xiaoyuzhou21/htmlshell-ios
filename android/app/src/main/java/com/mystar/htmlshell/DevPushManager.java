@@ -1,0 +1,496 @@
+package com.mystar.htmlshell;
+
+import android.content.Context;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
+import android.os.Handler;
+import android.os.Looper;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 1.6 DevPush receiver engine (channel A): while the app is in the
+ * foreground, advertise NSD {@code _stardock-dev._tcp} and listen
+ * on a system-assigned TCP port for desktop pushes (protocol v1,
+ * see DevPush). One push at a time; the file body is only read
+ * after the user confirms (or a hot-sync grant applies), sha256 is
+ * verified before import, and every connection is cleaned up so
+ * the next push can reconnect immediately.
+ *
+ * LAN reliability notes (vendor ROMs differ a lot here):
+ *  - start() is idempotent and always re-registers NSD from
+ *    scratch (unregister-then-register): several OEM ROMs keep a
+ *    stale registration after backgrounding and then never answer
+ *    discovery again until the service is re-registered.
+ *  - Registration failure retries with backoff while running;
+ *    even if NSD never comes up, the TCP listener stays alive and
+ *    the panel shows the manual IP:port fallback.
+ *  - A Wi-Fi multicast lock is held while listening (many ROMs
+ *    filter mDNS otherwise), released on stop.
+ *  - The listen port is re-read after every start; the panel
+ *    always shows the current IP:port for manual entry.
+ */
+final class DevPushManager {
+
+    interface Listener {
+        /** Hot-sync gate: global switch + per sender/project grant. */
+        boolean autoSyncAllowed(DevPush.Header header);
+
+        /**
+         * Ask the user (main thread). Must call exactly one of
+         * accept/reject; if neither happens within 60s the push is
+         * auto-rejected with reason "timeout".
+         */
+        void requestConfirmation(DevPush.Header header, String remoteIp,
+                                 ConfirmCallback callback);
+
+        /**
+         * Import a verified package file (background thread).
+         * Returns null on success, else a short error string that
+         * is reported to the desktop in the done line.
+         */
+        String importPackage(File file, DevPush.Header header,
+                             boolean silent);
+
+        /** Diagnostics for the self-check log / panel refresh. */
+        void onEvent(String code, String detail);
+    }
+
+    interface ConfirmCallback {
+        void accept(boolean rememberAutoSync);
+
+        void reject();
+    }
+
+    /** Idle timeout while reading the header line. */
+    private static final int HEADER_TIMEOUT_MS = 15_000;
+    /** Idle timeout while streaming the body (per read). */
+    private static final int BODY_TIMEOUT_MS = 60_000;
+    /** Min gap between confirmation prompts from the same IP. */
+    private static final long PROMPT_THROTTLE_MS = 3_000L;
+    private static final int NSD_MAX_RETRIES = 5;
+
+    private final Context appContext;
+    private final Listener listener;
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean busy = new AtomicBoolean(false);
+    private final Map<String, Long> lastPromptAt = new HashMap<>();
+
+    private volatile boolean running = false;
+    private volatile int listenPort = 0;
+    private volatile boolean nsdRegistered = false;
+    private String deviceName = "StarDock";
+    private String instanceSuffix = "000000";
+
+    private ServerSocket serverSocket;
+    private Thread acceptThread;
+    private NsdManager nsd;
+    private NsdManager.RegistrationListener regListener;
+    private int nsdRetries = 0;
+    private WifiManager.MulticastLock multicastLock;
+
+    DevPushManager(Context context, Listener listener) {
+        this.appContext = context.getApplicationContext();
+        this.listener = listener;
+    }
+
+    boolean isRunning() {
+        return running;
+    }
+
+    boolean isNsdRegistered() {
+        return nsdRegistered;
+    }
+
+    int port() {
+        return listenPort;
+    }
+
+    /** "192.168.1.5:54321" for manual entry, or null when unknown. */
+    String manualAddress() {
+        if (!running || listenPort <= 0) return null;
+        String ip = LanManager.localIpv4();
+        return ip == null ? null : ip + ":" + listenPort;
+    }
+
+    /**
+     * Start listening + advertising. Safe to call on every
+     * foreground resume: a fresh socket/registration each time is
+     * exactly what flaky ROMs need, and the desktop re-discovers.
+     */
+    synchronized void start(String name, String suffix) {
+        deviceName = DevPush.sanitizeDisplay(name, 64, "StarDock");
+        instanceSuffix = suffix == null ? "000000" : suffix;
+        if (running) {
+            // Already up (e.g. resume after a dialog): refresh the
+            // NSD registration anyway — cheap, and heals ROMs that
+            // silently dropped it while we were paused.
+            registerNsd();
+            return;
+        }
+        ServerSocket ss;
+        try {
+            ss = new ServerSocket(0);
+            ss.setReuseAddress(true);
+        } catch (IOException e) {
+            listener.onEvent("listen_failed", String.valueOf(e.getMessage()));
+            return;
+        }
+        serverSocket = ss;
+        listenPort = ss.getLocalPort();
+        running = true;
+        acquireMulticastLock();
+        acceptThread = new Thread(() -> acceptLoop(ss), "devpush-accept");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+        nsdRetries = 0;
+        registerNsd();
+        listener.onEvent("listening", manualAddress());
+    }
+
+    /** Stop listening + advertising; in-flight pushes are dropped. */
+    synchronized void stop() {
+        if (!running && serverSocket == null) return;
+        running = false;
+        unregisterNsd();
+        if (serverSocket != null) {
+            try {
+                serverSocket.close();
+            } catch (IOException ignored) {
+            }
+            serverSocket = null;
+        }
+        listenPort = 0;
+        releaseMulticastLock();
+        listener.onEvent("stopped", null);
+    }
+
+    // ---------------------------------------------------------- accept
+
+    private void acceptLoop(ServerSocket ss) {
+        while (running && !ss.isClosed()) {
+            Socket socket;
+            try {
+                socket = ss.accept();
+            } catch (IOException e) {
+                // Socket closed by stop() or a transient accept
+                // error: exit if stopped, else keep listening so a
+                // single bad connection cannot kill the receiver.
+                if (!running || ss.isClosed()) return;
+                continue;
+            }
+            Thread t = new Thread(() -> handleConnection(socket),
+                    "devpush-conn");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private void handleConnection(Socket socket) {
+        File temp = null;
+        boolean claimed = false;
+        try {
+            String remoteIp = socket.getInetAddress() == null ? ""
+                    : socket.getInetAddress().getHostAddress();
+            // LAN-only by design (protocol security section).
+            if (!LanProtocol.isLanAddress(remoteIp)) {
+                listener.onEvent("rejected_not_lan", remoteIp);
+                return;
+            }
+            socket.setTcpNoDelay(true);
+            socket.setSoTimeout(HEADER_TIMEOUT_MS);
+            InputStream in = new BufferedInputStream(
+                    socket.getInputStream(), 64 * 1024);
+            OutputStream out = new BufferedOutputStream(
+                    socket.getOutputStream());
+
+            String line;
+            try {
+                line = LanProtocol.readLineLimited(
+                        in, DevPush.MAX_HEADER_BYTES);
+            } catch (IOException e) {
+                sendLine(out, DevPush.rejectLine("bad_header"));
+                return;
+            }
+            if (line == null) return; // peer went away silently
+            DevPush.HeaderResult parsed = DevPush.parseHeader(line);
+            if (parsed.header == null) {
+                sendLine(out, DevPush.rejectLine(parsed.error));
+                listener.onEvent("rejected_header", parsed.error);
+                return;
+            }
+            DevPush.Header header = parsed.header;
+
+            // One push at a time: a second sender gets a clear
+            // "busy" reject and can retry, instead of queueing a
+            // confirmation prompt behind the current one.
+            if (!busy.compareAndSet(false, true)) {
+                sendLine(out, DevPush.rejectLine("busy"));
+                listener.onEvent("rejected_busy", header.name);
+                return;
+            }
+            claimed = true;
+
+            boolean silent = header.hot && listener.autoSyncAllowed(header);
+            if (!silent) {
+                if (promptThrottled(remoteIp)) {
+                    sendLine(out, DevPush.rejectLine("throttled"));
+                    listener.onEvent("rejected_throttled", remoteIp);
+                    return;
+                }
+                Boolean accepted = awaitConfirmation(header, remoteIp);
+                if (accepted == null) {
+                    sendLine(out, DevPush.rejectLine("timeout"));
+                    listener.onEvent("rejected_timeout", header.name);
+                    return;
+                }
+                if (!accepted) {
+                    sendLine(out, DevPush.rejectLine("rejected_by_user"));
+                    listener.onEvent("rejected_user", header.name);
+                    return;
+                }
+            }
+
+            // Confirmation is in — only now do we accept the body.
+            sendLine(out, DevPush.acceptLine());
+            socket.setSoTimeout(BODY_TIMEOUT_MS);
+            File dir = new File(appContext.getCacheDir(), "devpush");
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            temp = File.createTempFile("push-", ".pkg", dir);
+            DevPush.ReceiveResult received;
+            try (OutputStream fileOut = new BufferedOutputStream(
+                    new FileOutputStream(temp), 64 * 1024)) {
+                received = DevPush.receiveBody(
+                        in, fileOut, header.size, header.sha256);
+            }
+            if (!received.ok) {
+                // sha256_mismatch / truncated / io_error: report
+                // verbatim, import nothing, desktop may retry.
+                sendLine(out, DevPush.doneLine(false, received.error));
+                listener.onEvent("receive_failed",
+                        received.error + " " + header.name);
+                return;
+            }
+
+            String importError = listener.importPackage(
+                    temp, header, silent);
+            if (importError != null) {
+                sendLine(out, DevPush.doneLine(false, importError));
+                listener.onEvent("import_failed",
+                        importError + " " + header.name);
+                return;
+            }
+            sendLine(out, DevPush.doneLine(true, null));
+            listener.onEvent(silent ? "hot_synced" : "imported",
+                    header.name);
+        } catch (Exception e) {
+            // Connection dropped mid-push, disk full, import blew
+            // up: log and clean up; the listener keeps running so
+            // the desktop can simply reconnect and retry.
+            listener.onEvent("connection_error",
+                    e.getClass().getSimpleName());
+        } finally {
+            if (temp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                temp.delete();
+            }
+            if (claimed) busy.set(false);
+            try {
+                socket.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private boolean promptThrottled(String remoteIp) {
+        long now = System.currentTimeMillis();
+        synchronized (lastPromptAt) {
+            Long last = lastPromptAt.get(remoteIp);
+            lastPromptAt.put(remoteIp, now);
+            return last != null && now - last < PROMPT_THROTTLE_MS;
+        }
+    }
+
+    /**
+     * Show the confirmation on the main thread and block this
+     * connection thread for the answer. Returns TRUE/FALSE, or
+     * null on the 60s protocol timeout. The remember-auto-sync
+     * checkbox result is applied by the UI layer before accept().
+     */
+    private Boolean awaitConfirmation(DevPush.Header header,
+                                      String remoteIp) {
+        CountDownLatch latch = new CountDownLatch(1);
+        boolean[] accepted = {false};
+        ConfirmCallback callback = new ConfirmCallback() {
+            @Override
+            public void accept(boolean rememberAutoSync) {
+                accepted[0] = true;
+                latch.countDown();
+            }
+
+            @Override
+            public void reject() {
+                accepted[0] = false;
+                latch.countDown();
+            }
+        };
+        main.post(() -> listener.requestConfirmation(
+                header, remoteIp, callback));
+        try {
+            boolean answered = latch.await(
+                    DevPush.CONFIRM_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            return answered ? accepted[0] : null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
+    private static void sendLine(OutputStream out, String line)
+            throws IOException {
+        out.write(line.getBytes(StandardCharsets.UTF_8));
+        out.write('\n');
+        out.flush();
+    }
+
+    // ------------------------------------------------------------- NSD
+
+    private NsdManager nsd() {
+        if (nsd == null) {
+            nsd = (NsdManager) appContext.getSystemService(
+                    Context.NSD_SERVICE);
+        }
+        return nsd;
+    }
+
+    /**
+     * (Re)register the NSD service. Always unregisters the previous
+     * registration first: re-registering over a stale one is the
+     * classic "desktop can't see the phone after backgrounding"
+     * failure on several OEM ROMs. Failures retry with backoff
+     * while running; the TCP listener + manual IP:port keep
+     * working regardless.
+     */
+    private synchronized void registerNsd() {
+        if (!running) return;
+        NsdManager mgr = nsd();
+        if (mgr == null) {
+            listener.onEvent("nsd_unavailable", null);
+            return;
+        }
+        unregisterNsdLocked(mgr);
+
+        NsdServiceInfo info = new NsdServiceInfo();
+        info.setServiceName("StarDock-" + instanceSuffix);
+        info.setServiceType(DevPush.SERVICE_TYPE);
+        info.setPort(listenPort);
+        for (String[] kv : DevPush.txtAttributes(deviceName)) {
+            info.setAttribute(kv[0], kv[1]);
+        }
+        regListener = new NsdManager.RegistrationListener() {
+            @Override
+            public void onServiceRegistered(NsdServiceInfo i) {
+                nsdRegistered = true;
+                nsdRetries = 0;
+                listener.onEvent("nsd_registered", i.getServiceName());
+            }
+
+            @Override
+            public void onRegistrationFailed(NsdServiceInfo i,
+                                             int errorCode) {
+                nsdRegistered = false;
+                listener.onEvent("nsd_failed",
+                        "code=" + errorCode);
+                scheduleNsdRetry();
+            }
+
+            @Override
+            public void onServiceUnregistered(NsdServiceInfo i) {
+                nsdRegistered = false;
+            }
+
+            @Override
+            public void onUnregistrationFailed(NsdServiceInfo i,
+                                               int errorCode) {
+                nsdRegistered = false;
+            }
+        };
+        try {
+            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD,
+                    regListener);
+        } catch (Exception e) {
+            nsdRegistered = false;
+            listener.onEvent("nsd_failed", e.getClass().getSimpleName());
+            scheduleNsdRetry();
+        }
+    }
+
+    private void scheduleNsdRetry() {
+        if (!running || nsdRetries >= NSD_MAX_RETRIES) return;
+        nsdRetries++;
+        long delay = Math.min(30_000L, 2_000L << (nsdRetries - 1));
+        main.postDelayed(() -> {
+            if (running && !nsdRegistered) registerNsd();
+        }, delay);
+    }
+
+    private synchronized void unregisterNsd() {
+        NsdManager mgr = nsd;
+        if (mgr != null) unregisterNsdLocked(mgr);
+    }
+
+    private void unregisterNsdLocked(NsdManager mgr) {
+        if (regListener != null) {
+            try {
+                mgr.unregisterService(regListener);
+            } catch (Exception ignored) {
+                // Already gone (ROM restarted the NSD daemon, etc.)
+            }
+            regListener = null;
+        }
+        nsdRegistered = false;
+    }
+
+    // --------------------------------------------------- multicast lock
+
+    private void acquireMulticastLock() {
+        try {
+            WifiManager wifi = (WifiManager) appContext
+                    .getSystemService(Context.WIFI_SERVICE);
+            if (wifi == null) return;
+            if (multicastLock == null) {
+                multicastLock = wifi.createMulticastLock("stardock-devpush");
+                multicastLock.setReferenceCounted(false);
+            }
+            if (!multicastLock.isHeld()) multicastLock.acquire();
+        } catch (Exception ignored) {
+            // No lock: NSD may still work; manual IP:port is the
+            // fallback either way.
+        }
+    }
+
+    private void releaseMulticastLock() {
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+}

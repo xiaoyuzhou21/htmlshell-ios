@@ -719,6 +719,66 @@
     } catch (err) { state.rooms = []; renderRooms(); }
   }
 
+
+  /* ---------------- DevPush 一条龙 ---------------- */
+  function bindDevPush() {
+    const status = (txt) => { $('dp-status').textContent = txt || ''; };
+    $('btn-devpush').addEventListener('click', async () => {
+      $('devpush-modal').hidden = false;
+      try {
+        const st = await api.invoke('devpush:state');
+        if (st.projectPath) $('dp-project').textContent = st.projectPath;
+        $('dp-hot').checked = !!st.hot;
+        if (st.lastPhone) status(t('sendToPhone') + ' → ' + (st.lastPhone.name || st.lastPhone.host));
+      } catch (e) {}
+      discoverPhones();
+    });
+    $('btn-dp-close').addEventListener('click', () => { $('devpush-modal').hidden = true; });
+    $('btn-dp-pick').addEventListener('click', async () => {
+      try {
+        const r = await api.invoke('devpush:pick');
+        if (r) { $('dp-project').textContent = r.name + ' · ' + Math.round(r.size / 1024) + ' KB'; discoverPhones(); }
+      } catch (e) { status(t('devPushFailed') + ': ' + e.message); }
+    });
+    async function sendTo(target) {
+      status(t('devPushSending'));
+      try { const r = await api.invoke('devpush:send', target || {}); status(t('devPushDone') + ' · ' + r.name); toast(t('devPushDone')); }
+      catch (e) { status(t('devPushFailed') + ': ' + e.message); }
+    }
+    async function discoverPhones() {
+      $('dp-phones').innerHTML = '';
+      let phones = [];
+      try { phones = await api.invoke('devpush:discover'); } catch (e) {}
+      if (!phones.length) { $('dp-phones').innerHTML = '<p class="hint">' + t('devPushNoPhone') + '</p>'; return; }
+      for (const ph of phones) {
+        const b = document.createElement('button');
+        b.className = 'btn btn-primary'; b.textContent = '📱 ' + ph.name + ' (' + ph.host + ')';
+        b.addEventListener('click', () => sendTo({ host: ph.host, port: ph.port }));
+        $('dp-phones').appendChild(b);
+      }
+    }
+    $('btn-dp-discover').addEventListener('click', discoverPhones);
+    $('btn-dp-manual-send').addEventListener('click', () => {
+      const m = /^(.+):(\d+)$/.exec($('dp-manual').value.trim());
+      if (m) sendTo({ host: m[1], port: Number(m[2]) }); else status('IP:端口');
+    });
+    $('dp-hot').addEventListener('change', async (e) => {
+      try { await api.invoke('devpush:hot', { enabled: e.target.checked }); } catch (err) { status(err.message); }
+    });
+    $('btn-dp-qr').addEventListener('click', async () => {
+      try {
+        const r = await api.invoke('devpush:qr');
+        $('dp-qr').innerHTML = r.qrSvg;
+        $('dp-qr-exp').textContent = new Date(r.expiresAt).toLocaleTimeString();
+      } catch (e) { status(t('devPushFailed') + ': ' + e.message); }
+    });
+    if (api.on) api.on('evt:devpush', (ev) => {
+      if (ev.kind === 'progress') status(t('devPushSending') + ' ' + Math.round(ev.sent / ev.total * 100) + '%');
+      if (ev.kind === 'done') status(t('devPushDone') + ' · ' + ev.name);
+      if (ev.kind === 'error') status(t('devPushFailed') + ': ' + ev.error);
+    });
+  }
+
   /* ---------------- 冷启动：默认主界面，不自动打开配置 ---------------- */
   async function init() {
     state.info = await api.invoke('app:info');
@@ -727,6 +787,7 @@
     fillDeviceSelect($('device-select'), state.settings.defaultDevice);
     applyTheme();
     bind();
+    bindDevPush();
     state.lan = await api.invoke('lan:snapshot');
     await refreshProfiles();
     applyI18n();

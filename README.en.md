@@ -166,3 +166,5 @@ This project is not affiliated with Apple or Google.
 <sub>StarDock 星坞 · cream origami star + mint scarf · liquid glass · deep navy</sub>
 
 </div>
+
+**Dev-to-phone pipeline (experimental)**: desktop "Send to phone" packs your project, discovers your phone on the same Wi-Fi and pushes in one tap (or QR import); confirm on the phone to open instantly, with hot-sync on file changes. See [docs/dev-to-phone.en.md](docs/dev-to-phone.en.md).

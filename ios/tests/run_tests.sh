@@ -36,4 +36,5 @@ python3 tools/check_lan.py
 python3 tools/check_update_links.py
 python3 tools/check_stardock_package.py
 python3 tools/check_deeplink_connect.py
+python3 tools/check_devpush.py
 echo "ALL TESTS OK"

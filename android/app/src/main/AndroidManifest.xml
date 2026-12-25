@@ -118,6 +118,16 @@
                 <data android:mimeType="application/x-zip-compressed" />
                 <data android:mimeType="application/octet-stream" />
             </intent-filter>
+            <!-- 1.6 DevPush QR import: desktop shows a QR code with
+                 stardock://import?url=<one-time LAN download link>;
+                 the system camera opens StarDock, which confirms
+                 with the user before downloading anything. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="stardock" android:host="import" />
+            </intent-filter>
         </activity>
 
         <!-- Phoenix-style profile-switch restarter in its own process:

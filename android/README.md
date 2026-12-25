@@ -31,6 +31,16 @@
 - **中英双语，跟随系统语言** — 中文默认；系统中文→中文，系统英文→
   英文，其他语言回退中文。
 - **自检日志** — 设置里可看最近操作与崩溃记录，方便截图反馈。
+- **接收电脑推送（1.6，试验性）** — App 在前台时广播 NSD
+  `_stardock-dev._tcp` 并监听 TCP，电脑打包 `.stardock` 后同局域网
+  直推：先弹玻璃确认（项目名/来源/大小/manifest 声明权限），确认后
+  才接收文件体，sha256 校验通过才导入并立即打开；同 projectId
+  覆盖更新并保留该配置数据。勾选「允许自动同步」后，热同步
+  （`hot:true`）静默接收并刷新当前页。另支持系统相机扫
+  `stardock://import?url=...` 二维码一次性链接导入（确认→下载→
+  导入打开）。设置里可开关接收服务/自动同步、清除授权，面板显示
+  本机 IP:端口供电脑手动输入兜底，并有 AP 隔离/权限排查引导。
+  局域网明文传输（试验性），仅经模拟器轻度验证。
 - **GitHub 链接与更新自检（1.5.1）** — 设置 → 关于里有仓库 / 最新
   Release / 反馈 Issue / 安装页链接行（系统浏览器打开）、安装源
   （apps.json）一键复制，以及检查更新：启动后静默检查一次，关于页
@@ -55,7 +65,7 @@
 
 ## 安装
 
-`StarDock-android-1.6.1-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.7-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -70,7 +80,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.6.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.7-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -429,7 +439,7 @@ English, any other system language falls back to Chinese (default
 
 ## Install
 
-`StarDock-android-1.6.1-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.7-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -446,7 +456,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.6.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.7-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
