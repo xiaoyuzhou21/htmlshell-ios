@@ -65,13 +65,17 @@ final class PackageManifest {
     static final String PERM_CLIPBOARD = "clipboard";
     static final String PERM_DOWNLOADS = "downloads";
     static final String PERM_NOTIFICATIONS = "notifications";
+    static final String PERM_SENSORS = "sensors";
+    static final String PERM_BLUETOOTH = "bluetooth";
+    static final String PERM_NFC = "nfc";
+    static final String PERM_SECURE_STORE = "secureStore";
+    static final String PERM_BACKGROUND_SYNC = "backgroundSync";
+    static final String PERM_FILES = "files";
+    static final String PERM_PHOTOS = "photos";
 
-    /** Every known permission, in dialog display order. */
-    static final String[] ALL_PERMISSIONS = {
-            PERM_NETWORK, PERM_LAN, PERM_STORAGE, PERM_CAMERA,
-            PERM_MICROPHONE, PERM_LOCATION, PERM_CLIPBOARD,
-            PERM_DOWNLOADS, PERM_NOTIFICATIONS,
-    };
+    /** Every known permission, in dialog display order
+     *  (PermissionCore.PERMISSIONS is the canonical list). */
+    static final String[] ALL_PERMISSIONS = PermissionCore.PERMISSIONS;
 
     /** Baseline for content with no manifest declaration (three
      *  platforms agree): network + profile-isolated storage only.
@@ -166,6 +170,18 @@ final class PackageManifest {
     // provenance (share traceability, optional)
     String provAuthor, provSource, provSharedBy, provSharedAt, provSha256;
     String provDistributionId;
+    // Fine-grained permissions (docs/permission-audit.md):
+    // networkAllowlist/permissionReasons come from the manifest;
+    // granted/tiers/userAllowlist/accessLog are user state written
+    // only into the stored record (parseStored), never honoured
+    // from a package manifest.
+    java.util.List<String> networkAllowlist;
+    final java.util.Map<String, String> permissionReasons =
+            new java.util.LinkedHashMap<>();
+    java.util.Map<String, Boolean> granted;
+    java.util.Map<String, String> tiers;
+    java.util.List<String> userAllowlist = new java.util.ArrayList<>();
+    java.util.List<String> accessLog = new java.util.ArrayList<>();
 
     private PackageManifest() {
     }
@@ -183,8 +199,28 @@ final class PackageManifest {
      *  the lan block is itself a declaration of LAN capability. */
     boolean hasPermission(String perm) {
         if (perm == null) return false;
-        if (permissions.contains(perm)) return true;
-        return PERM_LAN.equals(perm) && lanSupported;
+        java.util.Set<String> declared = permissions;
+        if (lanSupported && !permissions.contains(PERM_LAN)) {
+            declared = new java.util.LinkedHashSet<>(permissions);
+            declared.add(PERM_LAN);
+        }
+        return PermissionCore.allows(declared, granted, perm);
+    }
+
+    /** Declared set including the lan-block declaration. */
+    java.util.Set<String> declaredPermissions() {
+        java.util.Set<String> declared =
+                new java.util.LinkedHashSet<>(permissions);
+        if (lanSupported) declared.add(PERM_LAN);
+        return declared;
+    }
+
+    void logAccess(String type, String perm, String host,
+                   String result, String detail) {
+        long now = System.currentTimeMillis();
+        accessLog = PermissionCore.appendLog(accessLog,
+                PermissionCore.encodeLog(now, type, perm, host,
+                        result, detail), now);
     }
 
     /** 联机标记： the package can use LAN multiplayer. */
@@ -296,10 +332,12 @@ final class PackageManifest {
             Set<String> seenUnknown = new java.util.HashSet<>();
             for (Object item : (List<?>) perms) {
                 if (!(item instanceof String)) continue;
-                String perm = ((String) item).trim()
-                        .toLowerCase(Locale.ROOT);
-                if (perm.isEmpty()) continue;
-                if (isKnownPermission(perm)) {
+                String rawPerm = ((String) item).trim();
+                if (rawPerm.isEmpty()) continue;
+                String canonical = PermissionCore.canonical(rawPerm);
+                String perm = canonical != null ? canonical
+                        : rawPerm.toLowerCase(Locale.ROOT);
+                if (canonical != null) {
                     m.permissions.add(perm);
                 } else if (seenUnknown.add(perm)) {
                     if (perm.length()
@@ -343,6 +381,78 @@ final class PackageManifest {
             m.lanSupported = false;
             m.lanRequired = false;
             m.lanProtocol = null;
+        }
+        Object allowlist = map.get("networkAllowlist");
+        if (allowlist instanceof List) {
+            m.networkAllowlist = PermissionCore.normalizeAllowlist(
+                    (List<?>) allowlist);
+        }
+        Object reasons = map.get("permissionReasons");
+        if (reasons instanceof java.util.Map) {
+            for (java.util.Map.Entry<?, ?> e
+                    : ((java.util.Map<?, ?>) reasons).entrySet()) {
+                String perm = PermissionCore.canonical(
+                        String.valueOf(e.getKey()));
+                String reason = cleanText(e.getValue(), 200);
+                if (perm != null && reason != null) {
+                    m.permissionReasons.put(perm, reason);
+                }
+            }
+        }
+        if (stored) {
+            // User state: only our own profiles.json record may
+            // carry it; a package manifest claiming granted/tiers
+            // is ignored (never self-granting).
+            Object g = map.get("granted");
+            if (g instanceof java.util.Map) {
+                m.granted = new java.util.LinkedHashMap<>();
+                for (java.util.Map.Entry<?, ?> e
+                        : ((java.util.Map<?, ?>) g).entrySet()) {
+                    String perm = PermissionCore.canonical(
+                            String.valueOf(e.getKey()));
+                    if (perm != null && e.getValue() instanceof Boolean) {
+                        m.granted.put(perm, (Boolean) e.getValue());
+                    }
+                }
+            }
+            Object t = map.get("tiers");
+            if (t instanceof java.util.Map) {
+                m.tiers = new java.util.LinkedHashMap<>();
+                for (java.util.Map.Entry<?, ?> e
+                        : ((java.util.Map<?, ?>) t).entrySet()) {
+                    String perm = PermissionCore.canonical(
+                            String.valueOf(e.getKey()));
+                    Object v = e.getValue();
+                    if (perm != null && ("always".equals(v)
+                            || "session".equals(v)
+                            || "once".equals(v))) {
+                        m.tiers.put(perm, (String) v);
+                    }
+                }
+            }
+            Object ua = map.get("userAllowlist");
+            if (ua instanceof List) {
+                java.util.List<String> cleaned =
+                        PermissionCore.normalizeAllowlist((List<?>) ua);
+                if (cleaned != null) m.userAllowlist = cleaned;
+            }
+            Object log = map.get("accessLog");
+            if (log instanceof List) {
+                java.util.List<String> entries =
+                        new java.util.ArrayList<>();
+                for (Object item : (List<?>) log) {
+                    if (item instanceof String
+                            && ((String) item).length() <= 300) {
+                        entries.add((String) item);
+                    }
+                }
+                m.accessLog = PermissionCore.pruneLog(entries,
+                        System.currentTimeMillis());
+            }
+        }
+        if (m.undeclared) {
+            m.networkAllowlist = null;
+            m.permissionReasons.clear();
         }
         Object encryption = map.get("encryption");
         if (encryption != null) {
@@ -662,6 +772,51 @@ final class PackageManifest {
                 sb.append(",\"iterations\":").append(encIterations);
             }
             sb.append('}');
+        }
+        if (networkAllowlist != null) {
+            appendFileList(sb, "networkAllowlist", networkAllowlist);
+        }
+        if (!permissionReasons.isEmpty()) {
+            sb.append(",\"permissionReasons\":{");
+            boolean firstReason = true;
+            for (java.util.Map.Entry<String, String> e
+                    : permissionReasons.entrySet()) {
+                if (!firstReason) sb.append(',');
+                sb.append(quote(e.getKey())).append(':')
+                        .append(quote(e.getValue()));
+                firstReason = false;
+            }
+            sb.append('}');
+        }
+        if (granted != null) {
+            sb.append(",\"granted\":{");
+            boolean firstGranted = true;
+            for (java.util.Map.Entry<String, Boolean> e
+                    : granted.entrySet()) {
+                if (!firstGranted) sb.append(',');
+                sb.append(quote(e.getKey())).append(':')
+                        .append(e.getValue());
+                firstGranted = false;
+            }
+            sb.append('}');
+        }
+        if (tiers != null) {
+            sb.append(",\"tiers\":{");
+            boolean firstTier = true;
+            for (java.util.Map.Entry<String, String> e
+                    : tiers.entrySet()) {
+                if (!firstTier) sb.append(',');
+                sb.append(quote(e.getKey())).append(':')
+                        .append(quote(e.getValue()));
+                firstTier = false;
+            }
+            sb.append('}');
+        }
+        if (userAllowlist != null && !userAllowlist.isEmpty()) {
+            appendFileList(sb, "userAllowlist", userAllowlist);
+        }
+        if (accessLog != null && !accessLog.isEmpty()) {
+            appendFileList(sb, "accessLog", accessLog);
         }
         sb.append('}');
         return sb.toString();

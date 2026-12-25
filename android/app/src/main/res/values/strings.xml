@@ -306,6 +306,20 @@
     <string name="pkg_perm_clipboard_desc">读取与写入剪贴板</string>
     <string name="pkg_perm_downloads_desc">把文件保存到下载目录</string>
     <string name="pkg_perm_notifications_desc">发送通知提醒</string>
+    <string name="pkg_perm_sensors">传感器</string>
+    <string name="pkg_perm_sensors_desc">读取陀螺仪/加速度/方向</string>
+    <string name="pkg_perm_bluetooth">蓝牙</string>
+    <string name="pkg_perm_bluetooth_desc">扫描并连接附近蓝牙设备</string>
+    <string name="pkg_perm_nfc">NFC</string>
+    <string name="pkg_perm_nfc_desc">读取与写入 NFC 标签</string>
+    <string name="pkg_perm_secure_store">加密存储</string>
+    <string name="pkg_perm_secure_store_desc">用系统密钥库加密保存小量数据</string>
+    <string name="pkg_perm_background_sync">后台同步</string>
+    <string name="pkg_perm_background_sync_desc">登记后台同步任务</string>
+    <string name="pkg_perm_files">文件</string>
+    <string name="pkg_perm_files_desc">通过系统选取器打开/保存文件</string>
+    <string name="pkg_perm_photos">相册</string>
+    <string name="pkg_perm_photos_desc">通过系统选取器选择图片/视频</string>
     <string name="about_copyright">Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock</string>
     <string name="about_license">PolyForm Noncommercial 许可证 — 个人自用免费，商业使用需联系作者 xiaoyuzhou21 书面授权。</string>
 

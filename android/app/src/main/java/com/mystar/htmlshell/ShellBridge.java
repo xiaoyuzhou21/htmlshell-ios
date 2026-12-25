@@ -99,6 +99,10 @@ final class ShellBridge {
         String bridgeAppVersion();
 
         boolean bridgeOpenExternal(String url);
+
+        /** StarDock API v2 generic host call: action + JSON payload,
+         *  host replies asynchronously via window.__sdCb[id](json). */
+        void bridgeSdCall(String action, String payloadJson, int callbackId);
     }
 
     private final Context appContext;
@@ -191,6 +195,16 @@ final class ShellBridge {
     @JavascriptInterface
     public boolean openExternal(String url) {
         return host.bridgeOpenExternal(url);
+    }
+
+    @JavascriptInterface
+    public void sdCall(String action, String payloadJson, int callbackId) {
+        if (action == null || action.length() > 64) return;
+        if (payloadJson != null && payloadJson.length() > 8 * 1024 * 1024) {
+            return;
+        }
+        host.bridgeSdCall(action, payloadJson == null ? "{}" : payloadJson,
+                callbackId);
     }
 
     // Pure capability helpers (unit-tested on the desktop JVM).

@@ -306,6 +306,20 @@
     <string name="pkg_perm_clipboard_desc">Read and write the clipboard</string>
     <string name="pkg_perm_downloads_desc">Save files to the Downloads folder</string>
     <string name="pkg_perm_notifications_desc">Send notification alerts</string>
+    <string name="pkg_perm_sensors">Sensors</string>
+    <string name="pkg_perm_sensors_desc">Read gyroscope/accelerometer/orientation</string>
+    <string name="pkg_perm_bluetooth">Bluetooth</string>
+    <string name="pkg_perm_bluetooth_desc">Scan and connect to nearby Bluetooth devices</string>
+    <string name="pkg_perm_nfc">NFC</string>
+    <string name="pkg_perm_nfc_desc">Read and write NFC tags</string>
+    <string name="pkg_perm_secure_store">Encrypted storage</string>
+    <string name="pkg_perm_secure_store_desc">Store small data encrypted with the system keystore</string>
+    <string name="pkg_perm_background_sync">Background sync</string>
+    <string name="pkg_perm_background_sync_desc">Register background sync tasks</string>
+    <string name="pkg_perm_files">Files</string>
+    <string name="pkg_perm_files_desc">Open/save files via the system picker</string>
+    <string name="pkg_perm_photos">Photos</string>
+    <string name="pkg_perm_photos_desc">Pick images/videos via the system picker</string>
     <string name="about_copyright">Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock</string>
     <string name="about_license">PolyForm Noncommercial License — free for personal use; commercial use requires the author’s written permission (contact xiaoyuzhou21).</string>
 

@@ -1394,7 +1394,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 // is not interceptable here — see TESTING.md notes.
                 String scheme = req.getUrl().getScheme();
                 if (("http".equals(scheme) || "https".equals(scheme))
-                        && !pkgAllows(PackageManifest.PERM_NETWORK)) {
+                        && !networkHostAllowed(req.getUrl().getHost())) {
                     long now = System.currentTimeMillis();
                     if (now - lastNetworkDenyLogAt > 5000) {
                         lastNetworkDenyLogAt = now;
@@ -4334,6 +4334,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             case PackageManifest.PERM_CLIPBOARD: return "⎘";
             case PackageManifest.PERM_DOWNLOADS: return "⬇";
             case PackageManifest.PERM_NOTIFICATIONS: return "◐";
+            case PackageManifest.PERM_SENSORS: return "∿";
+            case PackageManifest.PERM_BLUETOOTH: return "ᛒ";
+            case PackageManifest.PERM_NFC: return "≋";
+            case PackageManifest.PERM_SECURE_STORE: return "⚿";
+            case PackageManifest.PERM_BACKGROUND_SYNC: return "↻";
+            case PackageManifest.PERM_FILES: return "▤";
+            case PackageManifest.PERM_PHOTOS: return "▦";
             default: return "?";
         }
     }
@@ -4361,6 +4368,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             case PackageManifest.PERM_NOTIFICATIONS:
                 return getString(
                         R.string.pkg_perm_notifications_desc);
+            case PackageManifest.PERM_SENSORS:
+                return getString(R.string.pkg_perm_sensors_desc);
+            case PackageManifest.PERM_BLUETOOTH:
+                return getString(R.string.pkg_perm_bluetooth_desc);
+            case PackageManifest.PERM_NFC:
+                return getString(R.string.pkg_perm_nfc_desc);
+            case PackageManifest.PERM_SECURE_STORE:
+                return getString(R.string.pkg_perm_secure_store_desc);
+            case PackageManifest.PERM_BACKGROUND_SYNC:
+                return getString(
+                        R.string.pkg_perm_background_sync_desc);
+            case PackageManifest.PERM_FILES:
+                return getString(R.string.pkg_perm_files_desc);
+            case PackageManifest.PERM_PHOTOS:
+                return getString(R.string.pkg_perm_photos_desc);
             default:
                 return "";
         }
@@ -4551,6 +4573,59 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     permLabel(perm), permDesc(perm), accentText());
             col.addView(row, matchWrap(0, 0, 0, dp(8)));
             animated.add(row);
+        }
+        if (manifest.networkAllowlist != null) {
+            anyPerm = true;
+            col.addView(permissionRow("↗", "联网范围",
+                    "仅 " + String.join("、",
+                            manifest.networkAllowlist),
+                    accentText()), matchWrap(0, 0, 0, dp(8)));
+        } else if (manifest.hasPermission(
+                PackageManifest.PERM_NETWORK)) {
+            col.addView(permissionRow("↗", "联网范围",
+                    "可连接任意服务器（未声明域名白名单）",
+                    dangerText()), matchWrap(0, 0, 0, dp(8)));
+        }
+        // 更新/重导入 diff：同 id 旧配置逐项对比，新增敏感单独警示
+        if (manifest.pkgId != null) {
+            for (Profiles.Profile old : profiles.list) {
+                if (old.pkg == null
+                        || !manifest.pkgId.equals(old.pkg.pkgId)) {
+                    continue;
+                }
+                PermissionCore.Diff diff = PermissionCore.diff(
+                        old.pkg.declaredPermissions(),
+                        manifest.declaredPermissions(),
+                        old.pkg.networkAllowlist,
+                        manifest.networkAllowlist);
+                if (!diff.added.isEmpty()) {
+                    StringBuilder names = new StringBuilder();
+                    for (String perm : diff.added) {
+                        if (names.length() > 0) names.append("、");
+                        names.append(permLabel(perm));
+                    }
+                    col.addView(permissionRow("⚠", "新增权限",
+                            names + (diff.addedSensitive.isEmpty()
+                                    ? "" : "（含敏感权限，导入即授予，可在权限区随时撤销）"),
+                            dangerText()), matchWrap(0, 0, 0, dp(8)));
+                }
+                if (!diff.removed.isEmpty()) {
+                    StringBuilder names = new StringBuilder();
+                    for (String perm : diff.removed) {
+                        if (names.length() > 0) names.append("、");
+                        names.append(permLabel(perm));
+                    }
+                    col.addView(permissionRow("✓", "移除权限",
+                            names.toString(), accentText()),
+                            matchWrap(0, 0, 0, dp(8)));
+                }
+                if ("loosened".equals(diff.allowlistChange)) {
+                    col.addView(permissionRow("⚠", "联网范围放宽",
+                            "较已导入版本可连接更多域名",
+                            dangerText()), matchWrap(0, 0, 0, dp(8)));
+                }
+                break;
+            }
         }
         for (String perm : manifest.unknownPermissions) {
             anyPerm = true;
@@ -6109,6 +6184,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                         Toast.LENGTH_LONG).show();
                             }
                         }),
+                new SheetItem("⚿", "权限",
+                        "逐项开关 / 时效 / 访问记录 / 一键撤销",
+                        false, () -> showPermissionPanel(p)),
                 new SheetItem("⌂", getString(R.string.profile_add_home),
                         getString(R.string.profile_add_home_desc),
                         false, () -> addProfileToHomeScreen(p)),
@@ -6119,6 +6197,174 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         false, () -> renameProfile(p)),
                 new SheetItem("✕", getString(R.string.profile_delete), null,
                         true, () -> confirmDeleteProfile(p)));
+    }
+
+
+    /** 细粒度权限区：逐项开关/时效/撤销/日志（permission-audit.md）。
+     *  未声明项不可开；撤销即时生效并推送到页面 capabilities()。 */
+    private void showPermissionPanel(final Profiles.Profile p) {
+        if (p == null) return;
+        if (p.pkg == null) {
+            p.pkg = PackageManifest.undeclaredDefaults();
+        }
+        final PackageManifest pkg = p.pkg;
+        LinearLayout col = sheetColumn();
+        TextView title = text("权限 · " + displayName(p), 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        col.addView(title, matchWrap(0, 0, 0, dp(8)));
+        String scope = pkg.networkAllowlist != null
+                ? "联网范围：仅 " + String.join("、", pkg.networkAllowlist)
+                : "联网范围：任意服务器（未声明域名白名单）";
+        if (pkg.userAllowlist != null && !pkg.userAllowlist.isEmpty()) {
+            scope += "；用户放行：" + String.join("、", pkg.userAllowlist);
+        }
+        col.addView(text(scope, 13, ink2()), matchWrap(0, 0, 0, dp(12)));
+        for (String perm : PermissionCore.PERMISSIONS) {
+            if (!pkg.declaredPermissions().contains(perm)) continue;
+            final String permName = perm;
+            boolean on = pkg.granted == null
+                    || !Boolean.FALSE.equals(pkg.granted.get(perm));
+            String tier = PermissionCore.tierOf(pkg.tiers, perm);
+            String tierLabel = "once".equals(tier) ? "仅一次"
+                    : "session".equals(tier) ? "本次运行" : "始终";
+            String reason = pkg.permissionReasons.get(perm);
+            TextView row = text(permGlyph(perm) + " " + permLabel(perm)
+                    + "：" + (on ? "已授权" : "已撤销")
+                    + "（" + tierLabel + "）"
+                    + (reason != null ? "\n" + reason : ""), 15, ink());
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            row.setBackground(Glass.surface(glassSpec(14, false)));
+            row.setOnClickListener(v -> {
+                String[] choices = on
+                        ? new String[]{"撤销此权限", "改为仅一次",
+                                "改为本次运行", "改为始终"}
+                        : new String[]{"恢复此权限"};
+                builder().setTitle(permLabel(permName))
+                        .setItems(choices, (d, which) -> {
+                            if (pkg.granted == null) {
+                                pkg.granted =
+                                        new java.util.LinkedHashMap<>();
+                            }
+                            if (!on) {
+                                pkg.granted.put(permName, true);
+                                pkg.logAccess("grant", permName, null,
+                                        "allow", null);
+                            } else if (which == 0) {
+                                pkg.granted = PermissionCore.revoke(
+                                        pkg.declaredPermissions(),
+                                        pkg.granted, "one", permName);
+                                sdSessionApproved.remove(permName);
+                                pkg.logAccess("revoke", permName, null,
+                                        "deny", null);
+                            } else {
+                                if (pkg.tiers == null) {
+                                    pkg.tiers = new java.util
+                                            .LinkedHashMap<>();
+                                }
+                                pkg.tiers.put(permName,
+                                        new String[]{"once", "session",
+                                                "always"}[which - 1]);
+                                sdSessionApproved.remove(permName);
+                            }
+                            profiles.save();
+                            if (p == current) {
+                                pushStarDockPermissions(web);
+                                applyPackageStorageSettings();
+                            }
+                            showPermissionPanel(p);
+                        }).show();
+            });
+            col.addView(row, matchWrap(0, 0, 0, dp(8)));
+        }
+        TextView revokeAll = text("撤销全部权限（不删数据）", 15,
+                dangerText());
+        revokeAll.setPadding(dp(12), dp(10), dp(12), dp(10));
+        revokeAll.setOnClickListener(v -> {
+            pkg.granted = PermissionCore.revoke(
+                    pkg.declaredPermissions(), pkg.granted, "app", null);
+            sdSessionApproved.clear();
+            pkg.logAccess("revoke", null, null, "deny", "app");
+            profiles.save();
+            if (p == current) pushStarDockPermissions(web);
+            showPermissionPanel(p);
+        });
+        col.addView(revokeAll, matchWrap(0, 0, 0, dp(8)));
+        TextView restore = text("恢复到声明集", 15, ink());
+        restore.setPadding(dp(12), dp(10), dp(12), dp(10));
+        restore.setOnClickListener(v -> {
+            pkg.granted = new java.util.LinkedHashMap<>();
+            for (String perm : pkg.declaredPermissions()) {
+                pkg.granted.put(perm, true);
+            }
+            pkg.logAccess("grant", null, null, "allow", "restore");
+            profiles.save();
+            if (p == current) pushStarDockPermissions(web);
+            showPermissionPanel(p);
+        });
+        col.addView(restore, matchWrap(0, 0, 0, dp(8)));
+        TextView global = text("撤销所有应用的敏感权限", 15, dangerText());
+        global.setPadding(dp(12), dp(10), dp(12), dp(10));
+        global.setOnClickListener(v -> builder()
+                .setMessage("撤销全部配置的敏感权限？基线联网/存储保留，数据不删。")
+                .setPositiveButton("撤销", (d, i) -> {
+                    for (Profiles.Profile prof : profiles.list) {
+                        if (prof.pkg == null) continue;
+                        prof.pkg.granted = PermissionCore.revoke(
+                                prof.pkg.declaredPermissions(),
+                                prof.pkg.granted, "sensitive", null);
+                        prof.pkg.logAccess("revoke", null, null,
+                                "deny", "global sensitive");
+                    }
+                    sdSessionApproved.clear();
+                    profiles.save();
+                    pushStarDockPermissions(web);
+                    showPermissionPanel(p);
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show());
+        col.addView(global, matchWrap(0, 0, 0, dp(16)));
+        col.addView(text("访问记录（本地，不上报）", 15, ink()),
+                matchWrap(0, 0, 0, dp(8)));
+        StringBuilder logText = new StringBuilder();
+        java.util.List<String> entries = pkg.accessLog == null
+                ? new java.util.ArrayList<>() : pkg.accessLog;
+        for (int i = entries.size() - 1;
+                i >= 0 && i >= entries.size() - 50; i--) {
+            String[] parts = entries.get(i).split("\\|", -1);
+            if (parts.length < 5) continue;
+            logText.append(new java.text.SimpleDateFormat(
+                            "MM-dd HH:mm", java.util.Locale.ROOT)
+                            .format(new java.util.Date(
+                                    Long.parseLong(parts[0]))))
+                    .append(" · ").append(parts[1]);
+            if (!parts[2].isEmpty()) {
+                logText.append(" · ").append(permLabel(parts[2]));
+            }
+            if (!parts[3].isEmpty()) {
+                logText.append(" · ").append(parts[3]);
+            }
+            if (!parts[4].isEmpty()) {
+                logText.append(" · ").append(parts[4]);
+            }
+            logText.append('\n');
+        }
+        col.addView(text(logText.length() == 0 ? "暂无记录。"
+                : logText.toString(), 13, ink2()),
+                matchWrap(0, 0, 0, dp(8)));
+        TextView clearLog = text("清空记录", 14, ink());
+        clearLog.setPadding(dp(12), dp(10), dp(12), dp(10));
+        clearLog.setOnClickListener(v -> {
+            pkg.accessLog = new java.util.ArrayList<>();
+            pkg.logAccess("revoke", null, null, null, "log cleared");
+            profiles.save();
+            showPermissionPanel(p);
+        });
+        col.addView(clearLog, matchWrap(0, 0, 0, dp(8)));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        builder().setView(scroll)
+                .setPositiveButton(R.string.ok, null)
+                .show();
     }
 
     private void renameProfile(final Profiles.Profile p) {
@@ -7662,6 +7908,90 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_SD_PICK || requestCode == REQ_SD_SAVE) {
+            int callbackId = sdPendingCallback;
+            sdPendingCallback = -1;
+            if (callbackId < 0) return;
+            if (resultCode != RESULT_OK || data == null
+                    || data.getData() == null) {
+                sdPendingSaveDataUrl = null;
+                sdReply(callbackId, "false");
+                return;
+            }
+            final Uri uri = data.getData();
+            final android.content.ClipData clip = data.getClipData();
+            final String saveDataUrl = sdPendingSaveDataUrl;
+            sdPendingSaveDataUrl = null;
+            new Thread(() -> {
+                try {
+                    if (requestCode == REQ_SD_SAVE) {
+                        String b64 = saveDataUrl.substring(
+                                saveDataUrl.indexOf(',') + 1);
+                        byte[] bytes = android.util.Base64.decode(b64,
+                                android.util.Base64.DEFAULT);
+                        try (java.io.OutputStream out =
+                                getContentResolver()
+                                        .openOutputStream(uri)) {
+                            if (out == null) throw new java.io
+                                    .IOException("no stream");
+                            out.write(bytes);
+                        }
+                        sdReply(callbackId, "true");
+                        return;
+                    }
+                    java.util.List<Uri> uris = new java.util.ArrayList<>();
+                    if (clip != null) {
+                        for (int i = 0; i < Math.min(16,
+                                clip.getItemCount()); i++) {
+                            uris.add(clip.getItemAt(i).getUri());
+                        }
+                    } else {
+                        uris.add(uri);
+                    }
+                    org.json.JSONArray out = new org.json.JSONArray();
+                    for (Uri u : uris) {
+                        String mime = getContentResolver().getType(u);
+                        byte[] bytes;
+                        try (java.io.InputStream in =
+                                getContentResolver().openInputStream(u)) {
+                            if (in == null) throw new java.io
+                                    .IOException("no stream");
+                            java.io.ByteArrayOutputStream buf =
+                                    new java.io.ByteArrayOutputStream();
+                            byte[] chunk = new byte[8192];
+                            int n;
+                            while ((n = in.read(chunk)) > 0) {
+                                buf.write(chunk, 0, n);
+                                if (buf.size() > 10 * 1024 * 1024) {
+                                    throw new java.io.IOException(
+                                            "too big");
+                                }
+                            }
+                            bytes = buf.toByteArray();
+                        }
+                        org.json.JSONObject item =
+                                new org.json.JSONObject();
+                        item.put("name", u.getLastPathSegment());
+                        item.put("size", bytes.length);
+                        item.put("type", mime == null
+                                ? "application/octet-stream" : mime);
+                        item.put("dataUrl", "data:"
+                                + (mime == null
+                                        ? "application/octet-stream"
+                                        : mime)
+                                + ";base64," + android.util.Base64
+                                        .encodeToString(bytes,
+                                                android.util.Base64
+                                                        .NO_WRAP));
+                        out.put(item);
+                    }
+                    sdReply(callbackId, out.toString());
+                } catch (Throwable e) {
+                    sdReply(callbackId, "false");
+                }
+            }).start();
+            return;
+        }
         if (requestCode == REQ_IMPORT) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 importUri(data.getData());
@@ -8599,6 +8929,25 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * gated by the same defaults — no manifest never means more
      * permission than declaring.
      */
+    /** network 有效权限 + 域名白名单（声明白名单时名单外拦截并记
+     *  访问日志；未声明白名单 = 任意域名，导入确认已明示）。 */
+    private boolean networkHostAllowed(String host) {
+        if (current == null || current.pkg == null) {
+            return PackageManifest.undeclaredAllows(
+                    PackageManifest.PERM_NETWORK);
+        }
+        boolean ok = PermissionCore.networkAllowed(
+                current.pkg.declaredPermissions(), current.pkg.granted,
+                current.pkg.networkAllowlist,
+                current.pkg.userAllowlist, host);
+        if (!ok && current.pkg.networkAllowlist != null) {
+            current.pkg.logAccess("network", "network", host,
+                    "deny", "blocked");
+            profiles.save();
+        }
+        return ok;
+    }
+
     private boolean pkgAllows(String perm) {
         if (current == null) {
             return PackageManifest.undeclaredAllows(perm);
@@ -8662,6 +9011,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 return getString(R.string.pkg_perm_downloads);
             case PackageManifest.PERM_NOTIFICATIONS:
                 return getString(R.string.pkg_perm_notifications);
+            case PackageManifest.PERM_SENSORS:
+                return getString(R.string.pkg_perm_sensors);
+            case PackageManifest.PERM_BLUETOOTH:
+                return getString(R.string.pkg_perm_bluetooth);
+            case PackageManifest.PERM_NFC:
+                return getString(R.string.pkg_perm_nfc);
+            case PackageManifest.PERM_SECURE_STORE:
+                return getString(R.string.pkg_perm_secure_store);
+            case PackageManifest.PERM_BACKGROUND_SYNC:
+                return getString(R.string.pkg_perm_background_sync);
+            case PackageManifest.PERM_FILES:
+                return getString(R.string.pkg_perm_files);
+            case PackageManifest.PERM_PHOTOS:
+                return getString(R.string.pkg_perm_photos);
             default:
                 return perm;
         }
@@ -9054,6 +9417,739 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
         });
         return true;
+    }
+
+
+    // ------------------------------------- StarDock API v2 host bridge
+
+    private final java.util.Set<String> sdSessionApproved =
+            new java.util.HashSet<>();
+    private int sdPendingCallback = -1;
+    private String sdPendingSaveDataUrl;
+    private static final int REQ_SD_PICK = 1007;
+    private static final int REQ_SD_SAVE = 1008;
+
+    private void sdReply(int callbackId, String json) {
+        runOnUiThread(() -> {
+            if (web == null || destroyed) return;
+            web.evaluateJavascript("if(window.__sdReply)window.__sdReply("
+                    + callbackId + "," + org.json.JSONObject.quote(json)
+                    + ");", null);
+        });
+    }
+
+    private void pushStarDockPermissions(WebView view) {
+        if (view == null || current == null) return;
+        java.util.Set<String> effective = current.pkg == null
+                ? new java.util.LinkedHashSet<>(java.util.Arrays.asList(
+                        PackageManifest.UNDECLARED_DEFAULTS))
+                : PermissionCore.effective(
+                        current.pkg.declaredPermissions(),
+                        current.pkg.granted);
+        StringBuilder js = new StringBuilder(
+                "if(window.StarDock&&window.StarDock._setPermissions)"
+                        + "window.StarDock._setPermissions([");
+        boolean first = true;
+        for (String perm : effective) {
+            if (!first) js.append(',');
+            js.append(org.json.JSONObject.quote(perm));
+            first = false;
+        }
+        js.append("]);");
+        try {
+            view.evaluateJavascript(js.toString(), null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private String sdActionPerm(String action) {
+        switch (action) {
+            case "notify": return PackageManifest.PERM_NOTIFICATIONS;
+            case "secureGet":
+            case "secureSet":
+            case "secureRemove": return PackageManifest.PERM_SECURE_STORE;
+            case "pickFile":
+            case "saveFile": return PackageManifest.PERM_FILES;
+            case "pickMedia": return PackageManifest.PERM_PHOTOS;
+            case "takePhoto": return PackageManifest.PERM_CAMERA;
+            case "getLocation": return PackageManifest.PERM_LOCATION;
+            case "clipboardRead":
+            case "clipboardWrite": return PackageManifest.PERM_CLIPBOARD;
+            case "requestBluetooth": return PackageManifest.PERM_BLUETOOTH;
+            case "nfcRead":
+            case "nfcWrite": return PackageManifest.PERM_NFC;
+            case "discoverLAN": return PackageManifest.PERM_LAN;
+            case "backgroundSyncRegister":
+                return PackageManifest.PERM_BACKGROUND_SYNC;
+            default: return null;
+        }
+    }
+
+    @Override
+    public void bridgeSdCall(String action, String payloadJson,
+                             int callbackId) {
+        if (!isLocalTopPage()) {
+            sdReply(callbackId, "false");
+            return;
+        }
+        org.json.JSONObject payload;
+        try {
+            payload = new org.json.JSONObject(payloadJson);
+        } catch (Exception e) {
+            sdReply(callbackId, "false");
+            return;
+        }
+        runOnUiThread(() -> {
+            try {
+                sdHandle(action, payload, callbackId);
+            } catch (Throwable e) {
+                log("sdCall " + action + " failed "
+                        + e.getClass().getSimpleName());
+                sdReply(callbackId, "false");
+            }
+        });
+    }
+
+    private void sdHandle(String action, org.json.JSONObject payload,
+                          int callbackId) throws Exception {
+        PackageManifest pkg = current == null ? null : current.pkg;
+        if ("hostInfo".equals(action)) {
+            org.json.JSONObject out = new org.json.JSONObject();
+            out.put("appVersion", bridgeAppVersion());
+            org.json.JSONArray perms = new org.json.JSONArray();
+            java.util.Set<String> effective = pkg == null
+                    ? new java.util.LinkedHashSet<>(java.util.Arrays
+                            .asList(PackageManifest.UNDECLARED_DEFAULTS))
+                    : PermissionCore.effective(
+                            pkg.declaredPermissions(), pkg.granted);
+            for (String perm : effective) perms.put(perm);
+            out.put("permissions", perms);
+            sdReply(callbackId, out.toString());
+            return;
+        }
+        if ("permissionState".equals(action)) {
+            org.json.JSONObject out = new org.json.JSONObject();
+            for (String perm : PermissionCore.PERMISSIONS) {
+                out.put(perm, pkg == null
+                        || !pkg.declaredPermissions().contains(perm)
+                        ? "undeclared"
+                        : pkg.hasPermission(perm)
+                                ? "granted" : "denied");
+            }
+            sdReply(callbackId, out.toString());
+            return;
+        }
+        if ("authorize".equals(action)) {
+            sdAuthorize(payload.optString("perm"), callbackId);
+            return;
+        }
+        String perm = sdActionPerm(action);
+        if (perm != null) {
+            if (!pkgAllows(perm)) {
+                if (pkg != null) {
+                    pkg.logAccess("deny", perm, null, "deny", null);
+                    profiles.save();
+                }
+                sdReply(callbackId, "false");
+                return;
+            }
+            if (pkg != null) {
+                pkg.logAccess("use", perm, null, "allow", null);
+                profiles.save();
+            }
+        }
+        switch (action) {
+            case "notify": {
+                String title = payload.optString("title");
+                if (title.isEmpty() || !sdNotify(title,
+                        payload.optString("body"))) {
+                    sdReply(callbackId, "false");
+                } else {
+                    sdReply(callbackId, "true");
+                }
+                break;
+            }
+            case "secureGet": {
+                String v = sdSecureGet(payload.optString("key"));
+                sdReply(callbackId, v == null ? "null"
+                        : org.json.JSONObject.quote(v));
+                break;
+            }
+            case "secureSet":
+                sdReply(callbackId, sdSecureSet(
+                        payload.optString("key"),
+                        payload.optString("value")) ? "true" : "false");
+                break;
+            case "secureRemove":
+                sdReply(callbackId, sdSecureRemove(
+                        payload.optString("key")) ? "true" : "false");
+                break;
+            case "addShortcut": {
+                String title = payload.optString("title");
+                if (title.isEmpty() || current == null) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                Profiles.Profile p = current;
+                String oldName = p.name;
+                // Reuse the profile pin-shortcut path with the
+                // page-provided label, then restore the name.
+                p.name = title.length() > 60
+                        ? title.substring(0, 60) : title;
+                requestProfileShortcut(p, null);
+                p.name = oldName;
+                sdReply(callbackId, "true");
+                break;
+            }
+            case "discoverLAN": {
+                org.json.JSONObject out = new org.json.JSONObject();
+                out.put("state", new org.json.JSONObject(bridgeLanState()));
+                out.put("peers", new org.json.JSONArray(bridgeLanPeers()));
+                sdReply(callbackId, out.toString());
+                break;
+            }
+            case "backgroundSyncRegister": {
+                // No WorkManager dependency: the tag is registered
+                // persistently and surfaced on next launch/online
+                // via a stardock-sync event; not a system schedule.
+                String tag = payload.optString("tag");
+                if (tag.isEmpty()) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                SharedPreferences prefs = getSharedPreferences(
+                        "stardock-sync", MODE_PRIVATE);
+                java.util.Set<String> tags = new java.util.HashSet<>(
+                        prefs.getStringSet("tags",
+                                new java.util.HashSet<>()));
+                tags.add((current == null ? "?" : current.id)
+                        + ":" + tag.substring(0,
+                                Math.min(64, tag.length())));
+                prefs.edit().putStringSet("tags", tags).apply();
+                sdReply(callbackId, "true");
+                break;
+            }
+            case "clipboardRead": {
+                ClipboardManager cm = (ClipboardManager)
+                        getSystemService(CLIPBOARD_SERVICE);
+                CharSequence text = cm != null && cm.hasPrimaryClip()
+                        && cm.getPrimaryClip().getItemCount() > 0
+                        ? cm.getPrimaryClip().getItemAt(0)
+                                .coerceToText(this) : "";
+                sdReply(callbackId, org.json.JSONObject.quote(
+                        text == null ? "" : text.toString()));
+                break;
+            }
+            case "clipboardWrite": {
+                ClipboardManager cm = (ClipboardManager)
+                        getSystemService(CLIPBOARD_SERVICE);
+                if (cm == null) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                cm.setPrimaryClip(ClipData.newPlainText("StarDock",
+                        payload.optString("text")));
+                sdReply(callbackId, "true");
+                break;
+            }
+            case "getLocation":
+                sdGetLocation(callbackId);
+                break;
+            case "pickFile":
+            case "pickMedia":
+            case "takePhoto": {
+                if (sdPendingCallback >= 0) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                sdPendingCallback = callbackId;
+                Intent intent;
+                if ("takePhoto".equals(action)) {
+                    intent = new Intent(
+                            android.provider.MediaStore
+                                    .ACTION_IMAGE_CAPTURE);
+                } else {
+                    intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    intent.addCategory(Intent.CATEGORY_OPENABLE);
+                    if ("pickMedia".equals(action)) {
+                        String kind = payload.optString("kind");
+                        intent.setType("video".equals(kind)
+                                ? "video/*" : "image/*");
+                        if (!"video".equals(kind)
+                                && !"image".equals(kind)) {
+                            intent.setType("*/*");
+                            intent.putExtra(Intent.EXTRA_MIME_TYPES,
+                                    new String[]{"image/*", "video/*"});
+                        }
+                    } else {
+                        intent.setType("*/*");
+                    }
+                    if (payload.optBoolean("multiple")) {
+                        intent.putExtra(
+                                Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    }
+                }
+                try {
+                    startActivityForResult(intent, REQ_SD_PICK);
+                } catch (Exception e) {
+                    sdPendingCallback = -1;
+                    sdReply(callbackId, "false");
+                }
+                break;
+            }
+            case "saveFile": {
+                if (sdPendingCallback >= 0) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                String dataUrl = payload.optString("dataUrl");
+                if (!dataUrl.startsWith("data:")
+                        || dataUrl.length() > 70 * 1024 * 1024) {
+                    sdReply(callbackId, "false");
+                    break;
+                }
+                sdPendingCallback = callbackId;
+                sdPendingSaveDataUrl = dataUrl;
+                Intent intent = new Intent(
+                        Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType(payload.optString("type",
+                        "application/octet-stream"));
+                intent.putExtra(Intent.EXTRA_TITLE,
+                        payload.optString("name", "download"));
+                try {
+                    startActivityForResult(intent, REQ_SD_SAVE);
+                } catch (Exception e) {
+                    sdPendingCallback = -1;
+                    sdPendingSaveDataUrl = null;
+                    sdReply(callbackId, "false");
+                }
+                break;
+            }
+            case "requestBluetooth":
+                sdBluetoothScan(callbackId);
+                break;
+            case "nfcRead":
+                sdNfcRead(callbackId);
+                break;
+            case "nfcWrite":
+                // Writing needs a tag in range; reuse reader mode
+                // and write on discovery (one-shot).
+                sdNfcWrite(payload, callbackId);
+                break;
+            default:
+                sdReply(callbackId, "false");
+        }
+    }
+
+    /** once/session host confirmation (permission-audit.md §2). */
+    private void sdAuthorize(String perm, int callbackId) {
+        PackageManifest pkg = current == null ? null : current.pkg;
+        if (pkg == null || !PermissionCore.isKnown(perm)) {
+            sdReply(callbackId, "false");
+            return;
+        }
+        String decision = PermissionCore.decide(
+                pkg.declaredPermissions(), pkg.granted, pkg.tiers,
+                perm, sdSessionApproved);
+        if ("allow".equals(decision)) {
+            sdReply(callbackId, "true");
+            return;
+        }
+        if ("deny".equals(decision)) {
+            pkg.logAccess("deny", perm, null, "deny", null);
+            profiles.save();
+            sdReply(callbackId, "false");
+            return;
+        }
+        String reason = pkg.permissionReasons.get(perm);
+        String[] choices = {"仅本次", "本次运行", "始终允许", "拒绝"};
+        builder()
+                .setTitle(displayName(current) + " 请求"
+                        + permLabel(perm) + "权限")
+                .setMessage(reason != null ? reason
+                        : "作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。")
+                .setItems(choices, (d, which) -> {
+                    if (which == 3) {
+                        pkg.logAccess("deny", perm, null, "deny", null);
+                        profiles.save();
+                        sdReply(callbackId, "false");
+                        return;
+                    }
+                    if (which == 1) sdSessionApproved.add(perm);
+                    if (which == 2) {
+                        if (pkg.tiers == null) {
+                            pkg.tiers = new java.util.LinkedHashMap<>();
+                        }
+                        pkg.tiers.put(perm, "always");
+                    }
+                    pkg.logAccess("grant", perm, null, "allow",
+                            new String[]{"once", "session",
+                                    "always"}[which]);
+                    profiles.save();
+                    sdReply(callbackId, "true");
+                })
+                .setOnCancelListener(d -> sdReply(callbackId, "false"))
+                .show();
+    }
+
+    private boolean sdNotify(String title, String body) {
+        try {
+            android.app.NotificationManager nm =
+                    (android.app.NotificationManager)
+                            getSystemService(NOTIFICATION_SERVICE);
+            if (nm == null) return false;
+            if (Build.VERSION.SDK_INT >= 33
+                    && checkSelfPermission(
+                            Manifest.permission.POST_NOTIFICATIONS)
+                            != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.POST_NOTIFICATIONS}, 1009);
+                return false; // honest: not posted without grant
+            }
+            String channel = "stardock-content";
+            if (Build.VERSION.SDK_INT >= 26) {
+                nm.createNotificationChannel(
+                        new android.app.NotificationChannel(channel,
+                                "星坞内容通知",
+                                android.app.NotificationManager
+                                        .IMPORTANCE_DEFAULT));
+            }
+            android.app.Notification.Builder b =
+                    Build.VERSION.SDK_INT >= 26
+                            ? new android.app.Notification.Builder(
+                                    this, channel)
+                            : new android.app.Notification.Builder(this);
+            b.setSmallIcon(R.mipmap.ic_launcher)
+                    .setContentTitle(title.length() > 120
+                            ? title.substring(0, 120) : title)
+                    .setContentText(body == null ? ""
+                            : body.length() > 500
+                                    ? body.substring(0, 500) : body)
+                    .setAutoCancel(true);
+            nm.notify((int) (System.currentTimeMillis() & 0x7fffffff),
+                    b.build());
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    // Encrypted store: AES-GCM key in AndroidKeyStore, ciphertext
+    // in SharedPreferences, namespaced per profile.
+    private javax.crypto.SecretKey sdSecureKey() throws Exception {
+        java.security.KeyStore ks = java.security.KeyStore
+                .getInstance("AndroidKeyStore");
+        ks.load(null);
+        String alias = "stardock-secure-store";
+        if (!ks.containsAlias(alias)) {
+            javax.crypto.KeyGenerator gen = javax.crypto.KeyGenerator
+                    .getInstance(
+                            android.security.keystore.KeyProperties
+                                    .KEY_ALGORITHM_AES,
+                            "AndroidKeyStore");
+            gen.init(new android.security.keystore
+                    .KeyGenParameterSpec.Builder(alias,
+                            android.security.keystore.KeyProperties
+                                    .PURPOSE_ENCRYPT
+                            | android.security.keystore.KeyProperties
+                                    .PURPOSE_DECRYPT)
+                    .setBlockModes(android.security.keystore
+                            .KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(android.security.keystore
+                            .KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .build());
+            gen.generateKey();
+        }
+        return ((java.security.KeyStore.SecretKeyEntry)
+                ks.getEntry(alias, null)).getSecretKey();
+    }
+
+    private String sdSecureName(String key) {
+        return (current == null ? "?" : current.id) + "\u0000"
+                + (key == null ? ""
+                        : key.substring(0, Math.min(128, key.length())));
+    }
+
+    private boolean sdSecureSet(String key, String value) {
+        try {
+            javax.crypto.Cipher cipher = javax.crypto.Cipher
+                    .getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE, sdSecureKey());
+            byte[] iv = cipher.getIV();
+            byte[] data = cipher.doFinal((value == null ? ""
+                    : value.substring(0, Math.min(8192, value.length())))
+                    .getBytes("UTF-8"));
+            String stored = android.util.Base64.encodeToString(iv,
+                    android.util.Base64.NO_WRAP) + ":"
+                    + android.util.Base64.encodeToString(data,
+                            android.util.Base64.NO_WRAP);
+            getSharedPreferences("stardock-secure", MODE_PRIVATE)
+                    .edit().putString(sdSecureName(key), stored).apply();
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private String sdSecureGet(String key) {
+        try {
+            String stored = getSharedPreferences("stardock-secure",
+                    MODE_PRIVATE).getString(sdSecureName(key), null);
+            if (stored == null) return null;
+            String[] parts = stored.split(":", 2);
+            javax.crypto.Cipher cipher = javax.crypto.Cipher
+                    .getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.DECRYPT_MODE, sdSecureKey(),
+                    new javax.crypto.spec.GCMParameterSpec(128,
+                            android.util.Base64.decode(parts[0],
+                                    android.util.Base64.NO_WRAP)));
+            return new String(cipher.doFinal(android.util.Base64
+                    .decode(parts[1], android.util.Base64.NO_WRAP)),
+                    "UTF-8");
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private boolean sdSecureRemove(String key) {
+        getSharedPreferences("stardock-secure", MODE_PRIVATE)
+                .edit().remove(sdSecureName(key)).apply();
+        return true;
+    }
+
+    private void sdGetLocation(int callbackId) {
+        try {
+            if (checkSelfPermission(
+                    Manifest.permission.ACCESS_FINE_LOCATION)
+                    != PackageManager.PERMISSION_GRANTED
+                    && checkSelfPermission(
+                            Manifest.permission.ACCESS_COARSE_LOCATION)
+                            != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.ACCESS_FINE_LOCATION,
+                        Manifest.permission.ACCESS_COARSE_LOCATION}, 1010);
+                sdReply(callbackId, "false");
+                return;
+            }
+            android.location.LocationManager lm =
+                    (android.location.LocationManager)
+                            getSystemService(LOCATION_SERVICE);
+            android.location.Location best = null;
+            if (lm != null) {
+                for (String provider : lm.getProviders(true)) {
+                    android.location.Location loc =
+                            lm.getLastKnownLocation(provider);
+                    if (loc != null && (best == null
+                            || loc.getTime() > best.getTime())) {
+                        best = loc;
+                    }
+                }
+            }
+            if (best == null) {
+                sdReply(callbackId, "false");
+                return;
+            }
+            org.json.JSONObject out = new org.json.JSONObject();
+            out.put("latitude", best.getLatitude());
+            out.put("longitude", best.getLongitude());
+            out.put("accuracy", best.hasAccuracy()
+                    ? best.getAccuracy() : org.json.JSONObject.NULL);
+            out.put("timestamp", best.getTime());
+            sdReply(callbackId, out.toString());
+        } catch (Throwable e) {
+            sdReply(callbackId, "false");
+        }
+    }
+
+    private void sdBluetoothScan(int callbackId) {
+        try {
+            android.bluetooth.BluetoothManager bm =
+                    (android.bluetooth.BluetoothManager)
+                            getSystemService(BLUETOOTH_SERVICE);
+            android.bluetooth.BluetoothAdapter adapter =
+                    bm == null ? null : bm.getAdapter();
+            if (adapter == null || !adapter.isEnabled()) {
+                sdReply(callbackId, "false");
+                return;
+            }
+            if (Build.VERSION.SDK_INT >= 31
+                    && checkSelfPermission(
+                            Manifest.permission.BLUETOOTH_SCAN)
+                            != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{
+                        Manifest.permission.BLUETOOTH_SCAN,
+                        Manifest.permission.BLUETOOTH_CONNECT}, 1011);
+                sdReply(callbackId, "false");
+                return;
+            }
+            android.bluetooth.le.BluetoothLeScanner scanner =
+                    adapter.getBluetoothLeScanner();
+            if (scanner == null) {
+                sdReply(callbackId, "false");
+                return;
+            }
+            final boolean[] done = {false};
+            android.bluetooth.le.ScanCallback cb =
+                    new android.bluetooth.le.ScanCallback() {
+                        @Override
+                        public void onScanResult(int type,
+                                android.bluetooth.le.ScanResult result) {
+                            if (done[0]) return;
+                            String name = result.getDevice().getName();
+                            if (name == null) return;
+                            done[0] = true;
+                            try {
+                                scanner.stopScan(this);
+                            } catch (Throwable ignored) {
+                            }
+                            try {
+                                org.json.JSONObject out =
+                                        new org.json.JSONObject();
+                                out.put("id", result.getDevice()
+                                        .getAddress());
+                                out.put("name", name);
+                                out.put("rssi", result.getRssi());
+                                sdReply(callbackId, out.toString());
+                            } catch (Exception e) {
+                                sdReply(callbackId, "false");
+                            }
+                        }
+                    };
+            scanner.startScan(cb);
+            handler.postDelayed(() -> {
+                if (!done[0]) {
+                    done[0] = true;
+                    try {
+                        scanner.stopScan(cb);
+                    } catch (Throwable ignored) {
+                    }
+                    sdReply(callbackId, "false");
+                }
+            }, 8000);
+        } catch (Throwable e) {
+            sdReply(callbackId, "false");
+        }
+    }
+
+    private void sdNfcRead(int callbackId) {
+        sdNfcSession(callbackId, null);
+    }
+
+    private void sdNfcWrite(org.json.JSONObject payload,
+                            int callbackId) {
+        sdNfcSession(callbackId, payload);
+    }
+
+    private void sdNfcSession(int callbackId,
+                              org.json.JSONObject writePayload) {
+        try {
+            android.nfc.NfcAdapter adapter =
+                    android.nfc.NfcAdapter.getDefaultAdapter(this);
+            if (adapter == null || !adapter.isEnabled()) {
+                sdReply(callbackId, "false");
+                return;
+            }
+            final boolean[] done = {false};
+            adapter.enableReaderMode(this, tag -> {
+                if (done[0]) return;
+                done[0] = true;
+                try {
+                    adapter.disableReaderMode(this);
+                } catch (Throwable ignored) {
+                }
+                if (writePayload != null) {
+                    sdReply(callbackId, sdNfcWriteTag(tag,
+                            writePayload) ? "true" : "false");
+                    return;
+                }
+                try {
+                    org.json.JSONObject out = new org.json.JSONObject();
+                    StringBuilder id = new StringBuilder();
+                    for (byte b : tag.getId()) {
+                        id.append(String.format("%02x", b));
+                    }
+                    out.put("serialNumber", id.toString());
+                    org.json.JSONArray records =
+                            new org.json.JSONArray();
+                    android.nfc.tech.Ndef ndef =
+                            android.nfc.tech.Ndef.get(tag);
+                    if (ndef != null) {
+                        ndef.connect();
+                        android.nfc.NdefMessage msg =
+                                ndef.getNdefMessage();
+                        if (msg != null) {
+                            for (android.nfc.NdefRecord r
+                                    : msg.getRecords()) {
+                                org.json.JSONObject rec =
+                                        new org.json.JSONObject();
+                                rec.put("recordType", new String(
+                                        r.getType(), "UTF-8"));
+                                org.json.JSONArray data =
+                                        new org.json.JSONArray();
+                                for (byte b : r.getPayload()) {
+                                    data.put(b & 0xff);
+                                }
+                                rec.put("data", data);
+                                records.put(rec);
+                            }
+                        }
+                        ndef.close();
+                    }
+                    out.put("records", records);
+                    sdReply(callbackId, out.toString());
+                } catch (Throwable e) {
+                    sdReply(callbackId, "false");
+                }
+            }, android.nfc.NfcAdapter.FLAG_READER_NFC_A
+                    | android.nfc.NfcAdapter.FLAG_READER_NFC_B
+                    | android.nfc.NfcAdapter.FLAG_READER_NFC_F
+                    | android.nfc.NfcAdapter.FLAG_READER_NFC_V,
+                    null);
+            handler.postDelayed(() -> {
+                if (!done[0]) {
+                    done[0] = true;
+                    try {
+                        adapter.disableReaderMode(this);
+                    } catch (Throwable ignored) {
+                    }
+                    sdReply(callbackId, "false");
+                }
+            }, 60000);
+        } catch (Throwable e) {
+            sdReply(callbackId, "false");
+        }
+    }
+
+    private boolean sdNfcWriteTag(android.nfc.Tag tag,
+                                  org.json.JSONObject payload) {
+        try {
+            org.json.JSONArray records = payload.optJSONArray("records");
+            if (records == null || records.length() == 0) return false;
+            java.util.List<android.nfc.NdefRecord> out =
+                    new java.util.ArrayList<>();
+            for (int i = 0; i < Math.min(16, records.length()); i++) {
+                org.json.JSONObject r = records.optJSONObject(i);
+                if (r == null) continue;
+                String data = r.optString("data");
+                out.add(android.nfc.NdefRecord.createTextRecord(
+                        "en", data.length() > 1024
+                                ? data.substring(0, 1024) : data));
+            }
+            if (out.isEmpty()) return false;
+            android.nfc.NdefMessage msg = new android.nfc.NdefMessage(
+                    out.toArray(new android.nfc.NdefRecord[0]));
+            android.nfc.tech.Ndef ndef = android.nfc.tech.Ndef.get(tag);
+            if (ndef == null) return false;
+            ndef.connect();
+            boolean ok = ndef.isWritable()
+                    && msg.getByteArrayLength() <= ndef.getMaxSize();
+            if (ok) ndef.writeNdefMessage(msg);
+            ndef.close();
+            return ok;
+        } catch (Throwable e) {
+            return false;
+        }
     }
 
     // ----------------------------------------------------- share card
@@ -11807,10 +12903,29 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     // --------------------------------------------------- injected script
 
+    private String starDockApiJs;
+
     private void injectShellScript(WebView view) {
         if (view == null) return;
         try {
+            if (starDockApiJs == null) {
+                try (java.io.InputStream in = getAssets()
+                        .open("stardock-api.js")) {
+                    java.io.ByteArrayOutputStream out =
+                            new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    starDockApiJs = out.toString("UTF-8");
+                } catch (Throwable e) {
+                    starDockApiJs = "";
+                }
+            }
+            if (!starDockApiJs.isEmpty()) {
+                view.evaluateJavascript(starDockApiJs, null);
+            }
             view.evaluateJavascript(INJECTED_JS, null);
+            pushStarDockPermissions(view);
         } catch (Throwable ignored) {
         }
         // Page (re)loaded while in a LAN room: tell it right away.
@@ -11903,26 +13018,49 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "requestPermission:function(){return Promise.resolve('denied');}};}}catch(e){}"
             + "try{if(navigator.vibrate){var vibrate=navigator.vibrate.bind(navigator);"
             + "navigator.vibrate=function(p){try{return vibrate(p);}catch(e){return false;}};}}catch(e){}"
-            // Content capability API: window.StarDock (same shape
-            // on iOS/Android): {available, version, platform,
-            // haptics(style), vibrate(pattern), keepAwake(on),
-            // device(), share({title,text,url}), openExternal(url)}.
-            // Sync boolean returns; share resolves a Promise.
-            // Native side gates to the local site + rate-limits.
-            + "try{if(!window.StarDock){var sdVersion='';try{sdVersion=String(bridge().appVersion()||'');}catch(e){}"
-            + "window.StarDock={available:true,version:sdVersion,appVersion:sdVersion,platform:'android',"
-            + "capabilities:function(){return{haptics:true,vibrate:true,keepAwake:true,share:true,openExternal:true,device:true};},"
-            + "haptics:function(style){try{return !!bridge().haptics(String(style||'light'));}catch(e){return false;}},"
-            + "vibrate:function(p){try{var a=Array.isArray(p)?p:[p];var csv=a.map(function(v){return Math.max(0,Math.round(Number(v)||0));}).join(',');return !!bridge().vibrate(csv);}catch(e){return false;}},"
-            + "keepAwake:function(on){try{return !!bridge().keepAwake(!!on);}catch(e){return false;}},"
-            + "device:function(){try{return JSON.parse(bridge().deviceInfo());}catch(e){return{platform:'android'};}},"
-            + "share:function(d){d=d||{};try{bridge().share(d.title||document.title||'',d.text||'',d.url||location.href);}catch(e){}return Promise.resolve(true);},"
-            + "openExternal:function(u){try{return !!bridge().openExternal(String(u));}catch(e){return false;}}};window.addEventListener('pagehide',function(){try{bridge().keepAwake(false);}catch(e){}});}}catch(e){}"
+            // Content capability API v2: window.StarDock from the
+            // shared layer (assets/stardock-api.js, same file on
+            // iOS/desktop/PWA) + this host adapter. Native actions
+            // go through bridge.sdCall with async __sdCb replies;
+            // haptics/vibrate/keepAwake/device/share/openExternal
+            // keep their synchronous native paths.
+            + "try{if(!window.StarDock&&window.StarDockAPI){"
+            + "var sdSeq=0;window.__sdCb={};"
+            + "function sdCall(action,payload){return new Promise(function(res){"
+            + "var id=++sdSeq;window.__sdCb[id]=res;"
+            + "try{bridge().sdCall(action,JSON.stringify(payload||{}),id);}"
+            + "catch(e){delete window.__sdCb[id];res(false);}"
+            + "setTimeout(function(){if(window.__sdCb[id]){delete window.__sdCb[id];res(false);}},300000);});}"
+            + "window.__sdReply=function(id,json){var cb=window.__sdCb[id];"
+            + "if(!cb)return;delete window.__sdCb[id];"
+            + "try{cb(JSON.parse(json));}catch(e){cb(false);}};"
+            + "var sdVersion='';try{sdVersion=String(bridge().appVersion()||'');}catch(e){}"
+            + "window.StarDock=window.StarDockAPI.createStarDock({"
+            + "platform:'android',appVersion:sdVersion,env:window,"
+            + "permissions:null,"
+            + "hostCaps:{haptics:true,vibrate:true,keepAwake:true,share:true,"
+            + "openExternal:true,notifications:true,secureStore:true,shortcut:true,"
+            + "files:true,photos:true,camera:true,location:true,clipboard:true,"
+            + "bluetooth:true,nfc:true,lan:true,backgroundSync:true,permissionState:true},"
+            + "call:function(action,payload){"
+            + "if(action==='keepAwake'){try{return Promise.resolve(!!bridge().keepAwake(!!payload.on));}catch(e){return Promise.resolve(false);}}"
+            + "if(action==='share'){try{bridge().share(payload.title||'',payload.text||'',payload.url||'');return Promise.resolve(true);}catch(e){return Promise.resolve(false);}}"
+            + "if(action==='openExternal'){try{return Promise.resolve(!!bridge().openExternal(String(payload.url||'')));}catch(e){return Promise.resolve(false);}}"
+            + "return sdCall(action,payload);},"
+            + "authorize:function(perm){return sdCall('authorize',{perm:perm}).then(function(r){return !!r;});},"
+            + "syncHaptics:function(style){try{return !!bridge().haptics(String(style||'light'));}catch(e){return false;}},"
+            + "syncVibrate:function(p){try{var a=Array.isArray(p)?p:[p];"
+            + "var csv=a.map(function(v){return Math.max(0,Math.round(Number(v)||0));}).join(',');"
+            + "return !!bridge().vibrate(csv);}catch(e){return false;}},"
+            + "deviceInfo:function(){try{return JSON.parse(bridge().deviceInfo());}catch(e){return null;}}"
+            + "});"
+            + "window.addEventListener('pagehide',function(){try{bridge().keepAwake(false);}catch(e){}});"
+            + "}}catch(e){}"
             + "try{if(!navigator.canShare){navigator.canShare=function(d){return !!(d&&(d.title||d.text||d.url));};}}catch(e){}"
             + "try{if(navigator.clipboard&&!navigator.clipboard.write){navigator.clipboard.write=function(items){try{var it=items&&items[0];if(it&&it.getType)return it.getType('text/plain').then(function(b){return b.text();}).then(function(t){return navigator.clipboard.writeText(t);});}catch(e){}return Promise.reject(new Error('unsupported'));};"
             + "navigator.clipboard.read=function(){return navigator.clipboard.readText().then(function(t){return[{types:['text/plain'],getType:function(){return Promise.resolve(new Blob([t],{type:'text/plain'}));}}];});};}}catch(e){}"
             + "try{if(!navigator.vibrate){navigator.vibrate=function(p){return window.StarDock?window.StarDock.vibrate(p):false;};}}catch(e){}"
-            + "try{if(!navigator.wakeLock){navigator.wakeLock={request:function(type){if(type&&type!=='screen')return Promise.reject(new Error('unsupported'));var ok=window.StarDock&&window.StarDock.keepAwake(true);if(!ok)return Promise.reject(new Error('denied'));var cbs=[];var sentinel={type:'screen',released:false,release:function(){if(!sentinel.released){sentinel.released=true;if(window.StarDock)window.StarDock.keepAwake(false);cbs.forEach(function(cb){try{cb();}catch(e){}});}return Promise.resolve();},addEventListener:function(n,cb){if(n==='release')cbs.push(cb);},removeEventListener:function(n,cb){var i=cbs.indexOf(cb);if(i>=0)cbs.splice(i,1);}};return Promise.resolve(sentinel);}};}}catch(e){}"
+            + "try{if(!navigator.wakeLock){navigator.wakeLock={request:function(type){if(type&&type!=='screen')return Promise.reject(new Error('unsupported'));return Promise.resolve(window.StarDock?window.StarDock.keepAwake(true):false).then(function(ok){if(!ok)throw new Error('denied');var cbs=[];var sentinel={type:'screen',released:false,release:function(){if(!sentinel.released){sentinel.released=true;if(window.StarDock)window.StarDock.keepAwake(false);cbs.forEach(function(cb){try{cb();}catch(e){}});}return Promise.resolve();},addEventListener:function(n,cb){if(n==='release')cbs.push(cb);},removeEventListener:function(n,cb){var i=cbs.indexOf(cb);if(i>=0)cbs.splice(i,1);}};return sentinel;});}};}}catch(e){}"
             // window.open/_blank: no popup windows in shell; external
             // http(s) goes to system browser, local stays in-page.
             + "try{var __sdOpen=window.open;window.open=function(u){try{var url=u?new URL(u,location.href):null;"

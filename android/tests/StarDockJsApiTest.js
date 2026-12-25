@@ -23,7 +23,7 @@ function check(cond, name) {
 const src = fs.readFileSync(path.join(__dirname, '..',
   'app/src/main/java/com/mystar/htmlshell/MainActivity.java'),
   'utf8');
-const start = src.indexOf('if(!window.StarDock)');
+const start = src.indexOf('if(!window.StarDock&&window.StarDockAPI)');
 const endMark = 'navigator.wakeLock=';
 const end = src.indexOf('}}catch(e){}"', src.indexOf(endMark, start));
 if (start < 0 || end < 0) throw new Error('StarDock block not found');
@@ -31,7 +31,7 @@ const block = src.slice(src.lastIndexOf('"try{', start),
   end + '}}catch(e){}"'.length);
 const literals = block.match(/"(?:[^"\\]|\\.)*"/g) || [];
 const js = literals.map((lit) => JSON.parse(lit)).join('');
-check(js.includes('window.StarDock={'), 'extracted StarDock script');
+check(js.includes('createStarDock'), 'extracted StarDock v2 adapter');
 
 // Mock page environment.
 const calls = [];
@@ -43,6 +43,11 @@ const sandbox = {
   navigator: {},
 };
 sandbox.window = sandbox;
+sandbox.setTimeout = setTimeout;
+sandbox.clearTimeout = clearTimeout;
+sandbox.URL = URL;
+sandbox.addEventListener = () => {};
+sandbox.removeEventListener = () => {};
 sandbox.shellBridge = {
   appVersion: () => '1.9.0',
   haptics: (s) => { calls.push(['haptics', s]); return true; },
@@ -51,15 +56,25 @@ sandbox.shellBridge = {
   deviceInfo: () => JSON.stringify({ platform: 'android', model: 'X' }),
   share: (t, x, u) => { calls.push(['share', t, x, u]); },
   openExternal: (u) => { calls.push(['openExternal', u]); return true; },
+  sdCall: (action, payloadJson, id) => {
+    calls.push(['sdCall', action, payloadJson]);
+    const payload = JSON.parse(payloadJson);
+    const result = action === 'authorize' ? true
+      : action === 'notify' ? true
+      : action === 'secureGet' ? 'v1' : false;
+    setImmediate(() => sandbox.__sdReply(id, JSON.stringify(result)));
+  },
 };
 // The injected script resolves the bridge via bridge().
 vm.createContext(sandbox);
+vm.runInContext(fs.readFileSync(path.join(__dirname, '..',
+  'app/src/main/assets/stardock-api.js'), 'utf8'), sandbox);
 vm.runInContext('function bridge(){return window.shellBridge;}\n' + js,
   sandbox);
 const navigator = sandbox.navigator;
 const sd = sandbox.StarDock;
 check(sd && sd.available === true, 'StarDock.available');
-check(sd.version === '1.9.0', 'StarDock.version from bridge');
+check(sd.version === 2, 'StarDock API version 2');
 check(sd.platform === 'android', 'StarDock.platform');
 check(sd.appVersion === '1.9.0', 'StarDock.appVersion from bridge');
 check(typeof sd.capabilities === 'function'
@@ -68,8 +83,11 @@ check(typeof sd.capabilities === 'function'
   && sd.capabilities().keepAwake === true
   && sd.capabilities().share === true
   && sd.capabilities().openExternal === true
-  && sd.capabilities().device === true,
-  'capabilities() aligns with capability-api.md v1 list');
+  && sd.capabilities().device === true
+  && sd.capabilities().notifications === true
+  && sd.capabilities().secureStore === true
+  && sd.capabilities().widget === false,
+  'capabilities() v2 list, widget honest false');
 check(sd.haptics('heavy') === true
   && calls.some((c) => c[0] === 'haptics' && c[1] === 'heavy'),
   'haptics forwards style');
@@ -79,15 +97,21 @@ check(sd.vibrate(200) === true
 check(sd.vibrate([100, 50, 100]) === true
   && calls.some((c) => c[0] === 'vibrate' && c[1] === '100,50,100'),
   'vibrate pattern -> csv');
-check(sd.keepAwake(true) === true, 'keepAwake on');
+let keepAwakeOk = false;
+sd.keepAwake(true).then((v) => { keepAwakeOk = v; });
 check(sd.device().model === 'X', 'device parsed');
-check(sd.openExternal('https://example.com') === true,
-  'openExternal forwards');
+let openOk = false;
+sd.openExternal('https://example.com').then((v) => { openOk = v; });
+sd._setPermissions(['network', 'storage', 'notifications',
+  'secureStore']);
+check(sd.capabilities().camera === false,
+  'capabilities reflect revoked/undeclared');
+let notifyOk = false;
+sd.notify({ title: 'hi' }).then((v) => { notifyOk = v; });
 let shareResolved = false;
 sd.share({ title: 'A', text: 'B', url: 'https://example.com' })
   .then(() => { shareResolved = true; });
-check(calls.some((c) => c[0] === 'share' && c[1] === 'A'),
-  'share forwards');
+
 
 // Polyfills.
 check(typeof navigator.canShare === 'function'
@@ -99,13 +123,22 @@ check(navigator.wakeLock
   && typeof navigator.wakeLock.request === 'function',
   'wakeLock polyfill present');
 
-navigator.wakeLock.request('screen').then((sentinel) => {
+new Promise((r) => setTimeout(r, 50)).then(() =>
+  navigator.wakeLock.request('screen')).then((sentinel) => {
   check(sentinel.released === false, 'wakeLock sentinel active');
   return sentinel.release().then(() => {
     check(sentinel.released === true, 'wakeLock sentinel released');
     check(calls.some((c) => c[0] === 'keepAwake' && c[1] === false),
       'wakeLock release clears keepAwake');
     check(shareResolved, 'share promise resolved');
+    check(calls.some((c) => c[0] === 'share' && c[1] === 'A'),
+      'share forwards');
+    check(keepAwakeOk === true, 'keepAwake promise true');
+    check(openOk === true, 'openExternal promise true');
+    check(notifyOk === true, 'notify via sdCall host bridge');
+    check(calls.some((c) => c[0] === 'sdCall' && c[1] === 'authorize'),
+      'authorize gate before sensitive call');
     console.log(passed + ' checks passed');
+    process.exit(0);
   });
 }).catch((e) => { console.error(e); process.exit(1); });
