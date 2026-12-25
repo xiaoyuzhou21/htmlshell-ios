@@ -138,8 +138,8 @@ static int hs_gcm_aes256_gcm(const uint8_t key[32],
         for (int i = 0; i < 16; i++)
             tag[i] = (uint8_t)(s[i] ^ stream[i]);
     }
-    explicit_bzero(counters, (blocks + 1) * 16);
-    explicit_bzero(stream, (blocks + 1) * 16);
+    { volatile uint8_t *p1 = counters, *p2 = stream;
+      for (size_t i = 0; i < (blocks + 1) * 16; i++) { p1[i] = 0; p2[i] = 0; } }
     free(counters);
     free(stream);
     return 1;
