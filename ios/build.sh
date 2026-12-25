@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.7 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.9 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.7-unsigned.ipa}"
+OUT="${1:-StarDock-3.9-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -27,6 +27,10 @@ echo "==> compile $BUNDLE_ID ($DISPLAY_NAME)"
     -ffunction-sections -fdata-sections \
     -Wall -Wextra -Wno-unused-parameter \
     -c HSLAN.m -o "$BUILD/HSLAN.o"
+"$CLANG" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -Os \
+    -ffunction-sections -fdata-sections \
+    -Wall -Wextra -Wno-unused-parameter \
+    -c HSDevPush.m -o "$BUILD/HSDevPush.o"
 "$CLANG" -target "$TARGET" -isysroot "$SDK" -Os -Wall -Wextra \
     -ffunction-sections -fdata-sections \
     -c unzip_min.c -o "$BUILD/unzip_min.o"
@@ -36,10 +40,11 @@ echo "==> compile $BUNDLE_ID ($DISPLAY_NAME)"
 echo "==> link"
 "$LD64" -dynamic -arch arm64 -dead_strip -platform_version ios 15.0 16.5 \
     -syslibroot "$SDK" \
-    -o "$APP/HTMLShell" "$BUILD/main.o" "$BUILD/HSLAN.o" "$BUILD/unzip_min.o" "$BUILD/zip_min.o" \
+    -o "$APP/HTMLShell" "$BUILD/main.o" "$BUILD/HSLAN.o" "$BUILD/HSDevPush.o" "$BUILD/unzip_min.o" "$BUILD/zip_min.o" \
     -framework UIKit -framework WebKit -framework Foundation \
     -framework UniformTypeIdentifiers -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework CoreLocation -framework Security \
+    -framework CoreImage \
     -lSystem -lobjc -lz -liconv
 chmod +x "$APP/HTMLShell"
 # Strip local symbols (crash backtraces lose local names; the in-app
@@ -53,6 +58,13 @@ d = plistlib.load(open('Info.plist','rb'))
 d['CFBundleIdentifier'] = os.environ['BUNDLE_ID']
 d['CFBundleDisplayName'] = os.environ['DISPLAY_NAME']
 d['CFBundleName'] = os.environ['DISPLAY_NAME']
+# Clone builds (com.mystar.htmlshell<N>) register stardock<N>:// so
+# deep links / join QR codes open the same clone, not the main app.
+suffix = os.environ['BUNDLE_ID'].removeprefix('com.mystar.htmlshell')
+if suffix:
+    d['CFBundleURLTypes'][0]['CFBundleURLSchemes'] = ['stardock' + suffix]
+    d['CFBundleURLTypes'][0]['CFBundleURLName'] = \
+        'com.mystar.htmlshell' + suffix + '.deeplink'
 plistlib.dump(d, open(os.path.join(os.environ['APP'],'Info.plist'),'wb'))
 PY
 cp www/index.html "$APP/www/index.html"

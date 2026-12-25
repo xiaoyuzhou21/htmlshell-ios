@@ -1,0 +1,191 @@
+# Quick import & connection methods
+
+> Every way to get HTML / whole-site ZIP / `.stardock` packages into
+> StarDock for on-device acceptance, and to connect devices for LAN
+> multiplayer. 中文：[quick-import.md](quick-import.md) ·
+> Package spec: [stardock-package.en.md](stardock-package.en.md) ·
+> LAN protocol: [lan-protocol.en.md](lan-protocol.en.md) ·
+> Mobile AI skill: [../skills/stardock-mobile/SKILL.md](../skills/stardock-mobile/SKILL.md)
+
+## Zero-configuration principles
+
+1. **Tap beats typing, share beats file-picking, auto-discovery beats
+   typing addresses.** Methods are ordered by fewest user actions;
+   recommend the first one by default.
+2. **On failure, automatically recommend the next method** — one
+   actionable step at a time, never bounce the choice back to the user
+   (decision trees at the end). Today this principle is executed by
+   this doc and the AI skill; an in-app auto-recommendation UI is not
+   shipped yet.
+3. **Nothing preinstalled, no account, no cloud server**: import and
+   LAN play happen on-device / on the local network. Unshipped
+   capabilities are marked 🚧, workarounds ⚠️ — never passed off as
+   supported features.
+
+Legend: ✅ shipped · ⚠️ workaround (OS capabilities, not a StarDock
+feature) · 🚧 not shipped / reserved (do not rely on it).
+
+## One-tap import (getting a file into StarDock)
+
+### 1. Share sheet / Open with ✅
+
+The smoothest path: open the file in a chat app, mail, browser
+downloads or the Files app → Share, or long-press → "Open in
+StarDock". StarDock imports and opens it; `.stardock` packages first
+show icon/name/version/permissions for confirmation.
+
+- **iOS**: document types registered for `.html`, `.zip`, folders and
+  `.stardock`, so StarDock appears in share/open-with menus.
+- **Android**: VIEW/SEND intents registered for `.html` / `.zip`.
+  `.stardock` has no dedicated MIME type yet, so the share sheet may
+  not offer StarDock — on Android, import `.stardock` via in-app
+  file picking (next method).
+
+### 2. In-app import ✅
+
+Open StarDock → Import: single `.html`/`.htm`, whole-site `.zip`,
+`.stardock` package, folder (iOS), URL, clipboard, or paste code.
+`index.html` is found automatically, Chinese (GBK) filenames and
+relative-path sites work, and a failed import never breaks the
+existing site (staging + rollback).
+
+- Fresh single-file app from an AI: copy the code → "Paste code"
+  import is usually fastest.
+- Whole sites / packages with icon & permissions: pick the
+  `.zip` / `.stardock` file.
+
+### 3. URL import ✅
+
+If the file has a direct link (`.html` or `.zip`), copy it and paste
+it into StarDock's URL import. The link must download the file
+itself, not a file-hosting landing page.
+
+### 4. QR code ⚠️ workaround / 🚧 in-app scanning not shipped
+
+In-app QR import and QR pairing are **not shipped** (QR pairing is
+reserved for LAN protocol v2, see
+[lan-protocol.en.md](lan-protocol.en.md)). Workaround that works
+today: encode the file's **direct download URL** as a QR code, scan
+it with the **system camera**, download the file, then share it into
+StarDock. One extra step, but no typing and no file-transfer app.
+
+### 5. Deep link `stardock://` 🚧 not shipped (reserved format)
+
+The current build does **not** register the `stardock://` URL scheme
+(no iOS URL Types, no Android intent-filter), so tapping such a link
+will not open StarDock. Reserved design — do not ship it as a working
+entry point until it lands:
+
+```
+stardock://import?url=<URL-encoded direct file link>  # reserved: open StarDock + URL import
+stardock://join?room=<room id>&code=<4-digit code>    # reserved: QR join for LAN rooms
+```
+
+When it lands it must still show the permission confirmation (deep
+links never bypass it), disclose the link source, and keep pairing
+codes out of logs. Until then, use share / URL import instead.
+
+### 6. Shortcuts ⚠️ workaround / 🚧 official actions not shipped
+
+StarDock has no official Shortcuts actions yet (no iOS App Intents /
+Android shortcuts). Workarounds:
+
+- **iOS Shortcuts**: build your own shortcut that opens a fixed file
+  in Files, or opens a fixed download URL, then share into StarDock;
+  put it on the Home Screen for repeated acceptance of the same file.
+- **Android**: create a home-screen shortcut to the file from your
+  file manager and open it with StarDock (`.html`/`.zip`);
+  `.stardock` still goes through in-app import.
+
+### 7. USB file fallback ⚠️
+
+Last resort with no network and no working share channel: connect
+the phone to a computer over USB, copy the file into Files/Downloads
+(Finder file sharing on iOS, MTP file transfer on Android), then
+import it in-app. Pure OS capability, independent of StarDock version.
+
+## Connection methods (LAN multiplayer, experimental)
+
+LAN multiplayer is **experimental**: same local network, plaintext
+transport, no cloud server — trusted home Wi-Fi only, no sensitive
+data. Hosting/joining happens in the native UI; pages exchange
+messages via `window.StarDockLAN` (see
+[lan-protocol.en.md](lan-protocol.en.md), sample
+[../examples/lan-party.html](../examples/lan-party.html)).
+
+### 1. mDNS auto-discovery + pairing code ✅ (default, zero-config)
+
+On the same Wi-Fi, the host creates a room and the app shows a
+**4-digit pairing code**; joiners open LAN multiplayer, see the room
+via mDNS (`_stardock._tcp`, Bonjour/NSD), tap it and enter the code.
+The code only proves physical presence and is never broadcast; the
+room dissolves when the host leaves and a new code is generated next
+time. iOS / Android / desktop interoperate.
+
+### 2. QR-code join 🚧 not shipped (reserved for v2)
+
+Encoding room id + pairing code in a QR code to replace typing is
+reserved for protocol v2 and not in the current build. Type the
+4-digit code for now, or use the QR workaround above to move files.
+
+### 3. Manual IP:port + pairing code ✅ Android/desktop · 🚧 iOS
+
+When discovery fails (AP isolation, guest network, blocked multicast,
+emulators), the host screen shows a manual join address; joiners
+enter the host `IP:port` plus the 4-digit code — same handshake.
+**Shipped on Android and desktop; manual IP is not shipped on iOS**
+— on iOS, work through the network checks in the decision tree below.
+
+### 4. Hotspot direct ⚠️ workaround
+
+No usable router: one phone hosts a personal hotspot, the other
+joins it, and both are on one local network — then host/join via
+methods 1/3. Some hotspots block multicast discovery (room not
+found); fall back to manual IP (Android/desktop). Same plaintext
+boundary: only give the pairing code to people present.
+
+### 5. USB fallback ⚠️ (files only, not a LAN channel)
+
+USB cannot replace the LAN channel; it gets the same HTML /
+`.stardock` file onto every device for in-app import (method 7
+above), then you connect via methods 1/3/4. Every device must import
+the same app, same version, or multiplayer state will not line up.
+
+## On failure, recommend the next method (decision trees)
+
+Import failures degrade in order, one action per step:
+
+```
+Share / open-with does not offer StarDock, or opening fails
+  → in-app file import
+  → single-file .html import / paste code (verify the content itself)
+  → URL import (a link that reaches the file directly)
+  → USB-copy the file to the phone, then in-app import
+Still failing → report via repo Issues with device/OS/StarDock
+version/file layout
+```
+
+LAN connection failures, in order:
+
+```
+Room not found
+  → same Wi-Fi name? VPN off, no guest network; host stays on the
+    room screen (backgrounding unregisters the announcement);
+    on iOS check the Local Network permission
+  → manual IP:port + pairing code (Android/desktop)
+  → hotspot direct, then retry discovery / manual IP
+  → still stuck: accept content single-player first, retry LAN on
+    another network (AP isolation needs a router setting change)
+Wrong pairing code → re-read the code currently on the host screen;
+repeated failures cool down / refresh — do not hammer retries
+```
+
+## Safety notes
+
+- `.stardock` permission confirmation cannot be bypassed by any entry
+  point (deep link, QR, share); undeclared permissions are denied by
+  default. Check the permission list before confirming unknown packages.
+- LAN transport is plaintext: do not play with sensitive content on
+  public Wi-Fi, and only share pairing codes with people present.
+- Get StarDock itself only from official Releases / the install page;
+  never send anyone your certificate, passwords or verification codes.

@@ -120,12 +120,27 @@ docs/      自签指南（中英）、Android 社区测试清单
 assets/    README 头图、社交预览与界面设计稿
 ```
 
-## AI 助手 Skill（电脑端）
+## AI 助手 Skill（手机端 + 电脑端）
 
-为 AI 助手准备的电脑端技能包：安装放行、导入运行、手机界面模拟、
-局域网联机开发与排障。见
-[skills/stardock-desktop/SKILL.md](skills/stardock-desktop/SKILL.md)，
+- **手机端**：让 AI 在手机上帮你快速写 HTML、调试、打包 `.stardock`，
+  再通过分享/打开方式/App 内导入直接进星坞验收。见
+  [skills/stardock-mobile/SKILL.md](skills/stardock-mobile/SKILL.md)。
+- **电脑端**：安装放行、导入运行、手机界面模拟、局域网联机开发与排障。
+  见 [skills/stardock-desktop/SKILL.md](skills/stardock-desktop/SKILL.md)。
+
 下载后放入你的 AI 助手技能目录即可调用。
+
+## 快速导入与连接方式
+
+分享/打开方式、App 内导入、链接/剪贴板/粘贴代码、扫码与深链
+（未落地如实标注）、快捷指令变通、USB 兜底，以及局域网联机的
+mDNS 自动发现、手动 IP、热点直连与失败自动降级决策树，见
+[docs/quick-import.md](docs/quick-import.md)。
+
+**电脑开发 → 手机直接导入一条龙（试验性）**：电脑版点「发送到手机」
+选项目自动打包，同 Wi-Fi 发现手机一键推送（或扫码导入），手机确认后
+立即打开；文件变化可热同步刷新。记住上次设备，点一下完成。
+详见 [docs/dev-to-phone.md](docs/dev-to-phone.md)。
 
 ## 参与贡献
 

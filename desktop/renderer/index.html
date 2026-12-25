@@ -40,6 +40,7 @@
       <p data-i18n="emptyBody">导入一个 HTML 文件或 ZIP 整站，它就会停靠在这里，随时打开。</p>
     </div>
 
+    <button id="btn-devpush" class="btn btn-primary lan-entry"><span data-i18n="sendToPhone">发送到手机</span></button>
     <button id="btn-lan" class="btn btn-glass lan-entry">
       <span class="lan-dot" id="lan-dot"></span><span data-i18n="lan">局域网联机</span>
       <span id="lan-entry-state" class="lan-entry-state"></span>
@@ -179,6 +180,7 @@
     <p class="warn" data-i18n="lanExperimental">试验性 · 局域网明文传输，请勿发送敏感信息</p>
     <p id="lan-unavailable" class="warn" hidden></p>
     <p id="lan-status" class="lan-status"></p>
+    <p class="hint">连接方式：①自动发现 ②手机扫码/配对链接 ③手动 IP+配对码 ④热点直连（先开热点再发现）⑤USB 传文件兜底。一种失败就换下一种；快捷导入：拖放、双击 .stardock、Ctrl/Cmd+Shift+I 导入剪贴板。</p>
 
     <div id="lan-code-box" class="lan-code-box" hidden>
       <span data-i18n="lanCode">配对码</span>
@@ -220,6 +222,31 @@
   </div>
 </div>
 
+<div id="devpush-modal" class="modal-backdrop" hidden>
+  <div class="modal glass-strong modal-wide">
+    <div class="eyebrow">DEV → PHONE</div>
+    <h2 data-i18n="sendToPhone">发送到手机</h2>
+    <p class="hint" data-i18n="devPushHint">电脑开发 → 手机直接导入</p>
+    <div class="lan-manual-row">
+      <button id="btn-dp-pick" class="btn btn-primary" data-i18n="devPushPick">选择项目</button>
+      <span id="dp-project" class="hint"></span>
+    </div>
+    <div class="lan-manual-row">
+      <button id="btn-dp-discover" class="btn btn-glass" data-i18n="devPushDiscover">搜索手机</button>
+      <input id="dp-manual" class="input" type="text" placeholder="192.168.1.10:12345">
+      <button id="btn-dp-manual-send" class="btn btn-glass" data-i18n="devPushSend">发送</button>
+    </div>
+    <div id="dp-phones" class="lan-rooms"></div>
+    <label class="check"><input type="checkbox" id="dp-hot"><span data-i18n="devPushHot">热同步</span></label>
+    <div class="lan-manual-row">
+      <button id="btn-dp-qr" class="btn btn-glass" data-i18n="devPushQr">生成扫码导入二维码</button>
+      <span id="dp-qr-exp" class="hint"></span>
+    </div>
+    <div id="dp-qr" style="text-align:center"></div>
+    <p id="dp-status" class="lan-status"></p>
+    <div class="modal-actions"><button id="btn-dp-close" class="btn btn-primary" data-i18n="ok">确定</button></div>
+  </div>
+</div>
 <div id="toast" hidden></div>
 <div id="update-banner" class="glass-strong" hidden>
   <span id="update-banner-text"></span>

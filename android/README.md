@@ -31,6 +31,16 @@
 - **中英双语，跟随系统语言** — 中文默认；系统中文→中文，系统英文→
   英文，其他语言回退中文。
 - **自检日志** — 设置里可看最近操作与崩溃记录，方便截图反馈。
+- **接收电脑推送（1.6，试验性）** — App 在前台时广播 NSD
+  `_stardock-dev._tcp` 并监听 TCP，电脑打包 `.stardock` 后同局域网
+  直推：先弹玻璃确认（项目名/来源/大小/manifest 声明权限），确认后
+  才接收文件体，sha256 校验通过才导入并立即打开；同 projectId
+  覆盖更新并保留该配置数据。勾选「允许自动同步」后，热同步
+  （`hot:true`）静默接收并刷新当前页。另支持系统相机扫
+  `stardock://import?url=...` 二维码一次性链接导入（确认→下载→
+  导入打开）。设置里可开关接收服务/自动同步、清除授权，面板显示
+  本机 IP:端口供电脑手动输入兜底，并有 AP 隔离/权限排查引导。
+  局域网明文传输（试验性），仅经模拟器轻度验证。
 - **GitHub 链接与更新自检（1.5.1）** — 设置 → 关于里有仓库 / 最新
   Release / 反馈 Issue / 安装页链接行（系统浏览器打开）、安装源
   （apps.json）一键复制，以及检查更新：启动后静默检查一次，关于页
@@ -43,9 +53,19 @@
   下载等运行时拦截），无 manifest 的普通 ZIP 照常导入。配置列表
   显示包图标与联机标记。
 
+- **快捷导入与多种连接方式（1.6.1）** — 从其他 App 分享/打开
+  `.stardock`/`.html`/`.zip` 文件或文本（链接、HTML 代码、
+  `stardock://` 配对链接）一键进星坞，先弹确认再导入，.stardock
+  包仍弹权限清单、绝不静默安装；`stardock://import?url=…` /
+  `join?host=&port=&code=` / `lan?method=…` 深链可用（二维码扫到
+  也走这里）；长按桌面图标有「导入文件 / 粘贴导入 / 扫码连接」
+  快捷方式。局域网面板一处五选一：NSD 自动发现 / 扫码·配对链接 /
+  手动 IP+配对码 / 热点直连引导 / USB·文件兜底，记住上次选择，
+  失败推荐下一种。房主可复制配对链接（可用任意工具生成二维码）。
+
 ## 安装
 
-`StarDock-android-1.6-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.7-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -60,7 +80,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.6-debug.apk
+./build.sh                              # -> build/StarDock-android-1.7-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -296,6 +316,36 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   debug 签名不变，可覆盖安装保留数据。实验版标注不变：Android 版
   仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。
 
+## 快捷导入与多种连接方式（1.6.1）
+
+- **分享/打开一键导入**：`ACTION_SEND` 接收文本（http(s) 链接、
+  HTML 代码、`stardock://` 配对链接、普通文本进粘贴框待确认）与
+  文件；`ACTION_VIEW` 按 MIME 与扩展名接收
+  `.stardock`/`.html`/`.htm`/`.zip`（.stardock 无注册 MIME，
+  发送方常标 `application/octet-stream`，故该类型也接收、导入前
+  按 ZIP 魔数嗅探；代价是打开未知文件时星坞会出现在选择列表里）。
+  全部复用原导入管线且先弹确认（覆盖哪个配置明示），.stardock
+  包再弹权限清单，取消不导入、绝不静默安装。
+- **stardock:// 深链**：`import?url=<编码后的 http(s) 链接>`、
+  `join?host=&port=&code=&room=`（或 `addr=IP:端口`）、
+  `lan?method=nsd|scan|manual|hotspot|usb`、`paste`、`file`、
+  `scan`。链接只打开确认弹窗/对应面板，确认后才下载导入或连接。
+- **应用快捷方式**：长按桌面图标 → 导入文件 / 粘贴导入 /
+  扫码连接（`res/xml/shortcuts.xml`，中英双语、中文默认）。
+- **局域网五种连接方式一处选择**：NSD 自动发现 / 扫码·配对链接 /
+  手动 IP+配对码 / 热点直连引导（跳系统热点/Wi-Fi 设置）/
+  USB·文件兜底（拷文件进来导入）。记住上次选择（标「上次使用」），
+  某种方式失败时面板横幅 + Toast 推荐下一种，一键切换。
+- **扫码说明（标注）**：星坞零第三方依赖、不内置扫码/二维码库。
+  「打开扫码」优先调用已安装的 ZXing 兼容扫码 App；没有时可用
+  系统相机扫房主配对二维码（stardock:// 深链直达确认弹窗），或
+  粘贴配对链接 / 手动 IP。房主面板显示可复制的配对链接，二维码
+  需用外部工具由该链接生成。
+- 1.6.1（versionCode 15）包名 `com.mystar.htmlshell`、minSdk 28 与
+  debug 签名不变，可覆盖安装 1.6 保留数据。Android 版仅经模拟器
+  轻度验证，可能存在潜在问题，邀请社区真机测试反馈（分享/打开
+  选择器、快捷方式、扫码与热点请按 TESTING.md 清单验收）。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
@@ -373,9 +423,23 @@ English, any other system language falls back to Chinese (default
   without a manifest import as before. The profile list shows the
   package icon and LAN badge.
 
+- **Quick import & multiple connection methods (1.6.1)** — share or
+  open a `.stardock` / `.html` / `.zip` file, or text (a link, HTML
+  code, a `stardock://` pairing link) from another app straight into
+  StarDock; it always asks before importing, and a .stardock package
+  still shows its permission list — nothing installs silently.
+  `stardock://import?url=…` / `join?host=&port=&code=` /
+  `lan?method=…` deep links work (QR scans land here too), and
+  long-pressing the launcher icon offers Import file / Paste import /
+  Scan to connect shortcuts. The LAN panel has all five connection
+  methods in one place — NSD auto-discover / scan & pairing link /
+  manual IP + code / hotspot guide / USB & file fallback — remembers
+  the last choice, and recommends the next method after a failure.
+  The host can copy a pairing link (make a QR code with any tool).
+
 ## Install
 
-`StarDock-android-1.6-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.7-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -392,7 +456,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.6-debug.apk
+./build.sh                              # -> build/StarDock-android-1.7-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -722,6 +786,48 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   unchanged: the Android version has only been lightly verified
   on an emulator and may contain potential issues; community
   testing on real devices is welcome.
+
+## Quick import & multiple connection methods (1.6.1)
+
+- **Share/open to import**: `ACTION_SEND` accepts text (an http(s)
+  link, HTML code, a `stardock://` pairing link; plain text lands in
+  the paste box for review) and files; `ACTION_VIEW` accepts
+  `.stardock` / `.html` / `.htm` / `.zip` by MIME type and by file
+  extension (.stardock has no registered MIME type and senders often
+  label it `application/octet-stream`, so that type is accepted too
+  and sniffed by ZIP magic before import — the trade-off is StarDock
+  appearing in the opener list for unknown files). Everything reuses
+  the existing import pipeline and asks first (naming the profile it
+  would replace); a .stardock package still shows its permission
+  list, cancelling imports nothing, and nothing installs silently.
+- **stardock:// deep links**: `import?url=<encoded http(s) link>`,
+  `join?host=&port=&code=&room=` (or `addr=IP:port`),
+  `lan?method=nsd|scan|manual|hotspot|usb`, `paste`, `file`, `scan`.
+  A link only opens a confirmation dialog / the matching panel;
+  downloading or connecting happens after you confirm.
+- **App shortcuts**: long-press the launcher icon for Import file /
+  Paste import / Scan to connect (`res/xml/shortcuts.xml`, bilingual,
+  Chinese by default).
+- **Five LAN connection methods in one place**: NSD auto-discover /
+  scan & pairing link / manual IP + code / hotspot guide (jumps to
+  system hotspot/Wi-Fi settings) / USB & file fallback (copy the file
+  in and import it). The last choice is remembered ("Last used"
+  badge); when a method fails, a panel banner + toast recommends the
+  next one with one-tap switching.
+- **Scanning note (labelled)**: StarDock has zero third-party
+  dependencies and bundles no QR scanner/generator library. "Open
+  scanner" calls an installed ZXing-compatible scanner app when one
+  exists; otherwise scan the host's pairing QR code with the system
+  camera (the stardock:// deep link opens the confirmation dialog),
+  paste the pairing link, or use manual IP. The host panel shows a
+  copyable pairing link; turning it into a QR code needs an external
+  tool.
+- 1.6.1 (versionCode 15) keeps package `com.mystar.htmlshell`,
+  minSdk 28 and the same debug signature; install over 1.6 to keep
+  data. The Android version has only been lightly verified on an
+  emulator and may contain potential issues; community testing on
+  real devices is welcome (share/open pickers, shortcuts, scanning
+  and hotspot — see the TESTING.md checklist).
 
 ## Known limitations
 

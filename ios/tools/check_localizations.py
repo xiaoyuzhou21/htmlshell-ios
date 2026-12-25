@@ -47,7 +47,7 @@ def specs(s):
     return re.findall(r'%%|%(?:lld|ld|lu|d|@|\.1f)', s)
 
 
-main = (ROOT / 'main.m').read_text(encoding='utf-8') + '\n' + (ROOT / 'HSLAN.m').read_text(encoding='utf-8')
+main = (ROOT / 'main.m').read_text(encoding='utf-8') + '\n' + (ROOT / 'HSLAN.m').read_text(encoding='utf-8') + '\n' + (ROOT / 'HSDevPush.m').read_text(encoding='utf-8')
 code_keys = [decode(m.group(1)) for m in
              re.finditer(r'(?:NSLocalizedString|L)\(@"((?:\\.|[^"\\])*)"', main)]
 check(len(code_keys) > 0, f'main.m: {len(code_keys)} NSLocalizedString call sites, '
@@ -74,9 +74,9 @@ check(info.get('CFBundleLocalizations') == ['zh-Hans', 'en'],
       'Info.plist: CFBundleLocalizations = [zh-Hans, en]')
 check(info.get('CFBundleDevelopmentRegion') == 'zh-Hans',
       'Info.plist: CFBundleDevelopmentRegion = zh-Hans (Chinese default/fallback)')
-check(info.get('CFBundleShortVersionString') == '3.7'
-      and info.get('CFBundleVersion') == "370",
-      'Info.plist: version 3.7 (370)')
+check(info.get('CFBundleShortVersionString') == '3.9'
+      and info.get('CFBundleVersion') == "390",
+      'Info.plist: version 3.9 (390)')
 check(info.get('CFBundleDisplayName') == '星坞'
       and info.get('CFBundleName') == '星坞'
       and info.get('CFBundleIdentifier') == 'com.mystar.htmlshell',

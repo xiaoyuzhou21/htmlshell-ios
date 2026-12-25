@@ -240,7 +240,7 @@ Please tick off what you tried / 请逐项试并反馈结果：
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.6 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.7 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:
@@ -371,3 +371,84 @@ Self-check log screenshot / 自检日志截图:
 - [ ] (1.6 回归) 1.6 覆盖安装 1.5.1 数据保留；导入/多开/挂起/
   屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps data;
   no regressions
+
+## 1.6.1 快捷导入与多种连接方式 / Quick import & connection methods checklist
+
+- [ ] (1.6.1) 从文件管理器/聊天 App 分享或打开 .stardock / .html /
+  .zip：星坞出现在分享/打开列表，先弹确认（明示覆盖哪个配置），
+  取消不导入；.stardock 再弹权限清单；标成 octet-stream 或无扩展名
+  的包也能识别 / Share/open .stardock/.html/.zip from Files or a chat
+  app: StarDock is listed, asks first (naming the profile), cancel
+  imports nothing, .stardock shows permissions again, octet-stream /
+  extension-less packages are sniffed
+- [ ] (1.6.1) 分享文本：http(s) 链接弹确认后下载导入；HTML 代码弹
+  确认后导入；stardock:// 配对链接弹确认后加入；普通文本进粘贴框
+  待检查，不静默导入 / Shared text: link and HTML ask then import,
+  pairing link asks then joins, plain text parks in the paste box
+- [ ] (1.6.1) 深链：浏览器/相机打开 stardock://import?url=…、
+  join?host=&port=&code=、lan?method=scan、paste/file/scan 均先确认
+  或打开对应面板；坏链接有提示不崩 / Deep links ask first or open
+  the matching panel; malformed links toast, never crash
+- [ ] (1.6.1) 长按桌面图标：导入文件 / 粘贴导入 / 扫码连接三个
+  快捷方式中英随系统、中文默认，点击直达对应流程 / Long-press
+  shortcuts (import file / paste import / scan to connect), bilingual
+  with Chinese default, land in the right flow
+- [ ] (1.6.1) 局域网面板五种方式一处选择（自动发现/扫码·配对链接/
+  手动 IP/热点直连/USB·文件兜底），选中只显示该方式详情；重开面板
+  记住上次选择并标「上次使用」/ Five methods in one panel, only the
+  selected detail shows, last choice remembered with a badge
+- [ ] (1.6.1) 失败推荐：搜不到/发现失败、配对码错误、连接失败时
+  面板横幅与 Toast 推荐下一种方式，一键切换 / Failures recommend
+  the next method (banner + toast) with one-tap switching
+- [ ] (1.6.1) 扫码：有 ZXing 兼容扫码 App 时「打开扫码」能扫配对
+  二维码并弹加入确认；没有时有明确标注提示，可改粘贴配对链接/
+  手动 IP；系统相机扫 stardock:// 二维码直达确认。房主可复制配对
+  链接 / Scanning via an installed ZXing-compatible app, labelled
+  fallback otherwise, system-camera QR deep link, host copies the
+  pairing link
+- [ ] (1.6.1) 热点直连：引导文案清楚，跳系统热点/Wi-Fi 设置成功
+  （或有失败提示），连上后手动加入可用；USB 兜底能选文件导入 /
+  Hotspot guide + settings jumps, manual join after connecting,
+  USB/file fallback imports
+- [ ] (1.6.1 回归) 1.6.1 覆盖安装 1.6 数据保留；导入/多开/挂起/
+  屏幕适配/局域网联机/悬浮坞无回归；实验版「仅经模拟器轻度验证」
+  标注仍在 / Overlay install keeps data; no regressions; the
+  emulator-lightly-verified labelling remains
+## 1.6 接收电脑推送（试验性）/ DevPush receiver checklist
+
+> 需要一台真机 + 一台电脑在同一 Wi-Fi 下测；模拟器多播受限，
+> 电脑搜不到手机属预期，先测面板 IP:端口手动推送与扫码导入。
+> Android 版仅经模拟器轻度验证，邀请社区真机测试反馈。
+
+- [ ] (1.6) 主页/设置进入「接收电脑推送（试验性）」面板：试验性
+      标注与明文传输警告醒目，状态显示本机 IP:端口与广播状态，
+      中英双语随系统 / Panel shows experimental + plaintext
+      warnings, local IP:port and broadcast status, bilingual
+- [ ] (1.6) 电脑端能发现手机并推送 `.stardock`：手机先弹确认
+      （项目名/来源/大小/声明权限），点拒绝电脑收到 reject 且
+      手机无任何导入；点「接收并打开」导入后立即打开，
+      manifest entry 生效 / Push prompts first; reject imports
+      nothing; accept imports, opens, honours manifest entry
+- [ ] (1.6) 同一项目再次推送覆盖更新，原 localStorage/数据保留；
+      不同项目落到不同配置互不串 / Same projectId overwrites
+      keeping data; different projects stay isolated
+- [ ] (1.6) 确认时勾选自动同步后，电脑热同步（hot）不再弹确认，
+      静默接收并刷新当前页；设置关自动同步/清除授权后恢复确认；
+      关接收服务后电脑搜不到也连不上 / Hot-sync grant, toggles
+      and grant clearing behave as labelled
+- [ ] (1.6) 系统相机扫电脑二维码（stardock://import）：弹确认
+      显示来源 IP，确认后下载导入打开；过期/已用链接有明确
+      失败提示可重扫；声明权限的包导入前再确认一次权限清单 /
+      QR import confirms source, downloads once, re-confirms
+      declared permissions, expired links fail clearly
+- [ ] (1.6) 传输中断/校验失败：断 Wi-Fi 或发坏包时手机明确报错
+      （sha256 不一致/接收中断）且不导入，重新推送可成功；
+      超过 200MB 的包被拒绝 / Corrupt/interrupted transfers
+      error clearly, import nothing, retry works; >200MB refused
+- [ ] (1.6) 电脑搜不到时：按面板引导排查（同 Wi-Fi、AP 隔离、
+      权限/省电），或在电脑端手动输入面板 IP:端口可推送；
+      App 切后台再回前台后电脑能重新发现 / Manual IP:port
+      fallback works; rediscovery after background/foreground
+- [ ] (1.6 回归) 1.6 覆盖安装 1.5.1 数据保留；导入/多开/挂起/
+      屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps
+      data; no regressions

@@ -14,9 +14,10 @@ const INVOKE_CHANNELS = new Set([
   'profiles:delete', 'profiles:clear-data', 'profiles:open-folder',
   'screenshot:save',
   'update:check', 'shell:open-github', 'shell:open-url',
-  'lan:snapshot', 'lan:host', 'lan:discover', 'lan:join', 'lan:leave', 'lan:send'
+  'lan:snapshot', 'lan:host', 'lan:discover', 'lan:join', 'lan:leave', 'lan:send',
+  'devpush:pick', 'devpush:discover', 'devpush:send', 'devpush:qr', 'devpush:hot', 'devpush:state'
 ]);
-const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan']);
+const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan', 'quick-imported', 'quick-join']);
 
 contextBridge.exposeInMainWorld('stardock', {
   invoke(channel, arg) {

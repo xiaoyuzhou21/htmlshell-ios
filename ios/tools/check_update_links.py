@@ -27,8 +27,8 @@ def check(cond, msg):
 
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
-check(info.get('CFBundleShortVersionString') == '3.7'
-      and info.get('CFBundleVersion') == '370', 'version 3.7 (370)')
+check(info.get('CFBundleShortVersionString') == '3.9'
+      and info.get('CFBundleVersion') == '390', 'version 3.9 (390)')
 
 URLS = [
     'https://github.com/xiaoyuzhou21/htmlshell-ios',

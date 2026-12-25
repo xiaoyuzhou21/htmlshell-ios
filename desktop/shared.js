@@ -43,7 +43,7 @@
       newProfileName: '新配置', entryFile: '入口', updatedAt: '更新于',
       zoom: '缩放', orientationPortrait: '竖屏', orientationLandscape: '横屏',
       safeTop: '上', safeBottom: '下', safeLeft: '左', safeRight: '右',
-      version: '版本', githubRepo: 'GitHub 仓库', githubReleases: '发布页 Releases', githubIssues: '反馈 Issues', githubSource: '源码下载（安装源）', checkUpdate: '检查更新', checkingUpdate: '正在检查更新…', upToDate: '已是最新版', updateAvailable: '有新版可用', goDownload: '去下载', dismissUpdate: '忽略此版', autoUpdateCheck: '启动时自动检查更新', autoUpdateCheckHint: '只查 GitHub 公开 Release，不上传任何数据；可随时关闭', updateCheckFailed: '检查更新失败（网络或 GitHub 限流），稍后再试', about: '星坞 StarDock 电脑版 · HTML 空壳 · 多开 · 手机界面模拟 · 局域网联机（试验性）'
+      version: '版本', githubRepo: 'GitHub 仓库', githubReleases: '发布页 Releases', githubIssues: '反馈 Issues', githubSource: '源码下载（安装源）', checkUpdate: '检查更新', checkingUpdate: '正在检查更新…', upToDate: '已是最新版', updateAvailable: '有新版可用', goDownload: '去下载', dismissUpdate: '忽略此版', autoUpdateCheck: '启动时自动检查更新', autoUpdateCheckHint: '只查 GitHub 公开 Release，不上传任何数据；可随时关闭', updateCheckFailed: '检查更新失败（网络或 GitHub 限流），稍后再试', sendToPhone: '发送到手机', devPushHint: '电脑开发 → 手机直接导入：选项目点一下，手机确认即打开。同一 Wi-Fi，试验性明文传输。', devPushPick: '选择项目（HTML/ZIP/文件夹/.stardock）', devPushDiscover: '搜索手机', devPushNoPhone: '没搜到手机：确认同一 Wi-Fi、手机星坞在前台、避开访客网络/AP 隔离、允许本地网络与防火墙；或手动输入手机上显示的 IP:端口，或扫码导入。', devPushManual: '手动 IP:端口', devPushSend: '发送', devPushQr: '生成扫码导入二维码', devPushHot: '热同步（文件变化自动推送刷新）', devPushSending: '发送中…等待手机确认', devPushDone: '已送达手机', devPushFailed: '发送失败', about: '星坞 StarDock 电脑版 · HTML 空壳 · 多开 · 手机界面模拟 · 局域网联机（试验性）'
     },
     en: {
       appName: 'StarDock', appNameEn: 'STARDOCK',
@@ -79,7 +79,43 @@
       newProfileName: 'New profile', entryFile: 'Entry', updatedAt: 'Updated',
       zoom: 'Zoom', orientationPortrait: 'Portrait', orientationLandscape: 'Landscape',
       safeTop: 'T', safeBottom: 'B', safeLeft: 'L', safeRight: 'R',
-      version: 'Version', githubRepo: 'GitHub repository', githubReleases: 'Releases', githubIssues: 'Issues', githubSource: 'Source download', checkUpdate: 'Check for updates', checkingUpdate: 'Checking for updates…', upToDate: 'You are up to date', updateAvailable: 'A new version is available', goDownload: 'Download', dismissUpdate: 'Skip this version', autoUpdateCheck: 'Check for updates on launch', autoUpdateCheckHint: 'Only queries the public GitHub Release; nothing is uploaded. Can be turned off anytime', updateCheckFailed: 'Update check failed (network or GitHub rate limit), try again later', about: 'StarDock Desktop · HTML shell · multi-profile · phone simulation · LAN multiplayer (experimental)'
+      version: 'Version', githubRepo: 'GitHub repository', githubReleases: 'Releases', githubIssues: 'Issues', githubSource: 'Source download', checkUpdate: 'Check for updates', checkingUpdate: 'Checking for updates…', upToDate: 'You are up to date', updateAvailable: 'A new version is available', goDownload: 'Download', dismissUpdate: 'Skip this version', autoUpdateCheck: 'Check for updates on launch', autoUpdateCheckHint: 'Only queries the public GitHub Release; nothing is uploaded. Can be turned off anytime', updateCheckFailed: 'Update check failed (network or GitHub rate limit), try again later', sendToPhone: '发送到手机', devPushHint: '电脑开发 → 手机直接导入：选项目点一下，手机确认即打开。同一 Wi-Fi，试验性明文传输。', devPushPick: '选择项目（HTML/ZIP/文件夹/.stardock）', devPushDiscover: '搜索手机', devPushNoPhone: '没搜到手机：确认同一 Wi-Fi、手机星坞在前台、避开访客网络/AP 隔离、允许本地网络与防火墙；或手动输入手机上显示的 IP:端口，或扫码导入。', devPushManual: '手动 IP:端口', devPushSend: '发送', devPushQr: '生成扫码导入二维码', devPushHot: '热同步（文件变化自动推送刷新）', devPushSending: '发送中…等待手机确认', devPushDone: '已送达手机', devPushFailed: '发送失败', about: '星坞 StarDock 电脑版 · HTML 空壳 · 多开 · 手机界面模拟 · 局域网联机（试验性）'
+    },
+    en: {
+      appName: 'StarDock', appNameEn: 'STARDOCK',
+      myDock: 'My StarDock', profiles: 'Profiles', importHtml: 'Import HTML', importZip: 'Import ZIP site',
+      importFolder: 'Import folder', pasteCode: 'Paste code', dropHint: 'You can also drag HTML / ZIP files into the window',
+      emptyTitle: 'Your dock is empty', emptyBody: 'Import an HTML file or a ZIP site and it will dock here, ready to open anytime.',
+      open: 'Open', suspend: 'Suspend', resume: 'Resume', close: 'Close', rename: 'Rename', delete: 'Delete',
+      clearData: 'Clear storage', openFolder: 'Open folder', updateSite: 'Update site files',
+      running: 'Running', suspended: 'Suspended', docked: 'Docked',
+      suspendedDock: 'Suspended previews', expand: 'Expand', collapse: 'Collapse',
+      device: 'Device', rotate: 'Rotate', compare: 'Compare sizes', addPane: 'Add screen', removePane: 'Remove screen',
+      screenshot: 'Screenshot PNG', console: 'Console', devtools: 'DevTools', reload: 'Reload',
+      back: 'Back', forward: 'Forward', safeArea: 'Safe area', cutout: 'Cutout / Dynamic Island', statusBar: 'Status bar',
+      fit: 'Fit window', actualSize: 'Actual size',
+      settings: 'Settings', language: 'Language', langAuto: 'Follow system', langZh: '中文', langEn: 'English',
+      theme: 'Appearance', themeDark: 'Dark', themeLight: 'Light', themeAuto: 'Follow system',
+      autoReload: 'Auto-reload on file change', autoReloadHint: 'Watches the imported folder and reloads the page after you save',
+      deviceName: 'This device name (shown on LAN)', defaultDevice: 'Default device',
+      lan: 'LAN multiplayer', lanExperimental: 'Experimental · plaintext on your LAN, do not send sensitive data',
+      lanHost: 'Create room', lanRoomName: 'Room name', lanCode: 'Pairing code', lanCodeHint: 'Ask joiners to enter these 4 digits on their device',
+      lanDiscover: 'Discover rooms', lanRescan: 'Rescan', lanNoRooms: 'No rooms found. Check you are on the same Wi-Fi; avoid guest networks / AP isolation.',
+      lanManual: 'Join manually', lanManualHint: 'IP:port (fallback when discovery fails)', lanJoin: 'Join',
+      lanLeave: 'Leave room', lanCloseRoom: 'Close room', lanMembers: 'Members', lanHostTag: 'Host', lanSelfTag: 'Me',
+      lanUnavailable: 'The LAN module (lan.js) is not ready yet, so multiplayer is unavailable. window.StarDockLAN is still injected into pages, reporting not-connected.',
+      lanNotConnected: 'Not connected', lanConnectedHost: 'Room created, waiting for joiners', lanConnectedPeer: 'Joined room',
+      lanEnterCode: 'Enter the 4-digit code shown on the host screen', lanBadCode: 'Wrong code — check the host screen again',
+      consoleEmpty: 'Page console output will appear here', consoleClear: 'Clear',
+      confirmDelete: 'Delete this profile? Its site files and isolated storage will be removed.',
+      confirmClear: 'Clear all storage for this profile (localStorage / cookies / cache)?',
+      imported: 'Imported', importFailed: 'Import failed', savedShot: 'Screenshot saved',
+      filesChanged: 'Files changed — page auto-reloaded', cancel: 'Cancel', ok: 'OK', save: 'Save',
+      pasteTitle: 'Paste HTML code', pasteName: 'Profile name', pastePlaceholder: 'Paste the complete HTML code here…',
+      newProfileName: 'New profile', entryFile: 'Entry', updatedAt: 'Updated',
+      zoom: 'Zoom', orientationPortrait: 'Portrait', orientationLandscape: 'Landscape',
+      safeTop: 'T', safeBottom: 'B', safeLeft: 'L', safeRight: 'R',
+      version: 'Version', githubRepo: 'GitHub repository', githubReleases: 'Releases', githubIssues: 'Issues', githubSource: 'Source download', checkUpdate: 'Check for updates', checkingUpdate: 'Checking for updates…', upToDate: 'You are up to date', updateAvailable: 'A new version is available', goDownload: 'Download', dismissUpdate: 'Skip this version', autoUpdateCheck: 'Check for updates on launch', autoUpdateCheckHint: 'Only queries the public GitHub Release; nothing is uploaded. Can be turned off anytime', updateCheckFailed: 'Update check failed (network or GitHub rate limit), try again later', sendToPhone: 'Send to phone', devPushHint: 'Develop on computer, import on phone in one tap. Same Wi-Fi, experimental plaintext.', devPushPick: 'Pick project (HTML/ZIP/folder/.stardock)', devPushDiscover: 'Find phones', devPushNoPhone: 'No phone found: same Wi-Fi, StarDock in foreground, avoid guest/AP isolation, allow local network/firewall; or enter IP:port manually, or scan QR.', devPushManual: 'Manual IP:port', devPushSend: 'Send', devPushQr: 'QR import code', devPushHot: 'Hot sync (auto push on change)', devPushSending: 'Sending, waiting for phone', devPushDone: 'Delivered to phone', devPushFailed: 'Send failed', about: 'StarDock Desktop · HTML shell · multi-profile · phone simulation · LAN multiplayer (experimental)'
     }
   };
 

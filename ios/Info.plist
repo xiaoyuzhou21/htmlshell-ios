@@ -70,8 +70,6 @@
 			</array>
 		</dict>
 	</array>
-	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock. PolyForm Noncommercial License 1.0.0; commercial use requires written permission from the author.</string>
 	<key>CFBundleExecutable</key>
 	<string>HTMLShell</string>
 	<key>CFBundleIcons</key>
@@ -115,9 +113,22 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.7</string>
+	<string>3.9</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLName</key>
+			<string>com.mystar.htmlshell.deeplink</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>stardock</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundleVersion</key>
-	<string>370</string>
+	<string>390</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -138,11 +149,14 @@
 		<string>_http._tcp</string>
 		<string>_https._tcp</string>
 		<string>_stardock._tcp</string>
+		<string>_stardock-dev._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>网页请求使用摄像头时申请权限（例如扫码、拍照上传）</string>
+	<string>扫码加入联机房间时使用摄像头；网页请求使用摄像头时也会申请权限（例如扫码、拍照上传）</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock. PolyForm Noncommercial License 1.0.0; commercial use requires written permission from the author.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于局域网联机（试验性）发现同一 Wi-Fi 下的星坞房间并互发消息，也用于网页访问局域网设备或本地开发服务器</string>
+	<string>用于局域网联机（试验性）发现同一 Wi-Fi 下的星坞房间并互发消息、电脑推送接收（试验性）接收同一 Wi-Fi 电脑推送的项目，也用于网页访问局域网设备或本地开发服务器</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>网页请求定位时申请权限（例如地图、打卡）。只在你允许后、网页使用期间提供</string>
 	<key>NSMicrophoneUsageDescription</key>

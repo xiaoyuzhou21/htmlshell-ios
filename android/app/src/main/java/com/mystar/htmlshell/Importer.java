@@ -401,6 +401,31 @@ public class Importer {
         return r;
     }
 
+    /**
+     * Read + parse staging/manifest.json (capped). A missing or
+     * broken manifest is not an import error — the package is
+     * then treated as a plain ZIP.
+     */
+    static DevPush.Manifest readManifest(File staging) {
+        File f = new File(staging, "manifest.json");
+        if (!f.isFile() || f.length() > DevPush.MAX_MANIFEST_BYTES) {
+            return null;
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
+            byte[] buf = new byte[(int) f.length()];
+            int off = 0;
+            int n;
+            while (off < buf.length
+                    && (n = in.read(buf, off, buf.length - off)) > 0) {
+                off += n;
+            }
+            return DevPush.parseManifestJson(
+                    new String(buf, 0, off, StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
     /** Locate index.html: root first, then shallowest html anywhere.
      *  1.3: single traversal keeping the best candidate instead of
      *  collecting + sorting every html file in a huge site. */

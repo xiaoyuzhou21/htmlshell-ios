@@ -1,0 +1,749 @@
+package com.mystar.htmlshell;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Pure-logic core of the 1.6 DevPush receiver (电脑推送接收),
+ * protocol v1 shared with desktop/iOS (see devpush-protocol.md):
+ *
+ *   Channel A (LAN TCP): phone advertises NSD _stardock-dev._tcp,
+ *   desktop connects and sends one JSON header line; the phone
+ *   confirms with the user BEFORE reading any file body, replies
+ *   accept/reject, then receives exactly `size` bytes, verifies
+ *   sha256 and replies done ok/error. hot:true + a prior per
+ *   sender+project auto-sync grant skips the confirmation.
+ *   Channel B (QR): stardock://import?url=<http://LAN-IP:port/d/token>
+ *   one-time download link.
+ *
+ * No Android or org.json dependency (the tiny JSON reader below is
+ * enough for headers/manifests), so everything here is unit-tested
+ * on the desktop JVM (tests/DevPushTest.java). Socket/NSD/UI live
+ * in DevPushManager + MainActivity.
+ */
+final class DevPush {
+
+    static final String SERVICE_TYPE = "_stardock-dev._tcp.";
+    static final int PROTOCOL_V = 1;
+    /** Hard package-size cap from the protocol (200MB). */
+    static final long MAX_PACKAGE_BYTES = 200L * 1024 * 1024;
+    /** Header line cap; a manifest rides inside, still small. */
+    static final int MAX_HEADER_BYTES = 64 * 1024;
+    /** manifest.json inside a .stardock is capped the same way. */
+    static final int MAX_MANIFEST_BYTES = 64 * 1024;
+    /** User-confirmation window before auto-reject (protocol: 60s). */
+    static final long CONFIRM_TIMEOUT_MS = 60_000L;
+
+    private DevPush() {
+    }
+
+    // ------------------------------------------------------------ model
+
+    /** Parsed .stardock manifest.json (all fields optional). */
+    static final class Manifest {
+        String name;
+        String entry;
+        String id;              // manifest "id" or "projectId", if any
+        boolean lan;
+        int formatVersion;
+        final List<String> permissions = new ArrayList<>();
+    }
+
+    /** Parsed dev-push header line. */
+    static final class Header {
+        String projectId;
+        String name;
+        String fileName;
+        long size;
+        String sha256;
+        String sender;
+        boolean hot;
+        Manifest manifest;      // may be null
+    }
+
+    /** Header parse outcome: header XOR a machine-readable reason. */
+    static final class HeaderResult {
+        final Header header;
+        final String error;     // reject reason when header == null
+
+        HeaderResult(Header header, String error) {
+            this.header = header;
+            this.error = error;
+        }
+    }
+
+    // ---------------------------------------------------- header parsing
+
+    /**
+     * Parse + validate one dev-push header line. Anything malformed,
+     * oversize or off-protocol yields a reject reason; the caller
+     * replies {"type":"reject","reason":...} and never reads a body.
+     */
+    static HeaderResult parseHeader(String line) {
+        Object root;
+        try {
+            root = Json.parse(line);
+        } catch (Exception e) {
+            return new HeaderResult(null, "bad_header");
+        }
+        if (!(root instanceof Map)) return new HeaderResult(null, "bad_header");
+        Map<?, ?> m = (Map<?, ?>) root;
+        if (!"dev-push".equals(str(m, "type"))) {
+            return new HeaderResult(null, "bad_type");
+        }
+        long v = num(m, "v", -1);
+        if (v != PROTOCOL_V) return new HeaderResult(null, "bad_version");
+
+        Header h = new Header();
+        h.projectId = sanitizeId(str(m, "projectId"));
+        if (h.projectId == null) return new HeaderResult(null, "bad_project_id");
+        h.name = sanitizeDisplay(str(m, "name"), 80, "未命名项目");
+        h.fileName = sanitizeFileName(str(m, "fileName"));
+        h.sender = sanitizeDisplay(str(m, "sender"), 64, "电脑");
+        h.hot = Boolean.TRUE.equals(m.get("hot"));
+
+        Object sizeObj = m.get("size");
+        if (!(sizeObj instanceof Number)) {
+            return new HeaderResult(null, "bad_size");
+        }
+        double sizeD = ((Number) sizeObj).doubleValue();
+        if (sizeD != Math.floor(sizeD) || sizeD <= 0) {
+            return new HeaderResult(null, "bad_size");
+        }
+        h.size = (long) sizeD;
+        if (h.size > MAX_PACKAGE_BYTES) {
+            return new HeaderResult(null, "too_large");
+        }
+
+        String sha = str(m, "sha256");
+        if (!isSha256Hex(sha)) return new HeaderResult(null, "bad_sha256");
+        h.sha256 = sha.toLowerCase(Locale.ROOT);
+
+        Object man = m.get("manifest");
+        if (man instanceof Map) h.manifest = parseManifest(man);
+        return new HeaderResult(h, null);
+    }
+
+    /** Parse a manifest.json document; null when unparseable. */
+    static Manifest parseManifestJson(String json) {
+        if (json == null) return null;
+        try {
+            Object root = Json.parse(json);
+            return root instanceof Map ? parseManifest(root) : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    static Manifest parseManifest(Object obj) {
+        if (!(obj instanceof Map)) return null;
+        Map<?, ?> m = (Map<?, ?>) obj;
+        Manifest man = new Manifest();
+        String name = str(m, "name");
+        man.name = name == null ? null : sanitizeDisplay(name, 80, null);
+        String entry = str(m, "entry");
+        if (entry != null) {
+            String e = entry.replace('\\', '/').trim();
+            while (e.startsWith("./")) e = e.substring(2);
+            man.entry = isSafeEntryPath(e) ? e : null;
+        }
+        man.id = sanitizeId(str(m, "projectId"));
+        if (man.id == null) man.id = sanitizeId(str(m, "id"));
+        man.lan = Boolean.TRUE.equals(m.get("lan"));
+        man.formatVersion = (int) num(m, "formatVersion", 0);
+        Object perms = m.get("permissions");
+        if (perms instanceof List) {
+            for (Object p : (List<?>) perms) {
+                if (p instanceof String) {
+                    String s = sanitizeDisplay((String) p, 48, null);
+                    if (s != null && !man.permissions.contains(s)
+                            && man.permissions.size() < 32) {
+                        man.permissions.add(s);
+                    }
+                }
+            }
+        }
+        return man;
+    }
+
+    // --------------------------------------------------------- replies
+
+    static String acceptLine() {
+        return "{\"type\":\"accept\"}";
+    }
+
+    static String rejectLine(String reason) {
+        return "{\"type\":\"reject\",\"reason\":"
+                + Json.quote(reason == null ? "rejected" : reason) + "}";
+    }
+
+    static String doneLine(boolean ok, String error) {
+        if (ok) return "{\"type\":\"done\",\"ok\":true}";
+        return "{\"type\":\"done\",\"ok\":false,\"error\":"
+                + Json.quote(error == null ? "import_failed" : error) + "}";
+    }
+
+    /** NSD TXT attributes from the protocol, as key/value pairs. */
+    static String[][] txtAttributes(String deviceName) {
+        return new String[][]{
+                {"name", sanitizeDisplay(deviceName, 64, "StarDock")},
+                {"platform", "android"},
+                {"app", "StarDock"},
+                {"v", Integer.toString(PROTOCOL_V)},
+        };
+    }
+
+    // ------------------------------------------------------ body intake
+
+    /** Outcome of receiving a package body. */
+    static final class ReceiveResult {
+        final boolean ok;
+        final String error;     // sha256_mismatch / truncated / io_error
+        final long bytes;
+
+        ReceiveResult(boolean ok, String error, long bytes) {
+            this.ok = ok;
+            this.error = error;
+            this.bytes = bytes;
+        }
+    }
+
+    /**
+     * Read exactly {@code size} bytes from {@code in} into
+     * {@code out}, hashing as we go, and verify against
+     * {@code expectedSha256} (lowercase hex). Never reads past
+     * {@code size}; early EOF is "truncated"; a digest mismatch is
+     * "sha256_mismatch" (the caller reports it verbatim so the
+     * desktop/user can retry — nothing is imported). The socket
+     * read timeout is the caller's job (idle-body timeout).
+     */
+    static ReceiveResult receiveBody(InputStream in, OutputStream out,
+                                     long size, String expectedSha256) {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (Exception e) {
+            return new ReceiveResult(false, "io_error", 0);
+        }
+        byte[] buf = new byte[64 * 1024];
+        long remaining = size;
+        long total = 0;
+        try {
+            while (remaining > 0) {
+                int want = (int) Math.min(buf.length, remaining);
+                int n = in.read(buf, 0, want);
+                if (n < 0) return new ReceiveResult(false, "truncated", total);
+                if (n == 0) continue;
+                digest.update(buf, 0, n);
+                out.write(buf, 0, n);
+                remaining -= n;
+                total += n;
+            }
+            out.flush();
+        } catch (IOException e) {
+            return new ReceiveResult(false, "io_error", total);
+        }
+        String actual = hex(digest.digest());
+        if (expectedSha256 != null
+                && !constantTimeEquals(actual, expectedSha256)) {
+            return new ReceiveResult(false, "sha256_mismatch", total);
+        }
+        return new ReceiveResult(true, null, total);
+    }
+
+    /**
+     * Streaming copy with the 200MB cap for the QR-download channel
+     * (no declared size/sha to check against; the package itself is
+     * validated at import). Returns bytes copied, or -1 when the
+     * cap is exceeded.
+     */
+    static long copyCapped(InputStream in, OutputStream out, long cap)
+            throws IOException {
+        byte[] buf = new byte[64 * 1024];
+        long total = 0;
+        int n;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > cap) return -1;
+            out.write(buf, 0, n);
+        }
+        out.flush();
+        return total;
+    }
+
+    static boolean isSha256Hex(String s) {
+        if (s == null || s.length() != 64) return false;
+        for (int i = 0; i < 64; i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    static String hex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(Character.forDigit((b >> 4) & 0xF, 16));
+            sb.append(Character.forDigit(b & 0xF, 16));
+        }
+        return sb.toString();
+    }
+
+    static boolean constantTimeEquals(String a, String b) {
+        if (a == null || b == null) return false;
+        int diff = a.length() ^ b.length();
+        int n = Math.max(a.length(), b.length());
+        for (int i = 0; i < n; i++) {
+            char ca = i < a.length() ? a.charAt(i) : 0;
+            char cb = i < b.length() ? b.charAt(i) : 0;
+            diff |= ca ^ cb;
+        }
+        return diff == 0;
+    }
+
+    // ---------------------------------------------------- QR import URL
+
+    /** Parsed stardock://import?url=... one-time download link. */
+    static final class ImportLink {
+        String url;             // inner http://LAN-IP:port/d/<token>
+        String host;            // for the confirmation prompt
+        int port;
+    }
+
+    /**
+     * Parse a scanned stardock://import link. The inner URL must be
+     * plain http to a LAN address (protocol: LAN-only, one-time
+     * token); anything else returns null so a hostile QR code
+     * cannot point the phone at the open internet.
+     */
+    static ImportLink parseImportLink(String link) {
+        if (link == null) return null;
+        String s = link.trim();
+        String prefix = "stardock://import";
+        if (!s.regionMatches(true, 0, prefix, 0, prefix.length())) {
+            return null;
+        }
+        String rest = s.substring(prefix.length());
+        if (!rest.startsWith("?") && !rest.startsWith("/?")) return null;
+        int q = rest.indexOf('?');
+        String query = rest.substring(q + 1);
+        String encoded = null;
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && pair.substring(0, eq).equals("url")) {
+                encoded = pair.substring(eq + 1);
+                break;
+            }
+        }
+        if (encoded == null || encoded.isEmpty()) return null;
+        String inner = urlDecode(encoded);
+        if (inner == null) return null;
+        return parseLanHttpUrl(inner);
+    }
+
+    /** Validate http://<LAN host>[:port]/path — no userinfo, no https. */
+    static ImportLink parseLanHttpUrl(String url) {
+        if (url == null) return null;
+        String s = url.trim();
+        if (!s.regionMatches(true, 0, "http://", 0, 7)) return null;
+        String rest = s.substring(7);
+        int slash = rest.indexOf('/');
+        String authority = slash < 0 ? rest : rest.substring(0, slash);
+        if (authority.isEmpty() || authority.contains("@")) return null;
+        String host;
+        int port = 80;
+        if (authority.startsWith("[")) {
+            int close = authority.indexOf(']');
+            if (close < 0) return null;
+            host = authority.substring(1, close);
+            String tail = authority.substring(close + 1);
+            if (!tail.isEmpty()) {
+                if (!tail.startsWith(":")) return null;
+                port = parsePort(tail.substring(1));
+                if (port < 0) return null;
+            }
+        } else {
+            int colon = authority.lastIndexOf(':');
+            if (colon >= 0) {
+                host = authority.substring(0, colon);
+                port = parsePort(authority.substring(colon + 1));
+                if (port < 0) return null;
+            } else {
+                host = authority;
+            }
+        }
+        if (host.isEmpty() || !LanProtocol.isLanAddress(host)) return null;
+        ImportLink out = new ImportLink();
+        out.url = s;
+        out.host = host;
+        out.port = port;
+        return out;
+    }
+
+    private static int parsePort(String s) {
+        try {
+            int p = Integer.parseInt(s);
+            return (p >= 1 && p <= 65535) ? p : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    /** Percent-decoding for the url= parameter ('+' stays literal:
+     *  the desktop url-encodes the whole inner URL). */
+    static String urlDecode(String s) {
+        try {
+            java.io.ByteArrayOutputStream bytes =
+                    new java.io.ByteArrayOutputStream(s.length());
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c == '%' && i + 2 < s.length()) {
+                    int hi = Character.digit(s.charAt(i + 1), 16);
+                    int lo = Character.digit(s.charAt(i + 2), 16);
+                    if (hi < 0 || lo < 0) return null;
+                    bytes.write((hi << 4) | lo);
+                    i += 2;
+                } else {
+                    byte[] b = String.valueOf(c)
+                            .getBytes(StandardCharsets.UTF_8);
+                    bytes.write(b, 0, b.length);
+                }
+            }
+            return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------- auto-sync
+
+    /** Grant/mapping key: two fields joined by '\n' (neither field
+     *  can contain control characters after sanitising). */
+    static String pairKey(String a, String b) {
+        return (a == null ? "" : a) + "\n" + (b == null ? "" : b);
+    }
+
+    /**
+     * Hot-sync decision (protocol): silent receive only when the
+     * push is marked hot, the global auto-sync switch is on, and
+     * the user previously granted this exact sender+projectId.
+     */
+    static boolean shouldAutoAccept(boolean hot, boolean autoSyncEnabled,
+                                    java.util.Set<String> grants,
+                                    String sender, String projectId) {
+        return hot && autoSyncEnabled && grants != null
+                && grants.contains(pairKey(sender, projectId));
+    }
+
+    // --------------------------------------------------------- display
+
+    /** Human size for the confirmation prompt, locale-independent. */
+    static String formatSize(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        double kb = bytes / 1024.0;
+        if (kb < 1024) return trim1(kb) + " KB";
+        double mb = kb / 1024.0;
+        if (mb < 1024) return trim1(mb) + " MB";
+        return trim1(mb / 1024.0) + " GB";
+    }
+
+    private static String trim1(double v) {
+        String s = String.format(Locale.ROOT, "%.1f", v);
+        return s.endsWith(".0") ? s.substring(0, s.length() - 2) : s;
+    }
+
+    // ------------------------------------------------------- sanitising
+
+    /**
+     * Stable project id: printable, no whitespace/control, capped.
+     * Returns null when unusable (header is then rejected).
+     */
+    static String sanitizeId(String id) {
+        if (id == null) return null;
+        String s = id.trim();
+        if (s.isEmpty() || s.length() > 128) return null;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c <= ' ' || c == 0x7F) return null;
+        }
+        return s;
+    }
+
+    /** Peer-supplied display text: strip controls, collapse
+     *  whitespace, cap length, fall back when empty. */
+    static String sanitizeDisplay(String s, int cap, String fallback) {
+        if (s == null) return fallback;
+        StringBuilder sb = new StringBuilder();
+        boolean lastSpace = true;
+        for (int i = 0; i < s.length() && sb.length() < cap; i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F) continue;
+            if (Character.isWhitespace(c)) {
+                if (!lastSpace) {
+                    sb.append(' ');
+                    lastSpace = true;
+                }
+                continue;
+            }
+            sb.append(c);
+            lastSpace = false;
+        }
+        String out = sb.toString().trim();
+        return out.isEmpty() ? fallback : out;
+    }
+
+    /** File name is display-only (never used as a path), but keep
+     *  it tame: basename, no controls, capped. */
+    static String sanitizeFileName(String name) {
+        String s = sanitizeDisplay(name, 120, "package.stardock");
+        int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (slash >= 0 && slash + 1 < s.length()) s = s.substring(slash + 1);
+        return s.isEmpty() ? "package.stardock" : s;
+    }
+
+    /**
+     * Manifest entry must stay inside the imported site: relative,
+     * no ".." segment, no drive letter, no NUL. (Importer applies
+     * the same rule to every ZIP entry plus a canonical check.)
+     */
+    static boolean isSafeEntryPath(String name) {
+        if (name == null || name.isEmpty() || name.length() > 512) {
+            return false;
+        }
+        if (name.startsWith("/") || name.indexOf('\0') >= 0) return false;
+        if (name.length() >= 2 && name.charAt(1) == ':'
+                && Character.isLetter(name.charAt(0))) {
+            return false;
+        }
+        int start = 0;
+        while (start <= name.length()) {
+            int slash = name.indexOf('/', start);
+            String seg = slash < 0 ? name.substring(start)
+                    : name.substring(start, slash);
+            if (seg.equals("..")) return false;
+            if (slash < 0) break;
+            start = slash + 1;
+        }
+        return true;
+    }
+
+    private static String str(Map<?, ?> m, String key) {
+        Object v = m.get(key);
+        return v instanceof String ? (String) v : null;
+    }
+
+    private static long num(Map<?, ?> m, String key, long fallback) {
+        Object v = m.get(key);
+        return v instanceof Number ? ((Number) v).longValue() : fallback;
+    }
+
+    // ------------------------------------------------------ tiny JSON
+    // Just enough JSON for protocol headers/manifests: objects,
+    // arrays, strings (with escapes), numbers, true/false/null.
+    // Depth-capped so a hostile header cannot blow the stack.
+
+    static final class Json {
+        private final String s;
+        private int pos;
+
+        private Json(String s) {
+            this.s = s == null ? "" : s;
+        }
+
+        static Object parse(String s) {
+            Json j = new Json(s);
+            Object v = j.value(0);
+            j.ws();
+            if (j.pos != j.s.length()) throw new IllegalArgumentException(
+                    "trailing data");
+            return v;
+        }
+
+        static String quote(String s) {
+            StringBuilder sb = new StringBuilder(s.length() + 2);
+            sb.append('"');
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                switch (c) {
+                    case '"': sb.append("\\\""); break;
+                    case '\\': sb.append("\\\\"); break;
+                    case '\n': sb.append("\\n"); break;
+                    case '\r': sb.append("\\r"); break;
+                    case '\t': sb.append("\\t"); break;
+                    default:
+                        if (c < 0x20) {
+                            sb.append(String.format(
+                                    Locale.ROOT, "\\u%04x", (int) c));
+                        } else {
+                            sb.append(c);
+                        }
+                }
+            }
+            sb.append('"');
+            return sb.toString();
+        }
+
+        private void ws() {
+            while (pos < s.length()) {
+                char c = s.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\n' || c == '\r') pos++;
+                else break;
+            }
+        }
+
+        private char peek() {
+            ws();
+            if (pos >= s.length()) throw new IllegalArgumentException("eof");
+            return s.charAt(pos);
+        }
+
+        private Object value(int depth) {
+            if (depth > 32) throw new IllegalArgumentException("deep");
+            char c = peek();
+            switch (c) {
+                case '{': return object(depth);
+                case '[': return array(depth);
+                case '"': return string();
+                case 't': literal("true"); return Boolean.TRUE;
+                case 'f': literal("false"); return Boolean.FALSE;
+                case 'n': literal("null"); return null;
+                default: return number();
+            }
+        }
+
+        private void literal(String lit) {
+            if (!s.regionMatches(pos, lit, 0, lit.length())) {
+                throw new IllegalArgumentException("literal");
+            }
+            pos += lit.length();
+        }
+
+        private Map<String, Object> object(int depth) {
+            pos++; // {
+            Map<String, Object> map = new LinkedHashMap<>();
+            if (peek() == '}') {
+                pos++;
+                return map;
+            }
+            while (true) {
+                if (peek() != '"') throw new IllegalArgumentException("key");
+                String key = string();
+                if (peek() != ':') throw new IllegalArgumentException(":");
+                pos++;
+                map.put(key, value(depth + 1));
+                char c = peek();
+                if (c == ',') {
+                    pos++;
+                } else if (c == '}') {
+                    pos++;
+                    return map;
+                } else {
+                    throw new IllegalArgumentException(",/}");
+                }
+            }
+        }
+
+        private List<Object> array(int depth) {
+            pos++; // [
+            List<Object> list = new ArrayList<>();
+            if (peek() == ']') {
+                pos++;
+                return list;
+            }
+            while (true) {
+                list.add(value(depth + 1));
+                char c = peek();
+                if (c == ',') {
+                    pos++;
+                } else if (c == ']') {
+                    pos++;
+                    return list;
+                } else {
+                    throw new IllegalArgumentException(",/]");
+                }
+            }
+        }
+
+        private String string() {
+            pos++; // opening quote
+            StringBuilder sb = new StringBuilder();
+            while (pos < s.length()) {
+                char c = s.charAt(pos++);
+                if (c == '"') return sb.toString();
+                if (c == '\\') {
+                    if (pos >= s.length()) break;
+                    char e = s.charAt(pos++);
+                    switch (e) {
+                        case '"': sb.append('"'); break;
+                        case '\\': sb.append('\\'); break;
+                        case '/': sb.append('/'); break;
+                        case 'b': sb.append('\b'); break;
+                        case 'f': sb.append('\f'); break;
+                        case 'n': sb.append('\n'); break;
+                        case 'r': sb.append('\r'); break;
+                        case 't': sb.append('\t'); break;
+                        case 'u':
+                            if (pos + 4 > s.length()) {
+                                throw new IllegalArgumentException("\\u");
+                            }
+                            int code = Integer.parseInt(
+                                    s.substring(pos, pos + 4), 16);
+                            pos += 4;
+                            // Surrogate pair: combine when followed
+                            // by a low-surrogate escape.
+                            if (Character.isHighSurrogate((char) code)
+                                    && pos + 6 <= s.length()
+                                    && s.charAt(pos) == '\\'
+                                    && s.charAt(pos + 1) == 'u') {
+                                int lo = Integer.parseInt(
+                                        s.substring(pos + 2, pos + 6), 16);
+                                if (Character.isLowSurrogate((char) lo)) {
+                                    pos += 6;
+                                    sb.appendCodePoint(Character
+                                            .toCodePoint((char) code,
+                                                    (char) lo));
+                                    break;
+                                }
+                            }
+                            sb.append((char) code);
+                            break;
+                        default:
+                            throw new IllegalArgumentException("escape");
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new IllegalArgumentException("unterminated string");
+        }
+
+        private Number number() {
+            int start = pos;
+            while (pos < s.length()) {
+                char c = s.charAt(pos);
+                if ((c >= '0' && c <= '9') || c == '-' || c == '+'
+                        || c == '.' || c == 'e' || c == 'E') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+            if (start == pos) throw new IllegalArgumentException("number");
+            try {
+                return Double.parseDouble(s.substring(start, pos));
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("number");
+            }
+        }
+    }
+}

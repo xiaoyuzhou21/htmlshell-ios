@@ -1,5 +1,19 @@
-// 星坞 StarDock v3.7 — HTML runner shell
+// 星坞 StarDock v3.8 — HTML runner shell
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial License 1.0.0 (commercial use requires written permission from the author)
+// v3.8 快捷导入 + 多种连接方式：stardock:// 深链（import?url= /
+// import?text= / import?html=，可带 name= 预选新建配置；join?host=&
+// port=&code= 联机邀请）一键进导入/加入确认页，绝不静默安装——
+// .stardock 包的权限确认弹窗照常在导入管线内弹出；文档类型关联
+// .stardock/.html/.zip/.htmlshell/文件夹「用星坞打开」走同一确认页。
+// LAN 界面新增连接方式选择（自动发现/扫码/手动 IP+配对码/热点
+// 直连引导/USB 传文件兜底），记住上次方式、失败推荐下一种；房主
+// 显示 IP:端口 + 联机二维码。实现见 HSLAN.h/.m 与 handleDeepLinkURL。
+// v3.7 DevPush 电脑推送接收（试验性）：前台 Bonjour
+// _stardock-dev._tcp 广播 + TCP 监听，dev-push 头弹窗确认
+// （名称/来源/大小/manifest 权限）后才收文件体，SHA-256 校验后
+// 导入 .stardock/ZIP 并立即打开，同 projectId 覆盖保数据；
+// 已授权 sender+project 的 hot 热同步自动接收刷新；扫码
+// stardock://import?url= 确认后下载导入。实现见 HSDevPush.h/.m。
 // v3.7 .stardock 包格式：ZIP + 根目录 manifest.json（formatVersion=1，
 // name/version/author/description/icon/entry/permissions/lan/
 // minAppVersion/themeColor）；导入前弹窗确认（图标/名称/版本/作者/
@@ -98,6 +112,7 @@
 #import <stdlib.h>
 #import "unzip_min.h"
 #import "HSLAN.h"
+#import "HSDevPush.h"
 #import "zip_min.h"
 
 #pragma mark - Language policy (Chinese default, v3.2.1)
@@ -1873,6 +1888,12 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 @property (nonatomic, weak) ShellViewController *shell;
 @property (nonatomic, copy) NSString *initialAction;
 @property (nonatomic, strong) NSURL *externalURL;
+// v3.8 deep-link sources (stardock://import?...). Exactly one of
+// externalURL / deepLinkRemoteURL / deepLinkText is set; all three
+// land on the same confirm-first sheet, never a silent install.
+@property (nonatomic, strong) NSURL *deepLinkRemoteURL; // http(s) download
+@property (nonatomic, copy) NSString *deepLinkText;     // inline HTML
+@property (nonatomic, copy) NSString *deepLinkName;     // name= suggestion
 @end
 @interface SettingsViewController : UIViewController
 @property (nonatomic, weak) ShellViewController *shell;
@@ -1997,10 +2018,16 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)restoreBackupForProfile:(NSDictionary *)profile;
 - (void)presentImportSheet;
 - (void)presentImportSheetWithExternalURL:(NSURL *)url;
+// v3.8 stardock:// deep links (import / join). Returns YES when the
+// link was recognised (including a shown error); NO for other URLs.
+- (BOOL)handleDeepLinkURL:(NSURL *)url;
 - (void)presentProfileManager;
 - (void)presentSettings;
 - (void)presentTools;
 - (void)presentLAN; // v3.6 experimental LAN panel
+- (void)presentDevPush; // v3.7 DevPush receiver panel
+// stardock://import?url=<http://LAN-IP:port/d/token> (QR channel)
+- (void)handleDevPushImportURL:(NSURL *)url;
 // v3.7 .stardock package permissions: undeclared = denied.
 // Non-package profiles always pass. check* also tells the user.
 - (BOOL)packageAllowsPermission:(NSString *)permission;
@@ -2705,7 +2732,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                             @"pkgDescription", @"pkgEntry",
                             @"pkgPermissions", @"pkgLan",
                             @"pkgMinAppVersion", @"pkgThemeColor",
-                            @"pkgIconPath"]) {
+                            @"pkgIconPath", @"devProjectId",
+                            @"devProjectName", @"devSender"]) {
         if (profile[key]) meta[key] = profile[key];
     }
     NSData *data = [NSJSONSerialization dataWithJSONObject:meta
@@ -2765,7 +2793,9 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
                                      @"pkgFormatVersion", @"pkgName", @"pkgVersion",
                                      @"pkgAuthor", @"pkgDescription", @"pkgEntry",
                                      @"pkgPermissions", @"pkgLan", @"pkgMinAppVersion",
-                                     @"pkgThemeColor", @"pkgIconPath"]) {
+                                     @"pkgThemeColor", @"pkgIconPath",
+                                     @"devProjectId", @"devProjectName",
+                                     @"devSender"]) {
                 if (meta[key]) p[key] = meta[key];
             }
             [self.profiles addObject:p];
@@ -3226,6 +3256,8 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
             };
         [self updateLANPill];
     }
+    // v3.7 DevPush receiver: foreground Bonjour + TCP push import.
+    [self setupDevPush];
     [self installSuspendedBar];
     // Cold start (process was killed / first launch): land on the
     // guide/profile Home page, never auto-jump back into the last
@@ -3282,6 +3314,9 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     [_dockTimer invalidate];
 }
 - (void)appDidEnterBackground {
+    // DevPush listens in the foreground only: stop broadcasting and
+    // cancel any pending confirm/transfer cleanly.
+    [HSDevPushManager.sharedManager stopForBackground];
     // Clean backgrounding: a later system kill is normal, not a crash.
     [NSUserDefaults.standardUserDefaults setBool:NO
                                           forKey:@"shell.sessionRunning"];
@@ -3309,6 +3344,7 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
     [self saveInteractionState];
     [self saveProfiles];
     [HSLANManager.sharedManager disconnect]; // v3.6: say bye, clean up
+    [HSDevPushManager.sharedManager stopForBackground];
     [NSUserDefaults.standardUserDefaults setBool:NO
                                           forKey:@"shell.sessionRunning"];
     [NSUserDefaults.standardUserDefaults synchronize];
@@ -3317,6 +3353,9 @@ static NSString *HSIOSVersionFromReleaseAssets(id assets) {
 - (void)appDidBecomeActive {
     [NSUserDefaults.standardUserDefaults setBool:YES
                                           forKey:@"shell.sessionRunning"];
+    // Foreground restore: re-broadcast DevPush (Wi-Fi/address may
+    // have changed while backgrounded) before anything can early-out.
+    [HSDevPushManager.sharedManager refreshBroadcast];
     [self dockWakeBright];
     if (self.importInProgress) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -6879,6 +6918,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         error = ShellError([NSString stringWithFormat:
                             NSLocalizedString(@"这个星坞包需要星坞 %@ 或更高版本（当前 %@），已取消导入，原内容未动。", nil),
                             minVersion, appVersion]);
+                    } else if ([options[@"skipPackageConfirmation"] boolValue]) {
+                        // DevPush confirm already showed name/source/
+                        // size/manifest permissions before receiving.
                     } else if (![self askPackageImportConfirmation:pkgManifest
                                                            staging:staging
                                                          presenter:presenter]) {
@@ -8281,6 +8323,380 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     return nil;
 }
 
+#pragma mark DevPush receiver (v3.7, experimental)
+
+- (void)setupDevPush {
+    HSDevPushManager *manager = HSDevPushManager.sharedManager;
+    __weak typeof(self) weakSelf = self;
+    manager.onConfirmRequest = ^(NSDictionary *header, NSString *peerIP,
+                                 void (^decision)(BOOL, BOOL)) {
+        [weakSelf devPushConfirmRequest:header peerIP:peerIP
+                               decision:decision];
+    };
+    manager.onFileReady = ^(NSString *filePath, NSDictionary *header,
+                            void (^completion)(BOOL, NSString *)) {
+        [weakSelf devPushFileReady:filePath header:header
+                        completion:completion];
+    };
+    manager.onNotice = ^(NSString *text, BOOL success) {
+        [weakSelf showToast:text success:success];
+        HSLog(@"DevPush: %@", text);
+    };
+    manager.onErrorAlert = ^(NSString *title, NSString *message) {
+        HSLog(@"DevPush error: %@ %@", title, message);
+        [weakSelf showAlertWithTitle:title message:message];
+    };
+    [manager startIfEnabled];
+    HSLog(NSLocalizedString(@"DevPush 接收服务%@，手动地址 %@",
+                            nil),
+          manager.enabled ? NSLocalizedString(@"已开启", nil)
+                          : NSLocalizedString(@"已关闭", nil),
+          manager.manualAddress ?: NSLocalizedString(@"(无)", nil));
+}
+- (NSDictionary *)profileForDevProjectId:(NSString *)projectId {
+    if (!projectId.length) return nil;
+    for (NSDictionary *p in self.profiles) {
+        if ([p[@"devProjectId"] isEqualToString:projectId]) return p;
+    }
+    return nil;
+}
+// Push confirmation: name / source / size / manifest permissions are
+// shown before a single body byte is received (manager enforces the
+// ordering and the 60s confirm timeout).
+- (void)devPushConfirmRequest:(NSDictionary *)header
+                       peerIP:(NSString *)peerIP
+                     decision:(void (^)(BOOL accept, BOOL remember))decision {
+    if (self.importInProgress) {
+        [self showToast:NSLocalizedString(@"已有导入正在进行，已拒绝这次推送", nil)];
+        decision(NO, NO);
+        return;
+    }
+    NSString *name = header[@"name"] ?: @"";
+    NSString *sender = [header[@"sender"] length]
+        ? header[@"sender"] : NSLocalizedString(@"未知电脑", nil);
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    [lines addObject:[NSString stringWithFormat:
+        NSLocalizedString(@"来源：%@（%@）", nil), sender, peerIP ?: @""]];
+    [lines addObject:[NSString stringWithFormat:
+        NSLocalizedString(@"文件：%@ · %@", nil),
+        header[@"fileName"] ?: @"",
+        HSByteString([header[@"size"] unsignedLongLongValue])]];
+    NSDictionary *manifest = [header[@"manifest"]
+        isKindOfClass:NSDictionary.class] ? header[@"manifest"] : nil;
+    if (manifest) {
+        NSArray<NSString *> *permissions =
+            header[@"manifestPermissions"] ?: @[];
+        if (permissions.count) {
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (NSString *perm in permissions)
+                [names addObject:HSPackagePermissionDisplayName(perm)];
+            [lines addObject:[NSString stringWithFormat:
+                NSLocalizedString(@"申请权限：%@", nil),
+                [names componentsJoinedByString:
+                    NSLocalizedString(@"、", nil)]]];
+        } else {
+            [lines addObject:NSLocalizedString(@"申请权限：无", nil)];
+        }
+        if ([manifest[@"version"] isKindOfClass:NSString.class] &&
+            [manifest[@"version"] length])
+            [lines addObject:[NSString stringWithFormat:
+                NSLocalizedString(@"版本 %@", nil), manifest[@"version"]]];
+    }
+    if ([self profileForDevProjectId:header[@"projectId"]]) {
+        [lines addObject:NSLocalizedString(@"这是已导入项目的更新：覆盖站点文件，配置与网页数据保留。", nil)];
+    }
+    if ([header[@"hot"] boolValue]) {
+        [lines addObject:NSLocalizedString(@"电脑请求热同步：授权后该电脑+项目更新将自动接收并刷新。", nil)];
+    }
+    [lines addObject:NSLocalizedString(@"⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 接收敏感内容。", nil)];
+    HSLog(NSLocalizedString(@"DevPush 收到推送请求「%@」来自 %@ (%@) %@",
+                            nil),
+          name, sender, peerIP ?: @"",
+          HSByteString([header[@"size"] unsignedLongLongValue]));
+    [self enqueueModal:^(void (^done)(void)) {
+        __block BOOL decided = NO;
+        void (^finish)(BOOL, BOOL) = ^(BOOL accept, BOOL remember) {
+            if (decided) return;
+            decided = YES;
+            decision(accept, remember);
+            done();
+        };
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:[NSString stringWithFormat:
+                NSLocalizedString(@"电脑推送「%@」", nil), name]
+                             message:[lines componentsJoinedByString:@"\n"]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"拒绝", nil)
+                      style:UIAlertActionStyleCancel
+                    handler:^(UIAlertAction *a) { finish(NO, NO); }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"接收，今后自动同步", nil)
+                      style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) { finish(YES, YES); }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"接收并打开", nil)
+                      style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) { finish(YES, NO); }]];
+        UIViewController *top = [self topmostViewController];
+        [top presentViewController:alert animated:YES completion:nil];
+        // Match the manager's 60s confirm timeout so a stale dialog
+        // never outlives the connection it belongs to.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(58 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (decided) return;
+            [alert dismissViewControllerAnimated:YES completion:nil];
+            finish(NO, NO);
+        });
+    }];
+}
+// A SHA-256-verified push file: import into the same profile for a
+// known projectId (overwrite keeps config + website data), else a
+// new profile; then open it (hot auto-sync of a background profile
+// only toasts, never yanks the user away from what they are viewing).
+- (void)devPushFileReady:(NSString *)filePath
+                  header:(NSDictionary *)header
+              completion:(void (^)(BOOL, NSString *))completion {
+    NSDictionary *existing =
+        [self profileForDevProjectId:header[@"projectId"]];
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    if (existing) options[@"targetID"] = existing[@"id"];
+    else options[@"newProfileName"] = header[@"name"] ?: @"";
+    options[@"sourceName"] = header[@"fileName"] ?: @"";
+    // Permissions were already shown in the push confirmation when
+    // the header carried a manifest; without one, the import engine
+    // still shows the package confirmation from the file itself.
+    options[@"skipPackageConfirmation"] =
+        @([header[@"manifest"] isKindOfClass:NSDictionary.class]);
+    BOOL hot = [header[@"hot"] boolValue];
+    BOOL autoSync = [header[@"autoSync"] boolValue];
+    NSString *currentBefore = self.currentProfileID;
+    ImportJob *job = [[ImportJob alloc] init];
+    __weak typeof(self) weakSelf = self;
+    [self runImportWithSourceURL:[NSURL fileURLWithPath:filePath]
+                         options:options job:job presenter:nil
+                      completion:^(BOOL ok, NSDictionary *report,
+                                   NSError *error) {
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) { completion(ok, error.localizedDescription); return; }
+        if (!ok) {
+            NSString *message = error.localizedDescription
+                ?: NSLocalizedString(@"导入失败，原站点未动。", nil);
+            HSLog(NSLocalizedString(@"DevPush 导入失败：%@", nil), message);
+            [self2 showAlertWithTitle:NSLocalizedString(@"推送导入失败", nil)
+                              message:[NSString stringWithFormat:
+                NSLocalizedString(@"%@\n\n原站点没有被改动。请在电脑上重新推送。", nil),
+                message]];
+            completion(NO, message);
+            return;
+        }
+        NSString *profileID = report[@"profileID"];
+        for (NSMutableDictionary *p in self2.profiles) {
+            if ([p[@"id"] isEqualToString:profileID]) {
+                p[@"devProjectId"] = header[@"projectId"] ?: @"";
+                p[@"devProjectName"] = header[@"name"] ?: @"";
+                p[@"devSender"] = header[@"sender"] ?: @"";
+                if ([header[@"name"] length] &&
+                    ![p[@"name"] isEqualToString:header[@"name"]])
+                    p[@"name"] = header[@"name"];
+                [self2 writeProfileMeta:p];
+            }
+        }
+        [self2 saveProfiles];
+        HSLog(NSLocalizedString(@"DevPush 已导入「%@」到配置 %@（hot=%@ auto=%@）",
+                                nil),
+              header[@"name"], profileID,
+              hot ? @"YES" : @"NO", autoSync ? @"YES" : @"NO");
+        completion(YES, nil);
+        if ([profileID isEqualToString:currentBefore]) {
+            // runImport already reloaded the current profile page.
+            [self2 showToast:[NSString stringWithFormat:
+                NSLocalizedString(@"已同步「%@」并刷新", nil),
+                header[@"name"]] success:YES];
+        } else if (hot && autoSync) {
+            [self2 showToast:[NSString stringWithFormat:
+                NSLocalizedString(@"已自动同步「%@」", nil),
+                header[@"name"]] success:YES];
+        } else {
+            [self2 showToast:[NSString stringWithFormat:
+                NSLocalizedString(@"已接收「%@」，正在打开", nil),
+                header[@"name"]] success:YES];
+            void (^open)(void) = ^{ [self2 switchToProfileID:profileID]; };
+            if (self2.presentedViewController) {
+                [self2 dismissViewControllerAnimated:YES completion:open];
+            } else {
+                open();
+            }
+        }
+    }];
+}
+- (void)presentDevPush {
+    HSLog(NSLocalizedString(@"打开电脑推送接收（试验性）", nil));
+    HSDevPushViewController *panel = [[HSDevPushViewController alloc] init];
+    panel.showsCloseButton = YES;
+    [self presentSheet:panel];
+}
+
+#pragma mark DevPush QR import (stardock://import?url=, v3.7)
+
+// System-camera scan of the desktop's one-time LAN link. Confirm the
+// source first, then download (200MB cap, LAN hosts only), then run
+// the normal import engine (package confirmation included) and open.
+- (void)handleDevPushImportURL:(NSURL *)url {
+    NSURLComponents *components =
+        [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSString *inner = nil;
+    for (NSURLQueryItem *item in components.queryItems) {
+        if ([item.name isEqualToString:@"url"]) inner = item.value;
+    }
+    NSURL *downloadURL = inner.length ? [NSURL URLWithString:inner] : nil;
+    BOOL schemeOK = [downloadURL.scheme isEqualToString:@"http"] ||
+                    [downloadURL.scheme isEqualToString:@"https"];
+    if (![url.host isEqualToString:@"import"] || !downloadURL || !schemeOK ||
+        ![HSDevPushManager isLANHost:downloadURL.host]) {
+        [self showAlertWithTitle:NSLocalizedString(@"扫码导入链接无效", nil)
+                         message:NSLocalizedString(@"只接受同一局域网电脑生成的 stardock://import 链接。请确认手机与电脑在同一 Wi-Fi，在电脑上重新生成二维码再扫。", nil)];
+        return;
+    }
+    if (self.importInProgress) {
+        [self showToast:NSLocalizedString(@"已有导入正在进行，请等它完成后再扫码", nil)];
+        return;
+    }
+    NSString *source = downloadURL.port
+        ? [NSString stringWithFormat:@"%@:%@", downloadURL.host,
+                                     downloadURL.port]
+        : downloadURL.host;
+    HSLog(NSLocalizedString(@"DevPush 扫码导入请求，来源 %@", nil), source);
+    [self enqueueModal:^(void (^done)(void)) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"扫码导入", nil)
+                             message:[NSString stringWithFormat:
+                NSLocalizedString(@"来源：%@\n下载后校验并导入，导入前会再显示包权限确认。链接一次性、10 分钟过期。\n⚠️ 试验性功能：局域网明文传输，勿在公共 Wi-Fi 使用。", nil),
+                source]
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"取消", nil)
+                      style:UIAlertActionStyleCancel
+                    handler:^(UIAlertAction *a) { done(); }]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"下载并导入", nil)
+                      style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+                        done();
+                        [self downloadDevPushURL:downloadURL];
+                    }]];
+        [[self topmostViewController] presentViewController:alert
+                                                   animated:YES
+                                                 completion:nil];
+    }];
+}
+- (void)downloadDevPushURL:(NSURL *)downloadURL {
+    [self showToast:NSLocalizedString(@"正在下载扫码导入文件…", nil)];
+    NSURLSessionConfiguration *cfg =
+        [NSURLSessionConfiguration defaultSessionConfiguration];
+    cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    cfg.URLCache = nil;
+    cfg.timeoutIntervalForRequest = 60;
+    cfg.timeoutIntervalForResource = 300;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionDownloadTask *task = [session
+        downloadTaskWithURL:downloadURL
+          completionHandler:^(NSURL *location, NSURLResponse *response,
+                              NSError *error) {
+        [session finishTasksAndInvalidate];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self2 = weakSelf;
+            if (!self2) return;
+            NSString *fail = nil;
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
+            if (error || !location) {
+                fail = [NSString stringWithFormat:
+                    NSLocalizedString(@"下载失败：%@", nil),
+                    error.localizedDescription
+                        ?: NSLocalizedString(@"未知错误", nil)];
+            } else if (http && (http.statusCode < 200 ||
+                                http.statusCode >= 300)) {
+                fail = [NSString stringWithFormat:
+                    NSLocalizedString(@"下载失败：服务器返回 %ld（链接可能已过期或已被下载）", nil),
+                    (long)http.statusCode];
+            } else if (response.expectedContentLength > HSDevPushMaxBytes) {
+                fail = NSLocalizedString(@"文件超过 200MB 上限，已取消导入。", nil);
+            }
+            if (fail) {
+                HSLog(NSLocalizedString(@"DevPush 扫码下载失败：%@", nil), fail);
+                [self2 showAlertWithTitle:NSLocalizedString(@"扫码导入失败", nil)
+                                  message:[NSString stringWithFormat:
+                    NSLocalizedString(@"%@\n\n请确认手机与电脑在同一 Wi-Fi、路由器未开 AP 隔离，在电脑上重新生成二维码再扫。", nil),
+                    fail]];
+                return;
+            }
+            NSString *name = response.suggestedFilename;
+            if (!name.length) name = downloadURL.lastPathComponent;
+            NSString *ext = name.pathExtension.lowercaseString;
+            if (![@[@"stardock", @"zip", @"html", @"htm"]
+                    containsObject:ext]) {
+                ext = @"stardock";
+                name = [name stringByAppendingPathExtension:ext];
+            }
+            NSString *tmp = [NSTemporaryDirectory()
+                stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"devpush-qr-%@.%@",
+                     [NSUUID.UUID.UUIDString substringToIndex:8], ext]];
+            NSFileManager *fm = NSFileManager.defaultManager;
+            [fm removeItemAtPath:tmp error:nil];
+            if (![fm moveItemAtPath:location.path toPath:tmp error:nil]) {
+                [self2 showAlertWithTitle:NSLocalizedString(@"扫码导入失败", nil)
+                                  message:NSLocalizedString(@"保存下载文件失败，请重新生成二维码再扫。", nil)];
+                return;
+            }
+            unsigned long long size = [[fm attributesOfItemAtPath:tmp
+                                                            error:nil]
+                [NSFileSize] unsignedLongLongValue];
+            if (size == 0 || size > (unsigned long long)HSDevPushMaxBytes) {
+                [fm removeItemAtPath:tmp error:nil];
+                [self2 showAlertWithTitle:NSLocalizedString(@"扫码导入失败", nil)
+                                  message:NSLocalizedString(@"下载文件为空或超过 200MB 上限，已取消导入。", nil)];
+                return;
+            }
+            HSLog(NSLocalizedString(@"DevPush 扫码下载完成 %@ %@，开始导入", nil),
+                  name, HSByteString(size));
+            ImportJob *job = [[ImportJob alloc] init];
+            [self2 runImportWithSourceURL:[NSURL fileURLWithPath:tmp]
+                                  options:@{@"newProfileName": @""}
+                                      job:job presenter:nil
+                               completion:^(BOOL ok, NSDictionary *report,
+                                            NSError *importError) {
+                [fm removeItemAtPath:tmp error:nil];
+                if (!ok) {
+                    [self2 showAlertWithTitle:
+                        NSLocalizedString(@"扫码导入失败", nil)
+                                      message:[NSString stringWithFormat:
+                        NSLocalizedString(@"%@\n\n原站点没有被改动。请在电脑上重新生成二维码再扫。", nil),
+                        importError.localizedDescription
+                            ?: NSLocalizedString(@"导入失败", nil)]];
+                    return;
+                }
+                NSString *profileID = report[@"profileID"];
+                [self2 showToast:[NSString stringWithFormat:
+                    NSLocalizedString(@"已导入「%@」，正在打开", nil),
+                    report[@"profileName"] ?: @""] success:YES];
+                void (^open)(void) = ^{
+                    [self2 switchToProfileID:profileID];
+                };
+                if (self2.presentedViewController) {
+                    [self2 dismissViewControllerAnimated:YES
+                                              completion:open];
+                } else {
+                    open();
+                }
+            }];
+        });
+    }];
+    [task resume];
+}
+
 #pragma mark Presentation
 
 - (void)presentSheet:(UIViewController *)vc {
@@ -8431,6 +8847,159 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     importVC.shell = self;
     importVC.externalURL = url;
     [self presentSheet:importVC];
+}
+#pragma mark Deep links (v3.8, stardock://)
+
+// Supported forms (all confirm-first, nothing installs or joins
+// silently):
+//   stardock://import?url=<https://.../site.zip|.stardock|.html>
+//   stardock://import?text=<HTML code or an http(s) link>
+//   stardock://import?html=<HTML code>        (alias of text=)
+//   ...&name=<suggested new-profile name>     (optional, import only)
+//   stardock://join?host=<ip>&port=<n>&code=<4 digits>&room=<name>
+// A deep link can never name a local file path: files arrive via
+// 打开方式 / share sheet (document types), not via URL parameters.
+- (BOOL)handleDeepLinkURL:(NSURL *)url {
+    // stardock:// (main app) or stardock<N>:// (clone builds).
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    BOOL schemeOK = [scheme isEqualToString:@"stardock"] ||
+        ([scheme hasPrefix:@"stardock"] && scheme.length > 8 &&
+         [scheme substringFromIndex:8].integerValue > 0);
+    if (!schemeOK) return NO;
+    NSString *host = url.host.lowercaseString ?: @"";
+    // Log the action only: query values may carry tokens or code.
+    HSLog(NSLocalizedString(@"收到深链 stardock://%@", nil), host);
+    if ([host isEqualToString:@"join"]) {
+        [self handleJoinDeepLinkURL:url];
+        return YES;
+    }
+    if (![host isEqualToString:@"import"]) {
+        [self showAlertWithTitle:NSLocalizedString(@"这个深链不支持", nil)
+            message:NSLocalizedString(@"星坞深链只有两种：stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间。", nil)];
+        return YES;
+    }
+    NSURLComponents *components =
+        [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    NSMutableDictionary<NSString *, NSString *> *params =
+        [NSMutableDictionary dictionary];
+    for (NSURLQueryItem *item in components.queryItems) {
+        if (item.name.length && item.value && !params[item.name])
+            params[item.name] = item.value;
+    }
+    if (params[@"file"] || params[@"path"]) {
+        [self showAlertWithTitle:NSLocalizedString(@"深链不能指定本机文件", nil)
+            message:NSLocalizedString(@"出于安全，深链不读取本机文件路径。请在文件 App 里对 .stardock / .zip / .html 文件选「用星坞打开」，或用 stardock://import?url=下载链接。", nil)];
+        return YES;
+    }
+    ImportViewController *importVC = [[ImportViewController alloc] init];
+    importVC.shell = self;
+    NSString *name = [params[@"name"]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (name.length > 40) name = [name substringToIndex:40];
+    importVC.deepLinkName = name.length ? name : nil;
+    NSString *urlParam = [params[@"url"]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *textParam = params[@"text"] ?: params[@"html"];
+    if (urlParam.length) {
+        NSURL *remote = urlParam.length <= 4096
+            ? [NSURL URLWithString:urlParam] : nil;
+        BOOL okScheme = [remote.scheme.lowercaseString
+                             isEqualToString:@"http"] ||
+                        [remote.scheme.lowercaseString
+                             isEqualToString:@"https"];
+        if (!remote || !okScheme || !remote.host.length) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                message:NSLocalizedString(@"stardock://import?url= 后面要跟 http/https 开头的 .zip、.stardock 或 .html 下载链接（记得对链接做 URL 编码）。", nil)];
+            return YES;
+        }
+        importVC.deepLinkRemoteURL = remote;
+    } else if (textParam.length) {
+        NSString *trimmed = [textParam
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if (([trimmed hasPrefix:@"http://"] ||
+             [trimmed hasPrefix:@"https://"]) &&
+            ![trimmed containsString:@" "] &&
+            ![trimmed containsString:@"\n"]) {
+            NSURL *remote = [NSURL URLWithString:trimmed];
+            if (!remote.host.length) {
+                [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                    message:NSLocalizedString(@"text= 里的链接打不开，请检查后重试，或改用 url= 参数。", nil)];
+                return YES;
+            }
+            importVC.deepLinkRemoteURL = remote;
+        } else if (trimmed.length > 2000000) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链内容太长", nil)
+                message:NSLocalizedString(@"text= 里的 HTML 超过 200 万字符，深链装不下。请把站点打成 .zip / .stardock 后用 url= 下载链接导入。", nil)];
+            return YES;
+        } else if (![trimmed containsString:@"<"]) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链内容看不懂", nil)
+                message:NSLocalizedString(@"text= 里既不是 http/https 链接，也不像 HTML 代码。请检查深链，或在星坞里点导入手动粘贴。", nil)];
+            return YES;
+        } else {
+            importVC.deepLinkText = trimmed;
+        }
+    } else {
+        [self showAlertWithTitle:NSLocalizedString(@"深链缺少内容", nil)
+            message:NSLocalizedString(@"用法：stardock://import?url=下载链接，或 stardock://import?text=HTML代码（参数值要做 URL 编码）。", nil)];
+        return YES;
+    }
+    [self flushPageDataWithReason:NSLocalizedString(@"导入", nil)
+              blurActiveElement:NO completion:nil];
+    [self presentSheet:importVC];
+    return YES;
+}
+- (void)handleJoinDeepLinkURL:(NSURL *)url {
+    NSDictionary *params =
+        [HSLANManager joinParametersFromURLString:url.absoluteString];
+    if (!params) {
+        [self showAlertWithTitle:NSLocalizedString(@"联机深链无效", nil)
+            message:NSLocalizedString(@"stardock://join 需要 host、port 和 code 三个参数（房主联机页的二维码/加入链接里都有）。也可以打开局域网联机，扫码或手动输入。", nil)];
+        return;
+    }
+    if (![self checkPackagePermissionWithAlert:@"lan"]) return;
+    HSLANManager *manager = HSLANManager.sharedManager;
+    if (![manager.state isEqualToString:@"idle"]) {
+        [self showAlertWithTitle:NSLocalizedString(@"已经在联机中", nil)
+            message:NSLocalizedString(@"先在局域网联机页断开当前房间，再点加入链接加入别的房间。", nil)];
+        return;
+    }
+    NSString *room = [params[@"room"] length]
+        ? params[@"room"] : params[@"host"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"加入「%@」？", nil), room]
+        message:[NSString stringWithFormat:
+            NSLocalizedString(@"地址 %@:%ld，配对码已自动填好。确认是房主发给你的链接再加入。", nil),
+            params[@"host"], (long)[params[@"port"] integerValue]]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+                  style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"加入", nil)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+        [NSUserDefaults.standardUserDefaults
+            setObject:@"qr" forKey:@"lan.connectMethod"];
+        [HSLANManager.sharedManager joinHost:params[@"host"]
+                                        port:[params[@"port"] integerValue]
+                                        code:params[@"code"]
+                                    roomName:params[@"room"]];
+        // Let the alert finish dismissing before presenting the
+        // LAN sheet, or UIKit drops the presentation.
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf presentLAN];
+        });
+    }]];
+    [[self topmostViewController] presentViewController:alert
+                                               animated:YES
+                                             completion:nil];
 }
 - (void)sheetDidDismiss {
     if (_pendingTeachLight) {
@@ -9250,7 +9819,9 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.view.backgroundColor = HSBgBase();
     HSInstallGradientBackground(self.view); // v3.3 design gradient
     HSApplyMaxContentSize(self.view);
-    self.title = self.externalURL ? NSLocalizedString(@"确认导入", nil) : NSLocalizedString(@"导入到当前配置", nil);
+    BOOL hasExternalSource = self.externalURL || self.deepLinkRemoteURL ||
+                             self.deepLinkText.length;
+    self.title = hasExternalSource ? NSLocalizedString(@"确认导入", nil) : NSLocalizedString(@"导入到当前配置", nil);
     self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc]
         initWithTitle:NSLocalizedString(@"关闭", nil) style:UIBarButtonItemStylePlain
                target:self action:@selector(closeTapped)];
@@ -9262,8 +9833,15 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self buildProgressView];
     [self buildResultView];
     [self showState:self.optionsView];
-    if (self.externalURL) {
+    if (hasExternalSource) {
         [self updateTargetLabel];
+        if (self.deepLinkName.length) {
+            // name= suggestion: pre-select 新建配置 with the name
+            // filled in; the user can still switch back to overwrite.
+            self.nameFieldForNew.text = self.deepLinkName;
+            self.targetModeSeg.selectedSegmentIndex = 1;
+            [self targetModeChanged];
+        }
     } else if (self.initialAction) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                      (int64_t)(0.5 * NSEC_PER_SEC)),
@@ -9328,18 +9906,46 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.nameFieldForNew.hidden = YES;
     [self.optionsView addSubview:self.nameFieldForNew];
     y += 0; // height added when shown via relayout
-    if (self.externalURL) {
+    if (self.externalURL || self.deepLinkRemoteURL ||
+        self.deepLinkText.length) {
+        // Confirm-first source card for 打开方式 files and for
+        // stardock://import deep links alike: nothing downloads or
+        // installs until 确认导入 is tapped, and a .stardock package
+        // still gets its permission dialog inside the pipeline.
         UIView *fileCard = HSCardView();
         fileCard.frame = CGRectMake(0, y + 12, w, 76);
-        UILabel *fileName = HSLabel(self.externalURL.lastPathComponent,
+        NSString *sourceTitle;
+        NSString *sourceDetail;
+        if (self.externalURL) {
+            sourceTitle = self.externalURL.lastPathComponent;
+            BOOL scoped = [self.externalURL
+                startAccessingSecurityScopedResource];
+            NSDictionary *attrs = [NSFileManager.defaultManager
+                attributesOfItemAtPath:self.externalURL.path error:nil];
+            if (scoped)
+                [self.externalURL stopAccessingSecurityScopedResource];
+            sourceDetail = [NSString stringWithFormat:
+                NSLocalizedString(@"%@ · 导入会整包替换目标配置的站点（保留上一版可恢复）", nil),
+                HSByteString([attrs[NSFileSize] unsignedLongLongValue])];
+        } else if (self.deepLinkRemoteURL) {
+            sourceTitle = self.deepLinkRemoteURL.lastPathComponent.length
+                ? self.deepLinkRemoteURL.lastPathComponent
+                : self.deepLinkRemoteURL.host;
+            sourceDetail = [NSString stringWithFormat:
+                NSLocalizedString(@"来自深链：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装", nil),
+                self.deepLinkRemoteURL.host ?: @""];
+        } else {
+            sourceTitle = NSLocalizedString(@"深链里的 HTML 代码", nil);
+            sourceDetail = [NSString stringWithFormat:
+                NSLocalizedString(@"共 %lu 个字符 · 点确认后存为目标配置的 index.html 并可打开", nil),
+                (unsigned long)self.deepLinkText.length];
+        }
+        UILabel *fileName = HSLabel(sourceTitle,
                                     16, UIFontWeightSemibold, HSTextPrimary());
+        fileName.numberOfLines = 1;
         fileName.frame = CGRectMake(16, 12, w - 32, 22);
         [fileCard addSubview:fileName];
-        NSDictionary *attrs = [NSFileManager.defaultManager
-            attributesOfItemAtPath:self.externalURL.path error:nil];
-        UILabel *fileDetail = HSLabel([NSString stringWithFormat:
-            NSLocalizedString(@"%@ · 导入会整包替换目标配置的站点（保留上一版可恢复）", nil),
-            HSByteString([attrs[NSFileSize] unsignedLongLongValue])],
+        UILabel *fileDetail = HSLabel(sourceDetail,
             13, UIFontWeightRegular, HSTextSecondary());
         fileDetail.frame = CGRectMake(16, 38, w - 32, 32);
         [fileCard addSubview:fileDetail];
@@ -9424,7 +10030,7 @@ static UILabel *HSSectionTitle(NSString *title) {
         y += 52 + 8;
     }
     UILabel *footnote = HSLabel(
-        NSLocalizedString(@"ZIP/.stardock/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 分享 .html/.zip/.stardock 进来（会先确认）。", nil),
+        NSLocalizedString(@"ZIP/.stardock/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 用星坞打开 .html/.zip/.stardock，或点 stardock://import 深链进来（都会先确认，不静默安装）。", nil),
         12, UIFontWeightRegular, HSTextSecondary());
     footnote.frame = CGRectMake(0, y, w, 54);
     [self.optionsView addSubview:footnote];
@@ -9556,7 +10162,11 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.optionsView.frame = f;
     self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width,
                                              f.size.height + 24);
-    if (newProfile) [self.nameFieldForNew becomeFirstResponder];
+    // Only grab focus on a user tap (view on screen); the deep-link
+    // name= pre-selection runs in viewDidLoad and must not pop the
+    // keyboard over the confirmation sheet.
+    if (newProfile && self.view.window)
+        [self.nameFieldForNew becomeFirstResponder];
 }
 - (void)closeTapped {
     [self dismissViewControllerAnimated:YES completion:^{
@@ -9748,8 +10358,20 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self presentViewController:nav animated:YES completion:nil];
 }
 - (void)confirmExternalTapped {
-    self.pendingKind = @"external";
-    [self startImportWithURL:self.externalURL];
+    // The tap on 确认导入 is the consent step for files and deep
+    // links alike; package permissions are confirmed again inside
+    // the import pipeline before anything is swapped in.
+    if (self.deepLinkRemoteURL) {
+        self.pendingKind = @"deeplink-url";
+        [self startDownloadImport:self.deepLinkRemoteURL];
+    } else if (self.deepLinkText.length) {
+        self.pendingKind = @"deeplink-text";
+        [self startInlineImport:
+            [self.deepLinkText dataUsingEncoding:NSUTF8StringEncoding]];
+    } else {
+        self.pendingKind = @"external";
+        [self startImportWithURL:self.externalURL];
+    }
 }
 - (void)promptURLImport {
     NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
@@ -9975,6 +10597,9 @@ static UILabel *HSSectionTitle(NSString *title) {
 @property (nonatomic, strong) UILabel *zoomValue;
 @property (nonatomic, strong) UILabel *storageLabel;
 @property (nonatomic, strong) UIButton *updateCheckButton; // v3.6.1
+@property (nonatomic, strong) UILabel *devPushStatusLabel; // v3.7
+@property (nonatomic, strong) UISwitch *devPushEnabledSwitch;
+@property (nonatomic, strong) UISwitch *devPushAutoSyncSwitch;
 @property (nonatomic, assign) BOOL previewExpanded;
 // v3.5 screen adaptation controls
 @property (nonatomic, strong) UISegmentedControl *screenModeSeg;
@@ -10011,6 +10636,13 @@ static UILabel *HSSectionTitle(NSString *title) {
                                        UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:self.scrollView];
     [self buildContent];
+    // DevPush status/address stay live while Settings is open.
+    [NSNotificationCenter.defaultCenter
+        addObserver:self selector:@selector(refreshDevPushStatus)
+               name:HSDevPushStateChangedNotification object:nil];
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 - (void)closeTapped {
     [self dismissViewControllerAnimated:YES completion:^{
@@ -10020,6 +10652,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     HSAnimateEntrance(self.scrollView);
+    [self refreshDevPushStatus];
 }
 - (CGFloat)contentWidth { return MIN(self.view.bounds.size.width - 40, 560); }
 - (void)buildContent {
@@ -10530,6 +11163,60 @@ static UILabel *HSSectionTitle(NSString *title) {
         y += 58 + 50 + 14 + 22;
     }
 
+
+    // --- 电脑推送接收（试验性，v3.7 DevPush） ---
+    UILabel *titleDevPush = HSSectionTitle(
+        NSLocalizedString(@"电脑推送接收（试验性）", nil));
+    titleDevPush.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:titleDevPush];
+    y += 24;
+    UIView *cardDevPush = HSCardView();
+    [content addSubview:cardDevPush];
+    {
+        self.devPushStatusLabel = HSLabel(@"", 13, UIFontWeightRegular,
+                                          HSTextSecondary());
+        self.devPushStatusLabel.frame = CGRectMake(16, 12, w - 32, 40);
+        [cardDevPush addSubview:self.devPushStatusLabel];
+        CGFloat dcy = 56;
+        self.devPushEnabledSwitch =
+            HSSwitch(HSDevPushManager.sharedManager.enabled);
+        [self.devPushEnabledSwitch addTarget:self
+            action:@selector(devPushEnabledChanged:)
+            forControlEvents:UIControlEventValueChanged];
+        UIView *enabledRow = HSRow(
+            NSLocalizedString(@"接收服务", nil),
+            NSLocalizedString(@"前台广播，电脑同 Wi-Fi 直接推送导入", nil),
+            self.devPushEnabledSwitch);
+        enabledRow.frame = CGRectMake(0, dcy, w, 52);
+        HSLayoutRowControl(enabledRow, w);
+        [cardDevPush addSubview:enabledRow];
+        dcy += 52;
+        self.devPushAutoSyncSwitch =
+            HSSwitch(HSDevPushManager.sharedManager.autoSyncEnabled);
+        [self.devPushAutoSyncSwitch addTarget:self
+            action:@selector(devPushAutoSyncChanged:)
+            forControlEvents:UIControlEventValueChanged];
+        UIView *autoRow = HSRow(
+            NSLocalizedString(@"热同步自动接收", nil),
+            NSLocalizedString(@"已授权电脑+项目更新不再弹窗，自动刷新", nil),
+            self.devPushAutoSyncSwitch);
+        autoRow.frame = CGRectMake(0, dcy, w, 52);
+        HSLayoutRowControl(autoRow, w);
+        [cardDevPush addSubview:autoRow];
+        dcy += 52 + 8;
+        UIButton *devPushButton = HSPrimaryButton(
+            NSLocalizedString(@"打开推送接收面板", nil),
+            @"laptopcomputer.and.iphone");
+        devPushButton.frame = CGRectMake(14, dcy, w - 28, 50);
+        [devPushButton addTarget:self action:@selector(devPushTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+        [cardDevPush addSubview:devPushButton];
+        dcy += 50 + 14;
+        cardDevPush.frame = CGRectMake(0, y, w, dcy);
+        y += dcy + 22;
+        [self refreshDevPushStatus];
+    }
+
     // --- 操作日志 (v3.1 self-check) ---
     UILabel *titleLog = HSSectionTitle(NSLocalizedString(@"自检 · 操作日志", nil));
     titleLog.frame = CGRectMake(4, y, w - 8, 18);
@@ -11003,6 +11690,41 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self.shell restoreBackupForProfile:self.shell.currentProfile];
     [self refreshStorageLabel];
 }
+- (void)refreshDevPushStatus {
+    if (!self.devPushStatusLabel) return;
+    HSDevPushManager *manager = HSDevPushManager.sharedManager;
+    self.devPushEnabledSwitch.on = manager.enabled;
+    self.devPushAutoSyncSwitch.on = manager.autoSyncEnabled;
+    if (!manager.enabled) {
+        self.devPushStatusLabel.text = NSLocalizedString(@"接收服务已关闭。打开后电脑可在同一 Wi-Fi 推送，或扫码导入。", nil);
+    } else if (manager.running) {
+        self.devPushStatusLabel.text = [NSString stringWithFormat:
+            NSLocalizedString(@"正在等待电脑推送 · 本机 %@\n搜不到时在电脑填手动地址 %@", nil),
+            manager.deviceName,
+            manager.manualAddress
+                ?: NSLocalizedString(@"（未连 Wi-Fi）", nil)];
+    } else {
+        self.devPushStatusLabel.text = manager.lastError.length
+            ? manager.lastError
+            : NSLocalizedString(@"接收服务未运行，请检查本地网络权限与 Wi-Fi。", nil);
+    }
+}
+- (void)devPushEnabledChanged:(UISwitch *)sender {
+    HSDevPushManager.sharedManager.enabled = sender.on;
+    HSLog(NSLocalizedString(@"DevPush 接收服务%@", nil),
+          sender.on ? NSLocalizedString(@"已开启", nil)
+                    : NSLocalizedString(@"已关闭", nil));
+    [self refreshDevPushStatus];
+}
+- (void)devPushAutoSyncChanged:(UISwitch *)sender {
+    HSDevPushManager.sharedManager.autoSyncEnabled = sender.on;
+    [self refreshDevPushStatus];
+}
+- (void)devPushTapped {
+    HSDevPushViewController *panel = [[HSDevPushViewController alloc] init];
+    panel.showsCloseButton = NO;
+    [self.navigationController pushViewController:panel animated:YES];
+}
 - (void)lanTapped {
     if (![self.shell checkPackagePermissionWithAlert:@"lan"]) return;
     HSLANViewController *lan = [[HSLANViewController alloc] init];
@@ -11344,22 +12066,35 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.window.rootViewController = self.rootViewController;
     [self.window makeKeyAndVisible];
     NSURL *url = launchOptions[UIApplicationLaunchOptionsURLKey];
-    if (url && url.isFileURL) {
+    if (url) {
+        // Cold start from 打开方式 (file) or a stardock:// deep
+        // link: both land on a confirmation sheet, never a silent
+        // install/join. Deferred so the window is on screen first.
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self.rootViewController presentImportSheetWithExternalURL:url];
+            [self handleIncomingURL:url];
+        });
+    } else if (url && [url.scheme isEqualToString:@"stardock"]) {
+        // QR scan cold launch: confirm + download + import (v3.7).
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.rootViewController handleDevPushImportURL:url];
         });
     }
     return YES;
 }
-- (BOOL)application:(UIApplication *)app
-            openURL:(NSURL *)url
-            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+- (BOOL)handleIncomingURL:(NSURL *)url {
     if (url.isFileURL) {
         // Never silently overwrite: always confirm target first.
+        // Covers .stardock / .html / .zip / .htmlshell / folders
+        // via the document types declared in Info.plist.
         [self.rootViewController presentImportSheetWithExternalURL:url];
         return YES;
     }
-    return NO;
+    return [self.rootViewController handleDeepLinkURL:url];
+}
+- (BOOL)application:(UIApplication *)app
+            openURL:(NSURL *)url
+            options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options {
+    return [self handleIncomingURL:url];
 }
 - (UIInterfaceOrientationMask)application:(UIApplication *)application
     supportedInterfaceOrientationsForWindow:(UIWindow *)window {

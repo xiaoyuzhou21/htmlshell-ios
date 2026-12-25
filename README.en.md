@@ -108,6 +108,27 @@ docs/      signing guide (EN/中文), Android community testing checklist
 assets/    README hero, social preview and UI design mockups
 ```
 
+## AI assistant skills (mobile + desktop)
+
+- **Mobile**: let an AI on your phone quickly write and debug HTML,
+  package it as `.stardock`, and get it into StarDock for acceptance
+  via share sheet / open-with / in-app import. See
+  [skills/stardock-mobile/SKILL.md](skills/stardock-mobile/SKILL.md)
+  (Chinese by default, English summary included).
+- **Desktop**: install allow-listing, import & run, phone-interface
+  simulation, LAN multiplayer development and troubleshooting. See
+  [skills/stardock-desktop/SKILL.md](skills/stardock-desktop/SKILL.md).
+
+Download and drop them into your AI assistant's skills directory.
+
+## Quick import & connection methods
+
+Share sheet / open-with, in-app import, URL / clipboard / paste code,
+QR and deep links (unshipped parts marked as such), Shortcuts
+workarounds, USB fallback, plus LAN mDNS auto-discovery, manual IP,
+hotspot direct and failure decision trees:
+[docs/quick-import.en.md](docs/quick-import.en.md).
+
 ## Contributing
 
 Bug reports, Android test reports and pull requests are welcome — see
@@ -145,3 +166,5 @@ This project is not affiliated with Apple or Google.
 <sub>StarDock 星坞 · cream origami star + mint scarf · liquid glass · deep navy</sub>
 
 </div>
+
+**Dev-to-phone pipeline (experimental)**: desktop "Send to phone" packs your project, discovers your phone on the same Wi-Fi and pushes in one tap (or QR import); confirm on the phone to open instantly, with hot-sync on file changes. See [docs/dev-to-phone.en.md](docs/dev-to-phone.en.md).

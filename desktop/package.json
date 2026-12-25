@@ -19,7 +19,8 @@
       "renderer/**",
       "assets/icon.png",
       "package.json",
-      "updates.js"
+      "updates.js",
+      "devpush.js"
     ],
     "mac": {
       "category": "public.app-category.developer-tools",
@@ -49,7 +50,36 @@
         "nsis",
         "portable"
       ]
-    }
+    },
+    "fileAssociations": [
+      {
+        "ext": "stardock",
+        "name": "StarDock Package",
+        "description": "星坞 StarDock 应用包",
+        "role": "Viewer"
+      },
+      {
+        "ext": [
+          "html",
+          "htm"
+        ],
+        "name": "HTML",
+        "role": "Viewer"
+      },
+      {
+        "ext": "zip",
+        "name": "ZIP",
+        "role": "Viewer"
+      }
+    ],
+    "protocols": [
+      {
+        "name": "StarDock",
+        "schemes": [
+          "stardock"
+        ]
+      }
+    ]
   },
   "description": "星坞 StarDock 电脑版 — HTML 空壳 · 多开配置 · 手机界面模拟 · 局域网联机（试验性）",
   "devDependencies": {
@@ -63,8 +93,8 @@
     "dist:mac": "electron-builder --mac dmg --publish never",
     "dist:win": "electron-builder --win nsis portable --publish never",
     "start": "electron .",
-    "test": "node test/selftest.js && node test/lan-test.js"
+    "test": "node test/selftest.js && node test/lan-test.js && node test/devpush-test.js"
   },
-  "version": "1.0.0",
+  "version": "1.2.0",
   "copyright": "Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock"
 }

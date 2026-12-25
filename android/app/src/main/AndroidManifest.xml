@@ -54,7 +54,17 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Open .html/.zip from Files / other apps -->
+            <!-- 1.6.1 app shortcuts: import file / paste import /
+                 scan to connect (long-press the launcher icon). -->
+            <meta-data android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+            <!-- Open .html/.zip/.stardock from Files / other apps
+                 by MIME type. .stardock has no registered MIME
+                 type; senders label it octet-stream or zip, and
+                 the extension filter below catches the rest. The
+                 import always asks first (and .stardock packages
+                 ask again with their permission list) — nothing
+                 is installed silently. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -64,13 +74,59 @@
                 <data android:mimeType="text/html" />
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
-            <!-- Share .html/.zip into the shell -->
+            <!-- Open by file extension when the sender's MIME type
+                 is missing/generic (typical for .stardock). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.stardock" />
+                <data android:pathPattern=".*\\..*\\.stardock" />
+                <data android:pathPattern=".*\\.STARDOCK" />
+                <data android:pathPattern=".*\\..*\\.STARDOCK" />
+                <data android:pathPattern=".*\\.html" />
+                <data android:pathPattern=".*\\..*\\.html" />
+                <data android:pathPattern=".*\\.htm" />
+                <data android:pathPattern=".*\\..*\\.htm" />
+                <data android:pathPattern=".*\\.zip" />
+                <data android:pathPattern=".*\\..*\\.zip" />
+            </intent-filter>
+            <!-- stardock:// deep links (QR codes, chat links):
+                 stardock://import?url=… / join?host=&port=&code=
+                 / lan?method=… / paste / file / scan. Every one
+                 only opens a confirmation dialog in the app. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="stardock" />
+            </intent-filter>
+            <!-- Share text (link / HTML code / stardock:// pairing
+                 link) or a file (.html/.zip/.stardock, often
+                 labelled octet-stream) into the shell. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
                 <data android:mimeType="text/html" />
                 <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/octet-stream" />
+            </intent-filter>
+            <!-- 1.6 DevPush QR import: desktop shows a QR code with
+                 stardock://import?url=<one-time LAN download link>;
+                 the system camera opens StarDock, which confirms
+                 with the user before downloading anything. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="stardock" android:host="import" />
             </intent-filter>
         </activity>
 
