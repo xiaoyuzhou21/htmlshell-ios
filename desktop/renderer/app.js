@@ -49,7 +49,7 @@
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   }
   /* 弹窗统一开关：焦点进弹窗、关闭还原、Esc 关闭、Tab 不逃逸 */
-  const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal'];
+  const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal', 'permission-modal'];
   let modalReturnFocus = null;
   function openModal(id) {
     modalReturnFocus = document.activeElement || null;
@@ -111,6 +111,8 @@
       actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
     }
     actions.push('<button class="btn btn-glass btn-sm" data-act="share">' + t('shareLink') + '</button>');
+    actions.push('<button class="btn btn-glass btn-sm" data-act="permissions">' +
+      (state.lang === 'en' ? 'Permissions' : '权限') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="rename">' + t('rename') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="update">' + t('updateSite') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="folder">' + t('openFolder') + '</button>');
@@ -192,6 +194,108 @@
     }, { passive: true });
   }
 
+  /* 细粒度权限区：逐项开关/时效/一键撤销/访问日志/域名放行。
+   * 未声明项不可开（声明是作者意图，确认是用户同意，缺一不可）。 */
+  const PERM_LABELS = {
+    network: '联网', lan: '局域网联机', storage: '本地存储', camera: '相机',
+    microphone: '麦克风', location: '定位', clipboard: '剪贴板',
+    downloads: '下载文件', notifications: '通知', sensors: '传感器',
+    bluetooth: '蓝牙', nfc: 'NFC', secureStore: '加密存储',
+    backgroundSync: '后台同步', files: '文件', photos: '相册'
+  };
+  let permissionProfileId = null;
+  async function openPermissions(id) {
+    permissionProfileId = id;
+    const detail = await api.invoke('permissions:get', id);
+    renderPermissions(detail);
+    openModal('permission-modal');
+  }
+  function renderPermissions(d) {
+    const zh = state.lang !== 'en';
+    const prof = profileById(permissionProfileId);
+    $('permission-title').textContent =
+      (zh ? '权限 · ' : 'Permissions · ') + (prof ? prof.name : '');
+    const rows = d.declared.map((perm) => {
+      const on = d.granted[perm] !== false;
+      const reason = d.permissionReasons && d.permissionReasons[perm];
+      return '<div class="field" style="display:flex;gap:8px;align-items:center">' +
+        '<span style="flex:1">' + esc(PERM_LABELS[perm] || perm) +
+        (reason ? '<br><small>' + esc(reason) + '</small>' : '') + '</span>' +
+        '<select class="select" data-perm-tier="' + perm + '">' +
+        ['always', 'session', 'once'].map((tier) =>
+          '<option value="' + tier + '"' +
+          (d.tiers[perm] === tier ? ' selected' : '') + '>' +
+          (zh ? { always: '始终', session: '本次运行', once: '仅一次' }[tier]
+              : tier) + '</option>').join('') + '</select>' +
+        '<button class="btn btn-glass btn-sm" data-perm-toggle="' + perm + '">' +
+        (on ? (zh ? '已授权 · 点击撤销' : 'Granted · revoke')
+            : (zh ? '已撤销 · 点击恢复' : 'Revoked · restore')) +
+        '</button></div>';
+    }).join('');
+    const logRows = d.accessLog.slice(0, 50).map((e) =>
+      '<div><small>' + esc(new Date(e.t).toLocaleString()) + ' · ' +
+      esc(e.type) + (e.perm ? ' · ' + esc(PERM_LABELS[e.perm] || e.perm) : '') +
+      (e.host ? ' · ' + esc(e.host) : '') +
+      (e.result ? ' · ' + esc(e.result) : '') + '</small></div>').join('');
+    $('permission-body').innerHTML =
+      (d.declared.length ? rows
+        : '<p>' + (zh ? '未声明任何权限。' : 'No permissions declared.') + '</p>') +
+      '<p><small>' + (zh
+        ? '联网范围：' + (d.networkAllowlist
+            ? '仅 ' + d.networkAllowlist.join('、') : '任意服务器（未声明白名单）') +
+          (d.userAllowlist.length
+            ? '；用户放行：' + d.userAllowlist.join('、') : '')
+        : 'Network: ' + (d.networkAllowlist
+            ? d.networkAllowlist.join(', ') : 'any host')) + '</small></p>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
+      '<button class="btn btn-danger btn-sm" data-perm-act="revoke-app">' +
+      (zh ? '撤销全部权限' : 'Revoke all') + '</button>' +
+      '<button class="btn btn-glass btn-sm" data-perm-act="restore">' +
+      (zh ? '恢复到声明集' : 'Restore declared') + '</button>' +
+      '<button class="btn btn-danger btn-sm" data-perm-act="global">' +
+      (zh ? '撤销所有应用敏感权限' : 'Revoke sensitive everywhere') +
+      '</button></div>' +
+      '<h3>' + (zh ? '访问记录（本地，不上报）' : 'Access log (local only)') +
+      '</h3>' + (logRows || '<p><small>' +
+        (zh ? '暂无记录。' : 'No entries.') + '</small></p>') +
+      '<button class="btn btn-glass btn-sm" data-perm-act="log-clear">' +
+      (zh ? '清空记录' : 'Clear log') + '</button>';
+    $('permission-body').querySelectorAll('[data-perm-toggle]')
+      .forEach((btn) => btn.addEventListener('click', async () => {
+        const perm = btn.dataset.permToggle;
+        const detail = await api.invoke('permissions:set', {
+          id: permissionProfileId, perm, granted: d.granted[perm] === false });
+        await refreshProfiles(); renderPermissions(detail);
+      }));
+    $('permission-body').querySelectorAll('[data-perm-tier]')
+      .forEach((sel) => sel.addEventListener('change', async () => {
+        const detail = await api.invoke('permissions:set', {
+          id: permissionProfileId, perm: sel.dataset.permTier,
+          tier: sel.value });
+        renderPermissions(detail);
+      }));
+    $('permission-body').querySelectorAll('[data-perm-act]')
+      .forEach((btn) => btn.addEventListener('click', async () => {
+        const act = btn.dataset.permAct;
+        if (act === 'global') {
+          if (!confirm(zh ? '撤销所有应用的敏感权限？基线联网/存储保留。'
+              : 'Revoke sensitive permissions for all apps?')) return;
+          await api.invoke('permissions:global-revoke-sensitive');
+          await refreshProfiles();
+          renderPermissions(await api.invoke(
+            'permissions:get', permissionProfileId));
+          return;
+        }
+        const detail = act === 'revoke-app'
+          ? await api.invoke('permissions:revoke',
+              { id: permissionProfileId, scope: 'app' })
+          : act === 'restore'
+            ? await api.invoke('permissions:restore', permissionProfileId)
+            : await api.invoke('permissions:log-clear', permissionProfileId);
+        await refreshProfiles(); renderPermissions(detail);
+      }));
+  }
+
   async function profileAction(id, act, card) {
     try {
       if (act === 'open') openProfile(id);
@@ -214,6 +318,8 @@
         state.suspended.delete(id);
         await api.invoke('profiles:delete', id);
         await refreshProfiles();
+      } else if (act === 'permissions') {
+        await openPermissions(id);
       } else if (act === 'update') {
         const updated = await api.invoke('profiles:update-site', id);
         if (updated) { await refreshProfiles(); reloadProfile(id, true); }
@@ -509,7 +615,11 @@
     const css = ':root{--stardock-safe-top:' + s.top + 'px;--stardock-safe-bottom:' + s.bottom +
       'px;--stardock-safe-left:' + s.left + 'px;--stardock-safe-right:' + s.right + 'px;}';
     try {
+      const prof = profileById(pane.profileId);
+      const perms = prof && Array.isArray(prof.permissions) ? prof.permissions : [];
       const result = pane.webview.executeJavaScript(
+        'if(window.StarDock&&window.StarDock._setPermissions)' +
+        'window.StarDock._setPermissions(' + JSON.stringify(perms) + ');' +
         '(function(){var id="stardock-safe-vars";var el=document.getElementById(id);' +
         'if(!el){el=document.createElement("style");el.id=id;(document.head||document.documentElement).appendChild(el);}' +
         'el.textContent=' + JSON.stringify(css) + ';})()'
@@ -677,14 +787,15 @@
         pushLanToWebview(wv, pane.profileId);
       } else if (e.channel === 'stardock-capability') {
         const req = e.args[0] || {};
-        let ok = false;
+        let ok = false; let result = false;
         try {
           const r = await api.invoke('capability:action',
             { action: req.action, key: pane.capKey, profileId: pane.profileId, payload: req.payload || {} });
           ok = !!(r && r.ok);
+          result = r && r.result !== undefined ? r.result : ok;
           if (ok && req.action === 'share') toast(state.lang === 'en' ? 'Share text copied' : '分享文案已复制到剪贴板');
-        } catch (err) { ok = false; }
-        try { wv.send('stardock-capability', { id: req.id, ok }); } catch (err) {}
+        } catch (err) { ok = false; result = false; }
+        try { wv.send('stardock-capability', { id: req.id, ok, result }); } catch (err) {}
       }
     });
   }
@@ -929,6 +1040,7 @@
       $(id).addEventListener('change', saveSettings));
     $('set-device-name').addEventListener('change', saveSettings);
     $('btn-settings-close').addEventListener('click', () => closeModal('settings-modal'));
+    $('permission-close').addEventListener('click', () => closeModal('permission-modal'));
     document.querySelectorAll('[data-github]').forEach((el) =>
       el.addEventListener('click', () => api.invoke('shell:open-github', el.dataset.github)));
     let pendingUpdate = null;

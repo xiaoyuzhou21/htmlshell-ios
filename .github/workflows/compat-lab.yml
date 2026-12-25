@@ -1,0 +1,32 @@
+name: Compat lab
+
+# 公开兼容测试集门禁：注册表↔规范一致 + 无头 Chromium 真运行。
+# 核心项全过、可选项无抛错形态失败才合并（运行时无聊地可靠）。
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'examples/compat-lab/**'
+      - 'docs/compat-testset.md'
+      - 'tools/check-compat-lab.py'
+      - 'tools/run-compat-lab.py'
+      - '.github/workflows/compat-lab.yml'
+  pull_request:
+    paths:
+      - 'examples/compat-lab/**'
+      - 'docs/compat-testset.md'
+      - 'tools/check-compat-lab.py'
+      - 'tools/run-compat-lab.py'
+      - '.github/workflows/compat-lab.yml'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Registry vs spec consistency
+        run: python3 tools/check-compat-lab.py
+      - name: Headless real run (core must pass)
+        env:
+          CHROME_BIN: google-chrome
+        run: python3 tools/run-compat-lab.py

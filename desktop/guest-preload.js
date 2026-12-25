@@ -86,23 +86,35 @@ ipcRenderer.on('stardock-lan', (_event, detail) => {
 ipcRenderer.sendToHost('stardock-lan-ready', {});
 
 /* ------------------------------------------------------------------ *
- * window.StarDock — 内容能力 API（规范 docs/capability-api.md，与移动同形）
- * 桌面降级口径：haptics/vibrate 无硬件 → no-op 返回 false；
- * keepAwake 经宿主→主进程 powerSaveBlocker 真实现；
- * share 复制分享文案到剪贴板（桌面无系统分享面板的可靠入口）；
- * openExternal 只放行 http/https，经主进程 shell.openExternal。
+ * window.StarDock — 内容能力 API v2（共享层 stardock-api.js，与
+ * iOS/Android/PWA 同形；规范 docs/capability-api.md）。
+ * 桌面宿主实现：keepAwake(powerSaveBlocker)/share(剪贴板降级)/
+ * openExternal/notify(系统通知)/secureStore(safeStorage)/
+ * addShortcut(桌面快捷方式)/files·photos(系统对话框)/clipboard/
+ * lan(发现)/backgroundSync(登记 tag)/permissionState；
+ * haptics/vibrate 无硬件如实 false；widget/nfc 无宿主实现 false；
+ * camera/microphone/location/sensors/bluetooth 走 Web 标准，
+ * 主进程 session 权限闸按配置有效权限放行。
  * 通道：sendToHost('stardock-capability', {id,action,payload})，
- * 宿主以 webview.send('stardock-capability', {id,ok}) 回执；
- * 3 秒无回执按失败 resolve(false)，永不抛错拖垮页面。
+ * 宿主回 {id, ok, result}；超时按失败。权限集由宿主在 dom-ready
+ * 后经 _setPermissions 注入，撤销即时反映到 capabilities()。
  * ------------------------------------------------------------------ */
+const { createStarDock } = require('./stardock-api.js');
 let capSeq = 0;
 const capPending = new Map();
 
 function capRequest(action, payload) {
   return new Promise((resolve) => {
     const id = ++capSeq;
-    const timer = setTimeout(() => { capPending.delete(id); resolve(false); }, 3000);
-    capPending.set(id, (ok) => { clearTimeout(timer); resolve(!!ok); });
+    const longWait = ['authorize', 'pickFile', 'pickMedia', 'saveFile']
+      .includes(action);
+    const timer = setTimeout(() => { capPending.delete(id); resolve(false); },
+      longWait ? 300000 : 10000);
+    capPending.set(id, (detail) => {
+      clearTimeout(timer);
+      resolve(detail && detail.result !== undefined ? detail.result
+        : !!(detail && detail.ok));
+    });
     try {
       ipcRenderer.sendToHost('stardock-capability', { id, action, payload: payload || {} });
     } catch (e) {
@@ -111,59 +123,42 @@ function capRequest(action, payload) {
   });
 }
 
-function isHttpUrl(u) {
-  try {
-    const parsed = new URL(String(u || ''));
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-  } catch (e) { return false; }
-}
-
-const starDockApi = {
-  available: true,
-  version: 1,
+const starDockApi = createStarDock({
   platform: 'desktop',
-  capabilities() {
-    return { haptics: false, vibrate: false, keepAwake: true, share: true, openExternal: true, device: true };
+  env: window,
+  permissions: null, // 宿主注入前未知；主进程对每个 action 再闸一次
+  hostCaps: {
+    keepAwake: true, share: true, openExternal: true,
+    notifications: true, secureStore: true, shortcut: true,
+    files: true, photos: true, clipboard: true, lan: true,
+    backgroundSync: true, permissionState: true
   },
-  /* 桌面无振动硬件：如实降级，返回 false 表示未执行 */
-  haptics() { return false; },
-  vibrate() { return false; },
-  keepAwake(on) { return capRequest('keepAwake', { on: !!on }); },
-  device() {
-    const nav = window.navigator || {};
-    const scr = window.screen || {};
-    return {
-      platform: 'desktop',
-      userAgent: String(nav.userAgent || ''),
-      language: String(nav.language || ''),
-      screen: {
-        width: scr.width || 0, height: scr.height || 0,
-        devicePixelRatio: window.devicePixelRatio || 1
-      },
-      touch: (nav.maxTouchPoints || 0) > 0,
-      maxTouchPoints: nav.maxTouchPoints || 0
-    };
-  },
-  share(opts) {
-    const o = opts && typeof opts === 'object' ? opts : {};
-    const title = String(o.title || '').slice(0, 200);
-    const text = String(o.text || '').slice(0, 1000);
-    const url = o.url ? String(o.url).slice(0, 2048) : '';
-    if (url && !isHttpUrl(url)) return Promise.resolve(false);
-    if (!title && !text && !url) return Promise.resolve(false);
-    return capRequest('share', { title, text, url });
-  },
-  openExternal(url) {
-    if (!isHttpUrl(url)) return Promise.resolve(false);
-    return capRequest('openExternal', { url: String(url).slice(0, 2048) });
-  }
-};
+  call: (action, payload) => capRequest(action, payload),
+  authorize: async (perm) => !!(await capRequest('authorize', { perm })),
+  syncHaptics: () => false,
+  syncVibrate: () => false
+});
 
 try { contextBridge.exposeInMainWorld('StarDock', starDockApi); }
 catch (e) { try { window.StarDock = starDockApi; } catch (e2) {} }
 
+/* 向宿主要 appVersion + 有效权限集（撤销后宿主亦会主动推送） */
+capRequest('hostInfo', {}).then((info) => {
+  if (info && typeof info === 'object') {
+    if (info.appVersion) starDockApi.appVersion = String(info.appVersion);
+    if (Array.isArray(info.permissions)) {
+      starDockApi._setPermissions(info.permissions);
+    }
+  }
+}).catch(() => {});
+
 ipcRenderer.on('stardock-capability', (_event, detail) => {
   if (!detail || typeof detail.id !== 'number') return;
   const done = capPending.get(detail.id);
-  if (done) { capPending.delete(detail.id); done(detail.ok); }
+  if (done) { capPending.delete(detail.id); done(detail); }
+});
+ipcRenderer.on('stardock-permissions', (_event, detail) => {
+  if (detail && Array.isArray(detail.permissions)) {
+    starDockApi._setPermissions(detail.permissions);
+  }
 });

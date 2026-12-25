@@ -16,13 +16,14 @@ function ok(cond, name) {
 }
 
 const SENSITIVE = ['lan', 'camera', 'microphone', 'location',
-  'clipboard', 'downloads', 'notifications'];
+  'clipboard', 'downloads', 'notifications', 'sensors', 'bluetooth',
+  'nfc', 'secureStore', 'backgroundSync', 'files', 'photos'];
 
 /* ---- 默认集 ---- */
 ok(JSON.stringify(guards.UNDECLARED_DEFAULT_PERMISSIONS) ===
   JSON.stringify(['network', 'storage']), 'undeclared defaults = network+storage');
 ok(JSON.stringify(guards.SENSITIVE_PERMISSIONS.slice().sort()) ===
-  JSON.stringify(SENSITIVE.slice().sort()), 'sensitive set = the other seven');
+  JSON.stringify(SENSITIVE.slice().sort()), 'sensitive set = non-baseline');
 
 /* ---- effectivePermissions / profileAllowsPermission ---- */
 for (const legacy of [null, undefined, {}, { permissions: null },
@@ -96,13 +97,19 @@ for (const [needle, name] of [
   ['onBeforeRequest', 'network gate installed'],
   ['UNDECLARED_DEFAULT_PERMISSIONS.slice()', 'default set persisted on import'],
   ["profileAllowsPermission(findProfile(profileId), 'lan')", 'LAN send gated'],
-  ["findProfile(a.profileId), 'clipboard'", 'share-to-clipboard gated'],
+  ["profileAllowsPermission(profile, 'clipboard')", 'share-to-clipboard gated'],
+  ["handlers['permissions:revoke']", 'one-tap revoke handler'],
+  ["handlers['permissions:global-revoke-sensitive']", 'global revoke handler'],
+  ['diffPermissions', 'update permission diff'],
+  ['networkAllowed', 'per-host network gate'],
+  ['logAccess', 'access log wired'],
 ]) {
   ok(main.includes(needle), 'main.js: ' + name);
 }
 ok(!main.includes('无 manifest 的普通\n * ZIP/文件夹返回 null 照常导入'),
   'main.js: stale no-confirmation comment removed');
 ok(renderer.includes('profileAllowsLan'), 'renderer: LAN broadcast gated by profile');
+ok(renderer.includes('openPermissions'), 'renderer: permission panel');
 ok(renderer.includes('profileId: pane.profileId'),
   'renderer: profileId forwarded for LAN/capability gates');
 

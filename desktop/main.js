@@ -11,7 +11,7 @@
  *   profiles/<id>/site/      该配置的站点文件（独立目录）
  *   会话存储：session partition `persist:stardock-<id>`（独立存储）
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker, Notification } = require('electron');
 const siteProtocol = require('./site-protocol.js');
 /* Virtual secure origin for imported sites (file:// breaks modules/
  * fetch/workers). sdock://p-<profileId>/... per partition session. */
@@ -44,9 +44,15 @@ function ensureSiteProtocol(partition) {
     // 全部 http/https/ws 请求（含子资源/fetch，比移动端导航级更严）。
     ses.webRequest.onBeforeRequest(
       { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
-      (_details, callback) => {
-        callback({ cancel: !guards.profileAllowsPermission(
-          profileOfPartition(), 'network') });
+      (details, callback) => {
+        const prof = profileOfPartition();
+        const allowed = guards.permCore.networkAllowed(
+          prof, details.url, prof && prof.userAllowlist);
+        if (!allowed && prof) {
+          logAccess(prof, { type: 'network', result: 'deny',
+            host: safeHost(details.url), detail: 'blocked' });
+        }
+        callback({ cancel: !allowed });
       });
     ses.protocol.handle('sdock', async (request) => {
       try {
@@ -68,6 +74,7 @@ const crypto = require('crypto');
 const shared = require('./shared.js');
 const guards = require('./guards.js');
 const cryptoPkg = require('./crypto-package.js');
+const profileSnapshots = require('./profile-snapshots.js');
 /* 非核心模块懒加载：启动只解析 shared/guards/crypto-package，
  * lan/devpush/skill/provenance/updates 首次用到才 require（冷启动
  * 少解析约 4000 行）；损坏时降级而不是主进程起不来（UI 经 IPC 报错明示）。 */
@@ -261,11 +268,64 @@ function saveSettings() {
   guards.writeJsonAtomic(settingsFile(), settings);
 }
 function findProfile(id) { return profiles.find((p) => p.id === id) || null; }
+/* ---- 细粒度权限（permission-audit.md）：日志/会话授权/安全存储 ---- */
+const sessionApproved = new Map(); // profileId -> Set<perm>（不落盘）
+function safeHost(url) {
+  try { return new URL(String(url)).hostname; } catch (e) { return ''; }
+}
+function logAccess(profile, entry) {
+  if (!profile) return;
+  profile.accessLog = guards.permCore.appendLog(
+    profile.accessLog, entry, Date.now());
+  try { saveProfiles(); } catch (e) { /* 日志落盘失败不阻断能力 */ }
+}
+function permissionDetail(p) {
+  const core = guards.permCore;
+  return {
+    declared: core.declaredOf(p), granted: core.grantedOf(p),
+    tiers: Object.fromEntries(core.declaredOf(p).map(
+      (perm) => [perm, core.tierOf(p, perm)])),
+    effective: core.effective(p),
+    networkAllowlist: p.networkAllowlist || null,
+    userAllowlist: p.userAllowlist || [],
+    permissionReasons: p.permissionReasons || null,
+    accessLog: (p.accessLog || []).slice(-200).reverse()
+  };
+}
+function applyManifestPermissions(profile, manifest) {
+  const core = guards.permCore;
+  const declared = manifest
+    ? manifest.permissions.slice()
+    : guards.UNDECLARED_DEFAULT_PERMISSIONS.slice();
+  const diff = core.diffPermissions(
+    core.declaredOf(profile), declared,
+    profile.networkAllowlist,
+    manifest ? manifest.networkAllowlist : null);
+  profile.permissions = declared.slice();
+  profile.declared = declared;
+  /* 更新保留用户既有开关（仍声明的项），新增项默认开（已在导入
+   * 确认中逐项展示 diff）；移除项开关一并清掉。 */
+  const prevGranted = core.grantedOf(profile);
+  profile.granted = Object.fromEntries(declared.map(
+    (perm) => [perm, prevGranted[perm] !== false]));
+  profile.tiers = Object.assign(
+    core.defaultTiersFor(declared),
+    Object.fromEntries(Object.entries(profile.tiers || {})
+      .filter(([perm]) => declared.includes(perm))));
+  profile.networkAllowlist = manifest ? manifest.networkAllowlist : null;
+  profile.permissionReasons = manifest ? manifest.permissionReasons : null;
+  profile.manifestId = manifest ? manifest.id : null;
+  profile.undeclared = !manifest;
+  logAccess(profile, { type: 'diff', detail:
+    'added ' + diff.added.join(' ') + ' removed ' + diff.removed.join(' ') });
+  return diff;
+}
 function publicProfile(p) {
   return {
     id: p.id, name: p.name, entry: p.entry, source: p.source,
     encrypted: p.encrypted === true, keyId: p.keyId || null,
     permissions: guards.effectivePermissions(p),
+    permissionDetail: permissionDetail(p),
     undeclared: p.undeclared === true || !Array.isArray(p.permissions),
     createdAt: p.createdAt, updatedAt: p.updatedAt,
     partition: 'persist:stardock-' + p.id,
@@ -309,8 +369,10 @@ function createProfile(name, source) {
     permissions: source.confirmedManifest
       ? source.confirmedManifest.permissions.slice()
       : guards.UNDECLARED_DEFAULT_PERMISSIONS.slice(),
-    undeclared: !source.confirmedManifest
+    undeclared: !source.confirmedManifest,
+    accessLog: [], syncTags: []
   };
+  applyManifestPermissions(profile, source.confirmedManifest || null);
   profiles.unshift(profile);
   try {
     saveProfiles();
@@ -383,6 +445,38 @@ async function confirmPackageImport(filePath, peeked) {
           (manifest.encryption.bindingType === 'device' ? '，绑定设备' : '') + '）'
         : manifest.encryption.keyId ? '（指纹 ' + manifest.encryption.keyId + '）' : '') +
       '；密钥经系统钥匙串加密存本机，拷到其它电脑无密钥无法导入。');
+  }
+  if (manifest.networkAllowlist) {
+    lines.push('联网范围：仅 ' + manifest.networkAllowlist.join('、'));
+  } else if (manifest.permissions.includes('network')) {
+    lines.push('联网范围：可连接任意服务器（未声明域名白名单）。');
+  }
+  if (manifest.permissionReasons) {
+    for (const [perm, reason] of Object.entries(manifest.permissionReasons)) {
+      lines.push('· ' + (guards.PERMISSION_LABELS[perm] || perm) + '：' + reason);
+    }
+  }
+  /* 更新/重导入 diff：同 manifest.id 的旧配置逐项对比，新增敏感
+   * 权限单独警示，不混在全量清单里。 */
+  const prevProfile = manifest.id
+    ? profiles.find((p) => p.manifestId === manifest.id) : null;
+  if (prevProfile) {
+    const diff = guards.permCore.diffPermissions(
+      guards.permCore.declaredOf(prevProfile), manifest.permissions,
+      prevProfile.networkAllowlist, manifest.networkAllowlist);
+    const label = (perm) => guards.PERMISSION_LABELS[perm] || perm;
+    if (diff.added.length) {
+      lines.push('⚠️ 较已导入版本新增权限：' + diff.added.map(label).join('、') +
+        (diff.addedSensitive.length ? '（含敏感权限，导入即授予，可在权限区随时撤销）' : ''));
+    }
+    if (diff.removed.length) {
+      lines.push('较已导入版本移除权限：' + diff.removed.map(label).join('、'));
+    }
+    if (diff.allowlistChange === 'loosened') {
+      lines.push('⚠️ 联网范围较旧版放宽。');
+    } else if (diff.allowlistChange === 'tightened') {
+      lines.push('联网范围较旧版收紧。');
+    }
   }
   if (manifest.lanRequired) lines.push('此应用必须局域网联机才能使用。');
   else if (manifest.lanSupported) lines.push('支持局域网联机。');
@@ -942,6 +1036,12 @@ const handlers = {
     if (gotKey === undefined) return null;
     stopWatch(id);
     try {
+      // 更新前自动快照当前版（版本回滚点）；快照失败不阻断更新，
+      // 但要留日志——没有回滚点时用户应能从日志看到原因。
+      try {
+        profileSnapshots.createSnapshot(profileDir(id),
+          { entry: profile.entry, label: '更新站点前自动快照' });
+      } catch (e) { logCrash('pre-update-snapshot', e); }
       // 临时目录校验+原子替换：失败时旧站原样保留，profile 字段不动
       const entry = materializeSite(id, {
         kind, path: p, confirmedManifest,
@@ -951,10 +1051,7 @@ const handlers = {
       profile.source = kind;
       profile.encrypted = !!(confirmedManifest && confirmedManifest.encryption);
       profile.keyId = profile.encrypted ? cryptoPkg.vaultIdOf(confirmedManifest.encryption) : null;
-      profile.permissions = confirmedManifest
-        ? confirmedManifest.permissions.slice()
-        : guards.UNDECLARED_DEFAULT_PERMISSIONS.slice();
-      profile.undeclared = !confirmedManifest;
+      applyManifestPermissions(profile, confirmedManifest);
       profile.updatedAt = Date.now();
       if (gotKey && !gotKey.fromStore) rememberDecryptionKey(gotKey.key, confirmedManifest);
       try { saveProfiles(); } catch (e) {
@@ -999,6 +1096,58 @@ const handlers = {
     await ses.clearStorageData();
     await ses.clearCache();
     return true;
+  },
+  /* 版本快照 / 回滚 / 数据导出（每应用独立，见 profile-snapshots.js） */
+  'profiles:snapshots': (id) => {
+    if (!findProfile(id) || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
+    return profileSnapshots.listSnapshots(profileDir(id));
+  },
+  'profiles:snapshot-create': (arg) => {
+    const { id, label } = asObj(arg);
+    const profile = findProfile(id);
+    if (!profile || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
+    return profileSnapshots.createSnapshot(profileDir(id),
+      { entry: profile.entry, label: String(label || '手动快照').slice(0, 80) });
+  },
+  'profiles:snapshot-restore': (arg) => {
+    const { id, snapshotId } = asObj(arg);
+    const profile = findProfile(id);
+    if (!profile || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
+    stopWatch(id);
+    try {
+      const r = profileSnapshots.restoreSnapshot(profileDir(id), snapshotId,
+        { currentEntry: profile.entry });
+      profile.entry = r.restored.entry;
+      profile.updatedAt = Date.now();
+      saveProfiles();
+      return { restored: r.restored, savedCurrent: r.savedCurrent, profile: publicProfile(profile) };
+    } finally {
+      try { startWatch(profile); } catch (e) { logCrash('startWatch', e); }
+    }
+  },
+  'profiles:snapshot-delete': (arg) => {
+    const { id, snapshotId } = asObj(arg);
+    if (!findProfile(id) || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
+    return profileSnapshots.deleteSnapshot(profileDir(id), snapshotId);
+  },
+  'profiles:export': async (id) => {
+    const profile = findProfile(id);
+    if (!profile || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
+    const res = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: profile.name.replace(/[\\/:*?"<>|]/g, '-') + '.stardock-export.zip',
+      filters: [{ name: 'StarDock 导出包', extensions: ['zip'] }]
+    });
+    if (res.canceled || !res.filePath) return null;
+    // Cookie 随包导出；localStorage/IndexedDB 本体无可移植格式，
+    // profile.json 内 storageExported 如实标注，不假装全量。
+    let cookies = null;
+    try {
+      cookies = await session.fromPartition('persist:stardock-' + id).cookies.get({});
+    } catch (e) { logCrash('export-cookies', e); }
+    const buf = profileSnapshots.exportProfileZip(profileDir(id),
+      { profile, cookies });
+    fs.writeFileSync(res.filePath, buf);
+    return { path: res.filePath, bytes: buf.length, cookies: cookies ? cookies.length : 0 };
   },
   'profiles:open-folder': async (id) => {
     if (!findProfile(id) || !guards.PROFILE_ID_RE.test(String(id || ''))) throw new Error('配置不存在');
@@ -1252,43 +1401,327 @@ handlers['catalog:import'] = async (arg) => {
  * 此处做最终校验。keepAwake 按窗格 key 记账，关窗格时渲染层发 off 释放；
  * share 桌面降级为复制文案；openExternal 只放行 http/https。 */
 const keepAwakeBlockers = new Map(); // key -> powerSaveBlocker id
-handlers['capability:action'] = (arg) => {
+const CAP_ACTION_PERM = {
+  notify: 'notifications', secureGet: 'secureStore',
+  secureSet: 'secureStore', secureRemove: 'secureStore',
+  pickFile: 'files', saveFile: 'files', pickMedia: 'photos',
+  clipboardRead: 'clipboard', clipboardWrite: 'clipboard',
+  discoverLAN: 'lan', backgroundSyncRegister: 'backgroundSync'
+};
+function secureStoreFile() {
+  return path.join(dataDir(), 'secure-store.json');
+}
+function readSecureStore() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(secureStoreFile(), 'utf8'));
+    return raw && typeof raw === 'object' ? raw : {};
+  } catch (e) { return {}; }
+}
+function writeSecureStore(store) {
+  guards.writeJsonAtomic(secureStoreFile(), store);
+}
+function safeStorageUsable() {
+  try {
+    if (!safeStorage.isEncryptionAvailable()) return false;
+    if (typeof safeStorage.getSelectedStorageBackend === 'function' &&
+        safeStorage.getSelectedStorageBackend() === 'basic_text') return false;
+    return true;
+  } catch (e) { return false; }
+}
+handlers['capability:action'] = async (arg) => {
   const a = asObj(arg);
   const payload = asObj(a.payload);
+  const profile = findProfile(a.profileId);
+  const fail = { ok: false, result: false };
+  const done = (result) => ({ ok: result !== false, result });
+  if (a.action === 'hostInfo') {
+    return done({ appVersion: app.getVersion(),
+      permissions: profile ? guards.effectivePermissions(profile) : [] });
+  }
+  if (a.action === 'permissionState') {
+    if (!profile) return fail;
+    const core = guards.permCore;
+    const out = {};
+    for (const perm of core.PERMISSIONS) {
+      out[perm] = !core.declaredOf(profile).includes(perm) ? 'undeclared'
+        : core.allows(profile, perm) ? 'granted' : 'denied';
+    }
+    return done(out);
+  }
+  if (a.action === 'authorize') {
+    const perm = String(payload.perm || '');
+    if (!profile || !guards.permCore.isKnown(perm)) return fail;
+    const approved = sessionApproved.get(profile.id) || new Set();
+    const decision = guards.permCore.decide(profile, perm, approved);
+    if (decision === 'allow') return done(true);
+    if (decision === 'deny') {
+      logAccess(profile, { type: 'deny', perm, result: 'deny' });
+      return fail;
+    }
+    const reason = profile.permissionReasons &&
+      profile.permissionReasons[perm];
+    const r = await showConfirm({
+      type: 'question',
+      buttons: ['仅本次', '本次运行', '始终允许', '拒绝'],
+      defaultId: 3, cancelId: 3,
+      message: '「' + profile.name + '」请求' +
+        (guards.PERMISSION_LABELS[perm] || perm) + '权限',
+      detail: reason || '作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。'
+    });
+    if (r.response === 3) {
+      logAccess(profile, { type: 'deny', perm, result: 'deny' });
+      return fail;
+    }
+    if (r.response === 1) {
+      approved.add(perm);
+      sessionApproved.set(profile.id, approved);
+    } else if (r.response === 2) {
+      profile.tiers = Object.assign({}, profile.tiers, { [perm]: 'always' });
+      try { saveProfiles(); } catch (e) {}
+    }
+    logAccess(profile, { type: 'grant', perm, result: 'allow',
+      detail: ['once', 'session', 'always'][r.response] });
+    return done(true);
+  }
+  const perm = CAP_ACTION_PERM[a.action];
+  if (perm) {
+    if (!profile || !guards.profileAllowsPermission(profile, perm)) {
+      if (profile) logAccess(profile, { type: 'deny', perm, result: 'deny' });
+      return fail;
+    }
+    logAccess(profile, { type: 'use', perm, result: 'allow' });
+  }
   if (a.action === 'keepAwake') {
     const key = String(a.key || 'default').slice(0, 120);
     if (payload.on) {
       if (!keepAwakeBlockers.has(key)) {
         keepAwakeBlockers.set(key, powerSaveBlocker.start('prevent-display-sleep'));
       }
-      return { ok: powerSaveBlocker.isStarted(keepAwakeBlockers.get(key)) };
+      return done(powerSaveBlocker.isStarted(keepAwakeBlockers.get(key)));
     }
     const id = keepAwakeBlockers.get(key);
     if (id !== undefined) {
       keepAwakeBlockers.delete(key);
       if (powerSaveBlocker.isStarted(id)) powerSaveBlocker.stop(id);
     }
-    return { ok: true };
+    return done(true);
   }
   if (a.action === 'share') {
-    // 桌面 share 降级为写剪贴板，归 clipboard 权限：未声明默认拒绝，
-    // 与移动端剪贴板桥一致（移动端走系统分享面板，不写剪贴板）。
-    if (!guards.profileAllowsPermission(
-      findProfile(a.profileId), 'clipboard')) return { ok: false };
+    // 桌面 share 降级为写剪贴板，归 clipboard 权限（同旧口径）。
+    if (!guards.profileAllowsPermission(profile, 'clipboard')) return fail;
     const parts = [payload.title, payload.text, payload.url]
       .map((v) => String(v || '').trim()).filter(Boolean);
-    if (!parts.length) return { ok: false };
-    if (payload.url && !/^https?:\/\//i.test(String(payload.url))) return { ok: false };
+    if (!parts.length) return fail;
+    if (payload.url && !/^https?:\/\//i.test(String(payload.url))) return fail;
     clipboard.writeText(parts.join('\n').slice(0, 4000));
-    return { ok: true };
+    return done(true);
   }
   if (a.action === 'openExternal') {
     const u = String(payload.url || '');
-    if (!/^https?:\/\//i.test(u) || u.length > 2048) return { ok: false };
+    if (!/^https?:\/\//i.test(u) || u.length > 2048) return fail;
     safeOpenExternal(u);
-    return { ok: true };
+    return done(true);
   }
-  return { ok: false };
+  if (a.action === 'notify') {
+    const title = String(payload.title || '').slice(0, 120);
+    if (!title || !Notification.isSupported()) return fail;
+    new Notification({ title,
+      body: String(payload.body || '').slice(0, 500) }).show();
+    return done(true);
+  }
+  if (a.action === 'secureGet' || a.action === 'secureSet' ||
+      a.action === 'secureRemove') {
+    /* safeStorage 不可用（Linux basic_text 等）时如实拒绝，绝不明文落盘 */
+    if (!safeStorageUsable()) return fail;
+    const key = profile.id + '\u0000' + String(payload.key || '').slice(0, 128);
+    const store = readSecureStore();
+    if (a.action === 'secureGet') {
+      if (!store[key]) return done(null);
+      try {
+        return done(safeStorage.decryptString(
+          Buffer.from(store[key], 'base64')));
+      } catch (e) { return fail; }
+    }
+    if (a.action === 'secureSet') {
+      store[key] = safeStorage.encryptString(
+        String(payload.value || '').slice(0, 8192)).toString('base64');
+    } else {
+      delete store[key];
+    }
+    try { writeSecureStore(store); } catch (e) { return fail; }
+    return done(true);
+  }
+  if (a.action === 'pickFile' || a.action === 'pickMedia') {
+    const isMedia = a.action === 'pickMedia';
+    const filters = isMedia
+      ? [{ name: '图片/视频', extensions: payload.kind === 'video'
+          ? ['mp4', 'mov', 'webm', 'mkv']
+          : payload.kind === 'image'
+            ? ['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic']
+            : ['png', 'jpg', 'jpeg', 'gif', 'webp', 'heic', 'mp4', 'mov', 'webm'] }]
+      : [{ name: '全部文件', extensions: ['*'] }];
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: payload.multiple
+        ? ['openFile', 'multiSelections'] : ['openFile'],
+      filters
+    });
+    if (res.canceled || !res.filePaths.length) return fail;
+    const out = [];
+    for (const filePath of res.filePaths.slice(0, 16)) {
+      const st = fs.statSync(filePath);
+      if (st.size > 10 * 1024 * 1024) return fail; // 桥内回传上限
+      const mime = isMedia && /\.(mp4|mov|webm|mkv)$/i.test(filePath)
+        ? 'video/mp4' : isMedia ? 'image/*' : 'application/octet-stream';
+      out.push({ name: path.basename(filePath), size: st.size,
+        type: mime, lastModified: st.mtimeMs,
+        dataUrl: 'data:' + mime + ';base64,' +
+          fs.readFileSync(filePath).toString('base64') });
+    }
+    return done(out);
+  }
+  if (a.action === 'saveFile') {
+    const name = String(payload.name || 'download').slice(0, 200)
+      .replace(/[\\/:*?"<>|]/g, '_');
+    const m = /^data:[^;,]*;base64,([A-Za-z0-9+/=]+)$/
+      .exec(String(payload.dataUrl || ''));
+    if (!m) return fail;
+    const data = Buffer.from(m[1], 'base64');
+    if (data.length > 50 * 1024 * 1024) return fail;
+    const res = await dialog.showSaveDialog(mainWindow,
+      { defaultPath: name });
+    if (res.canceled || !res.filePath) return fail;
+    fs.writeFileSync(res.filePath, data);
+    return done(true);
+  }
+  if (a.action === 'clipboardRead') return done(clipboard.readText());
+  if (a.action === 'clipboardWrite') {
+    clipboard.writeText(String(payload.text || '').slice(0, 8192));
+    return done(true);
+  }
+  if (a.action === 'addShortcut') {
+    const title = String(payload.title || '').slice(0, 60)
+      .replace(/[\\/:*?"<>|]/g, '_');
+    const url = /^https?:\/\//i.test(String(payload.url || ''))
+      ? String(payload.url).slice(0, 2048)
+      : 'stardock://open?profile=' + encodeURIComponent(profile ? profile.id : '');
+    if (!title) return fail;
+    const desktopDir = app.getPath('desktop');
+    try {
+      if (process.platform === 'win32') {
+        return done(shell.writeShortcutLink(
+          path.join(desktopDir, title + '.lnk'), 'create',
+          { target: process.execPath, args: url, description: title }));
+      }
+      if (process.platform === 'darwin') {
+        fs.writeFileSync(path.join(desktopDir, title + '.webloc'),
+          '<?xml version="1.0" encoding="UTF-8"?>\n' +
+          '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" ' +
+          '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
+          '<plist version="1.0"><dict><key>URL</key><string>' +
+          url.replace(/&/g, '&amp;').replace(/</g, '&lt;') +
+          '</string></dict></plist>\n');
+        return done(true);
+      }
+      fs.writeFileSync(path.join(desktopDir, title + '.desktop'),
+        '[Desktop Entry]\nType=Link\nName=' + title + '\nURL=' + url + '\n');
+      return done(true);
+    } catch (e) { return fail; }
+  }
+  if (a.action === 'discoverLAN') {
+    /* 发现与配对在宿主 LAN 层；页面只见 peers/state 快照 */
+    try {
+      const snap = handlers['lan:snapshot'] ? handlers['lan:snapshot']() : null;
+      return done(snap || { state: null, peers: [] });
+    } catch (e) { return fail; }
+  }
+  if (a.action === 'backgroundSyncRegister') {
+    /* 桌面无系统级后台同步：登记 tag，下次启动/联网时由宿主在
+     * 权限区可见并派发（渲染层 evt），不假装系统已排期。 */
+    const tag = String(payload.tag || '').slice(0, 64);
+    if (!tag || !profile) return fail;
+    profile.syncTags = Array.from(new Set(
+      (profile.syncTags || []).concat(tag))).slice(0, 32);
+    try { saveProfiles(); } catch (e) { return fail; }
+    return done(true);
+  }
+  return fail;
+};
+/* 细粒度权限管理（渲染层权限区）：开关/时效/撤销/日志/域名放行 */
+handlers['permissions:get'] = (id) => {
+  const profile = findProfile(id);
+  if (!profile) throw new Error('配置不存在');
+  return permissionDetail(profile);
+};
+handlers['permissions:set'] = (arg) => {
+  const { id, perm, granted, tier } = asObj(arg);
+  const profile = findProfile(id);
+  const core = guards.permCore;
+  if (!profile || !core.isKnown(perm)) throw new Error('参数无效');
+  if (!core.declaredOf(profile).includes(perm)) {
+    throw new Error('未声明的权限不可开启');
+  }
+  if (typeof granted === 'boolean') {
+    profile.granted = Object.assign({}, core.grantedOf(profile),
+      { [perm]: granted });
+    logAccess(profile, { type: granted ? 'grant' : 'revoke', perm,
+      result: granted ? 'allow' : 'deny' });
+  }
+  if (core.TIERS.includes(tier)) {
+    profile.tiers = Object.assign({}, profile.tiers, { [perm]: tier });
+    const approved = sessionApproved.get(profile.id);
+    if (approved) approved.delete(perm);
+  }
+  saveProfiles();
+  return permissionDetail(profile);
+};
+handlers['permissions:revoke'] = (arg) => {
+  const { id, scope, perm } = asObj(arg);
+  const profile = findProfile(id);
+  if (!profile) throw new Error('配置不存在');
+  profile.granted = guards.permCore.revoke(profile, scope, perm);
+  sessionApproved.delete(profile.id);
+  logAccess(profile, { type: 'revoke', perm: perm || undefined,
+    detail: String(scope || 'app') });
+  saveProfiles();
+  return permissionDetail(profile);
+};
+handlers['permissions:restore'] = (id) => {
+  const profile = findProfile(id);
+  if (!profile) throw new Error('配置不存在');
+  profile.granted = guards.permCore.restoreGranted(profile);
+  logAccess(profile, { type: 'grant', detail: 'restore' });
+  saveProfiles();
+  return permissionDetail(profile);
+};
+handlers['permissions:log-clear'] = (id) => {
+  const profile = findProfile(id);
+  if (!profile) throw new Error('配置不存在');
+  profile.accessLog = [];
+  logAccess(profile, { type: 'revoke', detail: 'log cleared' });
+  saveProfiles();
+  return permissionDetail(profile);
+};
+handlers['permissions:global-revoke-sensitive'] = () => {
+  let count = 0;
+  for (const profile of profiles) {
+    profile.granted = guards.permCore.revoke(profile, 'sensitive');
+    sessionApproved.delete(profile.id);
+    logAccess(profile, { type: 'revoke', detail: 'global sensitive' });
+    count++;
+  }
+  saveProfiles();
+  return count;
+};
+handlers['permissions:user-allow-host'] = (arg) => {
+  const { id, host } = asObj(arg);
+  const profile = findProfile(id);
+  const list = guards.permCore.normalizeAllowlist([host]);
+  if (!profile || !list) throw new Error('域名无效');
+  profile.userAllowlist = Array.from(new Set(
+    (profile.userAllowlist || []).concat(list))).slice(0, 64);
+  logAccess(profile, { type: 'grant', perm: 'network', host: list[0] });
+  saveProfiles();
+  return permissionDetail(profile);
 };
 handlers['clipboard:write'] = (text) => {
   const t = String(text || '');

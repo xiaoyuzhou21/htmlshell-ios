@@ -1,0 +1,3 @@
+/* Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial 1.0.0
+   CSS @import chain fixture entry (BLD-10): bundlers emit such chains. */
+@import url('./css-base.css');

@@ -41,14 +41,20 @@ REQUIRED = {
     "低内存": ["PERF-03", "PERF-04"],
     "断网": ["NET-09", "LIFE-03"],
     "后台": ["LIFE-01", "LIFE-02"],
-    "崩溃恢复": ["LIFE-04", "LIFE-05"],
+    "崩溃恢复": ["LIFE-04", "LIFE-05", "HOST-08"],
+    "顶层await": ["ESM-05"],
+    "WebGPU-device": ["GFX-07"],
+    "IndexedDB升级": ["STO-10"],
+    "流式fetch": ["NET-10"],
+    "并发规模": ["PERF-06"],
 }
 PERMISSION_ENUM = {"network", "lan", "storage", "camera", "microphone",
                    "location", "clipboard", "downloads", "notifications"}
 AUX_FILES = ["index.html", "data.json", "module.js", "chunk-lazy.js",
-             "worker.js", "worker-module.js", "tiny.wasm", "manifest.json",
-             "assets/app-a1b2c3d4.js", "assets/app-a1b2c3d4.css",
-             "中文 资源.json"]
+             "module-tla.js", "worker.js", "worker-module.js", "tiny.wasm",
+             "manifest.json", "assets/app-a1b2c3d4.js",
+             "assets/app-a1b2c3d4.css", "assets/css-import.css",
+             "assets/css-base.css", "assets/pixel.png", "中文 资源.json"]
 
 
 def main() -> int:
@@ -85,6 +91,9 @@ def main() -> int:
     for rel in AUX_FILES:
         if not (LAB / rel).exists():
             errors.append(f"夹具缺失：examples/compat-lab/{rel}")
+    png = LAB / "assets/pixel.png"
+    if png.exists() and png.read_bytes()[:8] != b"\x89PNG\r\n\x1a\n":
+        errors.append("assets/pixel.png 魔数不正确")
     wasm = LAB / "tiny.wasm"
     if wasm.exists() and wasm.read_bytes()[:4] != b"\x00asm":
         errors.append("tiny.wasm 魔数不正确")

@@ -1,6 +1,6 @@
 # 星坞兼容实验室 StarDock Compat Lab
 
-公开兼容测试集自测页：**81 项 / 12 类目**（核心 38 · 可选 32 · 手工 11）。
+公开兼容测试集自测页：**97 项 / 12 类目**（核心 47 · 可选 39 · 手工 11）。
 规范、通过标准与三端/PWA 现状矩阵见
 [`docs/compat-testset.md`](../../docs/compat-testset.md)。
 
@@ -23,7 +23,8 @@
 | 文件 | 用途 |
 |---|---|
 | `index.html` | 自测页（注册表 + runner + 手工规程 + 报告导出） |
-| `module.js` / `chunk-lazy.js` | ESM 静态/动态 import 与代码分割夹具 |
+| `module.js` / `chunk-lazy.js` / `module-tla.js` | ESM 静态/动态 import、代码分割与顶层 await 夹具 |
+| `assets/css-import.css` / `css-base.css` / `pixel.png` | CSS @import 链与图片 asset 夹具 |
 | `worker.js` / `worker-module.js` | 经典 / Module Worker 夹具 |
 | `tiny.wasm` | 41 字节 WASM 夹具（导出 `add`） |
 | `assets/app-a1b2c3d4.js/.css` | Vite 风格 hashed asset 夹具 |
@@ -31,5 +32,6 @@
 | `manifest.json` | `.stardock` 权限声明（除 lan 外全声明，供手工项使用） |
 
 维护：改自测项须同步规范矩阵，`python3 tools/check-compat-lab.py`
-通过才算一致。许可随仓库 `LICENSE`（PolyForm Noncommercial，
+通过才算一致。无头真运行（CI 门禁）：
+`python3 tools/run-compat-lab.py`（需 Chromium/Chrome，见脚本说明）。许可随仓库 `LICENSE`（PolyForm Noncommercial，
 自用免费，商用需作者书面授权）。

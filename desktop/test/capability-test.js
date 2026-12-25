@@ -42,6 +42,7 @@ const sandbox = {
   window: fakeWindow,
   console, setTimeout, clearTimeout, TextEncoder, URL, Promise, Map, Set,
   require(name) {
+    if (name === './stardock-api.js') return require('../stardock-api.js');
     if (name !== 'electron') throw new Error('unexpected require ' + name);
     return {
       ipcRenderer: {
@@ -56,13 +57,16 @@ vm.runInContext(
   fs.readFileSync(path.join(__dirname, '..', 'guest-preload.js'), 'utf8'), sandbox);
 
 const sd = fakeWindow.StarDock;
-ok(!!sd && sd.available === true && sd.platform === 'desktop' && sd.version === 1,
+ok(!!sd && sd.available === true && sd.platform === 'desktop' && sd.version === 2,
   'StarDock injected');
 ok(!!fakeWindow.StarDockLAN, 'StarDockLAN still injected');
 const caps = sd.capabilities();
 ok(caps.haptics === false && caps.vibrate === false && caps.keepAwake === true &&
-  caps.share === true && caps.openExternal === true && caps.device === true,
-  'capabilities desktop downgrade');
+  caps.share === true && caps.openExternal === true && caps.device === true &&
+  caps.notifications === true && caps.secureStore === true &&
+  caps.widget === false && caps.nfc === false && caps.files === true &&
+  caps.photos === true && caps.shortcut === true,
+  'capabilities desktop v2 downgrade');
 ok(sd.haptics('success') === false, 'haptics no-op false');
 ok(sd.vibrate([100, 50]) === false, 'vibrate no-op false');
 const dev = sd.device();
@@ -72,10 +76,11 @@ ok(dev.platform === 'desktop' && dev.screen.width === 1512 &&
 (async () => {
   /* keepAwake 走通道并等回执 */
   const p1 = sd.keepAwake(true);
+  await new Promise((r) => setImmediate(r));
   const req1 = sent[sent.length - 1];
   ok(req1.channel === 'stardock-capability' && req1.payload.action === 'keepAwake' &&
     req1.payload.payload.on === true, 'keepAwake request sent');
-  listeners['stardock-capability'](null, { id: req1.payload.id, ok: true });
+  listeners['stardock-capability'](null, { id: req1.payload.id, ok: true, result: true });
   ok(await p1 === true, 'keepAwake resolves host ok');
 
   /* openExternal 只放行 http/https，非法不发通道 */
@@ -84,18 +89,20 @@ ok(dev.platform === 'desktop' && dev.screen.width === 1512 &&
   ok(await sd.openExternal('file:///etc/passwd') === false, 'openExternal rejects file:');
   ok(sent.length === before, 'rejected openExternal sends nothing');
   const p2 = sd.openExternal('https://example.com/x');
+  await new Promise((r) => setImmediate(r));
   const req2 = sent[sent.length - 1];
   ok(req2.payload.action === 'openExternal', 'openExternal https sent');
-  listeners['stardock-capability'](null, { id: req2.payload.id, ok: false });
+  listeners['stardock-capability'](null, { id: req2.payload.id, ok: false, result: false });
   ok(await p2 === false, 'openExternal host refusal propagates');
 
   /* share 校验 */
   ok(await sd.share({}) === false, 'share empty false');
   ok(await sd.share({ title: 't', url: 'ftp://x' }) === false, 'share rejects non-http url');
   const p3 = sd.share({ title: '标题', url: 'https://example.com' });
+  await new Promise((r) => setImmediate(r));
   const req3 = sent[sent.length - 1];
   ok(req3.payload.action === 'share' && req3.payload.payload.title === '标题', 'share sent');
-  listeners['stardock-capability'](null, { id: req3.payload.id, ok: true });
+  listeners['stardock-capability'](null, { id: req3.payload.id, ok: true, result: true });
   ok(await p3 === true, 'share resolves true');
 
   /* ---- 静态接线检查 ---- */

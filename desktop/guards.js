@@ -13,6 +13,7 @@ const zip = require('./zip.js');
 const { extractZipFromFile, listEntriesFromFile, extractEntryFromFile } = zip;
 const cryptoPkg = require('./crypto-package.js');
 const shared = require('./shared.js');
+const permCore = require('./permission-core.js');
 
 const IMPORT_LIMITS = {
   maxZipBytes: 200 * 1024 * 1024,      // ZIP/.stardock 压缩包文件本身（与 DevPush 200MB 口径对齐）
@@ -51,6 +52,19 @@ function sanitizeProfiles(raw) {
       permissions: Array.isArray(p.permissions)
         ? KNOWN_PERMISSIONS.filter((perm) => p.permissions.includes(perm))
         : null,
+      /* 细粒度权限（permission-audit.md）：declared 快照 / granted 开关 /
+       * tiers 时效 / 域名白名单 / 访问日志，全部清洗后保留；旧配置缺失
+       * 时由 permission-core 按迁移语义解释（granted=declared、always）。 */
+      declared: permCore.normalizeList(p.declared),
+      granted: sanitizeGranted(p.granted),
+      tiers: sanitizeTiers(p.tiers),
+      networkAllowlist: permCore.normalizeAllowlist(p.networkAllowlist),
+      userAllowlist: permCore.normalizeAllowlist(p.userAllowlist) || [],
+      permissionReasons: permCore.normalizeReasons(p.permissionReasons),
+      manifestId: typeof p.manifestId === 'string' ? p.manifestId.slice(0, 128) : null,
+      accessLog: permCore.pruneLog(p.accessLog, Date.now()),
+      syncTags: Array.isArray(p.syncTags)
+        ? p.syncTags.filter((t) => typeof t === 'string').slice(0, 32) : [],
       undeclared: p.undeclared === true || !Array.isArray(p.permissions),
       // 官方精选加密包导入标记（密钥指纹只用于本机密钥库索引，非密钥本身）
       encrypted: p.encrypted === true,
@@ -333,15 +347,30 @@ function statRegularFile(file, maxBytes, label) {
  * 未走确认）一律拒绝，须重新导入走权限确认，绝不静默放行。 */
 const SUPPORTED_FORMAT_VERSION = 2; // 1=普通/.enc，2=tools 分块加密
 const MAX_MANIFEST_BYTES = 256 * 1024; // 与 Android peek 上限对齐
-const KNOWN_PERMISSIONS = [
-  'network', 'lan', 'storage', 'camera', 'microphone',
-  'location', 'clipboard', 'downloads', 'notifications'
-];
+const KNOWN_PERMISSIONS = permCore.PERMISSIONS.slice();
 const PERMISSION_LABELS = {
   network: '联网', lan: '局域网联机', storage: '本地存储', camera: '相机',
   microphone: '麦克风', location: '定位', clipboard: '剪贴板',
-  downloads: '下载文件', notifications: '通知'
+  downloads: '下载文件', notifications: '通知', sensors: '传感器',
+  bluetooth: '蓝牙', nfc: 'NFC', secureStore: '加密存储',
+  backgroundSync: '后台同步', files: '文件', photos: '相册'
 };
+function sanitizeGranted(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const perm of KNOWN_PERMISSIONS) {
+    if (typeof raw[perm] === 'boolean') out[perm] = raw[perm];
+  }
+  return out;
+}
+function sanitizeTiers(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const perm of KNOWN_PERMISSIONS) {
+    if (permCore.TIERS.includes(raw[perm])) out[perm] = raw[perm];
+  }
+  return Object.keys(out).length ? out : null;
+}
 const MAX_UNKNOWN_PERMISSIONS = 32;
 const MAX_UNKNOWN_PERMISSION_CHARS = 48;
 
@@ -357,10 +386,7 @@ const SENSITIVE_PERMISSIONS = KNOWN_PERMISSIONS.filter(
 
 /** 配置的有效权限集：已存声明集优先；缺失（旧配置/未声明）用默认集。 */
 function effectivePermissions(profile) {
-  if (profile && Array.isArray(profile.permissions)) {
-    return KNOWN_PERMISSIONS.filter((p) => profile.permissions.includes(p));
-  }
-  return UNDECLARED_DEFAULT_PERMISSIONS.slice();
+  return permCore.effective(profile);
 }
 function profileAllowsPermission(profile, perm) {
   return effectivePermissions(profile).includes(perm);
@@ -383,6 +409,8 @@ function electronPermissionAllowed(profile, permission, details) {
     }
     case 'geolocation': return allows('location');
     case 'notifications': return allows('notifications');
+    case 'sensors': return allows('sensors');
+    case 'bluetooth': return allows('bluetooth');
     case 'clipboard-read':
     case 'clipboard-sanitized-write': return allows('clipboard');
     case 'fullscreen':
@@ -483,6 +511,8 @@ function parsePackageManifest(text) {
     unknownPermissionsOverflow: 0,
     lanSupported: false,
     lanRequired: false,
+    networkAllowlist: permCore.normalizeAllowlist(raw.networkAllowlist),
+    permissionReasons: permCore.normalizeReasons(raw.permissionReasons),
     encryption: null,
     minAppVersion: cleanManifestText(raw.minAppVersion, 40)
   };
@@ -502,7 +532,9 @@ function parsePackageManifest(text) {
     const unknownSeen = new Set();
     for (const item of raw.permissions) {
       if (typeof item !== 'string') continue;
-      const perm = item.trim().toLowerCase();
+      const rawPerm = item.trim();
+      const perm = KNOWN_PERMISSIONS.find(
+        (k) => k.toLowerCase() === rawPerm.toLowerCase()) || rawPerm.toLowerCase();
       if (!perm) continue;
       if (KNOWN_PERMISSIONS.includes(perm)) { known.add(perm); continue; }
       if (unknownSeen.has(perm)) continue;
@@ -642,7 +674,7 @@ function manifestMatchesConfirmed(actual, confirmed) {
   const key = (m) => JSON.stringify([
     m.formatVersion, m.name, m.entry,
     m.permissions, m.unknownPermissions, m.unknownPermissionsOverflow,
-    m.lanSupported, m.lanRequired,
+    m.lanSupported, m.lanRequired, m.networkAllowlist, m.permissionReasons,
     m.encryption ? [m.encryption.algorithm, m.encryption.version,
       m.encryption.format, m.encryption.keyId, m.encryption.distributionId,
       m.encryption.bindingType, m.encryption.fingerprintHash] : null
@@ -1086,7 +1118,7 @@ module.exports = {
   MAX_PROFILES_BYTES, MAX_SETTINGS_BYTES, MAX_MANIFEST_BYTES,
   KNOWN_PERMISSIONS, PERMISSION_LABELS, SUPPORTED_FORMAT_VERSION,
   UNDECLARED_DEFAULT_PERMISSIONS, SENSITIVE_PERMISSIONS,
-  effectivePermissions, profileAllowsPermission,
+  effectivePermissions, profileAllowsPermission, permCore,
   electronPermissionAllowed,
   sanitizeProfiles, sanitizeSettings,
   writeJsonAtomic, readJsonWithBak, preserveCorruptFile, readFileCapped,
