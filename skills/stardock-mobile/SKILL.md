@@ -1,12 +1,13 @@
 ---
 name: stardock-mobile
-description: Help users on their phone quickly write, debug and package HTML for 星坞 StarDock (iOS/Android) and get it into the app for acceptance — single-file HTML first, .stardock packaging per docs/stardock-package.md (formatVersion 1), and one-tap import via share sheet / open-with / in-app import / URL / clipboard / paste, with LAN room joining (mDNS _stardock._tcp + 4-digit pairing code, manual IP:port on Android/desktop). Use when the user mentions 星坞, StarDock, 在手机上写 HTML, 把网页导入星坞, .stardock 打包, or 快速导入/扫码/分享导入. Chinese by default; English summary included.
+description: Help users on their phone quickly write, debug and package HTML for 星坞 StarDock (iOS/Android) and get it into the app for acceptance — write single-file HTML first, but deliver a .stardock package by default (docs/stardock-package.md, formatVersion 1, with provenance; bare HTML is unrestricted and given whenever the user asks, official curated listing requires .stardock), import via share sheet / open-with / in-app import / URL / clipboard / paste, LAN room joining (mDNS _stardock._tcp + 4-digit pairing code, manual IP:port on Android/desktop). Use when the user mentions 星坞, StarDock, 在手机上写 HTML, 把网页导入星坞, .stardock 打包, or 快速导入/扫码/分享导入. Chinese by default; English summary included.
 ---
 
 # 星坞 StarDock 手机端 Skill
 
-目标：用户只在手机上跟 AI 说一句话，AI 写好 HTML → 打包 → 给出**能直接点开
-导入星坞验收**的交付物，全程不碰电脑、不配环境。中文默认，英文摘要在文末。
+目标：用户只在手机上跟 AI 说一句话，AI 写好 HTML → 打包成 `.stardock`
+→ 给出**能直接点开导入星坞验收**的交付物，全程不碰电脑、不配环境。
+中文默认，英文摘要在文末。
 
 - 仓库：https://github.com/xiaoyuzhou21/htmlshell-ios
 - 安装页：https://xiaoyuzhou21.github.io/htmlshell-ios/
@@ -18,20 +19,46 @@ description: Help users on their phone quickly write, debug and package HTML for
 星坞是空壳容器：默认不预装网页，用户导入自己的 HTML 后直接运行；
 多开配置各自独立存储。非商业许可：个人自用免费，商业使用须联系作者书面授权。
 
+## 默认交付 .stardock（HTML 不受限制）
+
+官方默认格式是 `.stardock`，AI 交付默认就给 `.stardock` 包——
+哪怕内容只有一个 HTML 文件，也打成包再发，一般不必同时附裸 HTML。
+但口径要说清，不要写成禁止裸 HTML：
+
+- **本质一样**：`.stardock` 就是 HTML 整站 + 一份 `manifest.json`，
+  内容与运行效果和裸 HTML 没区别；裸 HTML / 普通 ZIP 照常导入运行，
+  不限制、不降级。用户明确要 HTML 文件、源码或粘贴代码时照给，
+  不劝阻、不说教；当前环境发不了文件附件时，说明后用 HTML/粘贴代码
+  交付也完全可以。
+- **为什么默认给包**：带图标、名称与版本号，导入前有权限确认清单
+  （未声明默认拒绝），联机应用有联机标记，整站多文件收成一个文件，
+  还有 provenance 溯源（作者/来源/打包时间/内容哈希），转分享给
+  别人时对方能看清来路、验内容有没有被改。星坞 App 内分享也默认
+  打包成 `.stardock`，口径一致。
+- **官方上架须包格式**：将来上架官方精选才要求 `.stardock` 包
+  （并应填 provenance）；日常自用、分享 HTML 不受任何限制。
+- **provenance 填写**（规范见 `docs/stardock-package.md`）：
+  `source` 填 `ai-skill`；`author` 只写用户提供或同意的显示名，
+  不知道就省略，绝不编造身份、不填真实姓名/邮箱/设备标识；
+  `packageSha256` 必须由打包工具按规范计算，算不了宁可省略该
+  字段，绝不手编哈希；`sharedBy` 只在转分享给他人且经分享者
+  同意时填。哈希只能证明内容未被改，不能证明作者身份，
+  话术里不得把包说成「官方认证/来源可信」。
+
 ## 极简流程（默认就走这条）
 
 1. **问清一句话需求**，缺信息先按最常用默认做，不要连环追问。
 2. **写单文件 `index.html`**（CSS/JS 全内联，见下节规范）。只有整站多文件
    （图片/音频/多页面）才做多文件目录。
 3. **自检一遍**（见「调试」清单），再交付，不把明显报错甩给用户。
-4. **交付可导入物**，按优先级选用户当前最顺手的一种：
-   - 单文件：直接发 `.html` 文件，用户点开 → 分享/打开方式 → 星坞；
-     或复制代码，用户在星坞内「粘贴代码」导入。
-   - 整站/要图标权限确认：打 `.stardock` 包（见「打包」），发文件，
-     用户点开用星坞打开，确认权限清单后导入。
-   - 有直链：给 URL，用户在星坞内「链接导入」。
+4. **默认交付 `.stardock` 包**（见「打包」与「交付话术模板」）：
+   单文件也打成包，只发一个包文件；用户点开 → 分享/用星坞打开
+   （Android 点开不顺时进星坞 App 内选文件导入），核对名称/权限/
+   来源后确认导入。用户明确要裸 HTML/源码/粘贴代码，或有直链想
+   链接导入时，照其意愿给，不必坚持包格式。
 5. **验收**：让用户在星坞里打开看三件事——首屏对不对、点按/滑动顺不顺、
-   刘海/灵动岛/底部有没有遮挡。用户反馈问题，改完**整文件重发**，
+   刘海/灵动岛/底部有没有遮挡。用户反馈问题，改完**整包重发**
+   （版本号递增，provenance 的 `parentSha256` 可指向上一版哈希），
    不要让用户自己改代码；重新导入会覆盖该配置，数据隔离在配置内。
 
 ## 写 HTML 的手机规范
@@ -62,8 +89,9 @@ description: Help users on their phone quickly write, debug and package HTML for
   这是星坞的默认拒绝设计，不是 bug。
 - 用户报「打不开/白屏」时按顺序排查：① 导入的是不是最新文件；
   ② ZIP/包内有没有 `index.html`（或 manifest.entry 指向的文件）；
-  ③ 权限确认弹窗是否点了拒绝；④ 换单文件 `.html` 导入验证是内容
-  问题还是打包问题；⑤ 仍不行带机型/系统/星坞版本去仓库 Issues。
+  ③ 权限确认弹窗是否点了拒绝；④ 临时换单文件 `.html` 导入验证
+  是内容问题还是打包问题（诊断手段，修好后仍默认交付 `.stardock`）；
+  ⑤ 仍不行带机型/系统/星坞版本去仓库 Issues。
 
 ## 打包 .stardock（对齐正式规范 v1）
 
@@ -82,7 +110,13 @@ description: Help users on their phone quickly write, debug and package HTML for
   "entry": "index.html",
   "permissions": ["storage"],
   "themeColor": "#0B2A4A",
-  "license": "MIT"
+  "license": "MIT",
+  "provenance": {
+    "author": "用户同意的显示名（不知道就省略）",
+    "source": "ai-skill",
+    "createdAt": "2026-12-25T06:48:00Z",
+    "packageSha256": "<由打包工具计算，勿手填；算不了就省略>"
+  }
 }
 ```
 
@@ -98,11 +132,36 @@ description: Help users on their phone quickly write, debug and package HTML for
   后缀却没有 manifest 会被拒绝导入——别拿普通 ZIP 改名冒充。
 - 路径穿越（`../`、绝对路径、符号链接）一律拒绝；导入确认不可绕过，
   用户拒绝即取消并清理临时文件。
-- 有电脑/终端时用仓库工具打包校验：
-  `tools/pack-stardock <文件夹> -o my-app.stardock`，
-  `tools/pack-stardock --check my-app.stardock`。
+- provenance（溯源，推荐填）：`{author, source, createdAt,
+  sharedBy, sharedAt, packageSha256, parentSha256}`，字段与哈希
+  算法以 `docs/stardock-package.md` 为准。`source` 枚举
+  `app`/`ai-skill`/`website`/`cli`/`manual`/`unknown`，AI 打包填
+  `ai-skill`；转分享只更新 `sharedBy`/`sharedAt` 不破哈希，
+  内容改版重算哈希并把旧哈希填 `parentSha256`。
+- 有电脑/终端时用仓库工具打包校验（自动算 `packageSha256`）：
+  `tools/pack-stardock <文件夹> -o my-app.stardock --provenance source=ai-skill`
+  （可再加 `--provenance author=显示名`），
+  `tools/pack-stardock --check my-app.stardock` 校验含哈希一致性。
   纯手机场景 AI 直接生成 ZIP 并改后缀为 `.stardock` 即可，
-  生成前按上表逐项自检 manifest。
+  生成前按上表逐项自检 manifest；哈希算不了就省略
+  `packageSha256`，不要编造。
+
+## 交付话术模板（默认 .stardock 版，照此填空）
+
+> 做好了：**《应用名》v1.0.0**，一个 `.stardock` 包，点开文件 →
+> 分享/用星坞打开 → 核对名称、权限（storage）和来源后确认导入
+> 就能用（Android 若点开没反应，进星坞 App 内导入选这个文件）。
+> 包里带图标、版本和溯源信息（AI 打包，哈希指纹 `a3ec3065…`），
+> 以后转分享给别人对方也能看清来路；将来想上架官方精选也是这个
+> 格式。打开后帮我看三件事：首屏对不对、点按顺不顺、有没有被
+> 刘海/底部遮挡，有问题告诉我，我改完重发新版包。
+> （想要裸 HTML 文件或源码也行，说一声就发。）
+
+填空要点：权限逐项说人话（如 storage=本地存数据、lan=局域网联机）；
+哈希指纹只在真算出 `packageSha256` 时写前 8 位，没算就整句删掉，
+不编造；不说「官方认证/绝对安全」，哈希只证明内容没被改。
+用户明确要 HTML 时话术换成：「这是 HTML 文件，点开分享到星坞
+或在星坞内粘贴代码导入都能用，和包版内容一样。」
 
 ## 导入星坞：多种连接与快捷方式（现状如实标注）
 
@@ -130,7 +189,8 @@ description: Help users on their phone quickly write, debug and package HTML for
 
 ## 失败时自动推荐下一种（AI 执行，不要让用户自己想）
 
-分享打不开 → App 内选文件导入 → 还不行换单文件 `.html`/粘贴代码 →
+分享打不开 → App 内选文件导入 `.stardock` → 还不行换单文件
+`.html`/粘贴代码（HTML 本就不受限制，临时或长期用都可以）→
 链接导入 → USB 拷文件兜底。联机搜不到房间 → 同 Wi-Fi/关 VPN/避开
 访客网络与 AP 隔离 → 手动 `IP:端口` + 配对码（Android/电脑版）→
 热点直连 → 仍不行就先单机验收内容，联机另约。每一步只给一个动作，
@@ -145,17 +205,28 @@ description: Help users on their phone quickly write, debug and package HTML for
 - 联机为试验性明文传输：只在可信家庭 Wi-Fi 用，配对码不要发给
   不在场的人，不传敏感数据。
 - 商业使用引导联系作者书面授权（仓库 Issue 模板），不公开私人联系方式。
+- provenance 如实填写：不编造作者身份与哈希，不把哈希说成身份
+  证明或官方认证；`sharedBy` 未经分享者同意不填。
 
 ## English summary
 
 On-phone flow: describe it in one sentence → AI writes a single-file,
 mobile-first `index.html` (viewport-fit=cover, safe-area vars, ≥44px
-targets, no build step/CDN by default) → self-check → deliver something
-importable in one tap (share/open-with, in-app import, URL, clipboard or
-paste-code; all shipped). Whole sites ship as `.stardock` packages
-(ZIP + root `manifest.json`, `formatVersion: 1`, `name` required,
-permissions default-deny — see `docs/stardock-package.md`; pack/check with
-`tools/pack-stardock`). LAN multiplayer is experimental: same Wi-Fi,
+targets, no build step/CDN by default) → self-check → **deliver a
+`.stardock` package by default**, even for a single file. `.stardock`
+is the official default format (icon, name, version, permission
+confirmation, LAN marking, provenance traceability; in-app sharing
+also packages as `.stardock`, and future official curated listing
+requires it), but it is essentially the same HTML site plus a
+manifest — bare HTML/ZIP import unrestricted, so hand over HTML,
+source or paste-code whenever the user asks. Packages are ZIP + root
+`manifest.json`, `formatVersion: 1`, `name` required, permissions
+default-deny, with `provenance` (`source: "ai-skill"`, author only
+as a user-approved display name, `packageSha256` computed by the
+packer, never fabricated; a hash proves content integrity, not
+identity — see `docs/stardock-package.en.md`; pack/check with
+`tools/pack-stardock --provenance source=ai-skill`). Import via
+share/open-with, in-app import, URL, clipboard or paste-code. LAN multiplayer is experimental: same Wi-Fi,
 mDNS `_stardock._tcp` discovery + 4-digit pairing code, manual
 `IP:port` fallback on Android/desktop, plaintext — trusted Wi-Fi only,
 via `window.StarDockLAN`. Not yet shipped, never promise them:

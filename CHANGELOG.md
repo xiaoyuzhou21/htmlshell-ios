@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.9.3 — 官方默认 .stardock + 分享可溯源（iOS 3.9.3 / Android 1.7.3 / 桌面 1.2.3）
+
+- 格式策略定稿（六组专家研讨一致）：官方默认 .stardock；HTML 照常不限制；官方精选上架须 .stardock；App 内分享默认打包 .stardock；Skill 默认交付 .stardock
+- manifest 新增 provenance 溯源（author/source/sharedBy/sharedAt/packageSha256/parentSha256），规范全内容哈希，导入确认显示来源，哈希不一致警告，旧包来源未知照常导入
+- 桌面分享/发送注入 provenance 并校验；移动双端导入弹窗显示溯源；tools/pack-stardock --provenance
+
 ## v3.9.2 — Skill 一句话安装（iOS 3.9.2 / Android 1.7.2 / 桌面 1.2.2）
 
 - 三端 App 内「Skill 中心」（设置/关于）：内置手机/电脑 Skill 列表，一键复制安装指令、分享、打开仓库 Skill 页；中文默认双语
@@ -159,7 +165,7 @@ Performance + compatibility release. iOS app version 3.4, Android app version 1.
 
 ## [v3.3.1] - 2026-12-25
 
-iOS app version 3.3.1, Android app version 1.2.2.
+iOS app version 3.3.1, Android app version 1.2.3.
 
 - Cold start lands on Home (guide/profiles) instead of auto-jumping
   back into the last HTML page; hot resume keeps the page. Data is

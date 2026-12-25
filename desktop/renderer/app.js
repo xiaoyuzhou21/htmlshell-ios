@@ -695,6 +695,7 @@
             continue;
           }
           const created = await api.invoke('profiles:import-path', filePath);
+          if (!created) continue; // 溯源确认里取消导入
           await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);
         } catch (err) { fail(err); }
       }

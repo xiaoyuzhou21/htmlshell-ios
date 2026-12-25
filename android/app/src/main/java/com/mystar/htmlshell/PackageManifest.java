@@ -85,6 +85,8 @@ final class PackageManifest {
     String minAppVersion;
     /** Normalized "#rrggbb", or null. */
     String themeColor;
+    // provenance (share traceability, optional)
+    String provAuthor, provSource, provSharedBy, provSharedAt, provSha256;
 
     private PackageManifest() {
     }
@@ -208,6 +210,15 @@ final class PackageManifest {
                     lanMap.get("required"));
             m.lanProtocol = cleanText(lanMap.get("protocol"), 80);
             if (m.lanRequired) m.lanSupported = true;
+        }
+        Object prov = map.get("provenance");
+        if (prov instanceof java.util.Map) {
+            java.util.Map<?,?> pm=(java.util.Map<?,?>)prov;
+            m.provAuthor=cleanText(pm.get("author"),80);
+            m.provSource=cleanText(pm.get("source"),80);
+            m.provSharedBy=cleanText(pm.get("sharedBy"),80);
+            m.provSharedAt=cleanText(pm.get("sharedAt"),40);
+            m.provSha256=cleanText(pm.get("packageSha256"),64);
         }
         return m;
     }

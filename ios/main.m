@@ -6654,6 +6654,14 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             [lines addObject:[NSString stringWithFormat:
                 NSLocalizedString(@"需要星坞 %@ 或更高版本", nil),
                 manifest[@"minAppVersion"]]];
+        NSDictionary *prov = [manifest[@"provenance"] isKindOfClass:[NSDictionary class]] ? manifest[@"provenance"] : nil;
+        if (prov) {
+            NSString *hash = prov[@"packageSha256"] ?: @"";
+            if (hash.length > 12) hash = [hash substringToIndex:12];
+            [lines addObject:[NSString stringWithFormat:NSLocalizedString(@"来源：%@ · 分享者：%@ · %@ · 哈希 %@", nil), prov[@"source"] ?: @"-", prov[@"sharedBy"] ?: @"-", prov[@"sharedAt"] ?: @"-", hash.length ? hash : @"-"]];
+        } else {
+            [lines addObject:NSLocalizedString(@"来源：未知（旧包，无溯源信息）", nil)];
+        }
         [lines addObject:NSLocalizedString(@"未声明的权限默认拒绝。导入会整包替换目标配置的站点（保留上一版可恢复）。", nil)];
 
         UIViewController *dialog = [[UIViewController alloc] init];

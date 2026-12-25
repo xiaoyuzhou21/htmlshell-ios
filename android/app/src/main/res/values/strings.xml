@@ -416,4 +416,6 @@
     <string name="skill_copy_md">复制 SKILL.md</string>
     <string name="skill_md_copied">SKILL.md 已复制</string>
     <string name="skill_import_failed">Skill 包无法导入：%1$s</string>
+    <string name="pkg_provenance">来源：%1$s · 分享者：%2$s · %3$s · 哈希 %4$s</string>
+    <string name="pkg_provenance_unknown">来源：未知（旧包，无溯源信息）</string>
 </resources>

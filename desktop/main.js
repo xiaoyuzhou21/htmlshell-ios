@@ -19,6 +19,7 @@ const { extractZip } = require('./zip.js');
 const shared = require('./shared.js');
 const updates = require('./updates.js');
 const devpush = require('./devpush.js');
+const provenance = require('./provenance.js');
 const skillCenter = require('./skill.js');
 
 /* LAN 模块由另一条线实现；不存在时优雅降级（UI 明确提示，不静默失败） */
@@ -157,7 +158,7 @@ function createProfile(name, source) {
 }
 
 function guessNameFromPath(p) {
-  return path.basename(p).replace(/\.(html?|zip)$/i, '') || shared.t('zh', 'newProfileName');
+  return path.basename(p).replace(/\.(html?|zip|stardock)$/i, '') || shared.t('zh', 'newProfileName');
 }
 
 /* ---------------- 文件变化监听（自动刷新） ---------------- */
@@ -288,7 +289,7 @@ function dpEmit(payload) {
 }
 async function dpSendTo(target, hot) {
   if (!dpProjectPath) throw new Error('先选择项目');
-  const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+  const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName, sharedBy: settings.deviceName });
   dpEmit({ kind: 'sending', name: pkg.name, target });
   const result = await devpush.pushToPhone(target, pkg, {
     sender: settings.deviceName, hot: !!hot,
@@ -358,11 +359,22 @@ const handlers = {
     const p = res.filePaths[0];
     return createProfile(guessNameFromPath(p), { kind, path: p });
   },
-  'profiles:import-path': (filePath) => {
+  'profiles:import-path': async (arg) => {
+    // arg: 路径字符串（渲染层拖放），或 {path, confirmed}（主进程已确认过）
+    const filePath = typeof arg === 'string' ? arg : arg && arg.path;
+    const confirmed = !!(arg && typeof arg === 'object' && arg.confirmed);
     if (typeof filePath !== 'string' || !fs.existsSync(filePath)) throw new Error('文件不存在');
     const st = fs.statSync(filePath);
     if (st.isDirectory()) return createProfile(guessNameFromPath(filePath), { kind: 'folder', path: filePath });
-    if (/\.(zip|stardock)$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'zip', path: filePath });
+    if (/\.(zip|stardock)$/i.test(filePath)) {
+      // 带溯源信息的包导入前确认并显示来源；哈希不一致警告；
+      // 旧包（来源未知）照常导入，不额外拦截。取消返回 null。
+      if (!confirmed) {
+        const info = inspectImportProvenance(filePath);
+        if (info && info.provenance && !(await confirmPackageImport(filePath, info))) return null;
+      }
+      return createProfile(guessNameFromPath(filePath), { kind: 'zip', path: filePath });
+    }
     if (/\.html?$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'html', path: filePath });
     throw new Error('只支持 HTML / ZIP / .stardock 文件或文件夹');
   },
@@ -513,7 +525,7 @@ const handlers = {
     if (res.canceled || !res.filePaths.length) return null;
     dpProjectPath = res.filePaths[0];
     settings.lastProjectPath = dpProjectPath; saveSettings();
-    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName, sharedBy: settings.deviceName });
     if (settings.devPushHot) dpSetHot(true);
     return { path: dpProjectPath, name: pkg.name, size: pkg.buffer.length, manifest: pkg.manifest };
   },
@@ -529,7 +541,7 @@ const handlers = {
     if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
     if (!dpProjectPath) throw new Error('先选择项目');
     if (dpQr) dpQr.close();
-    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName });
+    const pkg = devpush.packProject(dpProjectPath, { author: settings.deviceName, sharedBy: settings.deviceName });
     dpQr = await devpush.serveOnce(pkg, 600000);
     return { qrSvg: devpush.qrSvg(dpQr.qrText, 5), expiresAt: dpQr.expiresAt, name: pkg.name };
   },
@@ -575,13 +587,35 @@ function handleSkillFile(filePath) {
   }
 }
 
+/* 导入确认的溯源检视：只读包内 manifest，不导入、不执行包内代码。
+ * 读不了/旧包都返回可展示的信息，照常走原导入流程。 */
+function inspectImportProvenance(filePath){
+  try{
+    if(fs.statSync(filePath).size>256*1024*1024) return null;
+    return provenance.inspectPackageBuffer(fs.readFileSync(filePath));
+  }catch(e){ return null; }
+}
+async function confirmPackageImport(filePath, info){
+  const r=await dialog.showMessageBox(mainWindow,{
+    type:info.hashOk===false?'warning':'question',
+    buttons:['导入并打开','取消'],defaultId:0,cancelId:1,
+    message:'导入到星坞？',
+    detail:String(filePath)+'\n\n'+provenance.formatProvenanceDetail(info)});
+  return r.response===0;
+}
+
 /* 快捷导入：深链/打开方式/全局快捷键，导入前确认，不静默安装 */
 async function confirmImportPath(filePath){
   if(!filePath||!fs.existsSync(filePath)) return;
   if(skillCenter.isSkillFileName(filePath)){ handleSkillFile(filePath); return; }
-  const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入到星坞？',detail:String(filePath)});
+  let detail=String(filePath), type='question';
+  if(/\.(zip|stardock)$/i.test(filePath)){
+    const info=inspectImportProvenance(filePath);
+    if(info){ detail+='\n\n'+provenance.formatProvenanceDetail(info); if(info.hashOk===false) type='warning'; }
+  }
+  const r=await dialog.showMessageBox(mainWindow,{type,buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入到星坞？',detail});
   if(r.response!==0) return;
-  try{ const prof=handlers['profiles:import-path'](filePath); if(mainWindow) mainWindow.webContents.send('quick-imported',prof); }catch(e){ dialog.showErrorBox('导入失败',String(e.message||e)); }
+  try{ const prof=await handlers['profiles:import-path']({path:filePath,confirmed:true}); if(prof&&mainWindow) mainWindow.webContents.send('quick-imported',prof); }catch(e){ dialog.showErrorBox('导入失败',String(e.message||e)); }
 }
 async function handleDeepLink(raw){
   try{ const u=new URL(String(raw)); if(u.protocol!=='stardock:') return;

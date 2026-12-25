@@ -416,4 +416,6 @@
     <string name="skill_copy_md">Copy SKILL.md</string>
     <string name="skill_md_copied">SKILL.md copied</string>
     <string name="skill_import_failed">Cannot import this Skill package: %1$s</string>
+    <string name="pkg_provenance">Source: %1$s · Shared by: %2$s · %3$s · Hash %4$s</string>
+    <string name="pkg_provenance_unknown">Source: unknown (legacy package, no provenance)</string>
 </resources>

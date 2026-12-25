@@ -3827,6 +3827,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             col.addView(row, matchWrap(0, 0, 0, dp(8)));
             animated.add(row);
         }
+        String provLine = manifest.provSource != null
+            ? getString(R.string.pkg_provenance, manifest.provSource,
+                manifest.provSharedBy == null ? "-" : manifest.provSharedBy,
+                manifest.provSharedAt == null ? "-" : manifest.provSharedAt,
+                manifest.provSha256 == null ? "-"
+                    : manifest.provSha256.substring(0,
+                        Math.min(12, manifest.provSha256.length())))
+            : getString(R.string.pkg_provenance_unknown);
+        TextView provView = text(provLine, 12, ink2());
+        provView.setLineSpacing(0, 1.3f);
+        col.addView(provView, matchWrap(dp(4), dp(2), 0, dp(4)));
+        animated.add(provView);
         TextView note = text(getString(
                 R.string.pkg_permissions_note), 12, ink2());
         note.setLineSpacing(0, 1.3f);

@@ -70,7 +70,7 @@ https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json
 不想自签可用 [PWA 轻量版](https://xiaoyuzhou21.github.io/htmlshell-ios/pwa/)。
 分发渠道与 Android 正式签名注意事项见 [docs/distribution.md](docs/distribution.md)。
 
-到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.9.2 / Android 1.7.2 / 电脑版 1.2.2**，对应 Release `v3.9.2`）：
+到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.9.3 / Android 1.7.3 / 电脑版 1.2.3**，对应 Release `v3.9.3`）：
 
 | 平台 | 系统要求 | 安装包 | 安装方式 |
 | --- | --- | --- | --- |
@@ -162,6 +162,9 @@ mDNS 自动发现、手动 IP、热点直连与失败自动降级决策树，见
 默认拒绝。规范见 [docs/stardock-package.md](docs/stardock-package.md)，
 示例包 [examples/stardock-hello.stardock](examples/stardock-hello.stardock)，
 打包工具 [tools/pack-stardock](tools/pack-stardock)。
+HTML 与 `.stardock` 本质一样、照常不限制，App 内分享默认打包成
+`.stardock` 并写入可溯源信息（作者、来源、分享者、时间与内容哈希，
+导入确认可查看、哈希不一致会警告），只有官方精选上架才要求 `.stardock`。
 
 ## 许可证与版权
 

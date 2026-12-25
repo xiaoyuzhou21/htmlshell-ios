@@ -21,6 +21,7 @@
       "assets/icon.png",
       "package.json",
       "updates.js",
+      "provenance.js",
       "devpush.js"
     ],
     "mac": {
@@ -100,7 +101,7 @@
     "dist:mac": "electron-builder --mac dmg --publish never",
     "dist:win": "electron-builder --win nsis portable --publish never",
     "start": "electron .",
-    "test": "node test/selftest.js && node test/lan-test.js && node test/devpush-test.js && node test/lan-vectors-test.js && node test/skill-test.js"
+    "test": "node test/selftest.js && node test/lan-test.js && node test/devpush-test.js && node test/lan-vectors-test.js && node test/skill-test.js && node test/provenance-test.js"
   },
   "version": "1.2.2",
   "copyright": "Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock"

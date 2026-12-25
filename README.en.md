@@ -147,6 +147,11 @@ undeclared permissions are denied. Spec:
 [docs/stardock-package.en.md](docs/stardock-package.en.md), sample
 [examples/stardock-hello.stardock](examples/stardock-hello.stardock),
 tool [tools/pack-stardock](tools/pack-stardock).
+HTML and `.stardock` are essentially the same and HTML stays
+unrestricted; sharing in-app packages as `.stardock` by default with
+traceable provenance (author, source, sharer, time, content hash — shown
+at import confirmation, with a warning on hash mismatch), and only
+official curated listings require `.stardock`.
 
 ## License & copyright
 
