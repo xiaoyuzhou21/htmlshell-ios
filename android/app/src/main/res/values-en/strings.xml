@@ -100,7 +100,7 @@
     <string name="exit_title">Leave this page?</string>
     <string name="exit_subtitle">Suspend to resume in one tap, or exit and close the page — your data is kept either way.</string>
     <string name="exit_suspend">Suspend page</string>
-    <string name="exit_suspend_desc">Keep this page exactly as-is and go home; tap “Resume suspended page” to continue</string>
+    <string name="exit_suspend_desc">Keep this page exactly as-is and go home; resume in one tap from its preview card</string>
     <string name="exit_direct">Exit page</string>
     <string name="exit_direct_desc">Close this page and go home; data is kept, next open starts at the site home</string>
     <string name="guide_resume_suspended">Resume suspended page</string>
@@ -109,5 +109,35 @@
     <string name="guide_last_page_hint">Your last page is saved — tap below to continue, or import a new site</string>
     <string name="toast_suspended">Suspended — page state kept</string>
     <string name="toast_exited">Page closed — data kept</string>
+    <string name="suspended_section">Suspended pages</string>
+    <string name="suspended_privacy">Previews stay on this device only and are cleaned up when closed or exited.</string>
+    <string name="suspended_resume">Resume</string>
+    <string name="suspended_close">Close</string>
+    <string name="suspended_resume_desc">Resume suspended page: %1$s</string>
+    <string name="suspended_untitled">Untitled page</string>
+    <string name="suspended_meta">%1$s · suspended %2$s</string>
+    <string name="suspended_closed">Suspended preview closed</string>
+    <string name="webview_old">Your WebView kernel is old (%1$s); some pages may render incorrectly. Update Android System WebView in your app store.</string>
+    <string name="importing_files">Importing… %1$d files processed</string>
+    <string name="import_cancel">Cancel import</string>
+    <string name="import_cancelled">Import cancelled; your existing site is untouched.</string>
+    <string name="import_too_many">Too many files in the ZIP (over 20,000). Rejected; your existing site is untouched.</string>
+    <string name="import_too_large">The ZIP expands to more than 2 GB. Rejected; your existing site is untouched.</string>
+    <string name="import_zip_bomb">Abnormal ZIP compression ratio (possible zip bomb). Rejected; your existing site is untouched.</string>
+    <string name="import_no_space">Not enough free space; import stopped. Your existing site is untouched.</string>
+    <string name="download_saved">Saved to Downloads: %1$s</string>
+    <string name="download_confirm">This page wants to save “%1$s” to Downloads. Allow?</string>
+    <string name="download_save">Save</string>
+    <string name="download_too_big">Downloads over 50 MB cannot be saved from the page yet.</string>
+    <string name="share_chooser">Share</string>
+    <string name="clipboard_read_prompt">“%1$s” wants to read your clipboard. Allow?</string>
+    <string name="clipboard_page">This page</string>
+    <string name="settings_clear_data_confirm">Clear all web data for this profile (cookies, localStorage, etc.)? Suspended previews are removed too. This cannot be undone.</string>
+    <string name="import_folder">Import folder</string>
+    <string name="import_clipboard">Import from clipboard</string>
+    <string name="import_folder_unavailable">This device\'s file picker cannot choose folders; import a ZIP site bundle instead.</string>
+    <string name="clipboard_empty">No importable link or HTML code on the clipboard.</string>
+    <string name="recommended">Recommended</string>
+    <string name="settings_clear_cache_confirm">Clear the web cache? Logins and site data are kept; pages will reload their assets next time.</string>
 </resources>
 

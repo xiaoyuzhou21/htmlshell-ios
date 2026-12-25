@@ -1,0 +1,288 @@
+package com.mystar.htmlshell;
+
+import android.content.Context;
+import android.util.Base64;
+import android.webkit.JavascriptInterface;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.Locale;
+import java.util.UUID;
+
+/**
+ * Page-facing bridge (1.3), aligning Android with the iOS shellBridge
+ * polyfills: navigator.share, navigator.clipboard (text), window.print,
+ * theme-color reporting and blob:/data:/local-file downloads.
+ *
+ * The injected script (MainActivity.INJECTED_JS) only runs in the main
+ * frame, but a JavascriptInterface object is technically reachable
+ * from sub-frames that know its name, so the host re-checks context
+ * for sensitive actions:
+ *  - clipboard read always asks the user first;
+ *  - blob/data downloads from a non-local top page ask before the
+ *    file is moved into Downloads (bytes land in a private temp file
+ *    first and are deleted on cancel);
+ *  - share/print are throttled and end in system UI the user controls.
+ *
+ * Downloads are chunked base64 (512KB-ish slices) written straight to
+ * a temp file, so a 50MB export never exists as one giant JS string +
+ * Java string + byte[] triple copy the way a single-shot bridge would.
+ */
+final class ShellBridge {
+
+    static final long MAX_DOWNLOAD_BYTES = 50L * 1024 * 1024;
+
+    interface Host {
+        /** True when the top page is the imported local site. */
+        boolean isLocalTopPage();
+
+        void bridgeShare(String title, String text, String url);
+
+        void bridgePrint();
+
+        void bridgeClipboardWrite(String text);
+
+        void bridgeClipboardRead();
+
+        void bridgeThemeColor(String color);
+
+        /** A finished blob/data download temp file is ready; the host
+         *  confirms (remote pages) and moves it into Downloads. */
+        void bridgeDownloadReady(File tempFile, String name, String mime);
+
+        /** a[download] pointing at a file of the local site. */
+        void bridgeDownloadLocal(String path, String name);
+
+        void bridgeDownloadTooBig();
+
+        void bridgeLog(String message);
+    }
+
+    private final Context appContext;
+    private final Host host;
+
+    // One in-flight chunked download at a time (pages exporting two
+    // files at once queue in JS; a second begin cancels the first).
+    private String activeToken;
+    private File activeTemp;
+    private FileOutputStream activeOut;
+    private String activeName;
+    private String activeMime;
+    private long activeBytes;
+    private long declaredBytes;
+
+    ShellBridge(Context context, Host host) {
+        this.appContext = context.getApplicationContext();
+        this.host = host;
+    }
+
+    // ------------------------------------------------------ polyfills
+
+    @JavascriptInterface
+    public void share(String title, String text, String url) {
+        host.bridgeShare(title, text, url);
+    }
+
+    @JavascriptInterface
+    public void printPage() {
+        host.bridgePrint();
+    }
+
+    @JavascriptInterface
+    public void clipboardWrite(String text) {
+        if (text != null) host.bridgeClipboardWrite(text);
+    }
+
+    @JavascriptInterface
+    public void clipboardRead() {
+        host.bridgeClipboardRead();
+    }
+
+    @JavascriptInterface
+    public void themeColor(String color) {
+        host.bridgeThemeColor(color);
+    }
+
+    @JavascriptInterface
+    public void downloadLocal(String path, String name) {
+        host.bridgeDownloadLocal(path, name);
+    }
+
+    @JavascriptInterface
+    public void downloadTooBig() {
+        host.bridgeDownloadTooBig();
+    }
+
+    // ------------------------------------------- chunked blob download
+
+    /** Returns a session token, or "" when refused (too big / IO). */
+    @JavascriptInterface
+    public synchronized String downloadBegin(String name, String mime,
+                                             double size) {
+        cancelActiveLocked();
+        long declared = (long) size;
+        if (declared > MAX_DOWNLOAD_BYTES) {
+            host.bridgeDownloadTooBig();
+            return "";
+        }
+        try {
+            File dir = new File(appContext.getCacheDir(),
+                    "bridge-downloads");
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            activeToken = UUID.randomUUID().toString().replace("-", "");
+            activeTemp = new File(dir, activeToken + ".part");
+            activeOut = new FileOutputStream(activeTemp);
+            activeName = sanitizeFileName(name, mime);
+            activeMime = mime == null || mime.isEmpty()
+                    ? "application/octet-stream" : mime;
+            activeBytes = 0;
+            declaredBytes = declared;
+            return activeToken;
+        } catch (IOException e) {
+            cancelActiveLocked();
+            host.bridgeLog("bridge download begin failed");
+            return "";
+        }
+    }
+
+    @JavascriptInterface
+    public synchronized boolean downloadChunk(String token, String base64) {
+        if (token == null || !token.equals(activeToken)
+                || activeOut == null || base64 == null) {
+            return false;
+        }
+        try {
+            byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+            activeBytes += bytes.length;
+            if (activeBytes > MAX_DOWNLOAD_BYTES) {
+                cancelActiveLocked();
+                host.bridgeDownloadTooBig();
+                return false;
+            }
+            activeOut.write(bytes);
+            return true;
+        } catch (Exception e) {
+            cancelActiveLocked();
+            host.bridgeLog("bridge download chunk failed");
+            return false;
+        }
+    }
+
+    @JavascriptInterface
+    public synchronized void downloadEnd(String token) {
+        if (token == null || !token.equals(activeToken)) return;
+        File temp = activeTemp;
+        String name = activeName;
+        String mime = activeMime;
+        long bytes = activeBytes;
+        closeActiveLocked();
+        activeToken = null;
+        activeTemp = null;
+        if (temp == null || !temp.isFile() || bytes <= 0) {
+            if (temp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                temp.delete();
+            }
+            host.bridgeLog("bridge download empty");
+            return;
+        }
+        host.bridgeDownloadReady(temp, name, mime);
+    }
+
+    @JavascriptInterface
+    public synchronized void downloadCancel(String token) {
+        if (token != null && token.equals(activeToken)) {
+            cancelActiveLocked();
+        }
+    }
+
+    /** Activity teardown: drop any half-written temp download. */
+    synchronized void shutdown() {
+        cancelActiveLocked();
+    }
+
+    private void closeActiveLocked() {
+        if (activeOut != null) {
+            try {
+                activeOut.flush();
+                activeOut.close();
+            } catch (IOException ignored) {
+            }
+            activeOut = null;
+        }
+    }
+
+    private void cancelActiveLocked() {
+        closeActiveLocked();
+        if (activeTemp != null) {
+            //noinspection ResultOfMethodCallIgnored
+            activeTemp.delete();
+        }
+        activeToken = null;
+        activeTemp = null;
+        activeBytes = 0;
+        declaredBytes = 0;
+    }
+
+    // ------------------------------------------------------- filenames
+
+    /**
+     * Make a page-supplied download name safe for the Downloads
+     * folder: strip any path, control characters and leading dots,
+     * cap length, and fall back to download + extension from MIME.
+     * Pure function (unit-tested).
+     */
+    static String sanitizeFileName(String name, String mime) {
+        String s = name == null ? "" : name.trim();
+        int slash = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+        if (slash >= 0) s = s.substring(slash + 1);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < 0x20 || c == 0x7F || c == ':' || c == '*'
+                    || c == '?' || c == '"' || c == '<' || c == '>'
+                    || c == '|') {
+                sb.append('_');
+            } else {
+                sb.append(c);
+            }
+        }
+        s = sb.toString().trim();
+        while (s.startsWith(".")) s = s.substring(1).trim();
+        if (s.length() > 120) {
+            int dot = s.lastIndexOf('.');
+            String ext = dot > 0 && s.length() - dot <= 10
+                    ? s.substring(dot) : "";
+            s = s.substring(0, 120 - ext.length()) + ext;
+        }
+        if (s.isEmpty()) {
+            s = "download" + extensionForMime(mime);
+        }
+        return s;
+    }
+
+    static String extensionForMime(String mime) {
+        if (mime == null) return "";
+        String m = mime.toLowerCase(Locale.ROOT);
+        int semi = m.indexOf(';');
+        if (semi >= 0) m = m.substring(0, semi).trim();
+        switch (m) {
+            case "image/png": return ".png";
+            case "image/jpeg": return ".jpg";
+            case "image/gif": return ".gif";
+            case "image/webp": return ".webp";
+            case "image/svg+xml": return ".svg";
+            case "application/pdf": return ".pdf";
+            case "application/json": return ".json";
+            case "text/plain": return ".txt";
+            case "text/html": return ".html";
+            case "text/csv": return ".csv";
+            case "application/zip": return ".zip";
+            case "audio/mpeg": return ".mp3";
+            case "video/mp4": return ".mp4";
+            default: return "";
+        }
+    }
+}

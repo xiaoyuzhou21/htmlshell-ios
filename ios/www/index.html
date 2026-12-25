@@ -13,7 +13,7 @@
                linear-gradient(180deg, #0a0f24 0%, #16204a 100%);
     color:#f7f3e3; min-height:100dvh;
     display:flex; align-items:flex-start; justify-content:center;
-    padding:48px 20px 40px;
+    padding:calc(48px + env(safe-area-inset-top)) calc(20px + env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) calc(20px + env(safe-area-inset-left));
   }
   .wrap { width:min(400px,100%); display:flex; flex-direction:column; align-items:center;
           animation:rise .5s cubic-bezier(.22,1,.36,1) both; }
@@ -29,7 +29,7 @@
   .tagline { color:#7fe7c4; font-size:14px; font-weight:600; letter-spacing:.14em; margin-top:6px; }
   .sub { color:#b9c0d8; font-size:15px; line-height:21px; text-align:center; margin-top:8px; }
   .pill {
-    margin-top:16px; height:30px; padding:0 14px; border-radius:15px; cursor:pointer;
+    margin-top:16px; min-height:44px; padding:0 16px; border-radius:22px; cursor:pointer;
     background:rgba(127,231,196,.10); border:1px solid rgba(127,231,196,.55);
     color:#c9f2e2; font-size:13px; display:flex; align-items:center; gap:7px;
   }
@@ -63,20 +63,25 @@
   .card h2 { font-size:15px; color:#ffe9a8; margin-bottom:8px; }
   .card li { font-size:13px; line-height:19px; color:#cfd6ea; margin-left:18px; }
   .card b { color:#f2ead2; }
-  .hint { margin-top:18px; font-size:12px; line-height:17px; color:rgba(185,192,216,.55);
+  .hint { margin-top:18px; font-size:12px; line-height:17px; color:#b9c0d8;
           text-align:center; }
   /* Liquid Glass (web side): translucent material, backdrop blur +
      saturation, bright rim. Falls back to translucent fill where
      backdrop-filter is unsupported. */
   .pill,.ghost,.card {
     background:linear-gradient(135deg, rgba(255,255,255,.20), rgba(255,255,255,.09) 38%, rgba(127,231,196,.07) 72%, rgba(255,233,168,.10));
-    -webkit-backdrop-filter:blur(22px) saturate(185%) brightness(1.09);
-    backdrop-filter:blur(22px) saturate(185%) brightness(1.09);
     border:1px solid rgba(255,255,255,.34);
     box-shadow:inset 0 1px 0 rgba(255,255,255,.55),
                inset 1px 0 0 rgba(255,255,255,.22),
                inset 0 -12px 20px rgba(6,10,30,.16),
                0 12px 32px rgba(6,10,30,.28);
+  }
+  .pill,.ghost {
+    -webkit-backdrop-filter:blur(14px) saturate(160%) brightness(1.06);
+    backdrop-filter:blur(14px) saturate(160%) brightness(1.06);
+  }
+  @media (prefers-reduced-transparency: reduce) {
+    .pill,.ghost { -webkit-backdrop-filter:none; backdrop-filter:none; }
   }
   .ghost,.pill { transition:transform .36s cubic-bezier(.34,1.56,.64,1), background .15s; }
   .ghost:active,.pill:active { transform:scale(.96); transition-duration:.12s; }
@@ -93,7 +98,7 @@
     .card h2 { color:#8a5e00; }
     .card li { color:#333a52; }
     .card b { color:#1b1e2b; }
-    .hint { color:rgba(69,76,99,.65); }
+    .hint { color:#454c63; }
   }
   @media (orientation:landscape) and (max-height:600px) {
     body { align-items:center; padding:20px; }
@@ -101,8 +106,7 @@
     .left { flex:0 0 38%; display:flex; flex-direction:column; align-items:center; }
     .right { flex:1; min-width:0; }
     .big { margin-top:0; }
-    .cards { display:none; }
-    .hint { display:none; }
+    body { align-items:flex-start; overflow-y:auto; }
   }
 </style>
 </head>

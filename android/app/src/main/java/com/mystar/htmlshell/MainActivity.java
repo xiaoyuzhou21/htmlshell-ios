@@ -2,9 +2,13 @@ package com.mystar.htmlshell;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.Context;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -17,11 +21,13 @@ import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.database.Cursor;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorMatrix;
 import android.graphics.ColorMatrixColorFilter;
 import android.graphics.Outline;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.GradientDrawable;
@@ -32,12 +38,19 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.Process;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintManager;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.PixelCopy;
+import android.view.ViewConfiguration;
 import android.view.MotionEvent;
 import android.view.ViewOutlineProvider;
 import android.view.animation.AccelerateInterpolator;
@@ -66,22 +79,30 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * 星坞 StarDock for Android — HTML runner shell (EXPERIMENTAL — only lightly verified on an
@@ -96,7 +117,7 @@ import java.util.Locale;
  * share Glass.java: gradient rim light, specular sheen, inner
  * shadow/highlight and continuous (squircle) corners.
  */
-public class MainActivity extends Activity {
+public class MainActivity extends Activity implements ShellBridge.Host {
     /** Intent extra: this cold start is a user-initiated profile switch
      *  (via RestartActivity), so go straight to that profile's site
      *  instead of the cold-start home page. */
@@ -105,6 +126,10 @@ public class MainActivity extends Activity {
     private static final int REQ_IMPORT = 1001;
     private static final int REQ_FILE_CHOOSER = 1002;
     private static final int REQ_PERMISSIONS = 1003;
+    private static final int REQ_GEO_PERMISSIONS = 1004;
+    private static final int REQ_CAPTURE = 1005;
+    private static final int REQ_WRITE_DOWNLOADS = 1006;
+    private static final int REQ_IMPORT_TREE = 1007;
 
     private Profiles profiles;
     private Profiles.Profile current;
@@ -114,12 +139,15 @@ public class MainActivity extends Activity {
     private View guide;
     private TextView guideProfile;
     private ProgressBar progress;
-    private Button dockHandle;
+    private android.widget.ImageButton dockHandle;
     private FrameLayout dockPanel;
     private LinearLayout dockContent;
     private View dockBackdrop;
     private View dockGlassOverlay;
-    private TextView guideStar;
+    private ImageView guideStar;
+    private LinearLayout guideCol;
+    private int insetTop = 0, insetBottom = 0, insetLeft = 0, insetRight = 0;
+    private Button guideImportBtn;
     private TextView guideStatus;
     private boolean darkMode = true;
     private boolean starBreathing = false;
@@ -147,6 +175,38 @@ public class MainActivity extends Activity {
     private SharedPreferences prefs;
     /** True once a profile switch restart is in flight (double-tap guard). */
     private boolean switching = false;
+    // ---- 1.3 performance / suspended previews / bridge state ----
+    private int perfTier = 1;
+    private boolean powerSave = false;
+    private boolean destroyed = false;
+    private SuspendedStore suspendedStore;
+    private LinearLayout guideSuspendedSection;
+    private String suspendedSignature = "";
+    private final Map<String, Bitmap> thumbCache = new HashMap<>();
+    private final ExecutorService bgExecutor =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "stardock-bg");
+                t.setDaemon(true);
+                return t;
+            });
+    private ShellBridge bridge;
+    private long lastShareAt = 0;
+    private long lastPrintAt = 0;
+    private GeolocationPermissions.Callback pendingGeoCallback;
+    private String pendingGeoOrigin;
+    private boolean importing = false;
+    private TextView importProgressLabel;
+    private long lastImportProgressAt = 0;
+    private ObjectAnimator dockAnimator;
+    private ValueAnimator sweepAnimator;
+    private Bitmap backdropBitmap;
+    private View switchingOverlay;
+    private Uri captureUri;
+    private File captureFile;
+    private Runnable pendingDownloadAfterPermission;
+    private long lastFlushAt = 0;
+    private String lastFlushedUrl;
+    private String lastRecordedUrl;
 
     // ------------------------------------------------------------------ life
 
@@ -171,25 +231,23 @@ public class MainActivity extends Activity {
             prefs.edit().putString(ShellApp.KEY_CURRENT_PROFILE, current.id).commit();
         }
         site = new LocalSite(profiles.wwwDir(current.id), current.entry);
+        initPerfTier();
+        suspendedStore = new SuspendedStore(this);
+        List<String> liveIds = new ArrayList<>();
+        for (Profiles.Profile pr : profiles.list) liveIds.add(pr.id);
+        suspendedStore.pruneProfiles(liveIds);
+        migrateSuspendedMarker();
 
         root = new FrameLayout(this);
         // Design-system gradient: deep navy (dark) / mist blue-white
         // (light), via drawable + drawable-night.
         root.setBackgroundResource(R.drawable.bg_gradient);
-        try {
-            web = buildWebView();
-        } catch (Throwable e) {
-            // Missing/broken WebView provider must not crash the shell:
-            // the guide, profiles and settings still work, and the
-            // failure is recorded in the self-check log.
-            web = null;
-            log("webview unavailable " + e.getClass().getSimpleName()
-                    + " " + CrashLog.scrub(e.getMessage()));
-        }
-        if (web != null) {
-            root.addView(web, new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        }
+        // 1.3 cold start: the WebView is created lazily. Cold start
+        // lands on the native home page and loads nothing, so paying
+        // WebView provider init before the first frame was pure cost.
+        // ensureWebView() creates it on first site open / import /
+        // profile-switch-direct, with an idle pre-warm below once the
+        // home page is on screen (site present, non-constrained tier).
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -205,7 +263,13 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         buildDock();
+        if (Build.VERSION.SDK_INT >= 30) {
+            // Edge-to-edge: guide/dock padding is driven by real
+            // WindowInsets (installWindowInsets), not a fixed guess.
+            getWindow().setDecorFitsSystemWindows(false);
+        }
         setContentView(root);
+        installWindowInsets();
         registerPredictiveBack();
         // 1.2.2 cold start: after the process was killed (swiped away /
         // system reclaim) or launched from the launcher, land on the
@@ -224,11 +288,13 @@ public class MainActivity extends Activity {
         boolean profileSwitch = getIntent() != null
                 && getIntent().getBooleanExtra(EXTRA_PROFILE_SWITCH, false);
         if (current.entry != null && profileSwitch) {
+            ensureWebView();
             homeShown = false;
             pageClosed = false;
             // Switching into a profile resumes it: a stale suspended
             // marker for it no longer applies once its page is shown.
             prefs.edit().remove(suspendedKey()).commit();
+            suspendedStore.removeForProfile(current.id);
             if (web != null) {
                 String last = prefs.getString(lastUrlKey(), null);
                 web.loadUrl(isRestorable(last) ? last : site.entryUrl());
@@ -239,9 +305,19 @@ public class MainActivity extends Activity {
             log("launch cold -> home (last page kept for continue)");
         }
         refreshGuide();
-        if (web == null) {
-            Toast.makeText(this, R.string.webview_unavailable,
-                    Toast.LENGTH_LONG).show();
+        checkWebViewKernel();
+        // Idle pre-warm: after the home page has had time to draw and
+        // be read, create (but do not load) the WebView so the first
+        // "open site" tap is instant. Skipped on constrained devices
+        // and when there is no site to open.
+        if (web == null && current.entry != null && perfTier > 0
+                && !profileSwitch) {
+            handler.postDelayed(() -> {
+                if (!destroyed && web == null && isHomeVisible()) {
+                    ensureWebView();
+                    log("webview idle pre-warm");
+                }
+            }, 1600);
         }
         log("launch profile=" + current.id + " entry=" + current.entry);
         if (CrashLog.consumeCrashMarker(getFilesDir())) {
@@ -340,7 +416,8 @@ public class MainActivity extends Activity {
         showSheet(() -> exitDialogShown = false,
                 getString(R.string.exit_title),
                 getString(R.string.exit_subtitle),
-                new SheetItem("⏸", getString(R.string.exit_suspend),
+                new SheetItem("●", getString(R.string.exit_suspend)
+                                + " · " + getString(R.string.recommended),
                         getString(R.string.exit_suspend_desc), false,
                         this::suspendPage),
                 new SheetItem("✕", getString(R.string.exit_direct),
@@ -362,8 +439,34 @@ public class MainActivity extends Activity {
     private void suspendPage() {
         flushWebData("suspend");
         prefs.edit().putBoolean(suspendedKey(), true).commit();
-        homeShown = true;
-        refreshGuide();
+        // 1.3 suspended preview: record the entry now (title/profile/
+        // time show immediately), capture the thumbnail asynchronously
+        // so the suspend action itself never waits on compression.
+        String url = web != null ? web.getUrl() : null;
+        if (!isRestorable(url)) {
+            url = prefs.getString(lastUrlKey(), null);
+        }
+        SuspendedStore.Entry entry = null;
+        if (isRestorable(url)) {
+            entry = suspendedStore.upsert(current.id, url,
+                    web != null ? web.getTitle() : null,
+                    System.currentTimeMillis());
+            suspendedSignature = "";
+        }
+        // Capture BEFORE the guide covers the page (PixelCopy reads
+        // the window; capturing after showing home would photograph
+        // the home page). Compression still happens in background;
+        // only the pixel copy gates the transition, with a timeout.
+        final Runnable showHome = () -> {
+            homeShown = true;
+            refreshGuide();
+        };
+        if (entry != null && web != null && !isHomeVisible()) {
+            captureSuspendedSnapshot(entry, showHome);
+        } else {
+            showHome.run();
+        }
+        haptic(root, HapticFeedbackConstants.CLOCK_TICK);
         log("page suspended -> home");
         Toast.makeText(this, R.string.toast_suspended,
                 Toast.LENGTH_SHORT).show();
@@ -387,6 +490,10 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
         prefs.edit().remove(lastUrlKey()).remove(suspendedKey()).commit();
+        // Direct exit cleans this profile's suspended previews.
+        suspendedStore.removeForProfile(current.id);
+        suspendedSignature = "";
+        lastRecordedUrl = null;
         if (web != null) {
             web.stopLoading();
             web.loadUrl("about:blank");
@@ -409,21 +516,45 @@ public class MainActivity extends Activity {
      * the site entry. Resuming clears the suspended marker.
      */
     private void openSite() {
+        boolean wasSuspended = isSuspended();
+        SuspendedStore.Entry newest = wasSuspended
+                ? suspendedStore.newestForProfile(current.id) : null;
+        openSite(newest != null ? newest.url : null);
+        if (newest != null) {
+            suspendedStore.remove(newest);
+            suspendedSignature = "";
+            syncSuspendedMarker();
+            refreshGuide();
+        }
+    }
+
+    /** Open the site, optionally at a specific (suspended) URL. A
+     *  still-loaded live page at that URL is revealed with exact
+     *  state; anything else loads the URL (data intact). */
+    private void openSite(String targetUrl) {
         if (current.entry == null) return;
+        ensureWebView();
         boolean wasClosed = pageClosed;
         boolean livePage = web != null && !wasClosed
-                && isRestorable(web.getUrl());
+                && isRestorable(web.getUrl())
+                && (targetUrl == null || targetUrl.equals(web.getUrl()));
         homeShown = false;
         pageClosed = false;
         if (isSuspended()) {
             prefs.edit().remove(suspendedKey()).commit();
         }
         refreshGuide();
+        if (web != null) {
+            web.onResume();
+        }
         if (web != null && !livePage) {
             String last = wasClosed ? null
                     : prefs.getString(lastUrlKey(), null);
-            web.loadUrl(isRestorable(last) ? last : site.entryUrl());
+            String dest = isRestorable(targetUrl) ? targetUrl
+                    : isRestorable(last) ? last : site.entryUrl();
+            web.loadUrl(dest);
         }
+        animatePageReveal();
         log("home -> site" + (livePage ? " (live page)" : ""));
     }
 
@@ -456,9 +587,12 @@ public class MainActivity extends Activity {
     private void recordLastUrl(String url) {
         // After a direct exit the old URL must never be re-recorded by a
         // late flush/page-finish, or "next open from entry" would break.
-        if (!pageClosed && isRestorable(url)) {
+        if (!pageClosed && isRestorable(url)
+                && !url.equals(lastRecordedUrl)) {
+            lastRecordedUrl = url;
             // commit() (synchronous) so the value survives an immediate
-            // process kill / profile-switch restart.
+            // process kill / profile-switch restart. Skipped when the
+            // URL is unchanged (onPageFinished fires repeatedly).
             prefs.edit().putString(lastUrlKey(), url).commit();
         }
     }
@@ -484,6 +618,28 @@ public class MainActivity extends Activity {
     }
 
     private void flushThen(final String reason, final Runnable after) {
+        // 1.3 de-dupe: onPause immediately followed by onStop used to
+        // run the whole flush (JS probe + cookie flush + commit)
+        // twice. A stop-flush within 1.5s of the pause-flush with no
+        // new navigation only re-flushes cookies. Critical flushes
+        // (suspend/exit/switch/minimize/destroy) always run in full.
+        String currentUrl = null;
+        try {
+            if (web != null) currentUrl = web.getUrl();
+        } catch (Exception ignored) {
+        }
+        long now = System.currentTimeMillis();
+        if ("stop".equals(reason) && after == null
+                && now - lastFlushAt < 1500
+                && java.util.Objects.equals(currentUrl, lastFlushedUrl)) {
+            try {
+                CookieManager.getInstance().flush();
+            } catch (Exception ignored) {
+            }
+            return;
+        }
+        lastFlushAt = now;
+        lastFlushedUrl = currentUrl;
         try {
             CookieManager.getInstance().flush();
         } catch (Exception ignored) {
@@ -536,10 +692,37 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        if (web != null && !isHomeVisible()) web.onResume();
+        refreshPowerSave();
+    }
+
+    @Override
     protected void onPause() {
-        // Going to background / minimizing / switching apps: persist now.
+        // Going to background / minimizing / switching apps: persist
+        // now, then pause the WebView so page timers/animations stop
+        // burning CPU/battery in the background (1.3). State is kept;
+        // onResume/openSite resumes it. Flush first: evaluateJavascript
+        // would not run on a paused WebView.
         flushWebData("pause");
+        if (web != null) web.onPause();
         super.onPause();
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            // Shed decoration bitmaps first; never site data.
+            releaseDockBackdrop();
+            for (Bitmap b : thumbCache.values()) {
+                if (b != null && !b.isRecycled()) b.recycle();
+            }
+            thumbCache.clear();
+            suspendedSignature = "";
+            log("trim memory level=" + level + " (bitmaps released)");
+        }
     }
 
     @Override
@@ -550,17 +733,68 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        destroyed = true;
         // Flush only — destroying the view must not clear any data.
         flushWebData("destroy");
+        handler.removeCallbacksAndMessages(null);
+        if (dockAnimator != null) dockAnimator.cancel();
+        if (sweepAnimator != null) sweepAnimator.cancel();
+        if (guideStar != null) guideStar.animate().cancel();
+        if (dockPanel != null) dockPanel.animate().cancel();
+        if (dockHandle != null) dockHandle.animate().cancel();
+        releaseDockBackdrop();
+        for (Bitmap b : thumbCache.values()) {
+            if (b != null && !b.isRecycled()) b.recycle();
+        }
+        thumbCache.clear();
+        if (bridge != null) bridge.shutdown();
+        bgExecutor.shutdownNow();
+        if (fileCallback != null) {
+            fileCallback.onReceiveValue(null);
+            fileCallback = null;
+        }
+        if (pendingPermission != null) {
+            pendingPermission.deny();
+            pendingPermission = null;
+        }
+        pendingGeoCallback = null;
+        pendingGeoOrigin = null;
         if (web != null) {
             ViewGroup parent = (ViewGroup) web.getParent();
             if (parent != null) parent.removeView(web);
+            web.setWebViewClient(null);
+            web.setWebChromeClient(null);
             web.destroy();
+            web = null;
         }
         super.onDestroy();
     }
 
     // -------------------------------------------------------------- webview
+
+    /**
+     * Create the WebView on first use (1.3 lazy cold start). Returns
+     * false when the provider is missing/broken: guide, profiles and
+     * settings still work and the failure is logged + toasted once.
+     */
+    private boolean ensureWebView() {
+        if (web != null) return true;
+        if (destroyed) return false;
+        try {
+            web = buildWebView();
+        } catch (Throwable e) {
+            web = null;
+            log("webview unavailable " + e.getClass().getSimpleName()
+                    + " " + CrashLog.scrub(e.getMessage()));
+            Toast.makeText(this, R.string.webview_unavailable,
+                    Toast.LENGTH_LONG).show();
+            return false;
+        }
+        root.addView(web, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        return true;
+    }
 
     private WebView buildWebView() {
         WebView w = new WebView(this);
@@ -581,8 +815,35 @@ public class MainActivity extends Activity {
         s.setJavaScriptCanOpenWindowsAutomatically(true);
         s.setSupportMultipleWindows(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        // 1.3 WebView tuning: hardware acceleration is the platform
+        // default for WebView; make it explicit on the view, keep
+        // images/text defaults sane, and only spend memory on
+        // offscreen pre-raster when the device is not constrained.
+        w.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        s.setTextZoom(100);
+        s.setBlockNetworkImage(false);
+        s.setBlockNetworkLoads(false);
+        s.setOffscreenPreRaster(PerfPolicy.offscreenPreRaster(perfTier));
+        // Safe Browsing (API 27+ setting, minSdk 28): leave the
+        // platform default on for remote pages.
+        try {
+            s.setSafeBrowsingEnabled(true);
+        } catch (Throwable ignored) {
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Let Chromium darken web content with the system theme
+            // instead of the shell forcing anything.
+            try {
+                s.setAlgorithmicDarkeningAllowed(true);
+            } catch (Throwable ignored) {
+            }
+        }
         CookieManager.getInstance().setAcceptCookie(true);
         CookieManager.getInstance().setAcceptThirdPartyCookies(w, true);
+        // 1.3 page bridge (share/clipboard/print/theme/downloads),
+        // aligning Android with the iOS shellBridge polyfills.
+        bridge = new ShellBridge(this, this);
+        w.addJavascriptInterface(bridge, "shellBridge");
 
         w.setWebViewClient(new WebViewClient() {
             @Override
@@ -606,7 +867,19 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url,
+                                      Bitmap favicon) {
+                // Early injection attempt (viewport fallback works
+                // best before layout); the script is idempotent and
+                // re-arms itself on DOMContentLoaded. onPageFinished
+                // injects again as the reliable point. No androidx
+                // document-start API in this no-Gradle build.
+                injectShellScript(view);
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
+                injectShellScript(view);
                 if (pageClosed && "about:blank".equals(url)) {
                     // Direct exit settled: drop back/forward history so
                     // the exited page cannot be navigated back to.
@@ -640,10 +913,13 @@ public class MainActivity extends Activity {
         w.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
+                boolean wasLoading = loading;
                 loading = newProgress < 100;
                 progress.setProgress(newProgress);
                 progress.setVisibility(loading ? View.VISIBLE : View.GONE);
-                updateDockButtons();
+                // Dock labels only depend on the loading edge, not on
+                // every percentage tick (1.3 callback de-noise).
+                if (wasLoading != loading) updateDockButtons();
             }
 
             @Override
@@ -691,36 +967,94 @@ public class MainActivity extends Activity {
                                              FileChooserParams params) {
                 if (fileCallback != null) fileCallback.onReceiveValue(null);
                 fileCallback = callback;
+                // 1.3: honour accept + capture instead of always */*.
+                String[] accepts = params != null
+                        ? params.getAcceptTypes() : null;
+                boolean capture = params != null && params.isCaptureEnabled();
+                if (capture && startCapture(accepts)) {
+                    return true;
+                }
                 Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
                 intent.addCategory(Intent.CATEGORY_OPENABLE);
-                intent.setType("*/*");
+                String[] mimes = acceptMimes(accepts);
+                if (mimes.length == 1) {
+                    intent.setType(mimes[0]);
+                } else if (mimes.length > 1) {
+                    intent.setType("*/*");
+                    intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+                } else {
+                    intent.setType("*/*");
+                }
                 if (params != null && params.getMode()
                         == FileChooserParams.MODE_OPEN_MULTIPLE) {
                     intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 }
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 try {
                     startActivityForResult(intent, REQ_FILE_CHOOSER);
                 } catch (Exception e) {
-                    fileCallback = null;
-                    return false;
+                    // Some OEM ROMs lack a DocumentsUI: fall back to
+                    // the generic content picker before giving up.
+                    try {
+                        Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                        fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                        fallback.setType(intent.getType());
+                        if (mimes.length > 1) {
+                            fallback.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+                        }
+                        if (params != null && params.getMode()
+                                == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                            fallback.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                        }
+                        startActivityForResult(fallback, REQ_FILE_CHOOSER);
+                    } catch (Exception e2) {
+                        fileCallback = null;
+                        return false;
+                    }
                 }
                 return true;
             }
 
             @Override
             public void onGeolocationPermissionsShowPrompt(
-                    final String origin, final GeolocationPermissions.Callback callback) {
+                    final String origin,
+                    final GeolocationPermissions.Callback callback) {
+                // 1.3 timing fix: the old code invoked the callback
+                // BEFORE the runtime permission was granted (and the
+                // result shared the media request code, so nobody
+                // received it) — first use almost always failed. Now:
+                // ask the user, then request the runtime permission
+                // on its own code, and only invoke with the real
+                // result. Retain stays false (ask every time).
                 builder()
                         .setMessage(R.string.geo_prompt)
                         .setPositiveButton(R.string.allow, (d, i) -> {
-                            requestPermissionsIfNeeded(new String[]{
-                                    Manifest.permission.ACCESS_FINE_LOCATION,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION});
-                            callback.invoke(origin, true, false);
+                            if (checkSelfPermission(
+                                    Manifest.permission.ACCESS_FINE_LOCATION)
+                                    == PackageManager.PERMISSION_GRANTED
+                                    || checkSelfPermission(
+                                    Manifest.permission.ACCESS_COARSE_LOCATION)
+                                    == PackageManager.PERMISSION_GRANTED) {
+                                callback.invoke(origin, true, false);
+                                return;
+                            }
+                            pendingGeoCallback = callback;
+                            pendingGeoOrigin = origin;
+                            try {
+                                requestPermissions(new String[]{
+                                        Manifest.permission.ACCESS_FINE_LOCATION,
+                                        Manifest.permission.ACCESS_COARSE_LOCATION},
+                                        REQ_GEO_PERMISSIONS);
+                            } catch (Exception e) {
+                                pendingGeoCallback = null;
+                                pendingGeoOrigin = null;
+                                callback.invoke(origin, false, false);
+                            }
                         })
                         .setNegativeButton(R.string.deny,
                                 (d, i) -> callback.invoke(origin, false, false))
-                        .setOnCancelListener(d -> callback.invoke(origin, false, false))
+                        .setOnCancelListener(
+                                d -> callback.invoke(origin, false, false))
                         .show();
             }
 
@@ -739,7 +1073,13 @@ public class MainActivity extends Activity {
                     return;
                 }
                 pendingPermission = request;
-                requestPermissions(need.toArray(new String[0]), REQ_PERMISSIONS);
+                try {
+                    requestPermissions(need.toArray(new String[0]),
+                            REQ_PERMISSIONS);
+                } catch (Exception e) {
+                    pendingPermission = null;
+                    request.deny();
+                }
             }
 
             @Override
@@ -754,7 +1094,7 @@ public class MainActivity extends Activity {
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT));
                 dockHandle.setVisibility(View.GONE);
-                dockPanel.setVisibility(View.GONE);
+                if (dockPanel != null) dockPanel.setVisibility(View.GONE);
             }
 
             @Override
@@ -788,15 +1128,48 @@ public class MainActivity extends Activity {
 
     private void startDownload(String url, String disposition, String mime) {
         try {
+            Uri uri = Uri.parse(url);
+            if (site.isLocal(uri)) {
+                // Local site file: read it from www/ directly (the
+                // virtual host does not exist on the real network, so
+                // DownloadManager could never fetch it).
+                String name = uri.getLastPathSegment();
+                bridgeDownloadLocal(uri.getPath(),
+                        name == null ? "download" : name);
+                return;
+            }
+            if (url.startsWith("blob:") || url.startsWith("data:")) {
+                // Normally intercepted by the injected script before
+                // it reaches here; a JS-driven navigation to blob:
+                // cannot be read back natively.
+                Toast.makeText(this, R.string.download_unsupported,
+                        Toast.LENGTH_LONG).show();
+                log("blob/data download via listener (unintercepted)");
+                return;
+            }
             if (url.startsWith("http://") || url.startsWith("https://")) {
-                String name = Uri.parse(url).getLastPathSegment();
-                if (name == null || name.isEmpty()) name = "download";
+                String name = downloadNameFromDisposition(disposition);
+                if (name == null) name = Uri.parse(url).getLastPathSegment();
+                name = ShellBridge.sanitizeFileName(
+                        name == null || name.isEmpty() ? "download" : name, mime);
                 DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
                 req.setNotificationVisibility(
                         DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                 req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
                 if (mime != null) req.setMimeType(mime);
+                // Forward the page's cookies + UA so login-gated
+                // downloads work (1.3; previously they failed).
+                try {
+                    String cookie = CookieManager.getInstance().getCookie(url);
+                    if (cookie != null) req.addRequestHeader("Cookie", cookie);
+                    if (web != null) {
+                        req.addRequestHeader("User-Agent",
+                                web.getSettings().getUserAgentString());
+                    }
+                } catch (Exception ignored) {
+                }
                 DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                if (dm == null) throw new Exception("no download manager");
                 dm.enqueue(req);
                 log("download " + url);
                 Toast.makeText(this, getString(R.string.download_started, name),
@@ -806,10 +1179,33 @@ public class MainActivity extends Activity {
                 log("unsupported download " + url);
             }
         } catch (Exception e) {
+            // OEM ROMs with DownloadManager disabled: hand the URL to
+            // the browser instead of dead-ending.
             log("download failed " + e.getMessage());
-            Toast.makeText(this, getString(R.string.import_failed, e.getMessage()),
-                    Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception e2) {
+                Toast.makeText(this,
+                        getString(R.string.import_failed, e.getMessage()),
+                        Toast.LENGTH_LONG).show();
+            }
         }
+    }
+
+    private static String downloadNameFromDisposition(String disposition) {
+        if (disposition == null) return null;
+        String lower = disposition.toLowerCase(Locale.ROOT);
+        int idx = lower.indexOf("filename=");
+        if (idx < 0) return null;
+        String rest = disposition.substring(idx + "filename=".length()).trim();
+        if (rest.startsWith("\"")) {
+            int end = rest.indexOf('"', 1);
+            return end > 1 ? rest.substring(1, end) : null;
+        }
+        int semi = rest.indexOf(';');
+        if (semi >= 0) rest = rest.substring(0, semi);
+        rest = rest.trim();
+        return rest.isEmpty() ? null : rest;
     }
 
     private void promptExternal(final Uri uri) {
@@ -830,18 +1226,77 @@ public class MainActivity extends Activity {
 
     private View buildGuide() {
         ScrollView scroll = new ScrollView(this);
-        // Transparent: the root design-system gradient shows through,
-        // and the glass card below tints it (background colour bleed).
         scroll.setBackgroundColor(Color.TRANSPARENT);
         scroll.setFillViewport(true);
         LinearLayout col = new LinearLayout(this);
+        guideCol = col;
         col.setOrientation(LinearLayout.VERTICAL);
-        // 20dp page margin (8dp grid), generous top for the status bar.
         col.setPadding(dp(20), dp(48), dp(20), dp(40));
         scroll.addView(col);
 
-        // Experimental banner: amber glass pill-card, 13sp, readable in
-        // both modes (deep amber text on light, cream-amber on dark).
+        // Hero glass card: master star artwork (not a glyph), title,
+        // subtitle, tappable profile pill (>=48dp), status line.
+        LinearLayout hero = new LinearLayout(this);
+        hero.setOrientation(LinearLayout.VERTICAL);
+        hero.setGravity(Gravity.CENTER_HORIZONTAL);
+        hero.setBackground(Glass.surface(glassSpec(24, true)));
+        hero.setElevation(dp(10));
+        hero.setPadding(dp(20), dp(24), dp(20), dp(20));
+        col.addView(hero, matchWrap(0, 0, 0, dp(16)));
+
+        guideStar = new ImageView(this);
+        guideStar.setImageResource(R.drawable.ic_launcher_foreground);
+        guideStar.setContentDescription(null);
+        guideStar.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams starLp = new LinearLayout.LayoutParams(
+                dp(104), dp(104));
+        starLp.gravity = Gravity.CENTER_HORIZONTAL;
+        starLp.bottomMargin = dp(4);
+        hero.addView(guideStar, starLp);
+
+        TextView title = text(getString(R.string.guide_title), 28, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        title.setGravity(Gravity.CENTER);
+        hero.addView(title, matchWrap(0, 0, 0, dp(8)));
+
+        TextView sub = text(getString(R.string.guide_subtitle), 15, ink2());
+        sub.setGravity(Gravity.CENTER);
+        sub.setLineSpacing(0, 1.25f);
+        hero.addView(sub, matchWrap(0, 0, 0, dp(16)));
+
+        guideProfile = text("", 14, accentText());
+        guideProfile.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        guideProfile.setGravity(Gravity.CENTER);
+        guideProfile.setMinHeight(dp(48));
+        guideProfile.setClickable(true);
+        guideProfile.setFocusable(true);
+        guideProfile.setOnClickListener(v -> showProfiles());
+        installPressScale(guideProfile);
+        guideProfile.setBackground(Glass.button(new Glass.Spec(dp(999), dp(1),
+                darkMode ? Color.argb(41, 127, 231, 196)
+                        : Color.argb(120, 255, 255, 255),
+                darkMode ? Color.argb(20, 127, 231, 196)
+                        : Color.argb(56, 127, 231, 196),
+                darkMode).gloss(darkMode ? 46 : 80, 18),
+                darkMode ? Color.argb(70, 255, 255, 255)
+                        : Color.argb(60, 60, 90, 180)));
+        guideProfile.setPadding(dp(16), dp(12), dp(16), dp(12));
+        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        chipLp.gravity = Gravity.CENTER_HORIZONTAL;
+        chipLp.bottomMargin = dp(12);
+        hero.addView(guideProfile, chipLp);
+
+        guideStatus = text("", 13, ink2());
+        guideStatus.setGravity(Gravity.CENTER);
+        hero.addView(guideStatus, matchWrap(0, 0, 0, 0));
+
+        // Experimental banner demoted below the hero (design P0):
+        // it must not take the first visual slot from the brand hero,
+        // but the emulator-lightly-verified labelling stays on home.
         TextView banner = text(getString(R.string.experimental_banner), 13,
                 amberText());
         banner.setBackground(Glass.surface(new Glass.Spec(dp(18), dp(1),
@@ -854,55 +1309,10 @@ public class MainActivity extends Activity {
         banner.setLineSpacing(0, 1.15f);
         col.addView(banner, matchWrap(0, 0, 0, dp(20)));
 
-        // Hero glass card (24dp continuous corners, 20dp inner padding):
-        // breathing star, 28sp bold title, 15sp subtitle, profile chip,
-        // empty-state / site-ready status line.
-        LinearLayout hero = new LinearLayout(this);
-        hero.setOrientation(LinearLayout.VERTICAL);
-        hero.setGravity(Gravity.CENTER_HORIZONTAL);
-        hero.setBackground(Glass.surface(glassSpec(24, true)));
-        hero.setElevation(dp(10));
-        hero.setPadding(dp(20), dp(24), dp(20), dp(20));
-        col.addView(hero, matchWrap(0, 0, 0, dp(24)));
-
-        guideStar = text("★", 56, darkMode ? cream() : Color.rgb(232, 176, 32));
-        guideStar.setGravity(Gravity.CENTER);
-        guideStar.setShadowLayer(dp(12), 0, dp(2),
-                darkMode ? Color.argb(120, 255, 209, 102)
-                        : Color.argb(70, 232, 176, 32));
-        hero.addView(guideStar, matchWrap(0, 0, 0, dp(8)));
-
-        TextView title = text(getString(R.string.guide_title), 28, ink());
-        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-        title.setGravity(Gravity.CENTER);
-        hero.addView(title, matchWrap(0, 0, 0, dp(8)));
-
-        TextView sub = text(getString(R.string.guide_subtitle), 15, ink2());
-        sub.setGravity(Gravity.CENTER);
-        sub.setLineSpacing(0, 1.25f);
-        hero.addView(sub, matchWrap(0, 0, 0, dp(16)));
-
-        guideProfile = text("", 13, accentText());
-        guideProfile.setTypeface(Typeface.create("sans-serif-medium",
-                Typeface.NORMAL));
-        guideProfile.setGravity(Gravity.CENTER);
-        guideProfile.setBackground(Glass.surface(new Glass.Spec(dp(999), dp(1),
-                darkMode ? Color.argb(41, 127, 231, 196)
-                        : Color.argb(120, 255, 255, 255),
-                darkMode ? Color.argb(20, 127, 231, 196)
-                        : Color.argb(56, 127, 231, 196),
-                darkMode).gloss(darkMode ? 46 : 80, 18)));
-        guideProfile.setPadding(dp(14), dp(6), dp(14), dp(6));
-        LinearLayout.LayoutParams chipLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT);
-        chipLp.gravity = Gravity.CENTER_HORIZONTAL;
-        chipLp.bottomMargin = dp(12);
-        hero.addView(guideProfile, chipLp);
-
-        guideStatus = text("", 13, ink2());
-        guideStatus.setGravity(Gravity.CENTER);
-        hero.addView(guideStatus, matchWrap(0, 0, 0, 0));
+        // Suspended-page previews (1.3).
+        guideSuspendedSection = new LinearLayout(this);
+        guideSuspendedSection.setOrientation(LinearLayout.VERTICAL);
+        col.addView(guideSuspendedSection, matchWrap(0, 0, 0, 0));
 
         TextView section = text(getString(R.string.guide_section_actions),
                 13, ink2());
@@ -911,30 +1321,114 @@ public class MainActivity extends Activity {
         section.setLetterSpacing(0.08f);
         col.addView(section, matchWrap(dp(4), 0, 0, dp(12)));
 
-        guideOpenBtn = bigButton("▶  " + getString(R.string.guide_open_site), true);
+        // One primary action: open/resume when a site exists, import
+        // when empty (empty-state action). The other demotes to ghost
+        // in refreshGuide() so a screen never has two cream buttons.
+        guideOpenBtn = bigButton("", true);
         guideOpenBtn.setOnClickListener(v -> openSite());
         col.addView(guideOpenBtn, matchWrap(0, 0, 0, dp(12)));
 
-        Button importBtn = bigButton("⬇  " + getString(R.string.import_file), true);
-        importBtn.setOnClickListener(v -> pickImportFile());
-        col.addView(importBtn, matchWrap(0, 0, 0, dp(12)));
+        guideImportBtn = bigButton("⬇  " + getString(R.string.import_file),
+                false);
+        guideImportBtn.setContentDescription(getString(R.string.import_file));
+        guideImportBtn.setOnClickListener(v -> pickImportFile());
+        col.addView(guideImportBtn, matchWrap(0, 0, 0, dp(12)));
 
-        Button pasteBtn = bigButton("✎  " + getString(R.string.import_paste), false);
-        pasteBtn.setOnClickListener(v -> showPasteDialog());
-        col.addView(pasteBtn, matchWrap(0, 0, 0, dp(12)));
-
-        Button urlBtn = bigButton("↗  " + getString(R.string.import_url), false);
-        urlBtn.setOnClickListener(v -> showUrlDialog());
-        col.addView(urlBtn, matchWrap(0, 0, 0, dp(12)));
-
-        Button profilesBtn = bigButton("⧉  " + getString(R.string.profiles), false);
+        // 2x2 ghost grid: folder / profiles / URL / clipboard.
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        Button folderBtn = bigButton("▦  " + getString(R.string.import_folder),
+                false);
+        folderBtn.setContentDescription(getString(R.string.import_folder));
+        folderBtn.setOnClickListener(v -> pickImportFolder());
+        row1.addView(folderBtn, gridLp(false));
+        Button profilesBtn = bigButton("⧉  " + getString(R.string.profiles),
+                false);
+        profilesBtn.setContentDescription(getString(R.string.profiles));
         profilesBtn.setOnClickListener(v -> showProfiles());
-        col.addView(profilesBtn, matchWrap(0, 0, 0, dp(12)));
+        row1.addView(profilesBtn, gridLp(true));
+        col.addView(row1, matchWrap(0, 0, 0, dp(12)));
 
-        guideMinBtn = bigButton("⌂  " + getString(R.string.guide_minimize), false);
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        Button urlBtn = bigButton("↗  " + getString(R.string.import_url),
+                false);
+        urlBtn.setContentDescription(getString(R.string.import_url));
+        urlBtn.setOnClickListener(v -> showUrlDialog());
+        row2.addView(urlBtn, gridLp(false));
+        Button clipBtn = bigButton("⎘  " + getString(R.string.import_clipboard),
+                false);
+        clipBtn.setContentDescription(getString(R.string.import_clipboard));
+        clipBtn.setOnClickListener(v -> importFromClipboard());
+        row2.addView(clipBtn, gridLp(true));
+        col.addView(row2, matchWrap(0, 0, 0, dp(12)));
+
+        Button pasteBtn = bigButton("✎  " + getString(R.string.import_paste),
+                false);
+        pasteBtn.setContentDescription(getString(R.string.import_paste));
+        pasteBtn.setOnClickListener(v -> showPasteDialog());
+        col.addView(pasteBtn, matchWrap(0, 0, 0, dp(8)));
+
+        // Minimize demoted to a footer text button.
+        guideMinBtn = new Button(this);
+        guideMinBtn.setText(getString(R.string.guide_minimize));
+        guideMinBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        guideMinBtn.setTextColor(ink2());
+        guideMinBtn.setAllCaps(false);
+        guideMinBtn.setBackgroundColor(Color.TRANSPARENT);
+        guideMinBtn.setMinHeight(dp(48));
         guideMinBtn.setOnClickListener(v -> minimizeApp());
+        installPressScale(guideMinBtn);
         col.addView(guideMinBtn, matchWrap(0, 0, 0, 0));
         return scroll;
+    }
+
+    private LinearLayout.LayoutParams gridLp(boolean second) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        if (second) lp.leftMargin = dp(12);
+        return lp;
+    }
+
+    /** WindowInsets (design P0): guide padding and dock clamping use
+     *  real status-bar / cutout / navigation-bar insets instead of a
+     *  fixed 48dp guess. */
+    private void installWindowInsets() {
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            int top = insets.getSystemWindowInsetTop();
+            int bottom = insets.getSystemWindowInsetBottom();
+            int left = insets.getSystemWindowInsetLeft();
+            int right = insets.getSystemWindowInsetRight();
+            if (Build.VERSION.SDK_INT >= 28
+                    && insets.getDisplayCutout() != null) {
+                android.view.DisplayCutout cutout = insets.getDisplayCutout();
+                top = Math.max(top, cutout.getSafeInsetTop());
+                bottom = Math.max(bottom, cutout.getSafeInsetBottom());
+                left = Math.max(left, cutout.getSafeInsetLeft());
+                right = Math.max(right, cutout.getSafeInsetRight());
+            }
+            insetTop = top;
+            insetBottom = bottom;
+            insetLeft = left;
+            insetRight = right;
+            applyGuidePadding();
+            positionDock();
+            return insets;
+        });
+        root.requestApplyInsets();
+    }
+
+    private void applyGuidePadding() {
+        if (guideCol == null) return;
+        int side = dp(20);
+        int width = root != null ? root.getWidth() : 0;
+        if (width > dp(640)) {
+            // Large screens: cap the content column instead of
+            // stretching full width.
+            side = Math.max(side, (width - dp(560)) / 2);
+        }
+        guideCol.setPadding(side + insetLeft, dp(24) + insetTop,
+                side + insetRight, dp(24) + insetBottom);
     }
 
     private void refreshGuide() {
@@ -944,17 +1438,24 @@ public class MainActivity extends Activity {
         guide.setVisibility(show ? View.VISIBLE : View.GONE);
         if (guideOpenBtn != null) {
             guideOpenBtn.setVisibility(empty ? View.GONE : View.VISIBLE);
+            if (guideImportBtn != null) {
+                // Exactly one cream primary: import when empty,
+                // open/resume otherwise (import demotes to ghost).
+                styleBigButton(guideImportBtn, empty);
+            }
             // 1.2.2: home distinguishes a suspended page, a saved last
             // page (cold start), and a plain open (after direct exit).
             if (!empty) {
                 String last = prefs.getString(lastUrlKey(), null);
                 boolean hasLast = !pageClosed && (isRestorable(last)
                         || (web != null && isRestorable(web.getUrl())));
-                guideOpenBtn.setText(isSuspended()
-                        ? "⏸  " + getString(R.string.guide_resume_suspended)
+                String label = isSuspended()
+                        ? getString(R.string.guide_resume_suspended)
                         : hasLast
-                        ? "▶  " + getString(R.string.guide_continue_last)
-                        : "▶  " + getString(R.string.guide_open_site));
+                        ? getString(R.string.guide_continue_last)
+                        : getString(R.string.guide_open_site);
+                guideOpenBtn.setText((isSuspended() ? "⏸  " : "▶  ") + label);
+                guideOpenBtn.setContentDescription(label);
             }
         }
         guideProfile.setText(getString(R.string.current_profile, displayName(current)));
@@ -974,6 +1475,15 @@ public class MainActivity extends Activity {
             }
         }
         updateDockButtons();
+        if (show) {
+            refreshSuspendedSection();
+            // Home uses the shell theme bars, not the page theme-color.
+            try {
+                getWindow().setStatusBarColor(darkMode
+                        ? Color.rgb(10, 15, 36) : Color.rgb(244, 247, 255));
+            } catch (Throwable ignored) {
+            }
+        }
         if (show && !wasVisible) {
             // Page transition: fade in + rise (respecting system
             // animation settings).
@@ -1026,27 +1536,87 @@ public class MainActivity extends Activity {
 
     // ----------------------------------------------------------------- dock
 
-    // Dock geometry (8dp grid): 200dp panel, 48dp rows, 4dp gaps.
-    private static final int DOCK_PANEL_W = 200;
-    private static final int DOCK_ROW_H = 48;
-    private static final int DOCK_ROW_GAP = 4;
+    // Dock geometry: 184dp panel (design P0), 48dp rows, 6dp gaps.
+    private static final int DOCK_PANEL_W = 184;
+    private static final int DOCK_ROW_GAP = 6;
     private static final int DOCK_ROWS = 7;
 
+    /** Row height grows with font scale (capped) so labels are not
+     *  truncated at fontScale 1.3; the panel scrolls if needed. */
+    private int dockRowHeight() {
+        float scale = Math.min(1.3f,
+                getResources().getConfiguration().fontScale);
+        return dp(Math.round(48 * Math.max(1f, scale)));
+    }
+
     private int dockPanelHeight() {
-        return dp(16 + DOCK_ROWS * DOCK_ROW_H + (DOCK_ROWS - 1) * DOCK_ROW_GAP);
+        return dp(16) + DOCK_ROWS * dockRowHeight()
+                + (DOCK_ROWS - 1) * dp(DOCK_ROW_GAP);
+    }
+
+    /** Panel height clamped to the safe area (landscape overflow fix:
+     *  the old 376dp panel exceeded landscape height and the last
+     *  row was unreachable; content now scrolls inside). */
+    private int dockPanelClampedHeight() {
+        int available = root.getHeight() - insetTop - insetBottom - dp(16);
+        if (available <= 0) return dockPanelHeight();
+        return Math.min(dockPanelHeight(), Math.max(dp(160), available));
     }
 
     private void buildDock() {
-        // Edge strip to reveal a fully hidden dock.
+        // Edge strip to reveal a fully hidden dock. 1.3: a mid-height
+        // band instead of a full-height 18dp wall — the old strip ate
+        // edge taps/scroll starts and fought the system back gesture
+        // along the whole right edge. Reveal by tapping the band or
+        // swiping inward from it; vertical scrolls pass through
+        // (movement mostly vertical = not a reveal).
         edgeStrip = new View(this);
         edgeStrip.setBackgroundColor(Color.TRANSPARENT);
-        FrameLayout.LayoutParams ep = new FrameLayout.LayoutParams(dp(18),
-                ViewGroup.LayoutParams.MATCH_PARENT);
-        ep.gravity = Gravity.END;
+        edgeStrip.setContentDescription(getString(R.string.dock_handle_desc));
+        FrameLayout.LayoutParams ep = new FrameLayout.LayoutParams(dp(16),
+                dp(260));
+        ep.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
         root.addView(edgeStrip, ep);
-        edgeStrip.setOnClickListener(v -> {
-            dockHandle.setAlpha(1f);
-            setDockExpanded(true);
+        edgeStrip.setOnTouchListener(new View.OnTouchListener() {
+            private float downX, downY;
+            private long downAt;
+            private boolean revealed;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        downX = e.getRawX();
+                        downY = e.getRawY();
+                        downAt = e.getEventTime();
+                        revealed = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE: {
+                        float dx = downX - e.getRawX(); // inward = leftwards
+                        float dy = Math.abs(e.getRawY() - downY);
+                        if (!revealed && dx > dp(18) && dx > dy * 1.4f) {
+                            revealed = true;
+                            dockHandle.setAlpha(1f);
+                            haptic(v, HapticFeedbackConstants.CLOCK_TICK);
+                            setDockExpanded(true);
+                        }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_UP: {
+                        float moved = Math.abs(e.getRawX() - downX)
+                                + Math.abs(e.getRawY() - downY);
+                        if (!revealed && moved < dp(10)
+                                && e.getEventTime() - downAt < 350) {
+                            dockHandle.setAlpha(1f);
+                            haptic(v, HapticFeedbackConstants.CLOCK_TICK);
+                            setDockExpanded(true);
+                        }
+                        return true;
+                    }
+                    default:
+                        return true;
+                }
+            }
         });
 
         // Floating glass dock. Layer stack (bottom -> top):
@@ -1062,6 +1632,14 @@ public class MainActivity extends Activity {
         //      adapts to backdrop luminance so labels stay readable
         //      over any site (dockOverlaySpec).
         //   3. dockContent — the tappable rows.
+        // Dock panel (7 rows + glass layers) is built lazily on first
+        // expand (1.3 cold start); only the star handle exists at
+        // launch. See ensureDockPanel().
+        buildDockHandle();
+    }
+
+    private void ensureDockPanel() {
+        if (dockPanel != null) return;
         dockPanel = new FrameLayout(this);
         dockPanel.setElevation(dp(18));
         dockPanel.setClipToOutline(true);
@@ -1092,9 +1670,14 @@ public class MainActivity extends Activity {
         dockContent = new LinearLayout(this);
         dockContent.setOrientation(LinearLayout.VERTICAL);
         dockContent.setPadding(dp(8), dp(8), dp(8), dp(8));
-        dockPanel.addView(dockContent, new FrameLayout.LayoutParams(
+        ScrollView dockScroll = new ScrollView(this);
+        dockScroll.setVerticalScrollBarEnabled(false);
+        dockScroll.addView(dockContent, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+        dockPanel.addView(dockScroll, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
 
         // Back mirrors the system back key exactly (history -> home ->
         // minimize) and is therefore ALWAYS enabled — in 1.0 it greyed
@@ -1129,21 +1712,20 @@ public class MainActivity extends Activity {
             showSettings();
         });
         FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
-                dp(DOCK_PANEL_W), dockPanelHeight());
+                dp(DOCK_PANEL_W), dockPanelClampedHeight());
         root.addView(dockPanel, panelLp);
         dockPanel.setVisibility(View.GONE);
+        positionPanel();
+        updateDockButtons();
+    }
 
-        // Star handle: circular glass capsule, cream star, soft shadow.
-        dockHandle = new Button(this);
-        dockHandle.setText("★");
-        dockHandle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
-        // Light mode (1.2.1): milky glass capsule + deep-amber star
-        // (cream on milky would vanish); dark mode unchanged.
-        dockHandle.setTextColor(darkMode ? cream()
-                : Color.rgb(214, 158, 24));
-        dockHandle.setShadowLayer(dp(8), 0, dp(1),
-                darkMode ? Color.argb(140, 255, 209, 102)
-                        : Color.argb(90, 232, 176, 32));
+    private void buildDockHandle() {
+        // Star handle: circular glass capsule with the master star
+        // artwork (design P0, replacing the glyph).
+        dockHandle = new android.widget.ImageButton(this);
+        dockHandle.setImageResource(R.drawable.ic_launcher_foreground);
+        dockHandle.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        dockHandle.setPadding(dp(6), dp(6), dp(6), dp(6));
         dockHandle.setBackground(Glass.button(new Glass.Spec(dp(999),
                 dp(1),
                 darkMode ? Color.argb(120, 52, 70, 140)
@@ -1155,7 +1737,6 @@ public class MainActivity extends Activity {
                         : Color.argb(60, 60, 90, 180)));
         dockHandle.setElevation(dp(14));
         dockHandle.setContentDescription(getString(R.string.dock_handle_desc));
-        dockHandle.setPadding(0, 0, 0, 0);
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(dp(56), dp(56));
         root.addView(dockHandle, hp);
         installDockDrag();
@@ -1185,7 +1766,7 @@ public class MainActivity extends Activity {
         b.setOnClickListener(click);
         installPressScale(b);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(DOCK_ROW_H));
+                ViewGroup.LayoutParams.MATCH_PARENT, dockRowHeight());
         if (dockContent.getChildCount() < DOCK_ROWS - 1) {
             lp.bottomMargin = dp(DOCK_ROW_GAP);
         }
@@ -1251,40 +1832,66 @@ public class MainActivity extends Activity {
                 Glass.rimStops(true), Glass.rimPositions()).gloss(87, 64);
     }
 
-    private void captureDockBackdrop() {
-        if (Build.VERSION.SDK_INT < 31 || dockBackdrop == null) return;
+    /**
+     * Backdrop snapshot for the dock glass (API 31+), 1.3 cost controls:
+     *  - captures only the panel rect (translated canvas), not the
+     *    whole screen — the old full-root draw rasterized the entire
+     *    page on the main thread at every expand;
+     *  - capture scale and blur radius come from PerfPolicy (tier /
+     *    power-save / animating): blur is cheaper mid-animation and
+     *    settles to full radius afterwards;
+     *  - constrained devices, power-save and API 28-30 skip the blur
+     *    entirely and use the translucent overlay (same degradation
+     *    1.2 shipped for API 28-30), tinted at mid strength;
+     *  - the previous bitmap is recycled, and collapse releases it.
+     */
+    private void captureDockBackdrop(boolean animating) {
+        if (dockBackdrop == null || dockPanel == null) return;
+        refreshPowerSave();
+        if (!PerfPolicy.useBackdropBlur(Build.VERSION.SDK_INT, perfTier,
+                powerSave)) {
+            releaseDockBackdrop();
+            if (dockGlassOverlay != null) {
+                dockGlassOverlay.setBackground(
+                        Glass.surface(dockOverlaySpec(0.5f)));
+            }
+            return;
+        }
         try {
-            int rw = root.getWidth(), rh = root.getHeight();
-            if (rw <= 0 || rh <= 0) return;
             FrameLayout.LayoutParams pp =
                     (FrameLayout.LayoutParams) dockPanel.getLayoutParams();
-            float scale = 0.35f;
-            Bitmap full = Bitmap.createBitmap(
-                    Math.max(1, (int) (rw * scale)),
-                    Math.max(1, (int) (rh * scale)), Bitmap.Config.ARGB_8888);
-            Canvas canvas = new Canvas(full);
+            int panelW = dp(DOCK_PANEL_W);
+            int panelH = dockPanelClampedHeight();
+            float scale = PerfPolicy.backdropCaptureScale(perfTier);
+            Bitmap crop = Bitmap.createBitmap(
+                    Math.max(1, (int) (panelW * scale)),
+                    Math.max(1, (int) (panelH * scale)),
+                    Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(crop);
             canvas.scale(scale, scale);
+            canvas.translate(-pp.leftMargin, -pp.topMargin);
             int panelVis = dockPanel.getVisibility();
+            int handleVis = dockHandle.getVisibility();
             dockPanel.setVisibility(View.INVISIBLE);
+            dockHandle.setVisibility(View.INVISIBLE);
             root.draw(canvas);
             dockPanel.setVisibility(panelVis);
-            int x = clamp((int) (pp.leftMargin * scale), 0, full.getWidth() - 1);
-            int y = clamp((int) (pp.topMargin * scale), 0, full.getHeight() - 1);
-            int w = Math.min(full.getWidth() - x,
-                    Math.max(1, (int) (dp(DOCK_PANEL_W) * scale)));
-            int h = Math.min(full.getHeight() - y,
-                    Math.max(1, (int) (dockPanelHeight() * scale)));
-            Bitmap crop = Bitmap.createBitmap(full, x, y, w, h);
-            if (crop != full) full.recycle();
+            dockHandle.setVisibility(handleVis);
+            Bitmap old = backdropBitmap;
+            backdropBitmap = crop;
             dockBackdrop.setBackground(new BitmapDrawable(
                     getResources(), crop));
-            // Adapt tint to sampled backdrop luminance (spec 3.6).
+            if (old != null && old != crop && !old.isRecycled()) {
+                old.recycle();
+            }
+            // Adapt tint to sampled backdrop luminance (spec 3.6);
+            // wider sampling step than 1.2 (blur hides detail anyway).
             float luminance = 0.5f;
             try {
                 long sum = 0;
                 int count = 0;
-                for (int yy = 0; yy < crop.getHeight(); yy += 6) {
-                    for (int xx = 0; xx < crop.getWidth(); xx += 6) {
+                for (int yy = 0; yy < crop.getHeight(); yy += 8) {
+                    for (int xx = 0; xx < crop.getWidth(); xx += 8) {
                         int px = crop.getPixel(xx, yy);
                         sum += (int) (0.299f * Color.red(px)
                                 + 0.587f * Color.green(px)
@@ -1299,8 +1906,25 @@ public class MainActivity extends Activity {
                 dockGlassOverlay.setBackground(
                         Glass.surface(dockOverlaySpec(luminance)));
             }
-            // Spec 3.2/3.6: saturate 185% + brightness 109% (dark),
-            // saturate 160% (light, avoids dirty colours), blur 22.
+            applyBackdropBlur(animating);
+        } catch (Throwable e) {
+            // Never let glass break the dock: fall back to translucent.
+            releaseDockBackdrop();
+            if (dockGlassOverlay != null) {
+                dockGlassOverlay.setBackground(
+                        Glass.surface(dockOverlaySpec(0.5f)));
+            }
+            log("dock backdrop capture failed "
+                    + e.getClass().getSimpleName());
+        }
+    }
+
+    private void applyBackdropBlur(boolean animating) {
+        if (Build.VERSION.SDK_INT < 31 || dockBackdrop == null
+                || backdropBitmap == null) {
+            return;
+        }
+        try {
             ColorMatrix sat = new ColorMatrix();
             sat.setSaturation(darkMode ? 1.85f : 1.6f);
             float bright = darkMode ? 1.09f : 1.05f;
@@ -1310,23 +1934,30 @@ public class MainActivity extends Activity {
                     0, 0, bright, 0, 0,
                     0, 0, 0, 1, 0});
             sat.postConcat(lift);
+            int radius = dp(PerfPolicy.backdropBlurDp(perfTier, animating));
             dockBackdrop.setRenderEffect(RenderEffect.createChainEffect(
                     RenderEffect.createColorFilterEffect(
                             new ColorMatrixColorFilter(sat)),
-                    RenderEffect.createBlurEffect(dp(22), dp(22),
+                    RenderEffect.createBlurEffect(radius, radius,
                             android.graphics.Shader.TileMode.CLAMP)));
-        } catch (Throwable e) {
-            // Never let glass break the dock: fall back to translucent.
-            try {
-                dockBackdrop.setBackground(null);
-                if (Build.VERSION.SDK_INT >= 31) {
-                    dockBackdrop.setRenderEffect(null);
-                }
-            } catch (Throwable ignored) {
-            }
-            log("dock backdrop capture failed "
-                    + e.getClass().getSimpleName());
+        } catch (Throwable ignored) {
         }
+    }
+
+    private void releaseDockBackdrop() {
+        if (dockBackdrop != null) {
+            dockBackdrop.setBackground(null);
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    dockBackdrop.setRenderEffect(null);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        if (backdropBitmap != null && !backdropBitmap.isRecycled()) {
+            backdropBitmap.recycle();
+        }
+        backdropBitmap = null;
     }
 
     private void installDockDrag() {
@@ -1356,7 +1987,12 @@ public class MainActivity extends Activity {
                     case MotionEvent.ACTION_MOVE: {
                         int dx = (int) (e.getRawX() - downX);
                         int dy = (int) (e.getRawY() - downY);
-                        if (Math.abs(dx) + Math.abs(dy) > dp(8)) moved = true;
+                        int slop = ViewConfiguration.get(MainActivity.this)
+                                .getScaledTouchSlop();
+                        if (!moved && Math.abs(dx) + Math.abs(dy) > slop) {
+                            moved = true;
+                            haptic(v, HapticFeedbackConstants.LONG_PRESS);
+                        }
                         if (moved) {
                             lp.gravity = Gravity.TOP | Gravity.START;
                             lp.leftMargin = clamp(startLeft + dx, 0,
@@ -1400,27 +2036,65 @@ public class MainActivity extends Activity {
         boolean left = prefs.getBoolean("dockLeft", false);
         float yFrac = prefs.getFloat("dockY", 0.68f);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.leftMargin = left ? dp(12) : Math.max(dp(12), root.getWidth() - dp(68));
-        lp.topMargin = (int) (root.getHeight() * yFrac);
+        lp.leftMargin = left ? insetLeft + dp(12)
+                : Math.max(insetLeft + dp(12),
+                        root.getWidth() - insetRight - dp(68));
+        lp.topMargin = clamp((int) (root.getHeight() * yFrac),
+                insetTop + dp(8),
+                Math.max(insetTop + dp(8),
+                        root.getHeight() - insetBottom - dp(64)));
         dockHandle.setLayoutParams(lp);
         positionPanel();
     }
 
     private void snapDock() {
-        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
-        boolean left = lp.leftMargin + dockHandle.getWidth() / 2 < root.getWidth() / 2;
-        lp.leftMargin = left ? dp(12) : Math.max(dp(12), root.getWidth() - dp(68));
-        dockHandle.setLayoutParams(lp);
+        final FrameLayout.LayoutParams lp =
+                (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
+        boolean left = lp.leftMargin + dockHandle.getWidth() / 2
+                < root.getWidth() / 2;
+        final int target = left ? dp(12)
+                : Math.max(dp(12), root.getWidth() - dp(68));
         prefs.edit().putBoolean("dockLeft", left)
                 .putFloat("dockY", root.getHeight() == 0 ? 0.68f
                         : (float) lp.topMargin / root.getHeight())
                 .apply();
-        positionPanel();
-        if (dockExpanded) captureDockBackdrop();
+        haptic(dockHandle, HapticFeedbackConstants.CLOCK_TICK);
+        if (animationsEnabled() && lp.leftMargin != target) {
+            // Elastic snap to the edge instead of teleporting.
+            final int from = lp.leftMargin;
+            ValueAnimator snap = ValueAnimator.ofInt(from, target);
+            snap.setDuration(280);
+            snap.setInterpolator(new OvershootInterpolator(1.6f));
+            snap.addUpdateListener(a -> {
+                lp.leftMargin = (Integer) a.getAnimatedValue();
+                dockHandle.setLayoutParams(lp);
+                positionPanel();
+            });
+            snap.addListener(new android.animation.AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(android.animation.Animator anim) {
+                    lp.leftMargin = target;
+                    dockHandle.setLayoutParams(lp);
+                    positionPanel();
+                    if (dockExpanded && dockPanel != null) {
+                        captureDockBackdrop(false);
+                    }
+                }
+            });
+            snap.start();
+        } else {
+            lp.leftMargin = target;
+            dockHandle.setLayoutParams(lp);
+            positionPanel();
+            if (dockExpanded && dockPanel != null) {
+                captureDockBackdrop(false);
+            }
+        }
         log("dock snapped " + (left ? "left" : "right"));
     }
 
     private void positionPanel() {
+        if (dockPanel == null || dockHandle == null) return;
         FrameLayout.LayoutParams hp = (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
         FrameLayout.LayoutParams pp = (FrameLayout.LayoutParams) dockPanel.getLayoutParams();
         pp.gravity = Gravity.TOP | Gravity.START;
@@ -1428,33 +2102,44 @@ public class MainActivity extends Activity {
         pp.leftMargin = left ? hp.leftMargin
                 : Math.max(dp(8), hp.leftMargin + dockHandle.getWidth()
                         - dp(DOCK_PANEL_W));
-        int panelH = dockPanelHeight();
+        int panelH = dockPanelClampedHeight();
+        pp.height = panelH;
+        pp.leftMargin = clamp(pp.leftMargin, insetLeft + dp(8),
+                Math.max(insetLeft + dp(8),
+                        root.getWidth() - insetRight - dp(DOCK_PANEL_W) - dp(8)));
         pp.topMargin = clamp(hp.topMargin + dockHandle.getHeight() - panelH,
-                dp(8), Math.max(dp(8), root.getHeight() - panelH - dp(8)));
+                insetTop + dp(8),
+                Math.max(insetTop + dp(8),
+                        root.getHeight() - insetBottom - panelH - dp(8)));
         dockPanel.setLayoutParams(pp);
     }
 
     private void setDockExpanded(boolean expanded) {
+        if (expanded) ensureDockPanel();
+        boolean changed = dockExpanded != expanded;
         dockExpanded = expanded;
         dockHandle.setAlpha(1f);
-        dockPanel.animate().cancel();
+        if (dockAnimator != null) dockAnimator.cancel();
+        if (sweepAnimator != null) sweepAnimator.cancel();
+        if (dockPanel != null) dockPanel.animate().cancel();
+        if (changed) {
+            haptic(dockHandle, HapticFeedbackConstants.CLOCK_TICK);
+        }
         if (expanded) {
             positionPanel();
             updateDockButtons();
-            // Fresh backdrop snapshot before the panel appears.
+            // Fresh backdrop snapshot before the panel appears, at
+            // the cheaper mid-animation blur radius.
             dockPanel.setVisibility(View.INVISIBLE);
-            captureDockBackdrop();
+            captureDockBackdrop(true);
             dockPanel.setVisibility(View.VISIBLE);
             if (animationsEnabled()) {
-                // Liquid materialisation from the handle (spec 3.5):
-                // stretch overshoot scale(1.02,.94) then settle, rows
-                // stagger in 24ms apart, sheen sweeps across.
                 FrameLayout.LayoutParams hp =
                         (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
                 boolean left = hp.leftMargin + dockHandle.getWidth() / 2
                         < root.getWidth() / 2;
                 dockPanel.setPivotX(left ? dp(28) : dp(DOCK_PANEL_W - 28));
-                dockPanel.setPivotY(dockPanelHeight());
+                dockPanel.setPivotY(dockPanelClampedHeight());
                 PropertyValuesHolder sx = PropertyValuesHolder.ofKeyframe(
                         "scaleX",
                         Keyframe.ofFloat(0f, 0.82f),
@@ -1469,37 +2154,57 @@ public class MainActivity extends Activity {
                         "alpha", 0f, 1f);
                 PropertyValuesHolder ty = PropertyValuesHolder.ofFloat(
                         "translationY", dp(14), 0f);
-                ObjectAnimator anim = ObjectAnimator.ofPropertyValuesHolder(
+                dockAnimator = ObjectAnimator.ofPropertyValuesHolder(
                         dockPanel, sx, sy, al, ty);
-                anim.setDuration(420);
-                anim.setInterpolator(new DecelerateInterpolator());
-                anim.start();
+                long duration = PerfPolicy.dockExpandMs(perfTier);
+                dockAnimator.setDuration(duration);
+                dockAnimator.setInterpolator(new DecelerateInterpolator());
+                dockAnimator.addListener(
+                        new android.animation.AnimatorListenerAdapter() {
+                            @Override
+                            public void onAnimationEnd(
+                                    android.animation.Animator animation) {
+                                // Settle to full blur radius once the
+                                // panel stops moving.
+                                if (dockExpanded) applyBackdropBlur(false);
+                            }
+                        });
+                dockAnimator.start();
+                long stagger = PerfPolicy.dockStaggerMs(perfTier);
                 for (int i = 0; i < dockContent.getChildCount(); i++) {
                     View row = dockContent.getChildAt(i);
-                    row.setAlpha(0f);
-                    row.setTranslationY(dp(8));
-                    row.animate().alpha(1f).translationY(0f)
-                            .setStartDelay(60 + i * 24L)
-                            .setDuration(260)
-                            .setInterpolator(new DecelerateInterpolator())
-                            .start();
+                    row.animate().cancel();
+                    if (stagger == 0) {
+                        row.setAlpha(1f);
+                        row.setTranslationY(0f);
+                    } else {
+                        row.setAlpha(0f);
+                        row.setTranslationY(dp(8));
+                        row.animate().alpha(1f).translationY(0f)
+                                .setStartDelay(60 + i * stagger)
+                                .setDuration(260)
+                                .setInterpolator(new DecelerateInterpolator())
+                                .start();
+                    }
                 }
-                if (dockGlassOverlay != null) {
+                if (dockGlassOverlay != null && perfTier > 0) {
                     final android.graphics.drawable.Drawable overlay =
                             dockGlassOverlay.getBackground();
-                    ValueAnimator sweep = ValueAnimator.ofFloat(-1f, 1f, 0f);
-                    sweep.setDuration(420);
-                    sweep.addUpdateListener(a -> Glass.setGlossShift(
+                    sweepAnimator = ValueAnimator.ofFloat(-1f, 1f, 0f);
+                    sweepAnimator.setDuration(duration);
+                    sweepAnimator.addUpdateListener(a -> Glass.setGlossShift(
                             overlay, (Float) a.getAnimatedValue()));
-                    sweep.start();
+                    sweepAnimator.start();
                 }
             } else {
                 dockPanel.setScaleX(1f);
                 dockPanel.setScaleY(1f);
                 dockPanel.setAlpha(1f);
                 dockPanel.setTranslationY(0f);
+                applyBackdropBlur(false);
             }
-        } else if (dockPanel.getVisibility() == View.VISIBLE
+        } else if (dockPanel != null
+                && dockPanel.getVisibility() == View.VISIBLE
                 && animationsEnabled()) {
             dockPanel.animate().scaleX(0.9f).scaleY(0.9f).alpha(0f)
                     .translationY(dp(10)).setDuration(180)
@@ -1507,10 +2212,12 @@ public class MainActivity extends Activity {
                     .withEndAction(() -> {
                         if (!dockExpanded) {
                             dockPanel.setVisibility(View.GONE);
+                            releaseDockBackdrop();
                         }
                     }).start();
-        } else {
+        } else if (dockPanel != null) {
             dockPanel.setVisibility(View.GONE);
+            releaseDockBackdrop();
         }
         scheduleFade();
         log("dock " + (expanded ? "expanded" : "collapsed"));
@@ -1583,13 +2290,151 @@ public class MainActivity extends Activity {
         // */* so HTML/ZIP are always selectable in the system picker;
         // the extension is validated after picking.
         intent.setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
             startActivityForResult(intent, REQ_IMPORT);
             log("open document picker");
         } catch (Exception e) {
-            log("picker failed " + e.getMessage());
-            Toast.makeText(this, getString(R.string.import_failed, e.getMessage()),
+            // OEM ROM without DocumentsUI: generic content picker.
+            try {
+                Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                fallback.setType("*/*");
+                startActivityForResult(fallback, REQ_IMPORT);
+                log("open content picker (SAF fallback)");
+            } catch (Exception e2) {
+                log("picker failed " + e2.getMessage());
+                Toast.makeText(this,
+                        getString(R.string.import_failed, e2.getMessage()),
+                        Toast.LENGTH_LONG).show();
+            }
+        }
+    }
+
+    /** Folder import via SAF document tree (design P0, iOS parity). */
+    private void pickImportFolder() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQ_IMPORT_TREE);
+            log("open folder picker");
+        } catch (Exception e) {
+            Toast.makeText(this, R.string.import_folder_unavailable,
                     Toast.LENGTH_LONG).show();
+            log("folder picker unavailable");
+        }
+    }
+
+    private void importTree(final Uri treeUri) {
+        runImport("folder", () -> {
+            File tmp = new File(getCacheDir(),
+                    "folder-import-" + System.currentTimeMillis());
+            //noinspection ResultOfMethodCallIgnored
+            tmp.mkdirs();
+            try {
+                String treeId = android.provider.DocumentsContract
+                        .getTreeDocumentId(treeUri);
+                int[] count = {0};
+                long[] total = {0};
+                Importer importer = newImporter();
+                copyDocumentTree(treeUri, treeId, tmp, count, total, 0);
+                return importer.importFolder(tmp, importProgress());
+            } finally {
+                Profiles.deleteRecursive(tmp);
+            }
+        });
+    }
+
+    private void copyDocumentTree(Uri treeUri, String parentDocId,
+                                  File dstDir, int[] count, long[] total,
+                                  int depth)
+            throws Exception {
+        if (depth > 32) throw new Exception("folder too deep");
+        Uri children = android.provider.DocumentsContract
+                .buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        try (Cursor c = getContentResolver().query(children,
+                new String[]{
+                        android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE},
+                null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String docId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (name == null || name.equals(".DS_Store")) continue;
+                // Display names come from the provider; never let one
+                // escape the temp dir.
+                name = name.replace('/', '_').replace('\\', '_');
+                if (name.equals(".") || name.equals("..")) continue;
+                if (android.provider.DocumentsContract.Document
+                        .MIME_TYPE_DIR.equals(mime)) {
+                    File sub = new File(dstDir, name);
+                    //noinspection ResultOfMethodCallIgnored
+                    sub.mkdirs();
+                    copyDocumentTree(treeUri, docId, sub, count, total, depth + 1);
+                } else {
+                    if (++count[0] > Importer.MAX_ZIP_ENTRIES) {
+                        throw new java.io.IOException("ZIP_TOO_MANY_FILES");
+                    }
+                    Uri docUri = android.provider.DocumentsContract
+                            .buildDocumentUriUsingTree(treeUri, docId);
+                    File target = new File(dstDir, name);
+                    try (InputStream in = getContentResolver()
+                            .openInputStream(docUri);
+                         OutputStream out = new java.io.BufferedOutputStream(
+                                 new FileOutputStream(target), 128 * 1024)) {
+                        if (in == null) continue;
+                        byte[] buf = new byte[128 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            if (activeImporter != null
+                                    && activeImporter.isCancelled()) {
+                                throw new java.io.IOException(
+                                        "IMPORT_CANCELLED");
+                            }
+                            total[0] += n;
+                            if (total[0] > Importer.MAX_TOTAL_BYTES) {
+                                throw new java.io.IOException(
+                                        "ZIP_TOO_LARGE");
+                            }
+                            out.write(buf, 0, n);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /** Clipboard import: URL -> link import, HTML -> paste import. */
+    private void importFromClipboard() {
+        String text = null;
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()
+                    && cm.getPrimaryClip() != null
+                    && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence cs = cm.getPrimaryClip().getItemAt(0)
+                        .coerceToText(this);
+                text = cs == null ? null : cs.toString().trim();
+            }
+        } catch (Exception ignored) {
+        }
+        if (text == null || text.isEmpty()) {
+            Toast.makeText(this, R.string.clipboard_empty,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (text.startsWith("http://") || text.startsWith("https://")) {
+            importFromUrl(text.split("\\s+")[0]);
+        } else if (text.contains("<")) {
+            final String html = text;
+            runImport("clipboard", () -> newImporter().importPaste(html));
+        } else {
+            Toast.makeText(this, R.string.clipboard_empty,
+                    Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1607,8 +2452,7 @@ public class MainActivity extends Activity {
                         Toast.makeText(this, R.string.empty_paste, Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    runImport("paste", () -> new Importer(profiles.profileDir(current.id))
-                            .importPaste(html));
+                    runImport("paste", () -> newImporter().importPaste(html));
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
@@ -1641,10 +2485,10 @@ public class MainActivity extends Activity {
             if (name == null) name = "";
             String lower = name.toLowerCase(Locale.ROOT);
             String type = conn.getContentType() == null ? "" : conn.getContentType();
-            Importer importer = new Importer(profiles.profileDir(current.id));
+            Importer importer = newImporter();
             try (InputStream in = conn.getInputStream()) {
                 if (lower.endsWith(".zip") || type.contains("zip")) {
-                    return importer.importZip(in, null);
+                    return importer.importZip(in, importProgress());
                 }
                 return importer.importHtml(in);
             }
@@ -1655,42 +2499,100 @@ public class MainActivity extends Activity {
         Importer.Result run() throws Exception;
     }
 
+    private Importer activeImporter;
+    private Thread importThread;
+
     private void runImport(final String source, final ImportTask task) {
+        if (importing) {
+            Toast.makeText(this, R.string.importing,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        importing = true;
         final AlertDialog dialog = showProgress();
-        new Thread(() -> {
+        importThread = new Thread(() -> {
             try {
                 Importer.Result r = task.run();
                 runOnUiThread(() -> {
+                    importing = false;
+                    activeImporter = null;
+                    if (destroyed) return;
                     dialog.dismiss();
                     current.entry = r.entry;
                     current.updatedAt = System.currentTimeMillis();
                     profiles.save();
                     prefs.edit().remove(lastUrlKey())
                             .remove(suspendedKey()).commit();
+                    // Importing over a profile invalidates its
+                    // suspended previews (they pointed at the old site).
+                    suspendedStore.removeForProfile(current.id);
+                    suspendedSignature = "";
                     pageClosed = false;
                     homeShown = false;
                     site = new LocalSite(profiles.wwwDir(current.id), current.entry);
                     refreshGuide();
-                    if (web != null) {
-                        web.clearCache(true);
+                    if (ensureWebView()) {
                         web.loadUrl(site.entryUrl());
                     }
+                    animatePageReveal();
+                    haptic(root, confirmHaptic());
                     log("import ok " + source + " files=" + r.fileCount + " entry=" + r.entry);
                     Toast.makeText(this,
                             getString(R.string.import_success, r.fileCount, r.entry),
                             Toast.LENGTH_LONG).show();
+                    announce(getString(R.string.import_success,
+                            r.fileCount, r.entry));
                 });
             } catch (final Exception e) {
                 runOnUiThread(() -> {
+                    importing = false;
+                    activeImporter = null;
+                    if (destroyed) return;
                     dialog.dismiss();
-                    String msg = "NO_HTML".equals(e.getMessage())
+                    boolean cancelled = "IMPORT_CANCELLED".equals(e.getMessage());
+                    String msg = cancelled
+                            ? getString(R.string.import_cancelled)
+                            : "NO_HTML".equals(e.getMessage())
                             ? getString(R.string.no_html_in_zip)
-                            : getString(R.string.import_failed, String.valueOf(e.getMessage()));
+                            : "ZIP_TOO_MANY_FILES".equals(e.getMessage())
+                            ? getString(R.string.import_too_many)
+                            : "ZIP_TOO_LARGE".equals(e.getMessage())
+                            ? getString(R.string.import_too_large)
+                            : "ZIP_BOMB".equals(e.getMessage())
+                            ? getString(R.string.import_zip_bomb)
+                            : "ZIP_NO_SPACE".equals(e.getMessage())
+                            ? getString(R.string.import_no_space)
+                            : getString(R.string.import_failed,
+                                    String.valueOf(e.getMessage()));
                     log("import failed " + source + " " + e.getMessage());
+                    haptic(root, rejectHaptic());
                     Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
                 });
             }
-        }).start();
+        }, "stardock-import");
+        importThread.start();
+    }
+
+    /** Throttled import progress -> dialog label (1.3: the callback
+     *  used to be passed null, so big imports looked frozen). */
+    private Importer.Progress importProgress() {
+        return (name, count) -> {
+            long now = System.currentTimeMillis();
+            if (now - lastImportProgressAt < 120 && count % 50 != 0) return;
+            lastImportProgressAt = now;
+            runOnUiThread(() -> {
+                if (importProgressLabel != null && !destroyed) {
+                    importProgressLabel.setText(getString(
+                            R.string.importing_files, count));
+                }
+            });
+        };
+    }
+
+    private Importer newImporter() {
+        Importer importer = new Importer(profiles.profileDir(current.id));
+        activeImporter = importer;
+        return importer;
     }
 
     private AlertDialog showProgress() {
@@ -1702,11 +2604,20 @@ public class MainActivity extends Activity {
         spinner.setIndeterminateTintList(
                 ColorStateList.valueOf(accentText()));
         col.addView(spinner);
-        TextView label = text(getString(R.string.importing), 15, ink());
-        label.setGravity(Gravity.CENTER);
-        col.addView(label, matchWrap(0, dp(16), 0, 0));
+        importProgressLabel = text(getString(R.string.importing), 15, ink());
+        importProgressLabel.setGravity(Gravity.CENTER);
+        col.addView(importProgressLabel, matchWrap(0, dp(16), 0, 0));
         AlertDialog dialog = builder().setView(col)
-                .setCancelable(false).create();
+                .setCancelable(false)
+                .setNegativeButton(R.string.import_cancel, (d, i) -> {
+                    // Cooperative cancel: Importer checks between
+                    // entries/chunks; staging rollback keeps the old
+                    // site. Interrupt also unblocks URL reads.
+                    if (activeImporter != null) activeImporter.cancel();
+                    if (importThread != null) importThread.interrupt();
+                    log("import cancel requested");
+                })
+                .create();
         dialog.show();
         return dialog;
     }
@@ -1723,9 +2634,9 @@ public class MainActivity extends Activity {
         runImport("file " + name, () -> {
             try (InputStream in = getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new Exception("Cannot open file");
-                Importer importer = new Importer(profiles.profileDir(current.id));
+                Importer importer = newImporter();
                 return lower.endsWith(".zip")
-                        ? importer.importZip(in, null)
+                        ? importer.importZip(in, importProgress())
                         : importer.importHtml(in);
             }
         });
@@ -1748,7 +2659,13 @@ public class MainActivity extends Activity {
         if (Intent.ACTION_VIEW.equals(intent.getAction())) {
             uri = intent.getData();
         } else if (Intent.ACTION_SEND.equals(intent.getAction())) {
-            uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            if (Build.VERSION.SDK_INT >= 33) {
+                uri = intent.getParcelableExtra(Intent.EXTRA_STREAM,
+                        Uri.class);
+            } else {
+                //noinspection deprecation
+                uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+            }
         }
         if (uri == null) return;
         final Uri target = uri;
@@ -1894,6 +2811,8 @@ public class MainActivity extends Activity {
                                     Toast.LENGTH_LONG).show();
                             return;
                         }
+                        suspendedStore.removeForProfile(p.id);
+                        suspendedSignature = "";
                         log("profile deleted " + p.id);
                         if (profiles.list.isEmpty()) {
                             profiles.list.add(new Profiles.Profile(Profiles.DEFAULT_ID,
@@ -1947,6 +2866,7 @@ public class MainActivity extends Activity {
             return;
         }
         switching = true;
+        showSwitchingOverlay();
         final String previousId = current.id;
         // Flush the outgoing profile's cookies/storage + record its last
         // URL BEFORE the process restart, so nothing is lost in the kill.
@@ -1969,6 +2889,7 @@ public class MainActivity extends Activity {
                 // profile still exists; if it was just deleted, keep the
                 // target id and ask for a manual reopen instead.
                 switching = false;
+                hideSwitchingOverlay();
                 log("restart launch failed " + e.getClass().getSimpleName()
                         + " " + CrashLog.scrub(e.getMessage()));
                 if (profiles.byId(previousId) != null) {
@@ -2018,41 +2939,59 @@ public class MainActivity extends Activity {
                         }),
                 new SheetItem("↻", getString(R.string.settings_clear_cache),
                         getString(R.string.settings_clear_cache_desc), false,
-                        () -> {
-                            if (web != null) web.clearCache(true);
-                            log("cache cleared");
-                            Toast.makeText(this, R.string.cleared,
-                                    Toast.LENGTH_SHORT).show();
-                        }),
+                        () -> builder()
+                                .setMessage(R.string.settings_clear_cache_confirm)
+                                .setPositiveButton(R.string.settings_clear_cache,
+                                        (d, i) -> {
+                                            if (web != null) web.clearCache(true);
+                                            log("cache cleared");
+                                            Toast.makeText(this, R.string.cleared,
+                                                    Toast.LENGTH_SHORT).show();
+                                        })
+                                .setNegativeButton(R.string.cancel, null)
+                                .show()),
                 new SheetItem("✕", getString(R.string.settings_clear_data),
                         getString(R.string.settings_clear_data_desc), true,
-                        () -> {
-                            CookieManager.getInstance()
-                                    .removeAllCookies(null);
-                            WebStorage.getInstance().deleteAllData();
-                            if (web != null) {
-                                web.clearCache(true);
-                                web.clearHistory();
-                                web.clearFormData();
-                            }
-                            prefs.edit().remove(lastUrlKey())
-                                    .remove(suspendedKey()).commit();
-                            pageClosed = false;
-                            log("web data cleared");
-                            Toast.makeText(this, R.string.cleared,
-                                    Toast.LENGTH_SHORT).show();
-                            if (web != null && current.entry != null) {
-                                web.loadUrl(site.entryUrl());
-                            }
-                        }));
+                        () -> builder()
+                                .setMessage(R.string.settings_clear_data_confirm)
+                                .setPositiveButton(R.string.settings_clear_data,
+                                        (d, i) -> {
+                                            CookieManager.getInstance()
+                                                    .removeAllCookies(null);
+                                            WebStorage.getInstance().deleteAllData();
+                                            if (web != null) {
+                                                web.clearCache(true);
+                                                web.clearHistory();
+                                                web.clearFormData();
+                                            }
+                                            prefs.edit().remove(lastUrlKey())
+                                                    .remove(suspendedKey()).commit();
+                                            suspendedStore.removeForProfile(current.id);
+                                            suspendedSignature = "";
+                                            pageClosed = false;
+                                            log("web data cleared");
+                                            Toast.makeText(this, R.string.cleared,
+                                                    Toast.LENGTH_SHORT).show();
+                                            if (web != null && current.entry != null) {
+                                                web.loadUrl(site.entryUrl());
+                                            }
+                                        })
+                                .setNegativeButton(R.string.cancel, null)
+                                .show()));
     }
 
     private void showAbout() {
         LinearLayout col = sheetColumn();
-        TextView star = text("★", 40, darkMode ? cream()
-                : Color.rgb(232, 176, 32));
-        star.setGravity(Gravity.CENTER);
-        col.addView(star, matchWrap(0, 0, 0, dp(4)));
+        ImageView star = new ImageView(this);
+        star.setImageResource(R.drawable.ic_launcher_foreground);
+        star.setContentDescription(null);
+        star.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams starLp = new LinearLayout.LayoutParams(
+                dp(72), dp(72));
+        starLp.gravity = Gravity.CENTER_HORIZONTAL;
+        starLp.bottomMargin = dp(4);
+        col.addView(star, starLp);
         TextView title = text(getString(R.string.about_title), 20, ink());
         title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         title.setGravity(Gravity.CENTER);
@@ -2110,6 +3049,25 @@ public class MainActivity extends Activity {
             } else {
                 log("import picker cancelled");
             }
+        } else if (requestCode == REQ_IMPORT_TREE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                importTree(data.getData());
+            } else {
+                log("folder picker cancelled");
+            }
+        } else if (requestCode == REQ_CAPTURE) {
+            Uri[] result = null;
+            if (resultCode == RESULT_OK && captureUri != null
+                    && captureFile != null && captureFile.isFile()
+                    && captureFile.length() > 0) {
+                result = new Uri[]{captureUri};
+            }
+            if (fileCallback != null) {
+                fileCallback.onReceiveValue(result);
+                fileCallback = null;
+            }
+            captureUri = null;
+            captureFile = null;
         } else if (requestCode == REQ_FILE_CHOOSER) {
             Uri[] result = null;
             if (resultCode == RESULT_OK && data != null) {
@@ -2134,6 +3092,31 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int requestCode, String[] permissions,
                                            int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_GEO_PERMISSIONS
+                && pendingGeoCallback != null) {
+            boolean granted = false;
+            for (int r : grantResults) {
+                if (r == PackageManager.PERMISSION_GRANTED) granted = true;
+            }
+            // Only now invoke: the runtime permission result is real.
+            pendingGeoCallback.invoke(pendingGeoOrigin, granted, false);
+            pendingGeoCallback = null;
+            pendingGeoOrigin = null;
+            return;
+        }
+        if (requestCode == REQ_WRITE_DOWNLOADS) {
+            Runnable pending = pendingDownloadAfterPermission;
+            pendingDownloadAfterPermission = null;
+            boolean granted = grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted && pending != null) {
+                pending.run();
+            } else {
+                Toast.makeText(this, R.string.download_unsupported,
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         if (requestCode == REQ_PERMISSIONS && pendingPermission != null) {
             boolean all = grantResults.length > 0;
             for (int r : grantResults) {
@@ -2151,9 +3134,1159 @@ public class MainActivity extends Activity {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) need.add(p);
         }
         if (!need.isEmpty()) {
-            requestPermissions(need.toArray(new String[0]), REQ_PERMISSIONS);
+            try {
+                requestPermissions(need.toArray(new String[0]),
+                        REQ_PERMISSIONS);
+            } catch (Exception ignored) {
+            }
         }
     }
+
+    // ------------------------------------------------- 1.3 perf / haptics
+
+    private void initPerfTier() {
+        try {
+            ActivityManager am = (ActivityManager)
+                    getSystemService(ACTIVITY_SERVICE);
+            boolean lowRam = am != null && am.isLowRamDevice();
+            long totalMem = 0;
+            if (am != null) {
+                ActivityManager.MemoryInfo info =
+                        new ActivityManager.MemoryInfo();
+                am.getMemoryInfo(info);
+                totalMem = info.totalMem;
+            }
+            perfTier = PerfPolicy.tier(lowRam, totalMem,
+                    Runtime.getRuntime().availableProcessors());
+        } catch (Throwable e) {
+            perfTier = 1;
+        }
+        refreshPowerSave();
+    }
+
+    private void refreshPowerSave() {
+        try {
+            PowerManager pm = (PowerManager)
+                    getSystemService(POWER_SERVICE);
+            powerSave = pm != null && pm.isPowerSaveMode();
+        } catch (Throwable e) {
+            powerSave = false;
+        }
+    }
+
+    /**
+     * Light haptics (1.3). Uses the platform constants and respects
+     * the system haptic setting (no IGNORE_GLOBAL_SETTING flag), so
+     * users who turned vibration off feel nothing. Never a raw
+     * Vibrator pattern.
+     */
+    /** TalkBack live announcement for key outcomes (design P0). */
+    private void announce(String message) {
+        try {
+            if (root != null && message != null) {
+                root.announceForAccessibility(message);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void haptic(View view, int constant) {
+        try {
+            View target = view != null ? view : root;
+            if (target != null && target.isHapticFeedbackEnabled()) {
+                target.performHapticFeedback(constant);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private int confirmHaptic() {
+        return Build.VERSION.SDK_INT >= 30
+                ? HapticFeedbackConstants.CONFIRM
+                : HapticFeedbackConstants.CLOCK_TICK;
+    }
+
+    private int rejectHaptic() {
+        return Build.VERSION.SDK_INT >= 30
+                ? HapticFeedbackConstants.REJECT
+                : HapticFeedbackConstants.LONG_PRESS;
+    }
+
+    /** Page reveal transition for suspend-resume / open / import. */
+    private void animatePageReveal() {
+        if (web == null || !animationsEnabled()) return;
+        web.animate().cancel();
+        web.setAlpha(0.35f);
+        web.setScaleX(0.985f);
+        web.setScaleY(0.985f);
+        web.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                .setDuration(perfTier == 0 ? 180 : 300)
+                .setInterpolator(new DecelerateInterpolator())
+                .start();
+    }
+
+    private void showSwitchingOverlay() {
+        if (switchingOverlay != null || root == null) return;
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setGravity(Gravity.CENTER);
+        col.setBackgroundColor(darkMode
+                ? Color.argb(235, 10, 15, 36)
+                : Color.argb(235, 244, 247, 255));
+        TextView star = text("★", 44, darkMode ? cream()
+                : Color.rgb(232, 176, 32));
+        star.setGravity(Gravity.CENTER);
+        col.addView(star, matchWrap(0, 0, 0, dp(12)));
+        TextView label = text(getString(R.string.switching_profile),
+                15, ink());
+        label.setGravity(Gravity.CENTER);
+        col.addView(label, matchWrap(0, 0, 0, 0));
+        switchingOverlay = col;
+        root.addView(col, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        if (animationsEnabled()) {
+            col.setAlpha(0f);
+            col.animate().alpha(1f).setDuration(160).start();
+            star.animate().scaleX(1.08f).scaleY(1.08f)
+                    .setDuration(420)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+        }
+    }
+
+    private void hideSwitchingOverlay() {
+        if (switchingOverlay != null && root != null) {
+            root.removeView(switchingOverlay);
+        }
+        switchingOverlay = null;
+    }
+
+    /** Old WebView kernel: warn once, never block (1.3). */
+    private void checkWebViewKernel() {
+        try {
+            android.content.pm.PackageInfo info =
+                    WebView.getCurrentWebViewPackage();
+            if (info == null) {
+                log("webview package unknown");
+                return;
+            }
+            int major = PerfPolicy.parseMajorVersion(info.versionName);
+            log("webview " + info.packageName + " " + info.versionName);
+            if (PerfPolicy.webViewKernelOld(major)) {
+                Toast.makeText(this,
+                        getString(R.string.webview_old, info.versionName),
+                        Toast.LENGTH_LONG).show();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    // ------------------------------------------- suspended previews (1.3)
+
+    /** Pre-1.3 installs only have the boolean marker + last URL:
+     *  synthesize a preview entry (no snapshot) so it shows in the
+     *  list instead of only on the resume button. */
+    private void migrateSuspendedMarker() {
+        try {
+            if (isSuspended()
+                    && !suspendedStore.hasForProfile(current.id)) {
+                String last = prefs.getString(lastUrlKey(), null);
+                if (isRestorable(last)) {
+                    suspendedStore.upsert(current.id, last,
+                            current.entry, System.currentTimeMillis());
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void syncSuspendedMarker() {
+        boolean has = suspendedStore.hasForProfile(current.id);
+        if (has != isSuspended()) {
+            if (has) {
+                prefs.edit().putBoolean(suspendedKey(), true).commit();
+            } else {
+                prefs.edit().remove(suspendedKey()).commit();
+            }
+        }
+    }
+
+    private String suspendedSignatureOf(List<SuspendedStore.Entry> list) {
+        StringBuilder sb = new StringBuilder();
+        for (SuspendedStore.Entry e : list) {
+            sb.append(e.id).append('|').append(e.suspendedAt)
+                    .append('|').append(e.snapshot == null ? "-" : e.snapshot)
+                    .append(';');
+        }
+        return sb.toString();
+    }
+
+    private void refreshSuspendedSection() {
+        if (guideSuspendedSection == null) return;
+        List<SuspendedStore.Entry> list = suspendedStore.all();
+        String sig = suspendedSignatureOf(list);
+        if (sig.equals(suspendedSignature)) return;
+        suspendedSignature = sig;
+        guideSuspendedSection.removeAllViews();
+        if (list.isEmpty()) {
+            guideSuspendedSection.setVisibility(View.GONE);
+            return;
+        }
+        guideSuspendedSection.setVisibility(View.VISIBLE);
+        TextView header = text(getString(R.string.suspended_section),
+                13, ink2());
+        header.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        header.setLetterSpacing(0.08f);
+        guideSuspendedSection.addView(header,
+                matchWrap(dp(4), 0, 0, dp(4)));
+        TextView privacy = text(getString(R.string.suspended_privacy),
+                13, ink2());
+        guideSuspendedSection.addView(privacy,
+                matchWrap(dp(4), 0, 0, dp(12)));
+        for (SuspendedStore.Entry entry : list) {
+            guideSuspendedSection.addView(buildSuspendedCard(entry),
+                    matchWrap(0, 0, 0, dp(12)));
+        }
+    }
+
+    private View buildSuspendedCard(final SuspendedStore.Entry entry) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(Glass.button(glassSpec(24, true),
+                darkMode ? Color.argb(70, 255, 255, 255)
+                        : Color.argb(50, 60, 90, 180)));
+        card.setElevation(dp(8));
+        card.setPadding(dp(12), dp(12), dp(12), dp(12));
+        card.setClickable(true);
+        card.setFocusable(true);
+        String title = entry.title != null ? entry.title
+                : getString(R.string.suspended_untitled);
+        Profiles.Profile ownerForDesc = profiles.byId(entry.profileId);
+        card.setContentDescription(getString(
+                R.string.suspended_resume_desc, title)
+                + "，" + (ownerForDesc != null
+                        ? displayName(ownerForDesc) : entry.profileId)
+                + "，" + new SimpleDateFormat("MM-dd HH:mm",
+                        Locale.getDefault()).format(new Date(entry.suspendedAt)));
+        card.setOnClickListener(v -> resumeSuspended(entry));
+        installPressScale(card);
+
+        // Thumbnail with placeholder star behind it.
+        FrameLayout thumbWrap = new FrameLayout(this);
+        thumbWrap.setBackground(Glass.surface(glassSpec(18, false)));
+        TextView placeholder = text("★", 40, darkMode ? cream()
+                : Color.rgb(232, 176, 32));
+        placeholder.setGravity(Gravity.CENTER);
+        thumbWrap.addView(placeholder, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        ImageView thumb = new ImageView(this);
+        thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        thumb.setContentDescription(null);
+        thumbWrap.addView(thumb, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams thumbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(168));
+        thumbLp.bottomMargin = dp(12);
+        card.addView(thumbWrap, thumbLp);
+        loadThumbnail(entry, thumb);
+
+        TextView titleView = text(title, 15, ink());
+        titleView.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        titleView.setMaxLines(1);
+        titleView.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        card.addView(titleView, matchWrap(dp(4), 0, dp(4), dp(2)));
+
+        Profiles.Profile owner = profiles.byId(entry.profileId);
+        String profileName = owner != null ? displayName(owner)
+                : entry.profileId;
+        String when = new SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                .format(new Date(entry.suspendedAt));
+        TextView meta = text(getString(R.string.suspended_meta,
+                profileName, when), 13, ink2());
+        meta.setMaxLines(1);
+        meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        card.addView(meta, matchWrap(dp(4), 0, dp(4), dp(12)));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        Button resume = smallGlassButton(
+                "▶  " + getString(R.string.suspended_resume), true);
+        resume.setOnClickListener(v -> resumeSuspended(entry));
+        actions.addView(resume, new LinearLayout.LayoutParams(0,
+                dp(48), 1f));
+        Button close = smallGlassButton(
+                "✕  " + getString(R.string.suspended_close), false);
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(
+                0, dp(48), 1f);
+        closeLp.leftMargin = dp(8);
+        close.setOnClickListener(v -> closeSuspended(entry));
+        actions.addView(close, closeLp);
+        card.addView(actions, matchWrap(0, 0, 0, 0));
+        return card;
+    }
+
+    private Button smallGlassButton(String label, boolean primary) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        b.setAllCaps(false);
+        if (primary) {
+            b.setTextColor(Color.rgb(35, 26, 5));
+            b.setBackground(Glass.button(new Glass.Spec(dp(18), dp(1),
+                    new int[]{Color.rgb(255, 243, 196), cream(),
+                            Color.rgb(255, 216, 115)},
+                    new float[]{0f, 0.55f, 1f},
+                    Glass.rimStops(darkMode), Glass.rimPositions())
+                    .gloss(120, 30),
+                    Color.argb(70, 120, 90, 0)));
+        } else {
+            b.setTextColor(ink());
+            b.setBackground(Glass.button(glassSpec(18, false),
+                    darkMode ? Color.argb(80, 255, 255, 255)
+                            : Color.argb(60, 60, 90, 180)));
+        }
+        installPressScale(b);
+        return b;
+    }
+
+    /** Async thumbnail decode with an in-memory cache; the JPEG on
+     *  disk is already capped (<=480px wide, <=128KB). */
+    private void loadThumbnail(final SuspendedStore.Entry entry,
+                               final ImageView target) {
+        File file = suspendedStore.snapshotFile(entry);
+        if (file == null || !file.isFile()) return;
+        Bitmap cached = thumbCache.get(entry.id);
+        if (cached != null && !cached.isRecycled()) {
+            target.setImageBitmap(cached);
+            return;
+        }
+        target.setTag(entry.id);
+        bgExecutor.execute(() -> {
+            Bitmap decoded = null;
+            try {
+                BitmapFactory.Options bounds = new BitmapFactory.Options();
+                bounds.inJustDecodeBounds = true;
+                BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+                BitmapFactory.Options opts = new BitmapFactory.Options();
+                opts.inSampleSize = 1;
+                while (bounds.outWidth / (opts.inSampleSize * 2) >= 360) {
+                    opts.inSampleSize *= 2;
+                }
+                opts.inPreferredConfig = Bitmap.Config.RGB_565;
+                decoded = BitmapFactory.decodeFile(
+                        file.getAbsolutePath(), opts);
+            } catch (Throwable ignored) {
+            }
+            if (decoded == null) return;
+            final Bitmap bitmap = decoded;
+            runOnUiThread(() -> {
+                if (destroyed) {
+                    bitmap.recycle();
+                    return;
+                }
+                Bitmap old = thumbCache.put(entry.id, bitmap);
+                if (old != null && old != bitmap && !old.isRecycled()) {
+                    old.recycle();
+                }
+                if (entry.id.equals(target.getTag())) {
+                    target.setImageBitmap(bitmap);
+                    if (animationsEnabled()) {
+                        target.setAlpha(0f);
+                        target.animate().alpha(1f).setDuration(240).start();
+                    }
+                }
+            });
+        });
+    }
+
+    private void resumeSuspended(SuspendedStore.Entry entry) {
+        if (entry == null) return;
+        haptic(root, HapticFeedbackConstants.CLOCK_TICK);
+        if (entry.profileId != null && entry.profileId.equals(current.id)) {
+            // Same profile: exact live state when still loaded.
+            suspendedStore.remove(entry);
+            suspendedSignature = "";
+            syncSuspendedMarker();
+            openSite(entry.url);
+            refreshGuide();
+            log("suspended resumed (current profile)");
+            return;
+        }
+        Profiles.Profile target = profiles.byId(entry.profileId);
+        if (target == null) {
+            suspendedStore.remove(entry);
+            suspendedSignature = "";
+            refreshGuide();
+            return;
+        }
+        // Other profile: isolation requires the restart switch. Point
+        // its last-URL at the suspended page first; the switch launch
+        // clears the marker/entry and opens that page. If relaunch
+        // fails, cold-start home still offers "continue last page".
+        prefs.edit()
+                .putString("lastUrl_" + Profiles.sanitize(target.id),
+                        entry.url)
+                .putBoolean("suspended_" + Profiles.sanitize(target.id),
+                        true)
+                .commit();
+        suspendedStore.remove(entry);
+        suspendedSignature = "";
+        log("suspended resumed via profile switch -> " + target.id);
+        switchProfile(target);
+    }
+
+    private void closeSuspended(SuspendedStore.Entry entry) {
+        if (entry == null) return;
+        boolean isCurrent = entry.profileId != null
+                && entry.profileId.equals(current.id);
+        boolean wasNewestCurrent = isCurrent
+                && suspendedStore.newestForProfile(current.id) == entry;
+        suspendedStore.remove(entry);
+        Bitmap cached = thumbCache.remove(entry.id);
+        if (cached != null && !cached.isRecycled()) cached.recycle();
+        suspendedSignature = "";
+        if (isCurrent) {
+            syncSuspendedMarker();
+            if (wasNewestCurrent && !suspendedStore.hasForProfile(current.id)
+                    && web != null && isRestorable(web.getUrl())
+                    && entry.url != null
+                    && entry.url.equals(web.getUrl())) {
+                // Closing the live suspended page = direct exit for
+                // that page (data kept, preview + snapshot deleted).
+                pageClosed = true;
+                try {
+                    CookieManager.getInstance().flush();
+                } catch (Exception ignored) {
+                }
+                prefs.edit().remove(lastUrlKey())
+                        .remove(suspendedKey()).commit();
+                lastRecordedUrl = null;
+                web.stopLoading();
+                web.loadUrl("about:blank");
+            }
+        }
+        refreshGuide();
+        haptic(root, HapticFeedbackConstants.CLOCK_TICK);
+        Toast.makeText(this, R.string.suspended_closed,
+                Toast.LENGTH_SHORT).show();
+        log("suspended entry closed");
+    }
+
+    /**
+     * Capture the suspended page thumbnail without slowing the
+     * suspend action: PixelCopy the WebView rect into a capped-size
+     * bitmap (async), JPEG-compress + write on the background thread,
+     * then refresh the card. Falls back to drawing the WebView into
+     * a scaled canvas when PixelCopy fails (some OEM surfaces).
+     * Snapshot stays in app-private storage, excluded from backup.
+     */
+    private void captureSuspendedSnapshot(
+            final SuspendedStore.Entry entry, final Runnable onDone) {
+        if (web == null || entry == null) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        final int viewW = web.getWidth();
+        final int viewH = web.getHeight();
+        if (viewW <= 0 || viewH <= 0) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        int targetW = PerfPolicy.snapshotWidthPx(perfTier, viewW);
+        int targetH = Math.max(1,
+                (int) ((long) viewH * targetW / viewW));
+        // Cap height too (very tall foldables): crop, don't stretch.
+        targetH = Math.min(targetH, targetW * 2);
+        final int snapW = targetW;
+        final int snapH = targetH;
+        final Bitmap bitmap;
+        try {
+            bitmap = Bitmap.createBitmap(targetW, targetH,
+                    Bitmap.Config.ARGB_8888);
+        } catch (OutOfMemoryError e) {
+            log("snapshot skipped (OOM)");
+            if (onDone != null) onDone.run();
+            return;
+        }
+        int[] loc = new int[2];
+        web.getLocationInWindow(loc);
+        Rect src = new Rect(loc[0], loc[1],
+                loc[0] + viewW,
+                loc[1] + (int) ((long) viewW * targetH / targetW));
+        final boolean[] finished = {false};
+        final int handleVis = dockHandle != null
+                ? dockHandle.getVisibility() : View.GONE;
+        if (dockHandle != null) dockHandle.setVisibility(View.INVISIBLE);
+        final Runnable finish = () -> {
+            if (finished[0]) return;
+            finished[0] = true;
+            if (dockHandle != null) dockHandle.setVisibility(handleVis);
+            if (onDone != null) onDone.run();
+        };
+        // Never let a hung PixelCopy stall the suspend transition.
+        handler.postDelayed(finish, 400);
+        try {
+            PixelCopy.request(getWindow(), src, bitmap, result -> {
+                if (result == PixelCopy.SUCCESS) {
+                    compressSnapshot(entry, bitmap);
+                } else {
+                    bitmap.recycle();
+                    drawSnapshotFallback(entry, snapW, snapH);
+                }
+                finish.run();
+            }, handler);
+        } catch (Throwable e) {
+            bitmap.recycle();
+            drawSnapshotFallback(entry, snapW, snapH);
+            finish.run();
+        }
+    }
+
+    private void drawSnapshotFallback(SuspendedStore.Entry entry,
+                                      int targetW, int targetH) {
+        if (web == null || destroyed) return;
+        try {
+            Bitmap bitmap = Bitmap.createBitmap(targetW, targetH,
+                    Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            float scale = (float) targetW / Math.max(1, web.getWidth());
+            canvas.scale(scale, scale);
+            web.draw(canvas);
+            compressSnapshot(entry, bitmap);
+        } catch (Throwable e) {
+            log("snapshot fallback failed");
+        }
+    }
+
+    private void compressSnapshot(final SuspendedStore.Entry entry,
+                                  final Bitmap bitmap) {
+        bgExecutor.execute(() -> {
+            try {
+                byte[] jpeg = null;
+                for (int quality : PerfPolicy.snapshotQualityLadder()) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, quality, bos);
+                    jpeg = bos.toByteArray();
+                    if (jpeg.length <= PerfPolicy.snapshotMaxBytes()) break;
+                }
+                if (jpeg == null
+                        || jpeg.length > PerfPolicy.snapshotMaxBytes() * 2) {
+                    return;
+                }
+                String name = SuspendedStore.snapshotNameFor(entry.id);
+                File target = new File(suspendedStore.snapshotDir(), name);
+                if (SuspendedStore.writeSnapshot(target, jpeg)) {
+                    suspendedStore.setSnapshot(entry, name);
+                    runOnUiThread(() -> {
+                        if (destroyed) return;
+                        Bitmap old = thumbCache.remove(entry.id);
+                        if (old != null && !old.isRecycled()) old.recycle();
+                        suspendedSignature = "";
+                        if (isHomeVisible()) refreshGuide();
+                    });
+                }
+            } catch (Throwable e) {
+                log("snapshot compress failed");
+            } finally {
+                if (!bitmap.isRecycled()) bitmap.recycle();
+            }
+        });
+    }
+
+    // ------------------------------------------------ shell bridge host
+
+    @Override
+    public boolean isLocalTopPage() {
+        try {
+            return web != null && web.getUrl() != null
+                    && site.isLocal(Uri.parse(web.getUrl()));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @Override
+    public void bridgeShare(String title, String text, String url) {
+        runOnUiThread(() -> {
+            long now = System.currentTimeMillis();
+            if (now - lastShareAt < 1000 || destroyed) return;
+            lastShareAt = now;
+            StringBuilder body = new StringBuilder();
+            if (text != null && !text.isEmpty()) body.append(text);
+            if (url != null && (url.startsWith("http://")
+                    || url.startsWith("https://"))) {
+                if (body.length() > 0) body.append('\n');
+                body.append(url);
+            }
+            if (body.length() == 0 && title != null) body.append(title);
+            if (body.length() == 0) return;
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            if (title != null) send.putExtra(Intent.EXTRA_SUBJECT, title);
+            send.putExtra(Intent.EXTRA_TEXT, body.toString());
+            try {
+                startActivity(Intent.createChooser(send,
+                        getString(R.string.share_chooser)));
+            } catch (Exception e) {
+                log("share failed");
+            }
+        });
+    }
+
+    @Override
+    public void bridgePrint() {
+        runOnUiThread(() -> {
+            long now = System.currentTimeMillis();
+            if (now - lastPrintAt < 1000 || destroyed || web == null) return;
+            lastPrintAt = now;
+            try {
+                PrintManager pm = (PrintManager)
+                        getSystemService(PRINT_SERVICE);
+                if (pm == null) return;
+                String job = web.getTitle() != null
+                        ? web.getTitle() : getString(R.string.app_name);
+                PrintDocumentAdapter adapter =
+                        web.createPrintDocumentAdapter(job);
+                pm.print(job, adapter, null);
+            } catch (Exception e) {
+                log("print failed");
+            }
+        });
+    }
+
+    @Override
+    public void bridgeClipboardWrite(String text) {
+        // The polyfill bypasses Chromium's gesture gate, so only the
+        // imported local site may write silently; remote pages keep
+        // their native (gesture-gated) clipboard path.
+        if (!isLocalTopPage()) return;
+        runOnUiThread(() -> {
+            try {
+                ClipboardManager cm = (ClipboardManager)
+                        getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText(
+                            getString(R.string.app_name), text));
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    @Override
+    public void bridgeClipboardRead() {
+        runOnUiThread(() -> {
+            if (destroyed) return;
+            String host = "";
+            try {
+                if (web != null && web.getUrl() != null) {
+                    host = Uri.parse(web.getUrl()).getHost();
+                }
+            } catch (Exception ignored) {
+            }
+            builder()
+                    .setMessage(getString(R.string.clipboard_read_prompt,
+                            host == null || host.isEmpty()
+                                    ? getString(R.string.clipboard_page)
+                                    : host))
+                    .setPositiveButton(R.string.allow, (d, i) -> {
+                        String text = "";
+                        try {
+                            ClipboardManager cm = (ClipboardManager)
+                                    getSystemService(CLIPBOARD_SERVICE);
+                            if (cm != null && cm.hasPrimaryClip()
+                                    && cm.getPrimaryClip() != null
+                                    && cm.getPrimaryClip().getItemCount() > 0) {
+                                CharSequence cs = cm.getPrimaryClip()
+                                        .getItemAt(0).coerceToText(this);
+                                text = cs == null ? "" : cs.toString();
+                            }
+                        } catch (Exception ignored) {
+                        }
+                        resolveClipboardRead(text);
+                    })
+                    .setNegativeButton(R.string.deny,
+                            (d, i) -> rejectClipboardRead())
+                    .setOnCancelListener(d -> rejectClipboardRead())
+                    .show();
+        });
+    }
+
+    private void resolveClipboardRead(String text) {
+        if (web == null) return;
+        String quoted = org.json.JSONObject.quote(text == null ? "" : text);
+        web.evaluateJavascript(
+                "if(window.__shellClipResolve)window.__shellClipResolve("
+                        + quoted + ");"
+                        + "window.__shellClipResolve=null;"
+                        + "window.__shellClipReject=null;", null);
+    }
+
+    private void rejectClipboardRead() {
+        if (web == null) return;
+        web.evaluateJavascript(
+                "if(window.__shellClipReject)window.__shellClipReject("
+                        + "new Error('denied'));"
+                        + "window.__shellClipResolve=null;"
+                        + "window.__shellClipReject=null;", null);
+    }
+
+    @Override
+    public void bridgeThemeColor(String color) {
+        runOnUiThread(() -> applyThemeColor(color));
+    }
+
+    /** Page theme-color -> status bar (align iOS reporting). */
+    private void applyThemeColor(String color) {
+        if (destroyed || getWindow() == null) return;
+        Integer parsed = parseCssColor(color);
+        if (parsed == null) return;
+        try {
+            getWindow().setStatusBarColor(parsed);
+            boolean lightBar = luminance(parsed) > 0.6f;
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.view.WindowInsetsController controller =
+                        getWindow().getInsetsController();
+                if (controller != null) {
+                    controller.setSystemBarsAppearance(
+                            lightBar ? android.view.WindowInsetsController
+                                    .APPEARANCE_LIGHT_STATUS_BARS : 0,
+                            android.view.WindowInsetsController
+                                    .APPEARANCE_LIGHT_STATUS_BARS);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static float luminance(int color) {
+        return (0.299f * Color.red(color) + 0.587f * Color.green(color)
+                + 0.114f * Color.blue(color)) / 255f;
+    }
+
+    static Integer parseCssColor(String css) {
+        if (css == null) return null;
+        String s = css.trim().toLowerCase(Locale.ROOT);
+        try {
+            if (s.startsWith("#") && s.length() == 4) {
+                int r = Integer.parseInt(s.substring(1, 2), 16);
+                int g = Integer.parseInt(s.substring(2, 3), 16);
+                int b = Integer.parseInt(s.substring(3, 4), 16);
+                return Color.rgb(r * 17, g * 17, b * 17);
+            }
+            if (s.startsWith("#") && s.length() == 7) {
+                return Color.parseColor(s);
+            }
+            if (s.startsWith("rgb")) {
+                String inside = s.substring(s.indexOf('(') + 1,
+                        s.indexOf(')'));
+                String[] parts = inside.split(",");
+                if (parts.length >= 3) {
+                    return Color.rgb(
+                            clamp255(Float.parseFloat(parts[0].trim())),
+                            clamp255(Float.parseFloat(parts[1].trim())),
+                            clamp255(Float.parseFloat(parts[2].trim())));
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private static int clamp255(float v) {
+        return Math.max(0, Math.min(255, Math.round(v)));
+    }
+
+    @Override
+    public void bridgeDownloadReady(final File tempFile,
+                                    final String name, final String mime) {
+        runOnUiThread(() -> {
+            if (destroyed) {
+                //noinspection ResultOfMethodCallIgnored
+                tempFile.delete();
+                return;
+            }
+            if (isLocalTopPage()) {
+                saveToDownloads(tempFile, name, mime, true);
+            } else {
+                // Remote page: confirm before writing into Downloads.
+                builder()
+                        .setMessage(getString(
+                                R.string.download_confirm, name))
+                        .setPositiveButton(R.string.download_save,
+                                (d, i) -> saveToDownloads(
+                                        tempFile, name, mime, true))
+                        .setNegativeButton(R.string.cancel, (d, i) -> {
+                            //noinspection ResultOfMethodCallIgnored
+                            tempFile.delete();
+                        })
+                        .setOnCancelListener(d -> {
+                            //noinspection ResultOfMethodCallIgnored
+                            tempFile.delete();
+                        })
+                        .show();
+            }
+        });
+    }
+
+    @Override
+    public void bridgeDownloadLocal(String path, String name) {
+        final File file = path == null ? null : site.resolveSitePath(path);
+        if (file == null || !file.isFile()) {
+            Toast.makeText(this, R.string.download_unsupported,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        final String safeName = ShellBridge.sanitizeFileName(
+                name == null ? file.getName() : name,
+                LocalSite.mimeOf(file.getName()));
+        bgExecutor.execute(() -> {
+            try {
+                File temp = new File(getCacheDir(),
+                        "local-download-" + System.currentTimeMillis());
+                try (InputStream in = new FileInputStream(file);
+                     OutputStream out = new FileOutputStream(temp)) {
+                    byte[] buf = new byte[64 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                }
+                runOnUiThread(() -> {
+                    if (isLocalTopPage()) {
+                        saveToDownloads(temp, safeName,
+                                LocalSite.mimeOf(file.getName()), true);
+                    } else {
+                        builder()
+                                .setMessage(getString(
+                                        R.string.download_confirm, safeName))
+                                .setPositiveButton(R.string.download_save,
+                                        (d, i) -> saveToDownloads(temp,
+                                                safeName,
+                                                LocalSite.mimeOf(file.getName()),
+                                                true))
+                                .setNegativeButton(R.string.cancel, (d, i) -> {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    temp.delete();
+                                })
+                                .setOnCancelListener(d -> {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    temp.delete();
+                                })
+                                .show();
+                    }
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this,
+                        getString(R.string.import_failed, e.getMessage()),
+                        Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    @Override
+    public void bridgeDownloadTooBig() {
+        runOnUiThread(() -> Toast.makeText(this,
+                R.string.download_too_big, Toast.LENGTH_LONG).show());
+    }
+
+    @Override
+    public void bridgeLog(String message) {
+        log(message);
+    }
+
+    /**
+     * Move a temp file into the public Downloads folder. API 29+ via
+     * MediaStore (no permission); API 28 via the public dir after a
+     * runtime WRITE_EXTERNAL_STORAGE grant (maxSdkVersion 28).
+     */
+    private void saveToDownloads(final File tempFile, final String name,
+                                 final String mime,
+                                 final boolean deleteTemp) {
+        if (Build.VERSION.SDK_INT < 29
+                && checkSelfPermission(
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingDownloadAfterPermission = () ->
+                    saveToDownloads(tempFile, name, mime, deleteTemp);
+            try {
+                requestPermissions(new String[]{
+                        Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                        REQ_WRITE_DOWNLOADS);
+            } catch (Exception e) {
+                pendingDownloadAfterPermission = null;
+                Toast.makeText(this, R.string.download_unsupported,
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        bgExecutor.execute(() -> {
+            boolean ok = false;
+            String savedName = name;
+            try {
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                    if (mime != null) {
+                        values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                    }
+                    values.put(MediaStore.Downloads.RELATIVE_PATH,
+                            Environment.DIRECTORY_DOWNLOADS);
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri != null) {
+                        try (InputStream in = new FileInputStream(tempFile);
+                             OutputStream out = getContentResolver()
+                                     .openOutputStream(uri)) {
+                            if (out == null) throw new java.io.IOException(
+                                    "no output stream");
+                            byte[] buf = new byte[64 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) > 0) {
+                                out.write(buf, 0, n);
+                            }
+                        }
+                        values.clear();
+                        values.put(MediaStore.Downloads.IS_PENDING, 0);
+                        getContentResolver().update(uri, values, null, null);
+                        ok = true;
+                    }
+                } else {
+                    File dir = Environment.getExternalStoragePublicDirectory(
+                            Environment.DIRECTORY_DOWNLOADS);
+                    //noinspection ResultOfMethodCallIgnored
+                    dir.mkdirs();
+                    File dest = uniqueFile(dir, name);
+                    savedName = dest.getName();
+                    try (InputStream in = new FileInputStream(tempFile);
+                         OutputStream out = new FileOutputStream(dest)) {
+                        byte[] buf = new byte[64 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    }
+                    ok = true;
+                }
+            } catch (Exception e) {
+                log("save download failed " + e.getClass().getSimpleName());
+            } finally {
+                if (deleteTemp) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tempFile.delete();
+                }
+            }
+            final boolean success = ok;
+            final String shown = savedName;
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                if (success) {
+                    haptic(root, confirmHaptic());
+                    Toast.makeText(this,
+                            getString(R.string.download_saved, shown),
+                            Toast.LENGTH_LONG).show();
+                    log("download saved " + shown);
+                } else {
+                    Toast.makeText(this, R.string.download_unsupported,
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
+    }
+
+    private static File uniqueFile(File dir, String name) {
+        File dest = new File(dir, name);
+        if (!dest.exists()) return dest;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        for (int i = 1; i < 1000; i++) {
+            dest = new File(dir, base + " (" + i + ")" + ext);
+            if (!dest.exists()) return dest;
+        }
+        return dest;
+    }
+
+    // ------------------------------------------ file chooser accept/capture
+
+    /** Map accept tokens (MIME or .ext) to MIME types for the picker. */
+    private String[] acceptMimes(String[] accepts) {
+        List<String> mimes = new ArrayList<>();
+        if (accepts != null) {
+            for (String token : accepts) {
+                if (token == null) continue;
+                for (String part : token.split(",")) {
+                    String t = part.trim().toLowerCase(Locale.ROOT);
+                    if (t.isEmpty()) continue;
+                    if (t.contains("/")) {
+                        if (!mimes.contains(t)) mimes.add(t);
+                    } else if (t.startsWith(".")) {
+                        String mime = android.webkit.MimeTypeMap
+                                .getSingleton().getMimeTypeFromExtension(
+                                        t.substring(1));
+                        if (mime == null) {
+                            mime = LocalSite.mimeOf("file" + t);
+                        }
+                        if (mime != null
+                                && !"application/octet-stream".equals(mime)
+                                && !mimes.contains(mime)) {
+                            mimes.add(mime);
+                        }
+                    }
+                }
+            }
+        }
+        return mimes.toArray(new String[0]);
+    }
+
+    /** capture attribute: camera (image) / camcorder (video) direct. */
+    private boolean startCapture(String[] accepts) {
+        boolean video = false;
+        boolean image = true;
+        if (accepts != null) {
+            for (String token : accepts) {
+                if (token == null) continue;
+                String t = token.toLowerCase(Locale.ROOT);
+                if (t.contains("video")) video = true;
+                if (t.contains("image")) image = true;
+            }
+        }
+        try {
+            String ext = video && !image ? ".mp4" : ".jpg";
+            File dir = new File(getCacheDir(), "capture");
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+            captureFile = new File(dir,
+                    "capture-" + System.currentTimeMillis() + ext);
+            captureUri = new Uri.Builder()
+                    .scheme("content")
+                    .authority(CaptureProvider.AUTHORITY)
+                    .appendPath(captureFile.getName())
+                    .build();
+            Intent intent = new Intent(video && !image
+                    ? MediaStore.ACTION_VIDEO_CAPTURE
+                    : MediaStore.ACTION_IMAGE_CAPTURE);
+            intent.putExtra(MediaStore.EXTRA_OUTPUT, captureUri);
+            intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                    | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            // Some OEM camera apps need an explicit per-package grant
+            // for EXTRA_OUTPUT content URIs.
+            try {
+                for (android.content.pm.ResolveInfo info : getPackageManager()
+                        .queryIntentActivities(intent,
+                                PackageManager.MATCH_DEFAULT_ONLY)) {
+                    grantUriPermission(info.activityInfo.packageName,
+                            captureUri,
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                                    | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }
+            } catch (Exception ignored) {
+            }
+            startActivityForResult(intent, REQ_CAPTURE);
+            log("capture started " + ext);
+            return true;
+        } catch (Exception e) {
+            captureUri = null;
+            captureFile = null;
+            log("capture unavailable, falling back to picker");
+            return false;
+        }
+    }
+
+    // --------------------------------------------------- injected script
+
+    private void injectShellScript(WebView view) {
+        if (view == null) return;
+        try {
+            view.evaluateJavascript(INJECTED_JS, null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Injected polyfills aligned with iOS injectedScript (viewport
+     * fallback, safe-area vars, share/clipboard/print, theme-color,
+     * blob/data/local download interception) plus the compatibility
+     * feature guards (SW/Notification/vibrate silent degradation).
+     * Every block is try/caught; runs in the main frame only.
+     * Native side: ShellBridge ("shellBridge").
+     */
+    private static final String INJECTED_JS =
+            "(function(){"
+            + "if(window.__shellInjected)return;window.__shellInjected=true;"
+            + "function bridge(){return window.shellBridge;}"
+            + "function viewport(){try{if(document.head&&!document.querySelector('meta[name=\"viewport\"]')){"
+            + "var m=document.createElement('meta');m.name='viewport';"
+            + "m.content='width=device-width, initial-scale=1, viewport-fit=cover';"
+            + "document.head.appendChild(m);}}catch(e){}}"
+            + "viewport();"
+            + "try{document.addEventListener('DOMContentLoaded',viewport);}catch(e){}"
+            + "try{var st=document.createElement('style');st.textContent="
+            + "':root{--shell-safe-top:env(safe-area-inset-top);--shell-safe-bottom:env(safe-area-inset-bottom);"
+            + "--shell-safe-left:env(safe-area-inset-left);--shell-safe-right:env(safe-area-inset-right);}';"
+            + "(document.head||document.documentElement).appendChild(st);}catch(e){}"
+            + "try{if(!navigator.share){navigator.share=function(d){d=d||{};"
+            + "bridge().share(d.title||document.title||'',d.text||'',d.url||location.href);"
+            + "return Promise.resolve();};}}catch(e){}"
+            + "try{if(!navigator.clipboard||!navigator.clipboard.writeText){"
+            + "var clip={writeText:function(t){bridge().clipboardWrite(String(t));"
+            + "return Promise.resolve();},"
+            + "readText:function(){return new Promise(function(res,rej){"
+            + "window.__shellClipResolve=res;window.__shellClipReject=rej;"
+            + "bridge().clipboardRead();"
+            + "setTimeout(function(){if(window.__shellClipReject){"
+            + "window.__shellClipReject(new Error('clipboard timeout'));"
+            + "window.__shellClipResolve=null;window.__shellClipReject=null;}},15000);});}};"
+            + "try{Object.defineProperty(navigator,'clipboard',{value:clip,configurable:true});}"
+            + "catch(e){navigator.clipboard=clip;}}}catch(e){}"
+            + "try{window.print=function(){bridge().printPage();};}catch(e){}"
+            + "function theme(){try{var meta=document.querySelector('meta[name=\"theme-color\"]');"
+            + "if(meta&&meta.content)bridge().themeColor(meta.content);}catch(e){}}"
+            + "try{if(document.readyState==='complete')theme();"
+            + "else window.addEventListener('load',function(){theme();setTimeout(theme,800);});}catch(e){}"
+            // blob:/data: download links -> chunked native save
+            + "try{document.addEventListener('click',function(e){"
+            + "var a=e.target&&e.target.closest?e.target.closest('a[download]'):null;"
+            + "if(!a||!a.href)return;"
+            + "var href=a.href;"
+            + "if(href.indexOf('blob:')===0||href.indexOf('data:')===0){"
+            + "e.preventDefault();"
+            + "fetch(href).then(function(r){return r.blob();}).then(function(b){"
+            + "if(b.size>50*1024*1024){bridge().downloadTooBig();return;}"
+            + "var name=a.download||'download';"
+            + "var token=bridge().downloadBegin(name,b.type||'application/octet-stream',b.size);"
+            + "if(!token)return;"
+            + "return b.arrayBuffer().then(function(buf){"
+            + "var bytes=new Uint8Array(buf);var CH=32766;"
+            + "for(var i=0;i<bytes.length;i+=CH){"
+            + "var slice=bytes.subarray(i,Math.min(i+CH,bytes.length));"
+            + "var bin='';for(var j=0;j<slice.length;j++)bin+=String.fromCharCode(slice[j]);"
+            + "if(!bridge().downloadChunk(token,btoa(bin))){"
+            + "bridge().downloadCancel(token);return;}}"
+            + "bridge().downloadEnd(token);});"
+            + "}).catch(function(){});"
+            + "}else{try{var u=new URL(href);"
+            + "if(u.host==='app.htmlshell.local'){"
+            + "e.preventDefault();"
+            + "bridge().downloadLocal(decodeURIComponent(u.pathname),"
+            + "a.download||u.pathname.split('/').pop()||'download');"
+            + "}}catch(err){}}"
+            + "},true);}catch(e){}"
+            // feature guards: silent degradation, never break the page
+            + "try{if('serviceWorker' in navigator){"
+            + "var register=navigator.serviceWorker.register.bind(navigator.serviceWorker);"
+            + "navigator.serviceWorker.register=function(){"
+            + "return register.apply(null,arguments).catch(function(){return undefined;});};}}catch(e){}"
+            + "try{if(!('Notification' in window)){"
+            + "window.Notification={permission:'denied',"
+            + "requestPermission:function(){return Promise.resolve('denied');}};}}catch(e){}"
+            + "try{if(navigator.vibrate){var vibrate=navigator.vibrate.bind(navigator);"
+            + "navigator.vibrate=function(p){try{return vibrate(p);}catch(e){return false;}};}}catch(e){}"
+            + "})();";
+
 
     // -------------------------------------------------------------- helpers
 
@@ -2267,18 +4400,28 @@ public class MainActivity extends Activity {
     @SuppressWarnings("ClickableViewAccessibility")
     private void installPressScale(final View v) {
         v.setOnTouchListener((view, e) -> {
-            if (!animationsEnabled() || !view.isEnabled()) return false;
+            if (!view.isEnabled()) return false;
             if (e.getAction() == MotionEvent.ACTION_DOWN) {
-                view.animate().scaleX(0.96f).scaleY(0.96f)
-                        .setDuration(110)
-                        .setInterpolator(new DecelerateInterpolator())
-                        .start();
+                haptic(view, HapticFeedbackConstants.CLOCK_TICK);
+                if (animationsEnabled()) {
+                    view.animate().cancel();
+                    view.animate().scaleX(0.96f).scaleY(0.96f)
+                            .setDuration(110)
+                            .setInterpolator(new DecelerateInterpolator())
+                            .start();
+                }
             } else if (e.getAction() == MotionEvent.ACTION_UP
                     || e.getAction() == MotionEvent.ACTION_CANCEL) {
-                view.animate().scaleX(1f).scaleY(1f)
-                        .setDuration(260)
-                        .setInterpolator(new OvershootInterpolator(2.4f))
-                        .start();
+                if (animationsEnabled()) {
+                    view.animate().cancel();
+                    view.animate().scaleX(1f).scaleY(1f)
+                            .setDuration(260)
+                            .setInterpolator(new OvershootInterpolator(2.4f))
+                            .start();
+                } else {
+                    view.setScaleX(1f);
+                    view.setScaleY(1f);
+                }
             }
             return false;
         });
@@ -2290,6 +4433,13 @@ public class MainActivity extends Activity {
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         b.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         b.setAllCaps(false);
+        b.setMinHeight(dp(56));
+        styleBigButton(b, primary);
+        installPressScale(b);
+        return b;
+    }
+
+    private void styleBigButton(Button b, boolean primary) {
         if (primary) {
             // Cream glass: cream fill gradient, navy text (contrast),
             // white rim + gloss so it still reads as glass, not paint.
@@ -2309,9 +4459,6 @@ public class MainActivity extends Activity {
                             : Color.argb(60, 60, 90, 180)));
             b.setElevation(dp(4));
         }
-        b.setMinHeight(dp(56));
-        installPressScale(b);
-        return b;
     }
 
     // ------------------------------------------------------ glass sheets
@@ -2376,11 +4523,14 @@ public class MainActivity extends Activity {
             row.setMinimumHeight(dp(56));
             row.setClickable(true);
             row.setFocusable(true);
-            row.setContentDescription(item.title);
+            row.setContentDescription(item.subtitle == null
+                    ? item.title : item.title + "，" + item.subtitle);
 
             TextView glyph = text(item.glyph, 18,
                     item.danger ? dangerText() : accentText());
             glyph.setGravity(Gravity.CENTER);
+            glyph.setImportantForAccessibility(
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             LinearLayout.LayoutParams glyphLp = new LinearLayout.LayoutParams(
                     dp(32), ViewGroup.LayoutParams.WRAP_CONTENT);
             row.addView(glyph, glyphLp);
@@ -2446,12 +4596,12 @@ public class MainActivity extends Activity {
     }
 
     private void log(String msg) {
-        String line = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.ROOT)
-                .format(new Date()) + " " + msg;
-        CrashLog.appendLog(getFilesDir(), line);
+        CrashLog.appendLogAsync(getFilesDir(),
+                CrashLog.logTimestamp(System.currentTimeMillis()) + " " + msg);
     }
 
     private String readLog() {
+        CrashLog.awaitLogQueue(300);
         try {
             File f = logFile();
             if (!f.exists()) return "";

@@ -3,6 +3,33 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [v3.4.0] - 2026-12-25
+
+Performance + compatibility release. iOS app version 3.4, Android app version 1.3.
+
+- Package size: iOS IPA 1.97 MB -> 0.55 MB (-72.3%, icon/launch image
+  quantization, strip, -Os); Android APK 581 KB -> 175 KB (-69.9%,
+  dead legacy icons removed, adaptive icon quantization, R8).
+- Cold start: iOS sync IO moved off main thread / deferred; Android
+  WebView + dock lazily created (Home first).
+- Liquid glass cost tiers with automatic downgrade on older devices;
+  fewer layers, shadowPath, draw caching.
+- Suspended-page preview: snapshot thumbnail cards on Home
+  (title/profile/time), multi-suspend list, resume or close;
+  snapshots compressed, local-only, cleaned on close/exit.
+- Interaction polish: dock elastic animation, haptics, transitions,
+  edge-reveal sensitivity, mis-touch guards.
+- Compatibility: Android blob/data download bridge, injection script
+  aligned with iOS, CORS/MIME, accept/capture file picker,
+  geolocation timing fix, GBK sniffing; iOS watchPosition/clipboard
+  receipt fixes. See docs/compatibility.zh-CN.md.
+- Layout expert panel P0 fixes: touch targets, contrast, screen-reader
+  labels, Dynamic Type, WindowInsets, clear-data confirmation.
+  See docs/layout-spec.zh-CN.md.
+- Android build remains only lightly verified on an emulator;
+  potential issues may exist — community real-device testing invited /
+  Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。
+
 ## [v3.3.1] - 2026-12-25
 
 iOS app version 3.3.1, Android app version 1.2.2.

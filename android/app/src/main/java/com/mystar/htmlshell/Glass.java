@@ -311,27 +311,85 @@ final class Glass {
         /** Sheen phase shift for highlight sweep (-1..1). */
         float glossShift = 0f;
 
+        // 1.3 allocation cache: draw() used to rebuild the squircle
+        // path (56 line segments) plus four LinearGradients on every
+        // frame for every glass surface. Bounds only change on layout,
+        // so cache path + shaders keyed by bounds; the gloss shader is
+        // additionally keyed by a quantized glossShift so the sweep
+        // animation rebuilds at most ~50 shaders instead of one per
+        // vsync, with no visible stepping.
+        private Rect cachedBounds;
+        private RectF cachedRect;
+        private Path cachedPath;
+        private Path cachedInnerPath;
+        private RectF cachedInnerRect;
+        private LinearGradient fillShader;
+        private LinearGradient rimShader;
+        private LinearGradient glossShader;
+        private float glossShaderShift = Float.NaN;
+        private LinearGradient innerShadowShader;
+        private LinearGradient innerHighlightShader;
+
         GlassDrawable(Spec spec) {
             this.spec = spec;
+        }
+
+        private void ensureCache(Rect b) {
+            if (cachedBounds != null && cachedBounds.equals(b)) return;
+            cachedBounds = new Rect(b);
+            float inset = spec.strokePx / 2f;
+            cachedRect = new RectF(b.left + inset, b.top + inset,
+                    b.right - inset, b.bottom - inset);
+            cachedPath = squirclePath(cachedRect, spec.radiusPx);
+            float[] fe = gradientEnds(cachedRect, spec.fillAngle);
+            fillShader = new LinearGradient(fe[0], fe[1], fe[2], fe[3],
+                    spec.fillColors, spec.fillPositions,
+                    Shader.TileMode.CLAMP);
+            float[] re = gradientEnds(cachedRect, spec.rimAngle);
+            rimShader = new LinearGradient(re[0], re[1], re[2], re[3],
+                    spec.rimColors, spec.rimPositions,
+                    Shader.TileMode.CLAMP);
+            glossShader = null;
+            glossShaderShift = Float.NaN;
+            float innerInset = spec.strokePx * 1.6f;
+            cachedInnerRect = new RectF(cachedRect.left + innerInset,
+                    cachedRect.top + innerInset,
+                    cachedRect.right - innerInset,
+                    cachedRect.bottom - innerInset);
+            if (cachedInnerRect.width() > 0 && cachedInnerRect.height() > 0) {
+                cachedInnerPath = squirclePath(cachedInnerRect,
+                        Math.max(0, spec.radiusPx - innerInset));
+                innerShadowShader = new LinearGradient(0, cachedRect.top,
+                        0, cachedRect.bottom,
+                        Color.argb(0, 10, 15, 36),
+                        Color.argb(spec.innerShadowAlpha, 10, 15, 36),
+                        Shader.TileMode.CLAMP);
+                innerHighlightShader = new LinearGradient(0, cachedRect.top,
+                        0, cachedRect.top + cachedRect.height() * 0.4f,
+                        Color.argb(Math.min(255,
+                                (int) (spec.glossAlpha * 2.2f)),
+                                255, 255, 255),
+                        Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP);
+            } else {
+                cachedInnerPath = null;
+                innerShadowShader = null;
+                innerHighlightShader = null;
+            }
         }
 
         @Override
         public void draw(Canvas canvas) {
             Rect b = getBounds();
             if (b.width() <= 0 || b.height() <= 0) return;
-            float inset = spec.strokePx / 2f;
-            RectF r = new RectF(b.left + inset, b.top + inset,
-                    b.right - inset, b.bottom - inset);
-            Path path = squirclePath(r, spec.radiusPx);
+            ensureCache(b);
+            RectF r = cachedRect;
+            Path path = cachedPath;
 
             // 1) Directional translucent fill (135 deg, multi-stop):
             //    bright toward the light, mint/cream environment tint
             //    opposite. Never a flat fill (spec 3.2).
-            float[] fe = gradientEnds(r, spec.fillAngle);
             paint.setStyle(Paint.Style.FILL);
-            paint.setShader(new LinearGradient(fe[0], fe[1], fe[2], fe[3],
-                    spec.fillColors, spec.fillPositions,
-                    Shader.TileMode.CLAMP));
+            paint.setShader(fillShader);
             paint.setAlpha(alpha);
             paint.setColorFilter(colorFilter);
             canvas.drawPath(path, paint);
@@ -343,18 +401,23 @@ final class Glass {
             //    46% (spec 3.4). glossShift sweeps it during the dock
             //    expand/collapse so light flows over the surface.
             if (spec.glossAlpha > 0) {
-                float[] ge = gradientEnds(r, 115f);
-                float shift = glossShift * r.width() * 0.35f;
-                paint.setShader(new LinearGradient(
-                        ge[0] + shift, ge[1], ge[2] + shift, ge[3],
-                        new int[]{
-                                Color.argb(spec.glossAlpha, 255, 255, 255),
-                                Color.argb((int) (spec.glossAlpha * 0.29f),
-                                        255, 255, 255),
-                                Color.argb(0, 255, 255, 255),
-                                Color.argb(0, 255, 255, 255)},
-                        new float[]{0f, 0.26f, 0.46f, 1f},
-                        Shader.TileMode.CLAMP));
+                float quantized = Math.round(glossShift * 24f) / 24f;
+                if (glossShader == null || quantized != glossShaderShift) {
+                    float[] ge = gradientEnds(r, 115f);
+                    float shift = quantized * r.width() * 0.35f;
+                    glossShader = new LinearGradient(
+                            ge[0] + shift, ge[1], ge[2] + shift, ge[3],
+                            new int[]{
+                                    Color.argb(spec.glossAlpha, 255, 255, 255),
+                                    Color.argb((int) (spec.glossAlpha * 0.29f),
+                                            255, 255, 255),
+                                    Color.argb(0, 255, 255, 255),
+                                    Color.argb(0, 255, 255, 255)},
+                            new float[]{0f, 0.26f, 0.46f, 1f},
+                            Shader.TileMode.CLAMP);
+                    glossShaderShift = quantized;
+                }
+                paint.setShader(glossShader);
                 canvas.drawRect(r, paint);
             }
 
@@ -364,39 +427,24 @@ final class Glass {
             // Derived from the (density-converted) rim width, so the
             // inner highlight/shadow band scales with density too.
             float innerInset = spec.strokePx * 1.6f;
-            RectF inner = new RectF(r.left + innerInset, r.top + innerInset,
-                    r.right - innerInset, r.bottom - innerInset);
-            if (inner.width() > 0 && inner.height() > 0) {
-                Path innerPath = squirclePath(inner,
-                        Math.max(0, spec.radiusPx - innerInset));
+            if (cachedInnerPath != null) {
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(innerInset * 2f);
                 if (spec.innerShadowAlpha > 0) {
-                    paint.setShader(new LinearGradient(0, r.top, 0, r.bottom,
-                            Color.argb(0, 10, 15, 36),
-                            Color.argb(spec.innerShadowAlpha, 10, 15, 36),
-                            Shader.TileMode.CLAMP));
-                    canvas.drawPath(innerPath, paint);
+                    paint.setShader(innerShadowShader);
+                    canvas.drawPath(cachedInnerPath, paint);
                 }
-                paint.setShader(new LinearGradient(0, r.top, 0,
-                        r.top + r.height() * 0.4f,
-                        Color.argb(Math.min(255,
-                                (int) (spec.glossAlpha * 2.2f)),
-                                255, 255, 255),
-                        Color.argb(0, 255, 255, 255), Shader.TileMode.CLAMP));
-                canvas.drawPath(innerPath, paint);
+                paint.setShader(innerHighlightShader);
+                canvas.drawPath(cachedInnerPath, paint);
             }
             canvas.restore();
 
             // 4) Mirror rim at 140 deg, five stops (spec 3.3): near
             //    white top-left, vanishing mid-curve, mint -> cream
             //    environment reflection bottom-right.
-            float[] re = gradientEnds(r, spec.rimAngle);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(spec.strokePx);
-            paint.setShader(new LinearGradient(re[0], re[1], re[2], re[3],
-                    spec.rimColors, spec.rimPositions,
-                    Shader.TileMode.CLAMP));
+            paint.setShader(rimShader);
             canvas.drawPath(path, paint);
             paint.setShader(null);
         }

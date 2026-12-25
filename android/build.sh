@@ -4,7 +4,7 @@
 # build-tools 34.0.0. Point ANDROID_HOME at the SDK (or ANDROID_SDK_ROOT).
 #
 #   export ANDROID_HOME=$HOME/Android/Sdk
-#   ./build.sh            # -> build/StarDock-android-1.2.2-debug.apk
+#   ./build.sh            # -> build/StarDock-android-1.3-debug.apk
 #
 # The APK is signed with a locally generated DEBUG key (build/debug.keystore)
 # so it can be installed directly for testing. It is NOT a release signature.
@@ -31,7 +31,7 @@ echo "== aapt2 compile/link resources =="
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 28 --target-sdk-version 34 \
-  --version-code 8 --version-name 1.2.2 \
+  --version-code 9 --version-name 1.3 \
   "$OUT/compiled_res.zip"
 
 echo "== javac =="
@@ -39,8 +39,15 @@ find app/src/main/java "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
 javac --release 8 -encoding UTF-8 -cp "$PLATFORM" \
   -d "$OUT/classes" @"$OUT/sources.txt"
 
-echo "== d8 =="
-"$BT/d8" --release --min-api 28 --lib "$PLATFORM" \
+echo "== r8 (shrink + dex) =="
+# R8 ships inside d8.jar in build-tools. Keep rules protect the
+# manifest entry points and the @JavascriptInterface bridge surface;
+# the mapping file lands in build/ for crash-log deobfuscation and
+# is not packaged into the APK.
+java -cp "$BT/lib/d8.jar" com.android.tools.r8.R8 --release \
+  --min-api 28 --lib "$PLATFORM" \
+  --pg-conf proguard-rules.pro \
+  --pg-map-output "$OUT/mapping.txt" \
   --output "$OUT" $(find "$OUT/classes" -name '*.class')
 
 echo "== package =="
@@ -56,6 +63,6 @@ if [ ! -f "$OUT/debug.keystore" ]; then
 fi
 "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
   --key-pass pass:android --ks-key-alias androiddebugkey \
-  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$OUT/StarDock-android-1.2.2-debug.apk" "$OUT/aligned.apk"
+  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$OUT/StarDock-android-1.3-debug.apk" "$OUT/aligned.apk"
 
-echo "Done: $OUT/StarDock-android-1.2.2-debug.apk"
+echo "Done: $OUT/StarDock-android-1.3-debug.apk"

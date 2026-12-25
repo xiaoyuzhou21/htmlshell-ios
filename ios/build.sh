@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.3 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.4 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.3-unsigned.ipa}"
+OUT="${1:-StarDock-3.4-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -17,15 +17,20 @@ trap 'rm -rf "$BUILD"' EXIT
 APP="$BUILD/Payload/HTMLShell.app"
 mkdir -p "$APP/www"
 echo "==> compile $BUNDLE_ID ($DISPLAY_NAME)"
-"$CLANG" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -O2 \
+# v3.4: -Os + function sections + dead-strip + strip for size;
+# the app is UI-bound, -Os costs no perceptible speed here.
+"$CLANG" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -Os \
+    -ffunction-sections -fdata-sections \
     -Wall -Wextra -Wno-unused-parameter \
     -c main.m -o "$BUILD/main.o"
-"$CLANG" -target "$TARGET" -isysroot "$SDK" -O2 -Wall -Wextra \
+"$CLANG" -target "$TARGET" -isysroot "$SDK" -Os -Wall -Wextra \
+    -ffunction-sections -fdata-sections \
     -c unzip_min.c -o "$BUILD/unzip_min.o"
-"$CLANG" -target "$TARGET" -isysroot "$SDK" -O2 -Wall -Wextra \
+"$CLANG" -target "$TARGET" -isysroot "$SDK" -Os -Wall -Wextra \
+    -ffunction-sections -fdata-sections \
     -c zip_min.c -o "$BUILD/zip_min.o"
 echo "==> link"
-"$LD64" -dynamic -arch arm64 -platform_version ios 15.0 16.5 \
+"$LD64" -dynamic -arch arm64 -dead_strip -platform_version ios 15.0 16.5 \
     -syslibroot "$SDK" \
     -o "$APP/HTMLShell" "$BUILD/main.o" "$BUILD/unzip_min.o" "$BUILD/zip_min.o" \
     -framework UIKit -framework WebKit -framework Foundation \
@@ -33,6 +38,10 @@ echo "==> link"
     -framework AVFoundation -framework CoreLocation -framework Security \
     -lSystem -lobjc -lz -liconv
 chmod +x "$APP/HTMLShell"
+# Strip local symbols (crash backtraces lose local names; the in-app
+# crash log keeps addresses + the last actions, acceptable trade).
+STRIP="${STRIP:-$(command -v llvm-strip || echo /usr/lib/llvm-23/bin/llvm-strip)}"
+if [ -x "$STRIP" ]; then "$STRIP" "$APP/HTMLShell"; else echo "warn: llvm-strip not found, binary unstripped"; fi
 echo "==> assemble bundle"
 BUNDLE_ID="$BUNDLE_ID" DISPLAY_NAME="$DISPLAY_NAME" APP="$APP" python3 - <<'PY'
 import os, plistlib

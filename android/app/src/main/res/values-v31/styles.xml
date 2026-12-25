@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ splash (light): mist background matching first
+     frame + master star icon. Full theme duplicated because a
+     values-v31 style replaces, not merges. -->
+<resources>
+    <style name="StarDockTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_bg</item>
+        <item name="android:statusBarColor">#F4F7FF</item>
+        <item name="android:navigationBarColor">#E8EEFC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#0B7A5C</item>
+        <item name="android:textColorPrimary">#1B2447</item>
+        <item name="android:textColorSecondary">#5A6585</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowSplashScreenBackground">#F4F7FF</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

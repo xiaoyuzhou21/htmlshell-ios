@@ -34,7 +34,7 @@
 
 ## 安装
 
-`StarDock-android-1.2.2-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.3-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -49,7 +49,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.2.2-debug.apk
+./build.sh                              # -> build/StarDock-android-1.3-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -172,12 +172,39 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   安装保留数据。Android 版仅经模拟器轻度验证，可能存在潜在问题，
   邀请社区真机测试反馈。
 
+## 性能+兼容性+交互优化与挂起预览（1.3）
+
+- **挂起预览**：挂起页面时异步截取缩略图，主页以液态玻璃卡片列出
+  多个挂起页面（标题/配置/挂起时间），点卡片或「继续」恢复，
+  「关闭」单独清理。快照仅存本机 App 私有目录、不进备份，关闭/
+  直接退出/导入覆盖/清数据/删配置时自动清理；缩略图封顶 480px、
+  JPEG 压缩、单张 ≤128KB、列表最多 12 条。
+- **性能**：冷启动 WebView 与坞面板懒创建（主页空闲预热）、玻璃
+  绘制缓存、坞背景模糊只截面板区域且动画时降模糊（低端机/省电/
+  API 28–30 降级半透明玻璃）、导入限额（20000 条/2GB/压缩比熔断/
+  空间预检）+进度+可取消、本地站点 ETag/304+缓冲流、日志异步、
+  flush 去重、R8 收缩。包体积：删 legacy 五密度图标（minSdk 28
+  下不被选中）+ adaptive 图标 256 色量化，APK 581KB → 约 171KB。
+- **HTML 兼容**：blob/data/本地文件下载桥（分片、≤50MB、落下载
+  目录）、注入脚本对齐 iOS（viewport 兜底/安全区变量/share/
+  clipboard/print/theme-color）、本地响应 CORS 头+MIME 补齐
+  （webmanifest 等）、文件选择器 accept/capture（相机直达）、
+  定位授权时序修复、GBK 页面字符集嗅探（不再强制 UTF-8 乱码）、
+  文件夹与剪贴板导入入口。
+- **交互与布局**：WindowInsets 全量接入、坞面板 184dp 且横屏可
+  滚动不溢出、主界面 1 主行动+2×2、母版星图、轻触感反馈、弹性
+  吸附、边缘唤出防误触、清缓存/清数据确认弹窗、退出选择挂起
+  标「推荐」且直接退出去红、读屏标签补齐。
+- 1.3（versionCode 9）包名 `com.mystar.htmlshell`、minSdk 28 与
+  debug 签名不变，可覆盖安装保留数据。Android 版仅经模拟器轻度
+  验证，可能存在潜在问题，邀请社区真机测试反馈。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
 - 删除配置会删其文件；其 WebView 数据目录需清除 App 数据时回收
   （framework 无对应 API）。
-- Blob/data URL 下载暂不支持；http(s) 下载落到下载目录。
+- Blob/data/本地文件下载经桥保存到下载目录（≤50MB）；JS 主动跳转到 blob: 地址无法拦截。
 - 密码 ZIP、rar/7z 不支持，请重新打普通 ZIP。
 
 ## 许可证
@@ -236,7 +263,7 @@ English, any other system language falls back to Chinese (default
 
 ## Install
 
-`StarDock-android-1.2.2-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.3-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -253,7 +280,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.2.2-debug.apk
+./build.sh                              # -> build/StarDock-android-1.3-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -419,6 +446,43 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   emulator and may contain potential issues; community testing on
   real devices is welcome.
 
+## Performance, compatibility, interaction & suspended previews (1.3)
+
+- **Suspended previews**: suspending a page captures a thumbnail
+  asynchronously; home lists suspended pages as liquid-glass cards
+  (title / profile / time) — tap to resume, close individually.
+  Snapshots stay in app-private storage, are excluded from backup,
+  and are cleaned up on close / direct exit / re-import / data clear
+  / profile delete. Thumbnails are capped at 480px, JPEG, <=128KB
+  each, list capped at 12.
+- **Performance**: lazy WebView + dock panel on cold start (idle
+  pre-warm on home), glass draw caching, dock backdrop blur captures
+  only the panel rect and cheapens mid-animation (constrained
+  devices / power-save / API 28-30 degrade to translucent glass),
+  import caps (20,000 entries / 2GB / zip-bomb ratio fuse / space
+  check) with progress and cancel, local-site ETag/304 + buffered
+  streams, async logging, flush de-duplication, R8 shrinking.
+  Package: legacy density icons removed (never selected on
+  minSdk 28) + adaptive icons palette-quantized; APK 581KB -> ~171KB.
+- **HTML compatibility**: blob/data/local-file download bridge
+  (chunked, <=50MB, into Downloads), injected script aligned with
+  iOS (viewport fallback, safe-area vars, share/clipboard/print,
+  theme-color), CORS headers + wider MIME table (webmanifest etc.),
+  file-chooser accept/capture (camera), geolocation permission
+  timing fix, GBK charset sniffing (no more forced-UTF-8 mojibake),
+  folder and clipboard import entries.
+- **Interaction & layout**: full WindowInsets, 184dp dock panel that
+  scrolls instead of overflowing in landscape, home converged to
+  one primary action + 2x2 grid, master star artwork, light haptics,
+  elastic dock snap, edge-reveal mis-tap guard, confirm dialogs for
+  clear-cache/clear-data, suspend marked Recommended with neutral
+  direct-exit, fuller screen-reader labels.
+- 1.3 (versionCode 9) keeps package `com.mystar.htmlshell`, minSdk 28
+  and the same debug signature; install over the previous version to
+  keep data. The Android version has only been lightly verified on
+  an emulator and may contain potential issues; community testing on
+  real devices is welcome.
+
 ## Known limitations
 
 - The Android version has only been lightly verified on an emulator
@@ -426,8 +490,8 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   is welcome — see `TESTING.md`.
 - Deleting a profile removes its files; its WebView data directory is
   reclaimed when app data is cleared (no framework API for it).
-- Blob/data-URL downloads are not supported yet; http(s) downloads go
-  to the Downloads folder.
+- Blob/data/local-file downloads save to Downloads via the bridge
+  (<=50MB); JS-driven navigation to a blob: URL cannot be intercepted.
 - Password-protected ZIP and rar/7z are not supported; re-pack as a
   plain ZIP.
 

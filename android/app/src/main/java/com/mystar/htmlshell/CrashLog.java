@@ -27,6 +27,19 @@ import java.util.Locale;
  */
 public final class CrashLog {
     private static final long MAX_LOG_BYTES = 256 * 1024;
+    // 1.3: routine log lines go through a serial background queue
+    // (appendLog fsyncs, and log() is called on the main thread from
+    // dock/import/flush paths). Crash records still write
+    // synchronously via appendLog before the process dies.
+    private static final java.util.concurrent.ExecutorService LOG_QUEUE =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "stardock-log");
+                t.setDaemon(true);
+                return t;
+            });
+    private static final ThreadLocal<SimpleDateFormat> LOG_TIME =
+            ThreadLocal.withInitial(() ->
+                    new SimpleDateFormat("MM-dd HH:mm:ss", Locale.ROOT));
     private static volatile String lastOp = "startup";
     private static boolean installed = false;
 
@@ -92,6 +105,33 @@ public final class CrashLog {
             out.close();
         } catch (Exception ignored) {
         }
+    }
+
+    /** Async routine log (1.3). Order is preserved by the serial
+     *  queue; a process kill may lose the last queued line or two,
+     *  which is acceptable for diagnostics (never for user data). */
+    public static void appendLogAsync(final File dir, final String line) {
+        try {
+            LOG_QUEUE.execute(() -> appendLog(dir, line));
+        } catch (Throwable ignored) {
+            appendLog(dir, line);
+        }
+    }
+
+    /** Wait briefly for queued lines (before showing the log). */
+    public static void awaitLogQueue(long timeoutMs) {
+        try {
+            java.util.concurrent.CountDownLatch latch =
+                    new java.util.concurrent.CountDownLatch(1);
+            LOG_QUEUE.execute(latch::countDown);
+            //noinspection ResultOfMethodCallIgnored
+            latch.await(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static String logTimestamp(long millis) {
+        return LOG_TIME.get().format(new Date(millis));
     }
 
     /** Append one line to shell.log with size rotation; synced to disk. */

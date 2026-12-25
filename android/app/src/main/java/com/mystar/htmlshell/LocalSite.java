@@ -4,21 +4,33 @@ import android.net.Uri;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Serves the current profile's www/ directory under the virtual HTTPS
  * origin https://app.htmlshell.local/ via shouldInterceptRequest.
  * Gives imported pages a secure context (localStorage / fetch / modules),
  * correct relative paths, MIME types and HTTP Range for media seeking.
+ *
+ * 1.3: CORS headers (align iOS), wider MIME table, ETag/Last-Modified
+ * conditional responses (304) so repeat loads of unchanged local
+ * assets skip the file read, buffered streams, a cached canonical
+ * root, and charset sniffing so GBK/GB18030 pages are not force-fed
+ * as UTF-8 (align iOS: BOM > meta declaration > UTF-8 validity >
+ * GB18030 fallback).
  */
 public class LocalSite {
     public static final String HOST = "app.htmlshell.local";
@@ -26,10 +38,21 @@ public class LocalSite {
 
     private final File wwwDir;
     private final String entry;
+    private volatile String rootCanon;
 
     public LocalSite(File wwwDir, String entry) {
         this.wwwDir = wwwDir;
         this.entry = entry;
+    }
+
+    /** Resolve a site path to a file inside www/, or null. Also used
+     *  by the local-file download bridge. */
+    File resolveSitePath(String path) {
+        try {
+            return resolve(path);
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     public boolean isLocal(Uri uri) {
@@ -60,7 +83,18 @@ public class LocalSite {
             if (file == null || !file.isFile()) {
                 return text(404, "Not Found", "404 — " + path);
             }
-            return fileResponse(file, request.getRequestHeaders().get("Range"));
+            if ("OPTIONS".equalsIgnoreCase(request.getMethod())) {
+                Map<String, String> headers = new HashMap<>();
+                headers.put("Access-Control-Allow-Origin", "*");
+                headers.put("Access-Control-Allow-Methods",
+                        "GET, HEAD, OPTIONS");
+                headers.put("Access-Control-Allow-Headers", "*");
+                headers.put("Content-Length", "0");
+                return new WebResourceResponse("text/plain", null, 204,
+                        "No Content", headers,
+                        new ByteArrayInputStream(new byte[0]));
+            }
+            return fileResponse(file, request.getRequestHeaders());
         } catch (Exception e) {
             return text(500, "Error", "500 — " + e.getMessage());
         }
@@ -68,10 +102,19 @@ public class LocalSite {
 
     private File resolve(String path) throws IOException {
         String rel = path.startsWith("/") ? path.substring(1) : path;
+        // Fast reject before touching the filesystem; canonical check
+        // below remains the authority (symlinks inside www/).
+        if (!Importer.isSafeRelativePath(rel) && !rel.isEmpty()) {
+            return null;
+        }
         File f = new File(wwwDir, rel);
-        String rootCanon = wwwDir.getCanonicalPath();
+        String root = rootCanon;
+        if (root == null) {
+            root = wwwDir.getCanonicalPath();
+            rootCanon = root;
+        }
         String canon = f.getCanonicalPath();
-        if (!canon.equals(rootCanon) && !canon.startsWith(rootCanon + File.separator)) {
+        if (!canon.equals(root) && !canon.startsWith(root + File.separator)) {
             return null; // traversal attempt
         }
         if (f.isDirectory()) {
@@ -84,14 +127,46 @@ public class LocalSite {
         return f;
     }
 
-    private WebResourceResponse fileResponse(File file, String range) throws IOException {
+    private WebResourceResponse fileResponse(File file,
+                                             Map<String, String> reqHeaders)
+            throws IOException {
         String mime = mimeOf(file.getName());
-        String encoding = mime.startsWith("text/") || mime.contains("javascript")
-                || mime.contains("json") ? "UTF-8" : null;
         long len = file.length();
+        long modified = file.lastModified();
+        String etag = etagOf(len, modified);
         Map<String, String> headers = new HashMap<>();
         headers.put("Accept-Ranges", "bytes");
+        // Local files only change on re-import, which clears the
+        // WebView cache; validation (ETag) makes repeat loads cheap
+        // without ever serving a stale imported site.
         headers.put("Cache-Control", "no-cache");
+        headers.put("ETag", etag);
+        headers.put("Last-Modified", httpDate(modified));
+        // Align iOS: local assets may be read cross-origin (remote
+        // page / cross-origin iframe fetch, @font-face). The site is
+        // the user's own imported files on a virtual origin.
+        headers.put("Access-Control-Allow-Origin", "*");
+        headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+        headers.put("Access-Control-Allow-Headers", "*");
+        headers.put("Access-Control-Expose-Headers",
+                "Content-Length, Content-Range, ETag");
+
+        String range = header(reqHeaders, "Range");
+        if (range == null) {
+            String ifNoneMatch = header(reqHeaders, "If-None-Match");
+            if (ifNoneMatch != null && ifNoneMatch.contains(etag)) {
+                return new WebResourceResponse(mime, null, 304,
+                        "Not Modified", headers,
+                        new ByteArrayInputStream(new byte[0]));
+            }
+        }
+
+        boolean sniffCharset = isHtmlMime(mime)
+                || "text/plain".equals(mime);
+        String encoding = mime.startsWith("text/")
+                || mime.contains("javascript") || mime.contains("json")
+                ? "UTF-8" : null;
+
         if (range != null && range.startsWith("bytes=")) {
             long start = 0, end = len - 1;
             try {
@@ -119,13 +194,177 @@ public class LocalSite {
             headers.put("Content-Range", "bytes " + start + "-" + end + "/" + len);
             headers.put("Content-Length", String.valueOf(count));
             FileInputStream in = new FileInputStream(file);
-            skipFully(in, start);
+            // Seek instead of read-and-discard for media ranges.
+            try {
+                in.getChannel().position(start);
+            } catch (IOException e) {
+                skipFully(in, start);
+            }
             return new WebResourceResponse(mime, encoding, 206, "Partial Content",
-                    headers, new LimitedInputStream(in, count));
+                    headers, new LimitedInputStream(
+                            new BufferedInputStream(in, 64 * 1024), count));
         }
         headers.put("Content-Length", String.valueOf(len));
-        return new WebResourceResponse(mime, encoding, 200, "OK", headers,
-                new FileInputStream(file));
+        InputStream body = new BufferedInputStream(
+                new FileInputStream(file), 64 * 1024);
+        if (sniffCharset && len > 0) {
+            // Peek at the head to pick the real charset instead of
+            // forcing UTF-8 (GBK pages used to render as mojibake).
+            int peekLen = (int) Math.min(len, 8192);
+            byte[] head = new byte[peekLen];
+            int read = 0;
+            while (read < peekLen) {
+                int n = body.read(head, read, peekLen - read);
+                if (n < 0) break;
+                read += n;
+            }
+            encoding = sniffCharset(head, read);
+            body = new SequenceInputStream(
+                    new ByteArrayInputStream(head, 0, read), body);
+        }
+        return new WebResourceResponse(mime, encoding, 200, "OK", headers, body);
+    }
+
+    private static String header(Map<String, String> headers, String name) {
+        if (headers == null) return null;
+        String v = headers.get(name);
+        if (v != null) return v;
+        for (Map.Entry<String, String> e : headers.entrySet()) {
+            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) {
+                return e.getValue();
+            }
+        }
+        return null;
+    }
+
+    /** Strong validator from size + mtime (pure, unit-tested). */
+    static String etagOf(long length, long modifiedMillis) {
+        return "\"" + Long.toHexString(length) + "-"
+                + Long.toHexString(modifiedMillis) + "\"";
+    }
+
+    private static String httpDate(long millis) {
+        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
+                "EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US);
+        fmt.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+        return fmt.format(new java.util.Date(millis));
+    }
+
+    private static boolean isHtmlMime(String mime) {
+        return "text/html".equals(mime)
+                || "application/xhtml+xml".equals(mime);
+    }
+
+    private static final Pattern META_CHARSET = Pattern.compile(
+            "(?i)<meta[^>]+charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9_\\-]+)");
+
+    /**
+     * Charset sniffing aligned with iOS: BOM > meta declaration >
+     * UTF-8 validity > GB18030 fallback. Pure function over the head
+     * bytes (unit-tested). Returns a charset name WebView accepts.
+     */
+    static String sniffCharset(byte[] head, int length) {
+        if (head == null || length <= 0) return "UTF-8";
+        if (length >= 3 && (head[0] & 0xFF) == 0xEF
+                && (head[1] & 0xFF) == 0xBB && (head[2] & 0xFF) == 0xBF) {
+            return "UTF-8";
+        }
+        if (length >= 2 && (((head[0] & 0xFF) == 0xFF && (head[1] & 0xFF) == 0xFE)
+                || ((head[0] & 0xFF) == 0xFE && (head[1] & 0xFF) == 0xFF))) {
+            return "UTF-16";
+        }
+        String ascii = new String(head, 0, length,
+                StandardCharsets.ISO_8859_1);
+        Matcher m = META_CHARSET.matcher(ascii);
+        if (m.find()) {
+            String declared = normalizeCharset(m.group(1));
+            if (declared != null) return declared;
+        }
+        return isValidUtf8(head, length) ? "UTF-8" : "GB18030";
+    }
+
+    static String normalizeCharset(String name) {
+        if (name == null) return null;
+        String n = name.trim().toLowerCase(Locale.ROOT);
+        switch (n) {
+            case "utf-8":
+            case "utf8":
+                return "UTF-8";
+            case "gbk":
+            case "gb2312":
+            case "gb_2312":
+            case "gb-2312":
+            case "gb18030":
+            case "x-gbk":
+                // GB18030 is a superset of GBK/GB2312.
+                return "GB18030";
+            case "big5":
+                return "Big5";
+            case "shift_jis":
+            case "shift-jis":
+            case "sjis":
+                return "Shift_JIS";
+            case "euc-jp":
+                return "EUC-JP";
+            case "euc-kr":
+                return "EUC-KR";
+            case "iso-8859-1":
+            case "latin1":
+                return "ISO-8859-1";
+            case "windows-1252":
+                return "windows-1252";
+            case "utf-16":
+            case "utf-16le":
+            case "utf-16be":
+                return "UTF-16";
+            default:
+                return null; // unknown declaration: fall through to sniffing
+        }
+    }
+
+    /** Strict UTF-8 validity over a possibly truncated head buffer:
+     *  an incomplete sequence at the very end counts as valid (the
+     *  rest of the file continues it). Pure, unit-tested. */
+    static boolean isValidUtf8(byte[] b, int length) {
+        int i = 0;
+        while (i < length) {
+            int c = b[i] & 0xFF;
+            if (c < 0x80) {
+                i++;
+                continue;
+            }
+            int extra;
+            int min;
+            int code;
+            if ((c & 0xE0) == 0xC0) {
+                extra = 1; min = 0x80; code = c & 0x1F;
+            } else if ((c & 0xF0) == 0xE0) {
+                extra = 2; min = 0x800; code = c & 0x0F;
+            } else if ((c & 0xF8) == 0xF0) {
+                extra = 3; min = 0x10000; code = c & 0x07;
+            } else {
+                return false;
+            }
+            if (i + extra >= length) {
+                // Truncated at buffer end: check the continuation
+                // bytes we do have, then accept.
+                for (int j = 1; j <= extra && i + j < length; j++) {
+                    if ((b[i + j] & 0xC0) != 0x80) return false;
+                }
+                return true;
+            }
+            for (int j = 1; j <= extra; j++) {
+                int cc = b[i + j] & 0xFF;
+                if ((cc & 0xC0) != 0x80) return false;
+                code = (code << 6) | (cc & 0x3F);
+            }
+            if (code < min || code > 0x10FFFF
+                    || (code >= 0xD800 && code <= 0xDFFF)) {
+                return false;
+            }
+            i += extra + 1;
+        }
+        return true;
     }
 
     private static void skipFully(InputStream in, long bytes) throws IOException {
@@ -148,15 +387,23 @@ public class LocalSite {
     }
 
     static String mimeOf(String name) {
-        String n = name.toLowerCase();
+        String n = name.toLowerCase(Locale.ROOT);
         int dot = n.lastIndexOf('.');
         String ext = dot >= 0 ? n.substring(dot + 1) : "";
         switch (ext) {
             case "html": case "htm": return "text/html";
+            case "xhtml": return "application/xhtml+xml";
+            case "webmanifest": return "application/manifest+json";
+            case "md": return "text/markdown";
+            case "csv": return "text/csv";
             case "css": return "text/css";
             case "js": case "mjs": return "text/javascript";
             case "json": case "map": return "application/json";
             case "png": return "image/png";
+            case "bmp": return "image/bmp";
+            case "heic": return "image/heic";
+            case "heif": return "image/heif";
+            case "tif": case "tiff": return "image/tiff";
             case "jpg": case "jpeg": return "image/jpeg";
             case "gif": return "image/gif";
             case "webp": return "image/webp";
@@ -164,9 +411,15 @@ public class LocalSite {
             case "ico": return "image/x-icon";
             case "avif": return "image/avif";
             case "mp4": case "m4v": return "video/mp4";
+            case "mkv": return "video/x-matroska";
+            case "avi": return "video/x-msvideo";
+            case "3gp": return "video/3gpp";
             case "webm": return "video/webm";
             case "mov": return "video/quicktime";
             case "mp3": return "audio/mpeg";
+            case "aac": return "audio/aac";
+            case "opus": return "audio/opus";
+            case "mid": case "midi": return "audio/midi";
             case "wav": return "audio/wav";
             case "ogg": return "audio/ogg";
             case "m4a": return "audio/mp4";
@@ -179,6 +432,13 @@ public class LocalSite {
             case "xml": return "application/xml";
             case "pdf": return "application/pdf";
             case "wasm": return "application/wasm";
+            case "glb": return "model/gltf-binary";
+            case "gltf": return "model/gltf+json";
+            case "obj": return "model/obj";
+            case "stl": return "model/stl";
+            case "zip": return "application/zip";
+            case "gz": return "application/gzip";
+            case "tar": return "application/x-tar";
             case "m3u8": return "application/vnd.apple.mpegurl";
             case "ts": return "video/mp2t";
             case "vtt": return "text/vtt";

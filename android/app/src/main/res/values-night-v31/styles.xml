@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ splash (dark): navy background matching first frame. -->
+<resources>
+    <style name="StarDockTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash_bg</item>
+        <item name="android:statusBarColor">#0A0F24</item>
+        <item name="android:navigationBarColor">#101736</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:colorAccent">#7FE7C4</item>
+        <item name="android:textColorPrimary">#F5F7FF</item>
+        <item name="android:textColorSecondary">#9EF5F7FF</item>
+        <item name="android:fontFamily">sans-serif</item>
+        <item name="android:windowSplashScreenBackground">#0A0F24</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

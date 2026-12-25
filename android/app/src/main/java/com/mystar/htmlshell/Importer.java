@@ -8,9 +8,6 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Comparator;
-import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -21,6 +18,44 @@ import java.util.zip.ZipInputStream;
  */
 public class Importer {
 
+    /** Safety/perf caps (1.3): generous for real sites, but a zip
+     *  bomb or a runaway archive fails cleanly instead of filling the
+     *  phone. Staging + rollback still protects the previous site. */
+    static final int MAX_ZIP_ENTRIES = 20000;
+    /** Aligned with iOS HS_MAX_TOTAL_BYTES. */
+    static final long MAX_TOTAL_BYTES = 2L * 1024 * 1024 * 1024;
+    /** Zip-bomb pattern (iOS): huge output at extreme ratio. */
+    static final long BOMB_MIN_BYTES = 512L * 1024 * 1024;
+    static final long BOMB_RATIO = 500;
+    /** Keep at least this much free space after importing. */
+    static final long SPACE_RESERVE_BYTES = 64L * 1024 * 1024;
+    private static final int BUFFER_BYTES = 128 * 1024;
+
+    private volatile boolean cancelled = false;
+
+    /** Cooperative cancel from the progress dialog (1.3). Checked
+     *  between entries and inside the copy loop; staging is dropped
+     *  and the previous site stays untouched. */
+    public void cancel() {
+        cancelled = true;
+    }
+
+    public boolean isCancelled() {
+        return cancelled;
+    }
+
+    private void checkCancelled() throws IOException {
+        if (cancelled || Thread.currentThread().isInterrupted()) {
+            throw new IOException("IMPORT_CANCELLED");
+        }
+    }
+
+    /** Pure zip-bomb predicate (unit-tested), aligned with iOS. */
+    static boolean isZipBomb(long totalOut, long totalCompressedIn) {
+        return totalOut > BOMB_MIN_BYTES && totalCompressedIn > 0
+                && totalOut / totalCompressedIn > BOMB_RATIO;
+    }
+
     public static class Result {
         public int fileCount;
         public String entry;
@@ -28,6 +63,29 @@ public class Importer {
 
     public interface Progress {
         void onFile(String name, int count);
+    }
+
+    /** Counts compressed bytes read, for the ratio fuse. */
+    private static final class CountingInputStream extends java.io.FilterInputStream {
+        long count = 0;
+
+        CountingInputStream(InputStream in) {
+            super(in);
+        }
+
+        @Override
+        public int read() throws IOException {
+            int r = super.read();
+            if (r >= 0) count++;
+            return r;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len) throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) count += n;
+            return n;
+        }
     }
 
     private final File profileDir;
@@ -45,6 +103,73 @@ public class Importer {
         r.entry = "index.html";
         swapIn(staging);
         return r;
+    }
+
+    /**
+     * Import a whole folder tree already copied to a local directory
+     * (SAF tree walk happens in MainActivity). Same staging/rollback,
+     * limits and cancel as ZIP import.
+     */
+    public Result importFolder(File srcDir, Progress progress)
+            throws IOException {
+        File staging = freshStaging();
+        int[] count = {0};
+        long[] total = {0};
+        try {
+            copyTree(srcDir, staging, count, total, progress);
+        } catch (IOException e) {
+            Profiles.deleteRecursive(staging);
+            throw e;
+        }
+        String entryPath = findEntry(staging);
+        if (entryPath == null) {
+            Profiles.deleteRecursive(staging);
+            throw new IOException("NO_HTML");
+        }
+        Result r = new Result();
+        r.fileCount = count[0];
+        r.entry = entryPath;
+        swapIn(staging);
+        return r;
+    }
+
+    private void copyTree(File src, File dst, int[] count, long[] total,
+                          Progress progress) throws IOException {
+        checkCancelled();
+        File[] kids = src.listFiles();
+        if (kids == null) return;
+        byte[] buf = new byte[BUFFER_BYTES];
+        for (File kid : kids) {
+            checkCancelled();
+            if (kid.getName().equals(".DS_Store")) continue;
+            File target = new File(dst, kid.getName());
+            if (kid.isDirectory()) {
+                //noinspection ResultOfMethodCallIgnored
+                target.mkdirs();
+                copyTree(kid, target, count, total, progress);
+            } else {
+                if (++count[0] > MAX_ZIP_ENTRIES) {
+                    throw new IOException("ZIP_TOO_MANY_FILES");
+                }
+                try (java.io.BufferedInputStream in =
+                             new java.io.BufferedInputStream(
+                                     new java.io.FileInputStream(kid),
+                                     BUFFER_BYTES);
+                     BufferedOutputStream out = new BufferedOutputStream(
+                             new FileOutputStream(target), BUFFER_BYTES)) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        checkCancelled();
+                        total[0] += n;
+                        if (total[0] > MAX_TOTAL_BYTES) {
+                            throw new IOException("ZIP_TOO_LARGE");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                }
+                if (progress != null) progress.onFile(kid.getName(), count[0]);
+            }
+        }
     }
 
     public Result importPaste(String html) throws IOException {
@@ -75,14 +200,32 @@ public class Importer {
         } catch (Exception e) {
             fallback = StandardCharsets.UTF_8;
         }
-        ZipInputStream zip = new ZipInputStream(new BufferedInputStream(in), fallback);
-        byte[] buf = new byte[64 * 1024];
+        CountingInputStream counting = new CountingInputStream(in);
+        ZipInputStream zip = new ZipInputStream(
+                new BufferedInputStream(counting, BUFFER_BYTES), fallback);
+        java.util.Set<String> madeDirs = new java.util.HashSet<>();
+        byte[] buf = new byte[BUFFER_BYTES];
+        long totalBytes = 0;
+        int entriesSeen = 0;
         ZipEntry entry;
+        try {
         while ((entry = zip.getNextEntry()) != null) {
+            checkCancelled();
+            if (++entriesSeen > MAX_ZIP_ENTRIES) {
+                throw new IOException("ZIP_TOO_MANY_FILES");
+            }
             String name = entry.getName().replace('\\', '/');
             if (name.startsWith("__MACOSX/") || name.endsWith("/.DS_Store")
                     || name.equals(".DS_Store")) {
                 continue;
+            }
+            // Fast path check first (pure segment walk); the canonical
+            // check below remains the authority for anything unusual.
+            // Staging is freshly created and ZipInputStream only ever
+            // writes regular files here (no symlinks are created), so
+            // a normalized in-tree path cannot escape staging.
+            if (!isSafeRelativePath(name)) {
+                throw new IOException("Blocked unsafe path in ZIP: " + name);
             }
             File target = new File(staging, name);
             String canon = target.getCanonicalPath();
@@ -95,18 +238,40 @@ public class Importer {
                 continue;
             }
             File parent = target.getParentFile();
-            if (parent != null) {
+            if (parent != null && madeDirs.add(parent.getPath())) {
                 //noinspection ResultOfMethodCallIgnored
                 parent.mkdirs();
             }
-            BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(target));
-            int n;
-            while ((n = zip.read(buf)) > 0) out.write(buf, 0, n);
-            out.close();
+            // Space fuse: never fill the phone to zero.
+            if (profileDir.getUsableSpace() < SPACE_RESERVE_BYTES) {
+                throw new IOException("ZIP_NO_SPACE");
+            }
+            // Explicit 128KB buffer: the default 8KB BufferedOutputStream
+            // was the real bottleneck for many-small-file sites, not zip.
+            try (BufferedOutputStream out = new BufferedOutputStream(
+                    new FileOutputStream(target), BUFFER_BYTES)) {
+                int n;
+                while ((n = zip.read(buf)) > 0) {
+                    checkCancelled();
+                    totalBytes += n;
+                    if (totalBytes > MAX_TOTAL_BYTES) {
+                        throw new IOException("ZIP_TOO_LARGE");
+                    }
+                    if (isZipBomb(totalBytes, counting.count)) {
+                        throw new IOException("ZIP_BOMB");
+                    }
+                    out.write(buf, 0, n);
+                }
+            }
             count++;
             if (progress != null) progress.onFile(name, count);
         }
-        zip.close();
+        } catch (IOException e) {
+            Profiles.deleteRecursive(staging);
+            throw e;
+        } finally {
+            try { zip.close(); } catch (IOException ignored) { }
+        }
         String entryPath = findEntry(staging);
         if (entryPath == null) {
             Profiles.deleteRecursive(staging);
@@ -119,27 +284,42 @@ public class Importer {
         return r;
     }
 
-    /** Locate index.html: root first, then shallowest html anywhere. */
+    /** Locate index.html: root first, then shallowest html anywhere.
+     *  1.3: single traversal keeping the best candidate instead of
+     *  collecting + sorting every html file in a huge site. */
     static String findEntry(File root) {
         File idx = new File(root, "index.html");
         if (idx.isFile()) return "index.html";
         idx = new File(root, "index.htm");
         if (idx.isFile()) return "index.htm";
-        List<File> htmls = new ArrayList<>();
-        collectHtml(root, htmls);
-        if (htmls.isEmpty()) return null;
-        htmls.sort(new Comparator<File>() {
-            @Override
-            public int compare(File a, File b) {
-                int da = depth(root, a), db = depth(root, b);
-                if (da != db) return da - db;
-                boolean ia = a.getName().equalsIgnoreCase("index.html");
-                boolean ib = b.getName().equalsIgnoreCase("index.html");
-                if (ia != ib) return ia ? -1 : 1;
-                return a.getPath().compareTo(b.getPath());
+        File[] best = new File[1];
+        collectBestHtml(root, root, best);
+        return best[0] == null ? null : relativize(root, best[0]);
+    }
+
+    private static void collectBestHtml(File root, File dir, File[] best) {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File k : kids) {
+            if (k.isDirectory()) {
+                collectBestHtml(root, k, best);
+            } else {
+                String n = k.getName().toLowerCase(java.util.Locale.ROOT);
+                if (!n.endsWith(".html") && !n.endsWith(".htm")) continue;
+                if (best[0] == null || isBetterEntry(root, k, best[0])) {
+                    best[0] = k;
+                }
             }
-        });
-        return relativize(root, htmls.get(0));
+        }
+    }
+
+    private static boolean isBetterEntry(File root, File cand, File cur) {
+        int dc = depth(root, cand), du = depth(root, cur);
+        if (dc != du) return dc < du;
+        boolean ic = cand.getName().equalsIgnoreCase("index.html");
+        boolean iu = cur.getName().equalsIgnoreCase("index.html");
+        if (ic != iu) return ic;
+        return cand.getPath().compareTo(cur.getPath()) < 0;
     }
 
     private static int depth(File root, File f) {
@@ -155,18 +335,6 @@ public class Importer {
         String rel = fp.startsWith(rp) ? fp.substring(rp.length()) : fp;
         while (rel.startsWith("/")) rel = rel.substring(1);
         return rel;
-    }
-
-    private static void collectHtml(File dir, List<File> out) {
-        File[] kids = dir.listFiles();
-        if (kids == null) return;
-        for (File k : kids) {
-            if (k.isDirectory()) collectHtml(k, out);
-            else {
-                String n = k.getName().toLowerCase();
-                if (n.endsWith(".html") || n.endsWith(".htm")) out.add(k);
-            }
-        }
     }
 
     private File freshStaging() {
@@ -191,14 +359,50 @@ public class Importer {
     }
 
     private static void copy(InputStream in, File target) throws IOException {
-        BufferedInputStream bin = new BufferedInputStream(in);
+        BufferedInputStream bin = new BufferedInputStream(in, BUFFER_BYTES);
         FileOutputStream fos = new FileOutputStream(target);
-        BufferedOutputStream out = new BufferedOutputStream(fos);
-        byte[] buf = new byte[64 * 1024];
+        BufferedOutputStream out = new BufferedOutputStream(fos, BUFFER_BYTES);
+        byte[] buf = new byte[BUFFER_BYTES];
+        long total = 0;
         int n;
-        while ((n = bin.read(buf)) > 0) out.write(buf, 0, n);
+        while ((n = bin.read(buf)) > 0) {
+            if (Thread.currentThread().isInterrupted()) {
+                out.close();
+                throw new IOException("IMPORT_CANCELLED");
+            }
+            total += n;
+            if (total > MAX_TOTAL_BYTES) {
+                out.close();
+                throw new IOException("ZIP_TOO_LARGE");
+            }
+            out.write(buf, 0, n);
+        }
         out.flush();
         fos.getFD().sync(); // imported files durable before swap-in
         out.close();
+    }
+
+    /**
+     * Pure relative-path safety check (unit-tested): rejects absolute
+     * paths, drive letters, NUL and any ".." segment. "." and empty
+     * segments are harmless and allowed.
+     */
+    static boolean isSafeRelativePath(String name) {
+        if (name == null || name.isEmpty()) return false;
+        if (name.startsWith("/") || name.indexOf('\0') >= 0) return false;
+        if (name.length() >= 2 && name.charAt(1) == ':'
+                && Character.isLetter(name.charAt(0))) {
+            return false;
+        }
+        int start = 0;
+        while (start <= name.length()) {
+            int slash = name.indexOf('/', start);
+            String seg = slash < 0 ? name.substring(start)
+                    : name.substring(start, slash);
+            if (seg.equals("..")) return false;
+            if (slash < 0) break;
+            start = slash + 1;
+        }
+        return true;
     }
 }

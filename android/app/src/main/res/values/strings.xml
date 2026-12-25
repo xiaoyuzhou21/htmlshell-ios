@@ -100,7 +100,7 @@
     <string name="exit_title">离开当前页面？</string>
     <string name="exit_subtitle">挂起可一键继续；直接退出则关闭页面，数据保留。</string>
     <string name="exit_suspend">挂起页面</string>
-    <string name="exit_suspend_desc">保留当前页面状态回主页，点「继续挂起的页面」一键恢复</string>
+    <string name="exit_suspend_desc">保留当前页面状态回主页，主页有预览卡片可一键恢复</string>
     <string name="exit_direct">直接退出</string>
     <string name="exit_direct_desc">关闭当前页面回主页；数据保留，下次从站点首页打开</string>
     <string name="guide_resume_suspended">继续挂起的页面</string>
@@ -109,5 +109,35 @@
     <string name="guide_last_page_hint">上次页面已保存 — 点下方继续，或导入新站点</string>
     <string name="toast_suspended">已挂起，页面状态保留</string>
     <string name="toast_exited">已退出页面，数据保留</string>
+    <string name="suspended_section">挂起的页面</string>
+    <string name="suspended_privacy">预览图只保存在本机，关闭或直接退出后自动清理。</string>
+    <string name="suspended_resume">继续</string>
+    <string name="suspended_close">关闭</string>
+    <string name="suspended_resume_desc">继续挂起的页面：%1$s</string>
+    <string name="suspended_untitled">未命名页面</string>
+    <string name="suspended_meta">%1$s · %2$s 挂起</string>
+    <string name="suspended_closed">已关闭挂起预览</string>
+    <string name="webview_old">当前 WebView 内核较旧（%1$s），部分网页可能显示异常；可在应用商店更新 Android System WebView。</string>
+    <string name="importing_files">正在导入…已处理 %1$d 个文件</string>
+    <string name="import_cancel">取消导入</string>
+    <string name="import_cancelled">已取消导入，原站点未受影响。</string>
+    <string name="import_too_many">ZIP 内文件太多（超过 20000 个），已拒绝，原站点未受影响。</string>
+    <string name="import_too_large">ZIP 解压后太大（超过 2GB），已拒绝，原站点未受影响。</string>
+    <string name="import_zip_bomb">ZIP 压缩比异常（疑似 zip 炸弹），已拒绝，原站点未受影响。</string>
+    <string name="import_no_space">手机剩余空间不足，已中止导入，原站点未受影响。</string>
+    <string name="download_saved">已保存到下载目录：%1$s</string>
+    <string name="download_confirm">网页想保存文件「%1$s」到下载目录，允许吗？</string>
+    <string name="download_save">保存</string>
+    <string name="download_too_big">下载文件超过 50MB，暂不支持网页内保存。</string>
+    <string name="share_chooser">分享</string>
+    <string name="clipboard_read_prompt">「%1$s」想读取剪贴板内容，允许吗？</string>
+    <string name="clipboard_page">网页</string>
+    <string name="settings_clear_data_confirm">清除本配置的 Cookie、localStorage 等全部网页数据？挂起预览也会一并清理。此操作不可恢复。</string>
+    <string name="import_folder">导入文件夹</string>
+    <string name="import_clipboard">从剪贴板导入</string>
+    <string name="import_folder_unavailable">此设备的文件选择器不支持选文件夹，请改用 ZIP 整站包导入。</string>
+    <string name="clipboard_empty">剪贴板里没有可导入的链接或 HTML 代码。</string>
+    <string name="recommended">推荐</string>
+    <string name="settings_clear_cache_confirm">清除网页缓存？登录状态和站点数据保留，页面下次打开会重新加载资源。</string>
 </resources>
 

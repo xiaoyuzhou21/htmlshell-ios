@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Suspended-page snapshots are private thumbnails of the user's
+     pages: keep them out of Android backup (1.3). Everything else
+     keeps the previous allowBackup behaviour. -->
+<full-backup-content>
+    <exclude domain="file" path="suspended/" />
+    <exclude domain="file" path="suspended.json" />
+</full-backup-content>

@@ -142,20 +142,44 @@ def add_badge(img, text):
     return img
 
 
+def save_quantized(img, path):
+    """v3.4: 256-colour palette PNG. Icons/launch images are smooth
+    gradients + flat star art; quantizing roughly halves-to-quarters
+    their size in the IPA with no visible change at display size.
+    RGBA assets keep alpha via FASTOCTREE quantization."""
+    if img.mode == "RGBA":
+        q = img.quantize(colors=256, method=Image.FASTOCTREE)
+    else:
+        q = img.convert("RGB").quantize(colors=256,
+                                        method=Image.MEDIANCUT)
+    q.save(path, optimize=True)
+
+
 def main(outdir):
     os.makedirs(outdir, exist_ok=True)
     master = recolor(_master(), PALETTE)
     if BADGE:
         master = add_badge(master, BADGE)
+    # v3.4: AppIcon1024 is a marketing asset, not declared in
+    # CFBundleIconFiles and unused on-device; it was ~36% of the IPA.
+    # Skip it in the sideload IPA unless INCLUDE_1024=1 (App Store /
+    # signing tools that ask for it).
+    include_1024 = os.environ.get("INCLUDE_1024") == "1"
     for name, size in ICON_SIZES.items():
-        master.resize((size, size), Image.LANCZOS).save(
-            os.path.join(outdir, name), optimize=True)
-    draw_launch(750, 1334).save(os.path.join(outdir, "LaunchImage@2x.png"))
-    draw_launch(1320, 2868).save(os.path.join(outdir, "LaunchImage@3x.png"))
+        if name == "AppIcon1024.png" and not include_1024:
+            continue
+        save_quantized(master.resize((size, size), Image.LANCZOS),
+                       os.path.join(outdir, name))
+    save_quantized(draw_launch(750, 1334),
+                   os.path.join(outdir, "LaunchImage@2x.png"))
+    save_quantized(draw_launch(1320, 2868),
+                   os.path.join(outdir, "LaunchImage@3x.png"))
     star = draw_star_asset(144)
-    star.save(os.path.join(outdir, "star@3x.png"))
-    star.resize((96, 96), Image.LANCZOS).save(os.path.join(outdir, "star@2x.png"))
-    star.resize((48, 48), Image.LANCZOS).save(os.path.join(outdir, "star.png"))
+    save_quantized(star, os.path.join(outdir, "star@3x.png"))
+    save_quantized(star.resize((96, 96), Image.LANCZOS),
+                   os.path.join(outdir, "star@2x.png"))
+    save_quantized(star.resize((48, 48), Image.LANCZOS),
+                   os.path.join(outdir, "star.png"))
     print("icons written to", outdir)
 
 

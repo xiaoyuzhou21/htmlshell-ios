@@ -185,12 +185,47 @@ Please tick off what you tried / 请逐项试并反馈结果：
       切换、返回/主页与 1.2 一致 / Overlay install over 1.2
       keeps data; behaviour matches 1.2
 
+- [ ] (1.3 挂起预览) 打开站点滚动到中段→主页→挂起：主页出现预览卡
+      （缩略图是刚才页面、标题/配置/时间正确）；点卡片恢复原页状态；
+      挂起多个（不同页面/不同配置）列表齐全；逐个关闭只删该卡；
+      直接退出后该配置预览全清；杀进程重开预览仍在 / Suspend a page:
+      preview card shows thumbnail/title/profile/time; tap resumes;
+      multiple entries list; close removes one; direct exit clears;
+      previews survive process kill
+- [ ] (1.3 性能) 冷启动直接落主页且打开流畅；首次点「打开站点」
+      正常加载；坞展开/收起无明显掉帧，纯白/彩色网页上坞可读；
+      API 28–30 或低端机坞为半透明玻璃无模糊但可用 / Cold start
+      lands on home; first site open works; dock expand smooth and
+      readable; API 28-30 dock degrades to translucent glass
+- [ ] (1.3 导入) 导入大 ZIP 显示文件计数进度且可取消，取消后原站点
+      完好；文件夹导入整站；剪贴板里放链接/HTML 代码可导入 /
+      Large ZIP shows progress and cancels cleanly; folder import;
+      clipboard link/HTML import
+- [ ] (1.3 兼容) 页面里导出图片/文件（blob 下载）落到下载目录；
+      本地文件 download 链接可保存；navigator.share/clipboard/
+      print 可用；GBK 编码页面不乱码；文件上传 accept 过滤与
+      capture 拍照上传；定位首次授权后即成功（不用重试） /
+      Blob export saves to Downloads; local download link works;
+      share/clipboard/print work; GBK page readable; accept/capture
+      upload; geolocation succeeds on first grant
+- [ ] (1.3 布局) 横屏展开坞全部按键可点（可滚动）；挖孔/手势条下
+      主页与坞无遮挡；主页只有一个奶油主按钮；清缓存/清数据先弹
+      确认；退出弹窗挂起标「推荐」、直接退出不红 / Landscape dock
+      fully reachable; no cutout/gesture-bar overlap; one primary
+      button; clear cache/data confirm first; exit sheet neutral
+- [ ] (1.3 回归) 1.3 覆盖安装 1.2.2 数据保留、图标正常（含圆形
+      遮罩与主题图标）；返回/主页/挂起/直接退出语义不变；多开
+      切换自动回来；中文默认双语 / Overlay install keeps data and
+      icon; back/home/suspend semantics unchanged; profiles switch;
+      Chinese-default bilingual
+
+
 ## Reporting / 反馈格式
 
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.2.1 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.3 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:

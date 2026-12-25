@@ -1,4 +1,13 @@
-// 星坞 StarDock v3.3 — HTML runner shell
+// 星坞 StarDock v3.4 — HTML runner shell
+// v3.4 性能+兼容+交互精修：玻璃按设备/发热/低电量/降低透明度自动分档
+// （设置可手动覆盖）、阴影路径与图层瘦身、符号/颜色缓存、共享
+// WKProcessPool、冷启动延后非必需初始化、ZIP 中央目录流式解析；
+// 挂起页面快照预览（主界面玻璃卡片列表，可恢复/关闭，快照仅本地
+// 压缩存储，关闭/直接退出/恢复后清理）；悬浮坞手势阈值与触感、
+// 页面/导入/配置切换转场（transform/opacity，尊重降低动态效果）；
+// 修复 watchPosition 恒返回 0 与 clipboard writeText 无回执。
+// 铁律不变：按键接线、导入选择器、冷启动主界面、挂起/直接退出、
+// 数据不丢失、多开隔离、中文默认双语、Bundle ID 不变。
 // v3.3 精致化升级：设计系统落地（深蓝/雾蓝白渐变、奶油黄 #FFE9A8、
 // 薄荷 #7FE7C4、卡片24/按键18/胶囊全圆、8pt 网格）+ 液态玻璃攻坚
 // （渐变高光描边、镜面光泽、内阴影、色彩透出、弹性形变、受压反馈，
@@ -63,6 +72,7 @@
 #import <fcntl.h>
 #import <unistd.h>
 #import <string.h>
+#import <sys/utsname.h>
 #import <stdlib.h>
 #import "unzip_min.h"
 #import "zip_min.h"
@@ -132,13 +142,24 @@ static NSString *HSLocalizedString(NSString *key) {
 #pragma mark - Theme tokens (UI 设计规格 §1.2)
 
 static UIColor *HSColor(NSString *hex) {
+    // v3.4: token colours are requested on every glass refresh/layout;
+    // cache parsed colours instead of re-scanning hex each time.
+    static NSMutableDictionary<NSString *, UIColor *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMutableDictionary dictionary]; });
+    @synchronized (cache) {
+        UIColor *hit = cache[hex];
+        if (hit) return hit;
+    }
     unsigned v = 0;
     [[NSScanner scannerWithString:[hex stringByReplacingOccurrencesOfString:@"#"
                                                                  withString:@""]]
         scanHexInt:&v];
-    return [UIColor colorWithRed:((v >> 16) & 0xFF) / 255.0
-                           green:((v >> 8) & 0xFF) / 255.0
-                            blue:(v & 0xFF) / 255.0 alpha:1.0];
+    UIColor *color = [UIColor colorWithRed:((v >> 16) & 0xFF) / 255.0
+                                     green:((v >> 8) & 0xFF) / 255.0
+                                      blue:(v & 0xFF) / 255.0 alpha:1.0];
+    @synchronized (cache) { cache[hex] = color; }
+    return color;
 }
 // v3.1 Liquid Glass: semantic dynamic colors (iOS 13+ dynamic provider,
 // safe on the iOS 15 floor). Materials below adapt via traitCollection;
@@ -239,14 +260,26 @@ static NSString *HSCrashLogPath(void) {
         stringByAppendingPathComponent:@"HTMLShell-crash.log"];
 }
 static NSString *HSPreviousCrashText(void) {
-    NSString *text = [NSString stringWithContentsOfFile:HSCrashLogPath()
-                                               encoding:NSUTF8StringEncoding
-                                                  error:nil];
-    if (!text.length) return nil;
-    if (text.length > 16384) {
-        text = [text substringFromIndex:text.length - 16384];
+    // v3.4: read only the tail (was whole-file on the launch path;
+    // the log had no rotation cap).
+    NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:HSCrashLogPath()];
+    if (!h) return nil;
+    unsigned long long size = [h seekToEndOfFile];
+    unsigned long long tail = MIN(size, 16384ULL);
+    [h seekToFileOffset:size - tail];
+    NSData *data = [h readDataOfLength:(NSUInteger)tail];
+    [h closeFile];
+    if (!data.length) return nil;
+    NSString *text = [[NSString alloc] initWithData:data
+                                           encoding:NSUTF8StringEncoding];
+    if (!text) { // tail may split a UTF-8 sequence; drop first line
+        text = [[NSString alloc] initWithData:data
+                                     encoding:NSISOLatin1StringEncoding];
+        NSRange nl = [text rangeOfString:@"\n"];
+        if (nl.location != NSNotFound)
+            text = [text substringFromIndex:nl.location + 1];
     }
-    return text;
+    return text.length ? text : nil;
 }
 static NSString *HSRecentLogText(void) {
     NSMutableArray<NSString *> *lines = HSRecentLogLines();
@@ -285,8 +318,12 @@ static void HSLog(NSString *format, ...) {
     va_end(ap);
     NSLog(@"[HTMLShell] %@", msg);
     {
-        NSDateFormatter *f = [[NSDateFormatter alloc] init];
-        f.dateFormat = @"MM-dd HH:mm:ss";
+        static NSDateFormatter *f;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            f = [[NSDateFormatter alloc] init];
+            f.dateFormat = @"MM-dd HH:mm:ss";
+        });
         NSString *line = [NSString stringWithFormat:@"%@ %@",
                           [f stringFromDate:NSDate.date], msg];
         NSMutableArray<NSString *> *lines = HSRecentLogLines();
@@ -306,8 +343,12 @@ static void HSLog(NSString *format, ...) {
         if ([attrs[NSFileSize] unsignedLongLongValue] > 512 * 1024) {
             [fm removeItemAtPath:path error:nil];
         }
-        NSDateFormatter *f = [[NSDateFormatter alloc] init];
-        f.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+        static NSDateFormatter *f;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            f = [[NSDateFormatter alloc] init];
+            f.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+        });
         NSString *line = [NSString stringWithFormat:@"%@ %@\n",
                           [f stringFromDate:NSDate.date], msg];
         NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:path];
@@ -331,6 +372,15 @@ static void HSLog(NSString *format, ...) {
 static char HSCrashPathC[1024];
 static NSUncaughtExceptionHandler *HSPreviousExceptionHandler;
 static void HSAppendCrashText(NSString *text) {
+    // Rotate: keep the crash log bounded (~256KB) so tail reads and
+    // the log page stay cheap forever.
+    NSDictionary *attrs = [NSFileManager.defaultManager
+        attributesOfItemAtPath:HSCrashLogPath() error:nil];
+    if ([attrs[NSFileSize] unsignedLongLongValue] > 256 * 1024) {
+        NSString *tailText = HSPreviousCrashText() ?: @"";
+        [tailText writeToFile:HSCrashLogPath() atomically:YES
+                     encoding:NSUTF8StringEncoding error:nil];
+    }
     NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:HSCrashLogPath()];
     if (!h) {
         [text writeToFile:HSCrashLogPath() atomically:YES
@@ -441,12 +491,33 @@ static unsigned long long HSFreeDiskBytes(void) {
         attributesOfFileSystemForPath:DocumentsDirectory() error:nil];
     return [attrs[NSFileSystemFreeSize] unsignedLongLongValue];
 }
+static NSCache<NSString *, UIImage *> *HSSymbolCache(void) {
+    static NSCache<NSString *, UIImage *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 96; // dock/settings symbols only, tiny
+    });
+    return cache;
+}
 static UIImage *HSSymbol(NSString *name, CGFloat size, UIColor *color) {
+    // v3.4: symbol rendering + tinting is not free and layoutSubviews
+    // used to re-render on every pass. Cache by name/size/colour;
+    // dynamic colours resolve per appearance, so key on the resolved
+    // components when possible and fall back to the description.
+    CGFloat r = 0, g = 0, b = 0, a = 0;
+    NSString *colorKey = color && [color getRed:&r green:&g blue:&b alpha:&a]
+        ? [NSString stringWithFormat:@"%.3f,%.3f,%.3f,%.3f", r, g, b, a]
+        : (color.description ?: @"none");
+    NSString *key = [NSString stringWithFormat:@"%@|%.1f|%@", name, size, colorKey];
+    UIImage *hit = [HSSymbolCache() objectForKey:key];
+    if (hit) return hit;
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
         configurationWithPointSize:size weight:UIImageSymbolWeightMedium];
     UIImage *img = [UIImage systemImageNamed:name withConfiguration:cfg];
     if (color) img = [img imageWithTintColor:color
                                renderingMode:UIImageRenderingModeAlwaysOriginal];
+    if (img) [HSSymbolCache() setObject:img forKey:key];
     return img;
 }
 static UIImage *HSStarImage(void) {
@@ -461,7 +532,11 @@ static UIImage *HSStarImage(void) {
 static UILabel *HSLabel(NSString *text, CGFloat size, UIFontWeight weight, UIColor *color) {
     UILabel *l = [[UILabel alloc] init];
     l.text = text;
-    l.font = [UIFont systemFontOfSize:size weight:weight];
+    // v3.4 Dynamic Type: scale with the user's text size (capped by
+    // HSApplyMaxContentSize on sheet roots so fixed rows survive).
+    UIFont *base = [UIFont systemFontOfSize:size weight:weight];
+    l.font = [[UIFontMetrics defaultMetrics] scaledFontForFont:base];
+    l.adjustsFontForContentSizeCategory = YES;
     l.textColor = color;
     l.numberOfLines = 0;
     return l;
@@ -476,6 +551,96 @@ static void HSApplyMaxContentSize(UIView *view) {
     if ([view respondsToSelector:@selector(setMaximumContentSizeCategory:)]) {
         view.maximumContentSizeCategory = UIContentSizeCategoryExtraExtraLarge;
     }
+}
+
+// MARK: v3.4 performance tier (glass quality)
+// 0 full / 1 balanced / 2 lite. Auto = device model + RAM, then
+// downgraded by Low Power Mode / thermal pressure. Reduce
+// Transparency always wins (accessibility): no live blur at all.
+// Settings override: ui.glassQuality 0 auto / 1 full / 2 balanced /
+// 3 lite. The override can raise quality on an old device, but it
+// cannot re-enable blur under Reduce Transparency.
+static NSString * const kGlassQuality = @"ui.glassQuality";
+static NSString * const HSGlassQualityChangedNotification =
+    @"HSGlassQualityChanged";
+static NSInteger HSDeviceAutoTier(void) {
+    static NSInteger tier = -1;
+    if (tier >= 0) return tier;
+    tier = 0;
+    struct utsname u;
+    if (uname(&u) == 0) {
+        NSString *machine = [NSString stringWithUTF8String:u.machine] ?: @"";
+        // iPhone9/10 = 7/8/X (A10/A11, 2-3GB), iPhone11 = XR/XS (A12).
+        // iPad5/6/7 = A9/A10, iPad8 = A12. Unknown/newer stays full.
+        NSScanner *scan = nil;
+        NSInteger major = 0;
+        if ([machine hasPrefix:@"iPhone"]) {
+            scan = [NSScanner scannerWithString:
+                        [machine substringFromIndex:6]];
+            if ([scan scanInteger:&major]) {
+                if (major <= 9) tier = 2;
+                else if (major == 10) tier = 1;
+            }
+        } else if ([machine hasPrefix:@"iPad"]) {
+            scan = [NSScanner scannerWithString:
+                        [machine substringFromIndex:4]];
+            if ([scan scanInteger:&major]) {
+                if (major <= 7) tier = 2;
+                else if (major == 8) tier = 1;
+            }
+        }
+    }
+    unsigned long long ram = NSProcessInfo.processInfo.physicalMemory;
+    if (ram > 0 && ram < 2700ULL * 1024 * 1024) tier = MAX(tier, 2);
+    else if (ram > 0 && ram < 3700ULL * 1024 * 1024) tier = MAX(tier, 1);
+    return tier;
+}
+static NSInteger HSGlassTier(void) {
+    if (UIAccessibilityIsReduceTransparencyEnabled()) return 2;
+    NSInteger manual = [NSUserDefaults.standardUserDefaults
+        integerForKey:kGlassQuality];
+    NSInteger tier = (manual >= 1 && manual <= 3)
+        ? manual - 1 : HSDeviceAutoTier();
+    if (NSProcessInfo.processInfo.isLowPowerModeEnabled)
+        tier = MAX(tier, 1);
+    NSProcessInfoThermalState thermal =
+        NSProcessInfo.processInfo.thermalState;
+    if (thermal == NSProcessInfoThermalStateCritical) tier = 2;
+    else if (thermal == NSProcessInfoThermalStateSerious)
+        tier = MAX(tier, 1);
+    return tier;
+}
+
+// MARK: v3.4 haptics (light, prepared generators reused)
+// System Haptics setting still governs whether anything is felt;
+// these are no-ops on devices without a Taptic Engine.
+static void HSFeedbackSelection(void) {
+    static UISelectionFeedbackGenerator *gen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gen = [[UISelectionFeedbackGenerator alloc] init]; });
+    [gen prepare];
+    [gen selectionChanged];
+}
+static void HSFeedbackImpact(UIImpactFeedbackStyle style) {
+    static NSMutableDictionary<NSNumber *, UIImpactFeedbackGenerator *> *gens;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gens = [NSMutableDictionary dictionary]; });
+    UIImpactFeedbackGenerator *gen = gens[@(style)];
+    if (!gen) {
+        gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+        gens[@(style)] = gen;
+    }
+    [gen prepare];
+    [gen impactOccurred];
+}
+static void HSFeedbackNotification(UINotificationFeedbackType type) {
+    static UINotificationFeedbackGenerator *gen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gen = [[UINotificationFeedbackGenerator alloc] init];
+    });
+    [gen prepare];
+    [gen notificationOccurred:type];
 }
 
 // MARK: Liquid Glass material (v3.3 攻坚)
@@ -506,6 +671,10 @@ static void HSApplyMaxContentSize(UIView *view) {
 @end
 @implementation HSGlassSurfaceView {
     UIVisualEffectView *_blurView;
+    UIVisualEffectView *_vibrantView;
+    NSInteger _tier;
+    CGRect _lastLayoutBounds;
+    CGFloat _lastLayoutRadius;
     CAGradientLayer *_tintLayer;    // colour-bleed / saturation halo
     CAGradientLayer *_glossLayer;   // specular sheen, top-left strong
     CAGradientLayer *_shadeLayer;   // bottom inner shadow (thickness)
@@ -543,6 +712,7 @@ static void HSApplyMaxContentSize(UIView *view) {
         sheen.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                  UIViewAutoresizingFlexibleHeight;
         [vibrant.contentView addSubview:sheen];
+        _vibrantView = vibrant;
         [_blurView.contentView addSubview:vibrant];
         [self addSubview:_blurView];
         _tintLayer = [CAGradientLayer layer];
@@ -573,9 +743,45 @@ static void HSApplyMaxContentSize(UIView *view) {
         _borderMask.lineWidth = 1.0; // spec 3.3: 1pt, never hairline
         _borderLayer.mask = _borderMask;
         [self.layer addSublayer:_borderLayer];
+        _lastLayoutBounds = CGRectNull;
+        _lastLayoutRadius = -1;
+        [self applyGlassTier];
         [self refreshGlassColors];
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(glassTierMayHaveChanged)
+                   name:HSGlassQualityChangedNotification object:nil];
+        [nc addObserver:self selector:@selector(glassTierMayHaveChanged)
+                   name:NSProcessInfoThermalStateDidChangeNotification
+                 object:nil];
+        [nc addObserver:self selector:@selector(glassTierMayHaveChanged)
+                   name:UIAccessibilityReduceTransparencyStatusDidChangeNotification
+                 object:nil];
     }
     return self;
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+// v3.4 tiering: the live backdrop blur is by far the most expensive
+// part (offscreen pass per surface), vibrancy adds a second one.
+// Balanced keeps blur+gloss+rim; lite drops blur entirely for a
+// solid translucent fill + rim (also the Reduce Transparency look).
+- (void)applyGlassTier {
+    _tier = HSGlassTier();
+    _blurView.hidden = _tier >= 2;
+    _vibrantView.hidden = _tier >= 1;
+    _tintLayer.hidden = _tier >= 1;
+    _shadeLayer.hidden = _tier >= 1;
+    _glossLayer.hidden = _tier >= 2;
+    _innerEdge.hidden = _tier >= 2;
+    _lastLayoutBounds = CGRectNull; // force rim/shadow-path refresh
+    [self setNeedsLayout];
+}
+- (void)glassTierMayHaveChanged {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self applyGlassTier];
+        [self refreshGlassColors];
+    });
 }
 - (void)setGlassRadius:(CGFloat)radius {
     _glassRadius = radius;
@@ -599,11 +805,22 @@ static void HSApplyMaxContentSize(UIView *view) {
     _borderLayer.opacity = boost;
     // Host shadow follows spec 3.4/3.6 (dark black .22-.28, light
     // blue-grey, never pure black in light mode).
+    // Lite tier: no blur, so the surface itself carries a solid
+    // translucent fill (readable over any page, no offscreen pass).
+    self.backgroundColor = _tier >= 2
+        ? (dark ? [HSColor(@"16204A") colorWithAlphaComponent:0.92]
+                : [UIColor colorWithWhite:1 alpha:0.88])
+        : UIColor.clearColor;
     if (self.superview && _glassRadius > 0) {
         self.superview.layer.shadowColor = dark
             ? [UIColor colorWithWhite:0 alpha:(_glassRadius > 26 ? 0.28 : 0.22)].CGColor
             : [HSColor(@"26346E") colorWithAlphaComponent:0.16].CGColor;
         self.superview.layer.shadowOpacity = 1;
+        // Smaller blur radius on lower tiers = cheaper shadow pass;
+        // shadowPath (set in layoutSubviews) avoids alpha-mask
+        // recomputation while scrolling/animating.
+        self.superview.layer.shadowRadius =
+            _tier >= 2 ? 12 : (_tier == 1 ? 20 : 32);
     }
     if (dark) {
         // Spec 3.2 fill: white .20 -> .09 -> mint .07 -> cream .10,
@@ -653,6 +870,13 @@ static void HSApplyMaxContentSize(UIView *view) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGRect b = self.bounds;
+    // v3.4: layout passes are frequent (scroll, rotation, keyboard);
+    // only rebuild rim paths / shadow path when geometry changed.
+    BOOL geometryChanged = !CGRectEqualToRect(b, _lastLayoutBounds) ||
+                           _glassRadius != _lastLayoutRadius;
+    if (!geometryChanged) return;
+    _lastLayoutBounds = b;
+    _lastLayoutRadius = _glassRadius;
     _blurView.frame = b;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -672,7 +896,17 @@ static void HSApplyMaxContentSize(UIView *view) {
         _borderLayer.hidden = YES; // full-bleed glass (log page): no rim
         _innerEdge.hidden = YES;
     }
+    if (_tier >= 2) _innerEdge.hidden = YES;
     [CATransaction commit];
+    // Explicit shadow path on the host: Core Animation can then
+    // render the shadow without an offscreen alpha-mask pass over
+    // the whole subtree on every frame.
+    if (self.superview && _glassRadius > 0 &&
+        b.size.width > 2 && b.size.height > 2) {
+        self.superview.layer.shadowPath =
+            [UIBezierPath bezierPathWithRoundedRect:b
+                                       cornerRadius:r].CGPath;
+    }
 }
 @end
 
@@ -690,7 +924,8 @@ static void HSInstallGlassBackground(UIView *host, CGFloat radius,
         host.layer.shadowColor =
             [UIColor colorWithWhite:0 alpha:0.22].CGColor;
         host.layer.shadowOpacity = 1;
-        host.layer.shadowRadius = 32; // spec 3.4: 0 12px 32px
+        NSInteger tier = HSGlassTier();
+        host.layer.shadowRadius = tier >= 2 ? 12 : (tier == 1 ? 20 : 32);
         host.layer.shadowOffset = CGSizeMake(0, 12);
     }
     HSGlassSurfaceView *glass =
@@ -716,6 +951,7 @@ static void HSGlassSetPressed(UIView *host, BOOL pressed) {
     CAGradientLayer *_gradient;
     CAGradientLayer *_glow;  // blue glow, top-right (spec 1.1)
     CAGradientLayer *_glow2; // mint glow, bottom-left
+    CGRect _lastBounds;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -736,6 +972,12 @@ static void HSGlassSetPressed(UIView *host, BOOL pressed) {
         _glow2.startPoint = CGPointMake(0.05, 0.98);
         _glow2.endPoint = CGPointMake(0.72, 0.45);
         [self.layer addSublayer:_glow2];
+        // v3.4: radial glows are full-screen gradient fills; drop
+        // the second one on balanced, both on lite.
+        NSInteger tier = HSGlassTier();
+        _glow.hidden = tier >= 2;
+        _glow2.hidden = tier >= 1;
+        _lastBounds = CGRectNull;
         [self refreshColors];
     }
     return self;
@@ -766,6 +1008,8 @@ static void HSGlassSetPressed(UIView *host, BOOL pressed) {
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
+    if (CGRectEqualToRect(self.bounds, _lastBounds)) return;
+    _lastBounds = self.bounds;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _gradient.frame = self.bounds;
@@ -801,6 +1045,7 @@ static void HSAnimateEntrance(UIView *view) {
 // No-op under Reduce Motion. Safe to call repeatedly (keyed anim).
 static void HSStartStarBreathing(UIView *star) {
     if (UIAccessibilityIsReduceMotionEnabled()) return;
+    if (HSGlassTier() >= 2) return; // lite: no perpetual animation
     if ([star.layer animationForKey:@"hsBreath"]) return;
     CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     scale.fromValue = @1.0;
@@ -869,9 +1114,14 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
                              (b[0] == 0xFE && b[1] == 0xFF))) return @"utf-16";
     NSString *latin = [[NSString alloc] initWithData:head
                                             encoding:NSISOLatin1StringEncoding];
-    NSRegularExpression *re = [NSRegularExpression
-        regularExpressionWithPattern:@"charset\\s*=\\s*[\"']?([A-Za-z0-9._-]+)"
-                             options:NSRegularExpressionCaseInsensitive error:nil];
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression
+            regularExpressionWithPattern:@"charset\\s*=\\s*[\"']?([A-Za-z0-9._-]+)"
+                                 options:NSRegularExpressionCaseInsensitive
+                                   error:nil];
+    });
     NSTextCheckingResult *m = [re firstMatchInString:latin options:0
                                                range:NSMakeRange(0, latin.length)];
     if (m && m.numberOfRanges > 1) {
@@ -1217,6 +1467,7 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
 
 @interface ImportJob : NSObject
 @property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, assign) NSTimeInterval lastProgressTime;
 @property (nonatomic, strong) NSURLSessionDownloadTask *downloadTask;
 @property (nonatomic, copy) void (^progress)(double fraction, NSString *detail);
 @end
@@ -1228,7 +1479,13 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
                            const char *currentName) {
     ImportJob *job = (__bridge ImportJob *)ctx;
     if (job.cancelled) return 1;
-    if (job.progress) {
+    // v3.4: throttle UI progress to ~10/s (5,000 small files used
+    // to dispatch 5,000 blocks to the main thread). Final update
+    // always goes through.
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    BOOL isFinal = doneFiles >= totalFiles && doneBytes >= totalBytes;
+    if (job.progress && (isFinal || now - job.lastProgressTime >= 0.1)) {
+        job.lastProgressTime = now;
         double fraction = totalBytes > 0 ? (double)doneBytes / (double)totalBytes
                         : (totalFiles > 0 ? (double)doneFiles / totalFiles : 0);
         NSString *name = currentName ? [NSString stringWithUTF8String:currentName] : @"";
@@ -1257,7 +1514,9 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 - (void)setSymbol:(NSString *)name;
 - (void)setBadgeCount:(NSInteger)count;
 @end
-@implementation DockButton
+@implementation DockButton {
+    CGFloat _lastIconSize;
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         _highlightView = [[UIView alloc] init];
@@ -1273,10 +1532,13 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
         _iconView.contentMode = UIViewContentModeCenter;
         _iconView.userInteractionEnabled = NO;
         [self addSubview:_iconView];
-        _label = HSLabel(@"", 10, UIFontWeightMedium, HSTextPrimary());
+        _label = HSLabel(@"", 11, UIFontWeightMedium, HSTextPrimary());
+        _label.adjustsFontSizeToFitWidth = YES;
+        _label.minimumScaleFactor = 0.8;
+        _label.numberOfLines = 1;
         _label.textAlignment = NSTextAlignmentCenter;
         _label.layer.shadowColor = UIColor.blackColor.CGColor;
-        _label.layer.shadowOpacity = 0.35;
+        _label.layer.shadowOpacity = HSGlassTier() >= 1 ? 0 : 0.35;
         _label.layer.shadowRadius = 4;
         _label.layer.shadowOffset = CGSizeMake(0, 1);
         _label.userInteractionEnabled = NO;
@@ -1296,6 +1558,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 }
 - (void)setSymbol:(NSString *)name {
     _symbolName = [name copy];
+    _lastIconSize = 0; // force one re-render at current size
     CGFloat size = self.bounds.size.width >= 68 ? 24
                  : (self.bounds.size.width <= 54 ? 20 : 22);
     self.iconView.image = HSSymbol(name, size, HSTextPrimary());
@@ -1314,13 +1577,19 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
     self.iconView.frame = CGRectMake((w - 32) / 2, h / 2 - iconSize / 2 - 8, 32, 32);
     self.label.frame = CGRectMake(0, h / 2 + 8, w, 13);
     self.badgeLabel.frame = CGRectMake(w - 22, 3, 18, 16);
-    if (self.symbolName) {
+    // v3.4: layout runs constantly; only touch the symbol when the
+    // size bucket actually changed (image itself is cached too).
+    if (self.symbolName && iconSize != _lastIconSize) {
+        _lastIconSize = iconSize;
         UIImage *img = HSSymbol(self.symbolName, iconSize, HSTextPrimary());
-        if (img && self.iconView.image != img) self.iconView.image = img;
+        if (img) self.iconView.image = img;
     }
 }
 - (void)setHighlighted:(BOOL)highlighted {
     [super setHighlighted:highlighted];
+    // v3.4: tactile tick on press-down (the tap handler no longer
+    // adds a second one on release).
+    if (highlighted) HSFeedbackSelection();
     // v3.3 glass under pressure: whole key squashes to 0.96, the glass
     // highlight blooms; release springs back with a slight overshoot.
     // Transform-only, so the >=48pt hit area (pointInside) is unchanged
@@ -1371,8 +1640,8 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 - (void)dockHandleDragEndedAtPoint:(CGPoint)pointInSuperview;
 @end
 
-// Collapsed star handle. Custom touch handling distinguishes tap (<=14pt,
-// <1.2s), drag (>14pt) and long-press hide (1.2s, v3.1: was 0.5s and
+// Collapsed star handle. Custom touch handling distinguishes tap (<=10pt,
+// <1.2s), drag (>10pt) and long-press hide (1.2s still, >6pt cancels; was 0.5s and
 // swallowed slow taps).
 @interface DockHandleView : UIView
 @property (nonatomic, weak) id<DockHandleDelegate> delegate;
@@ -1434,6 +1703,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     if (self.window) HSStartStarBreathing(self.starView);
+    else [self.starView.layer removeAnimationForKey:@"hsBreath"];
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     // Glass press feedback (visual only; tap/drag/long-press logic
@@ -1463,9 +1733,13 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     CGPoint p = [touches.anyObject locationInView:self.superview];
     CGFloat dist = hypot(p.x - _touchStart.x, p.y - _touchStart.y);
-    if (!_dragging && dist > 14) {
+    // v3.4 mis-touch guard: >6pt of movement means "not a still
+    // long-press" (cancel hide timer), >10pt means drag. Previously
+    // a slow 12pt drift could still fire long-press hide, and drag
+    // needed 14pt before the handle followed the finger.
+    if (dist > 6) [_longPressTimer invalidate];
+    if (!_dragging && dist > 10) {
         _dragging = YES;
-        [_longPressTimer invalidate];
         [self.delegate dockHandleDragBegan];
     }
     if (_dragging) [self.delegate dockHandleDragMovedToPoint:p];
@@ -1515,7 +1789,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 - (void)dockEdgeSwipedIn;
 @end
 
-// Transparent edge wake zone (16pt wide, handle Y ± 90pt). Only intercepts
+// Transparent edge wake zone (20pt wide, handle Y ± 90pt). Only intercepts
 // touches while active (faded / fully hidden); otherwise passes through.
 @interface DockEdgeView : UIView
 @property (nonatomic, weak) id<DockEdgeDelegate> delegate;
@@ -1549,7 +1823,10 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
     CGPoint p = [touches.anyObject locationInView:self.superview];
     CGFloat dx = p.x - _start.x, dy = p.y - _start.y;
     CGFloat inward = self.onLeftSide ? dx : -dx;
-    if (inward >= 24 && fabs(dx) > fabs(dy) * 1.5) {
+    // v3.4: 18pt inward (was 24) with a 1.2:1 direction ratio (was
+    // 1.5:1) — wakes reliably without stealing vertical page scrolls,
+    // which are dy-dominant and still rejected.
+    if (inward >= 18 && fabs(dx) > fabs(dy) * 1.2) {
         _swipeFired = YES;
         [self.delegate dockEdgeSwipedIn];
     }
@@ -1559,7 +1836,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
     CGPoint p = [touches.anyObject locationInView:self.superview];
     CGFloat dist = hypot(p.x - _start.x, p.y - _start.y);
     NSTimeInterval dt = NSDate.date.timeIntervalSince1970 - _startTime;
-    if (dist < 10 && dt < 0.3) [self.delegate dockEdgeTapped];
+    if (dist < 12 && dt < 0.35) [self.delegate dockEdgeTapped];
 }
 @end
 
@@ -1615,6 +1892,7 @@ typedef NS_ENUM(NSInteger, DockState) {
 // Dock
 @property (nonatomic, strong) DockHandleView *dockHandle;
 @property (nonatomic, strong) UIView *dockCapsule;
+@property (nonatomic, strong) UIScrollView *dockScroll;
 @property (nonatomic, strong) DockEdgeView *dockEdge;
 @property (nonatomic, strong) UIView *dockTeachLight;
 @property (nonatomic, strong) NSArray<DockButton *> *dockButtons;
@@ -1636,6 +1914,9 @@ typedef NS_ENUM(NSInteger, DockState) {
 @property (nonatomic, strong) UIView *findBar;
 @property (nonatomic, strong) UITextField *findField;
 @property (nonatomic, strong) UILabel *domainPill;
+@property (nonatomic, strong) UIView *suspendedBar;
+@property (nonatomic, strong) UIScrollView *suspendedScroll;
+@property (nonatomic, strong) UILabel *suspendedTitleLabel;
 
 // Profiles / import API used by child VCs
 - (NSDictionary *)currentProfile;
@@ -1653,6 +1934,10 @@ typedef NS_ENUM(NSInteger, DockState) {
 - (void)loadGuideHomePage;
 - (void)clearSavedPageStateForProfileID:(NSString *)pid;
 - (void)resumeCurrentSite;
+// v3.4 suspended-page previews (snapshot cards on Home)
+- (void)refreshSuspendedPreviews;
+- (void)clearSuspendedStateForProfileID:(NSString *)pid;
+- (NSString *)suspendedPreviewPathForProfileID:(NSString *)pid;
 - (void)flushPageDataWithReason:(NSString *)reason
             blurActiveElement:(BOOL)blur
                    completion:(void (^)(void))completion;
@@ -1733,6 +2018,7 @@ static void HSRegisterDefaults(void) {
         kAllowHTTP: @YES,
         kSPAFallback: @YES,
         kCrossOriginIsolation: @NO,
+        kGlassQuality: @0, // auto
     }];
 }
 
@@ -1764,6 +2050,9 @@ static void HSRegisterDefaults(void) {
     BOOL _coldStartHomePending; // cold start lands on Home, not last page
     BOOL _flushInProgress;
     NSMutableArray<void (^)(void)> *_flushWaiters;
+    NSTimeInterval _lastBackgroundFlushTime;
+    NSString *_suspendedSignature;
+    NSCache<NSString *, UIImage *> *_suspendedThumbCache;
 }
 
 #pragma mark Status bar / orientation
@@ -1861,7 +2150,11 @@ static void HSRegisterDefaults(void) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:meta
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
-    [data writeToFile:path atomically:YES];
+    // v3.4 cold start: identical meta is not rewritten (was one
+    // atomic write per profile on every launch).
+    NSData *existing = [NSData dataWithContentsOfFile:path];
+    if (data && ![existing isEqualToData:data])
+        [data writeToFile:path atomically:YES];
 }
 - (void)loadProfiles {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -1933,22 +2226,42 @@ static void HSRegisterDefaults(void) {
     BOOL currentExists = NO;
     for (NSDictionary *p in self.profiles) {
         if ([p[@"id"] isEqualToString:self.currentProfileID]) currentExists = YES;
-        [fm createDirectoryAtPath:[self wwwDirectoryForProfileID:p[@"id"]]
-            withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *www = [self wwwDirectoryForProfileID:p[@"id"]];
+        if (![fm fileExistsAtPath:www])
+            [fm createDirectoryAtPath:www
+                withIntermediateDirectories:YES attributes:nil error:nil];
         [self writeProfileMeta:p];
-        // Clean orphan staging/old dirs from interrupted imports.
-        NSString *profileDir = [self profileDirectoryForID:p[@"id"]];
-        for (NSString *entry in [fm contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
-            if ([entry hasPrefix:@".staging-"] || [entry hasPrefix:@".www-old-"] ||
-                [entry hasPrefix:@".sync-tmp"]) {
-                [fm removeItemAtPath:[profileDir stringByAppendingPathComponent:entry]
-                               error:nil];
+    }
+    // v3.4: orphan staging cleanup off the launch path (directory
+    // scan + recursive delete per profile used to block first frame).
+    {
+        NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+        for (NSDictionary *p in self.profiles)
+            [dirs addObject:[self profileDirectoryForID:p[@"id"]]];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSFileManager *bg = NSFileManager.defaultManager;
+            for (NSString *profileDir in dirs) {
+                for (NSString *entry in
+                     [bg contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
+                    if ([entry hasPrefix:@".staging-"] ||
+                        [entry hasPrefix:@".www-old-"] ||
+                        [entry hasPrefix:@".sync-tmp"]) {
+                        [bg removeItemAtPath:
+                            [profileDir stringByAppendingPathComponent:entry]
+                                       error:nil];
+                    }
+                }
             }
-        }
+        });
     }
     if (!currentExists) self.currentProfileID = self.profiles.firstObject[@"id"];
     [self saveProfiles];
-    [self cleanupOrphanDataStores];
+    // Orphan data-store GC is not needed for first frame; defer it.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self cleanupOrphanDataStores];
+    });
 }
 // Borrowed from WebSpace's container GC idea (MIT): reconcile persisted
 // data stores against live profiles, delete orphans. Best-effort, iOS 17+.
@@ -2016,7 +2329,9 @@ static void HSRegisterDefaults(void) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:root
                                                    options:NSJSONWritingPrettyPrinted
                                                      error:nil];
-    [data writeToFile:[self profilesFilePath] atomically:YES];
+    NSData *existing = [NSData dataWithContentsOfFile:[self profilesFilePath]];
+    if (data && ![existing isEqualToData:data])
+        [data writeToFile:[self profilesFilePath] atomically:YES];
 }
 - (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name {
     if (name.length == 0) return;
@@ -2027,6 +2342,8 @@ static void HSRegisterDefaults(void) {
         }
     }
     [self saveProfiles];
+    _suspendedSignature = nil;
+    [self refreshSuspendedPreviews];
     if ([profile[@"id"] isEqualToString:self.currentProfileID] && self.guideShowing) {
         [self loadCurrentProfilePage];
     }
@@ -2079,6 +2396,9 @@ static void HSRegisterDefaults(void) {
     }
     [self saveProfiles];
     [self updateDockBadge];
+    [_suspendedThumbCache removeObjectForKey:pid];
+    _suspendedSignature = nil;
+    [self refreshSuspendedPreviews];
     HSLog(NSLocalizedString(@"删除配置 %@", nil), pid);
     if (completion) completion();
 }
@@ -2133,6 +2453,7 @@ static void HSRegisterDefaults(void) {
                 [p removeObjectForKey:@"lastURL"];
             }
         }
+        [self clearSuspendedStateForProfileID:pid];
         [self clearSavedPageStateForProfileID:pid];
         [self saveProfiles];
         [self showToast:NSLocalizedString(@"已恢复上一版站点（再恢复一次可换回）", nil) success:YES];
@@ -2203,6 +2524,11 @@ static void HSRegisterDefaults(void) {
     }
     [store removeDataOfTypes:types modifiedSince:NSDate.distantPast completionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (allData) {
+                [self clearSuspendedStateForProfileID:pid];
+                [self saveProfiles];
+                [self refreshSuspendedPreviews];
+            }
             [self showToast:allData ? NSLocalizedString(@"已清除该配置全部网站数据（登录状态已退出）", nil)
                                     : NSLocalizedString(@"已清除该配置缓存（登录状态保留）", nil) success:YES];
             if (allData && [pid isEqualToString:self.currentProfileID]) {
@@ -2253,7 +2579,9 @@ static void HSRegisterDefaults(void) {
         if (![fm copyItemAtPath:sourceIndex toPath:dest error:&error]) return NO;
     }
     _v1SyncSignature = signature;
-    [self saveProfiles];
+    // May run on a utility queue (v3.4); profile index writes stay
+    // on the main thread.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self saveProfiles]; });
     return [self.currentProfileID isEqualToString:defaultID];
 }
 
@@ -2271,7 +2599,8 @@ static void HSRegisterDefaults(void) {
             HSLog(NSLocalizedString(@"检测到上次崩溃/异常记录，见「设置 → 操作日志」顶部", nil));
         }
         [defaults setBool:YES forKey:@"shell.sessionRunning"];
-        [defaults synchronize];
+        // No synchronize on the launch path (v3.4); backgrounding
+        // still synchronizes, and defaults flush periodically.
     }
     self.view.backgroundColor = HSBgBase();
     HSApplyMaxContentSize(self.view);
@@ -2283,9 +2612,13 @@ static void HSRegisterDefaults(void) {
     self.guideToken = [NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-"
                                                                         withString:@""];
     [self loadProfiles];
-    [self syncV1DocumentsIfNeeded];
+    // v3.4: v1 Documents sync (recursive signature scan + possible
+    // whole-tree copy) no longer blocks first frame on the main
+    // thread. appDidBecomeActive runs it on a utility queue right
+    // after launch and refreshes Home when it lands.
     [self installChrome];
     [self installDock];
+    [self installSuspendedBar];
     // Cold start (process was killed / first launch): land on the
     // guide/profile Home page, never auto-jump back into the last
     // HTML page. Data stays; Home offers continue-last-page.
@@ -2308,10 +2641,14 @@ static void HSRegisterDefaults(void) {
                name:UIKeyboardWillHideNotification object:nil];
     [nc addObserver:self selector:@selector(windowDidBecomeVisible:)
                name:UIWindowDidBecomeVisibleNotification object:nil];
-    // Background audio session so web music keeps playing when locked.
-    AVAudioSession *session = AVAudioSession.sharedInstance;
-    [session setCategory:AVAudioSessionCategoryPlayback
-             withOptions:AVAudioSessionCategoryOptionMixWithOthers error:nil];
+    // Background audio session so web music keeps playing when
+    // locked; category setup deferred past first frame (v3.4).
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [AVAudioSession.sharedInstance
+            setCategory:AVAudioSessionCategoryPlayback
+            withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                  error:nil];
+    });
     UIApplication.sharedApplication.idleTimerDisabled =
         [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwake];
     HSLog(NSLocalizedString(@"v3 启动，配置 %lu 个，当前 %@", nil), (unsigned long)self.profiles.count,
@@ -2368,12 +2705,17 @@ static void HSRegisterDefaults(void) {
             [self wwwDirectoryForProfileID:self.currentProfileID]);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (v1Changed) {
-                [self loadCurrentProfilePage];
+                // Cold start must stay on Home (v3.4 async sync):
+                // refresh the guide so resume/suspended cards appear
+                // instead of jumping straight into the site.
+                if (self.guideShowing) [self loadGuideHomePage];
+                else [self loadCurrentProfilePage];
                 [self showToast:NSLocalizedString(@"已同步「文件」App 里更新的站点", nil) success:YES];
                 _wwwSignature = sig;
                 return;
             }
             if (sig && _wwwSignature && ![sig isEqualToString:_wwwSignature] &&
+                !self.guideShowing &&
                 [self.webView.URL.scheme isEqualToString:@"app"]) {
                 [self loadCurrentProfilePage];
                 [self showToast:NSLocalizedString(@"站点文件已在外部更新，已重新加载", nil) success:YES];
@@ -2385,6 +2727,8 @@ static void HSRegisterDefaults(void) {
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
     [NSURLCache.sharedURLCache removeAllCachedResponses];
+    [HSSymbolCache() removeAllObjects];
+    [_suspendedThumbCache removeAllObjects];
     HSLog(NSLocalizedString(@"内存警告：已清 URL 缓存", nil));
 }
 - (void)keyboardWillChangeFrame:(NSNotification *)note {
@@ -2445,14 +2789,22 @@ static void HSRegisterDefaults(void) {
     "url:d.url||location.href});return Promise.resolve();};}}catch(e){}"
     // clipboard polyfill (custom scheme may not be a secure context)
     "try{if(!navigator.clipboard||!navigator.clipboard.writeText){"
-    "var clip={writeText:function(t){post({action:'clipboardWrite',text:String(t)});"
-    "return Promise.resolve();},"
-    "readText:function(){return new Promise(function(res,rej){"
-    "window.__shellClipResolve=res;window.__shellClipReject=rej;"
-    "post({action:'clipboardRead'});"
-    "setTimeout(function(){if(window.__shellClipReject){window.__shellClipReject("
-    "new Error('clipboard timeout'));window.__shellClipResolve=null;"
-    "window.__shellClipReject=null;}},15000);});}};"
+    // v3.4: writeText/readText wait for the native receipt (by id,
+    // so concurrent calls do not clobber each other); a failed or
+    // unanswered write now rejects instead of silently resolving.
+    "window.__shellClipPending={};window.__shellClipSeq=0;"
+    "window.__shellClipDone=function(id,ok,value){"
+    "var p=window.__shellClipPending[id];if(!p)return;"
+    "delete window.__shellClipPending[id];"
+    "if(ok)p.res(value);else p.rej(new Error(value||'clipboard denied'));};"
+    "function clipCall(action,extra,timeout){return new Promise(function(res,rej){"
+    "var id=++window.__shellClipSeq;"
+    "window.__shellClipPending[id]={res:res,rej:rej};"
+    "var m={action:action,id:id};for(var k in extra)m[k]=extra[k];post(m);"
+    "setTimeout(function(){window.__shellClipDone(id,false,'clipboard timeout');},timeout);});}"
+    "var clip={writeText:function(t){"
+    "return clipCall('clipboardWrite',{text:String(t)},5000).then(function(){return undefined;});},"
+    "readText:function(){return clipCall('clipboardRead',{},15000);}};"
     "try{Object.defineProperty(navigator,'clipboard',{value:clip,configurable:true});}"
     "catch(e){navigator.clipboard=clip;}}}catch(e){}"
     // window.print bridge
@@ -2487,8 +2839,27 @@ static void HSRegisterDefaults(void) {
     "if(i>=0){window.__shellGeoPending.splice(i,1);cb();}},12000);}"
     "navigator.geolocation.getCurrentPosition=function(ok,err,opts){"
     "gate(function(){origGet(ok,err,opts);});};"
+    // v3.4: return a real placeholder id immediately; map it to the
+    // engine id once the permission gate opens, and forward
+    // clearWatch (previously watchPosition always returned 0 and
+    // clearWatch could never stop the watch).
+    "var origClear=navigator.geolocation.clearWatch"
+    "?navigator.geolocation.clearWatch.bind(navigator.geolocation):function(){};"
+    "window.__shellWatches={};window.__shellWatchSeq=0;"
     "navigator.geolocation.watchPosition=function(ok,err,opts){"
-    "var id=0;gate(function(){id=origWatch(ok,err,opts);});return 0;};"
+    "var pid=++window.__shellWatchSeq;"
+    "var entry={real:null,cancelled:false};"
+    "window.__shellWatches[pid]=entry;"
+    "gate(function(){var rid=origWatch(ok,err,opts);entry.real=rid;"
+    "if(entry.cancelled){try{origClear(rid);}catch(e){}"
+    "delete window.__shellWatches[pid];}});"
+    "return pid;};"
+    "navigator.geolocation.clearWatch=function(id){"
+    "var entry=window.__shellWatches[id];"
+    "if(!entry){try{origClear(id);}catch(e){}return;}"
+    "entry.cancelled=true;"
+    "if(entry.real!=null){try{origClear(entry.real);}catch(e){}"
+    "delete window.__shellWatches[id];}};"
     "}}catch(e){}"
     // blob/data download links -> native save
     "try{document.addEventListener('click',function(e){"
@@ -2530,8 +2901,20 @@ static void HSRegisterDefaults(void) {
     self.schemeHandler.crossOriginIsolation = [defaults boolForKey:kCrossOriginIsolation];
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
+    // v3.4: one shared process pool so profile switches / popups can
+    // reuse a warm WebContent process instead of cold-spawning one.
+    // Storage isolation is governed by websiteDataStore below
+    // (per-profile on iOS 17+), not by the pool.
+    static WKProcessPool *sharedPool;
+    static dispatch_once_t poolOnce;
+    dispatch_once(&poolOnce, ^{ sharedPool = [[WKProcessPool alloc] init]; });
+    config.processPool = sharedPool;
     [config setURLSchemeHandler:self.schemeHandler forURLScheme:@"app"];
+    config.suppressesIncrementalRendering = NO; // first paint ASAP
     config.allowsInlineMediaPlayback = YES;
+    config.allowsAirPlayForMediaPlayback = YES;
+    if ([config respondsToSelector:@selector(setUpgradeKnownHostsToHTTPS:)])
+        config.upgradeKnownHostsToHTTPS = YES;
     config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
     if ([config respondsToSelector:@selector(setAllowsPictureInPictureMediaPlayback:)]) {
         config.allowsPictureInPictureMediaPlayback = YES;
@@ -2545,7 +2928,14 @@ static void HSRegisterDefaults(void) {
     if ([config.preferences respondsToSelector:@selector(setElementFullscreenEnabled:)]) {
         [config.preferences setValue:@YES forKey:@"elementFullscreenEnabled"];
     }
-    config.dataDetectorTypes = WKDataDetectorTypeAll;
+    // Data detectors scan the whole page; scale with perf tier.
+    NSInteger tier = HSGlassTier();
+    config.dataDetectorTypes = tier >= 2 ? WKDataDetectorTypeNone
+        : (tier == 1 ? (WKDataDetectorTypePhoneNumber | WKDataDetectorTypeLink)
+                     : WKDataDetectorTypeAll);
+    if ([config.preferences respondsToSelector:
+            @selector(setFraudulentWebsiteWarningEnabled:)])
+        config.preferences.fraudulentWebsiteWarningEnabled = YES;
     // Separate storage per profile. Warm the default store first: WebKit
     // can crash on cold-start identifier stores (WebSpace container note).
     (void)WKWebsiteDataStore.defaultDataStore;
@@ -2697,6 +3087,20 @@ static void HSRegisterDefaults(void) {
                    completion:(void (^)(void))completion {
     [self saveInteractionState];
     [self saveProfiles];
+    // v3.4: resign-active and enter-background fire back-to-back
+    // with the same reason; the second JS flush within 2s is pure
+    // duplicate work (save hook + form snapshot + cookie enum).
+    // Interaction state/profiles above are still saved, and every
+    // other reason (exit/switch/back/...) always flushes fully.
+    BOOL backgroundReason = [reason isEqualToString:
+        NSLocalizedString(@"切到后台", nil)];
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (backgroundReason && _lastBackgroundFlushTime > 0 &&
+        now - _lastBackgroundFlushTime < 2.0) {
+        if (completion) completion();
+        return;
+    }
+    if (backgroundReason) _lastBackgroundFlushTime = now;
     [NSUserDefaults.standardUserDefaults synchronize];
     if (!self.webView || self.guideShowing) {
         if (completion) completion();
@@ -2858,7 +3262,17 @@ static void HSRegisterDefaults(void) {
     self.schemeHandler.guideHasSite = hasSite;
     self.schemeHandler.guideSuspended = [self.currentProfile[@"suspended"] boolValue];
     self.schemeHandler.expectedHost = [self hostForProfileID:self.currentProfileID];
-    _wwwSignature = DirectorySignature(www);
+    // v3.4: recursive signature scan off the main thread.
+    {
+        NSString *pid = self.currentProfileID;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSString *sig = DirectorySignature(www);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([pid isEqualToString:self.currentProfileID])
+                    _wwwSignature = sig;
+            });
+        });
+    }
     NSDictionary *profile = self.currentProfile;
     NSData *state = profile[@"interactionState"];
     if (![state isKindOfClass:NSData.class]) {
@@ -2889,6 +3303,7 @@ static void HSRegisterDefaults(void) {
                cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
            timeoutInterval:30]];
     }
+    [self refreshSuspendedPreviews];
     [self dockScheduleAfterLoad];
 }
 - (void)dockScheduleAfterLoad {
@@ -2926,6 +3341,7 @@ static void HSRegisterDefaults(void) {
     [self setDockState:DockStateBright animated:YES];
     [_dockTimer invalidate];
     [self updateDockButtons];
+    [self refreshSuspendedPreviews];
 }
 // Exit choice (v3.3.1): Suspend keeps the exact page state for
 // one-tap resume from Home; Direct exit closes the page (restore
@@ -2940,28 +3356,38 @@ static void HSRegisterDefaults(void) {
     if (_exitInProgress) return;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:NSLocalizedString(@"退出当前页面？", nil)
-        message:NSLocalizedString(@"挂起：保留当前页面状态，回主界面可一键恢复继续。直接退出：关闭当前页面，数据落盘保留，下次从配置重新打开。", nil)
+        message:NSLocalizedString(@"挂起（推荐）：保留当前页面状态，回主界面看预览卡片一键恢复。\n直接退出：关闭当前页面，数据落盘保留，下次从配置重新打开。", nil)
         preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction
-        actionWithTitle:NSLocalizedString(@"挂起", nil)
+        actionWithTitle:NSLocalizedString(@"挂起（推荐）", nil)
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             __strong typeof(weakSelf) self2 = weakSelf;
             if (!self2) return;
+            NSTimeInterval suspendedAt = NSDate.date.timeIntervalSince1970;
+            NSString *title = self2.webView.title;
+            if (!title.length) title = self2.webView.URL.host;
+            if (!title.length) title = self2.currentProfile[@"name"];
             for (NSMutableDictionary *p in self2.profiles) {
                 if ([p[@"id"] isEqualToString:self2.currentProfileID]) {
                     p[@"suspended"] = @YES;
-                    p[@"suspendedAt"] = @(NSDate.date.timeIntervalSince1970);
+                    p[@"suspendedAt"] = @(suspendedAt);
+                    if (title.length) p[@"suspendedTitle"] = title;
                 }
             }
             [self2 saveProfiles];
+            // Async snapshot for the Home preview card; suspending
+            // itself does not wait for it.
+            [self2 captureSuspendedSnapshotForProfileID:self2.currentProfileID
+                                           suspendedAt:suspendedAt];
+            HSFeedbackImpact(UIImpactFeedbackStyleSoft);
             HSLog(NSLocalizedString(@"挂起当前页面并回主界面", nil));
             [self2 exitToHomeWithMessage:
                 NSLocalizedString(@"已挂起，主界面可一键恢复继续", nil)];
         }]];
     [alert addAction:[UIAlertAction
         actionWithTitle:NSLocalizedString(@"直接退出", nil)
-        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
             __strong typeof(weakSelf) self2 = weakSelf;
             if (!self2 || self2->_exitInProgress) return;
             self2->_exitInProgress = YES;
@@ -2975,10 +3401,9 @@ static void HSRegisterDefaults(void) {
                     if ([p[@"id"] isEqualToString:self3.currentProfileID]) {
                         [p removeObjectForKey:@"interactionState"];
                         [p removeObjectForKey:@"lastURL"];
-                        [p removeObjectForKey:@"suspended"];
-                        [p removeObjectForKey:@"suspendedAt"];
                     }
                 }
+                [self3 clearSuspendedStateForProfileID:self3.currentProfileID];
                 [self3 clearSavedPageStateForProfileID:self3.currentProfileID];
                 [self3 saveProfiles];
                 [self3 loadGuideHomePage];
@@ -2988,10 +3413,12 @@ static void HSRegisterDefaults(void) {
     [alert addAction:[UIAlertAction
         actionWithTitle:NSLocalizedString(@"取消", nil)
         style:UIAlertActionStyleCancel handler:nil]];
+    // iPad popover anchors to the dock handle (the trigger).
     alert.popoverPresentationController.sourceView = self.view;
     alert.popoverPresentationController.sourceRect =
-        CGRectMake(CGRectGetMidX(self.view.bounds),
-                   CGRectGetMaxY(self.view.bounds) - 1, 1, 1);
+        self.dockHandle ? self.dockHandle.frame
+        : CGRectMake(CGRectGetMidX(self.view.bounds),
+                     CGRectGetMaxY(self.view.bounds) - 1, 1, 1);
     [self presentAlertQueued:alert];
 }
 - (void)exitToHome {
@@ -3025,16 +3452,362 @@ static void HSRegisterDefaults(void) {
         return;
     }
     HSLog(NSLocalizedString(@"从主页打开当前站点（恢复上次页面）", nil));
-    for (NSMutableDictionary *p in self.profiles) {
-        if ([p[@"id"] isEqualToString:self.currentProfileID] &&
-            [p[@"suspended"] boolValue]) {
-            [p removeObjectForKey:@"suspended"];
-            [p removeObjectForKey:@"suspendedAt"];
-            [self saveProfiles];
-        }
+    if ([self.currentProfile[@"suspended"] boolValue]) {
+        [self clearSuspendedStateForProfileID:self.currentProfileID];
+        [self saveProfiles];
     }
+    self.suspendedBar.hidden = YES;
+    [self animateWebTransitionFromRight:NO];
     [self loadCurrentProfilePage];
     [self showToast:NSLocalizedString(@"已回到上次页面", nil) success:YES];
+}
+#pragma mark Suspended-page previews (v3.4)
+// On suspend, the current page is snapshotted asynchronously
+// (WKWebView takeSnapshot) and stored as a capped-size JPEG inside
+// the profile directory: local only, excluded from backup, never
+// exported (profile export packs www/ only) and never uploaded.
+// Home shows one liquid-glass card per suspended profile (thumb,
+// page title, profile name, suspended time); tap resumes, the
+// close button discards that suspended page. Snapshot + suspended
+// state are cleaned on resume, close, direct exit, site reset /
+// restore / overwrite import, clear-all-data and profile deletion.
+- (NSString *)suspendedPreviewPathForProfileID:(NSString *)pid {
+    return [[self profileDirectoryForID:pid]
+        stringByAppendingPathComponent:@"suspended-preview.jpg"];
+}
+- (void)clearSuspendedStateForProfileID:(NSString *)pid {
+    if (!pid.length) return;
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:pid]) {
+            [p removeObjectForKey:@"suspended"];
+            [p removeObjectForKey:@"suspendedAt"];
+            [p removeObjectForKey:@"suspendedTitle"];
+        }
+    }
+    [NSFileManager.defaultManager
+        removeItemAtPath:[self suspendedPreviewPathForProfileID:pid]
+                   error:nil];
+    [_suspendedThumbCache removeObjectForKey:pid];
+    _suspendedSignature = nil;
+}
+- (void)captureSuspendedSnapshotForProfileID:(NSString *)pid
+                                 suspendedAt:(NSTimeInterval)suspendedAt {
+    if (!self.webView || self.guideShowing) return;
+    WKSnapshotConfiguration *cfg = [[WKSnapshotConfiguration alloc] init];
+    cfg.rect = self.webView.bounds;
+    // Cap the render width; the card is ~152pt wide, 360pt is >2x.
+    cfg.snapshotWidth = @(MIN(360.0, MAX(1.0, self.webView.bounds.size.width)));
+    cfg.afterScreenUpdates = NO;
+    NSString *path = [self suspendedPreviewPathForProfileID:pid];
+    __weak typeof(self) weakSelf = self;
+    // Async by design: suspending never waits for the snapshot.
+    [self.webView takeSnapshotWithConfiguration:cfg
+        completionHandler:^(UIImage *image, NSError *error) {
+        if (!image) {
+            HSLog(NSLocalizedString(@"挂起预览快照失败：%@", nil),
+                  error.localizedDescription ?: NSLocalizedString(@"未知错误", nil));
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            // Downscale to <=480px wide, <=720px tall (top crop),
+            // JPEG with a size ceiling; re-encode smaller if needed.
+            CGFloat scale = MIN(1.0, 480.0 / MAX(1.0, image.size.width));
+            CGSize size = CGSizeMake(image.size.width * scale,
+                                     MIN(720.0, image.size.height * scale));
+            UIGraphicsImageRendererFormat *format =
+                [[UIGraphicsImageRendererFormat alloc] init];
+            format.scale = 1;
+            format.opaque = YES;
+            UIGraphicsImageRenderer *renderer =
+                [[UIGraphicsImageRenderer alloc] initWithSize:size
+                                                       format:format];
+            UIImage *thumb = [renderer imageWithActions:
+                ^(UIGraphicsImageRendererContext *ctx) {
+                [image drawInRect:CGRectMake(0, 0,
+                    image.size.width * scale, image.size.height * scale)];
+            }];
+            NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.72);
+            if (jpeg.length > 160 * 1024)
+                jpeg = UIImageJPEGRepresentation(thumb, 0.52);
+            if (!jpeg.length) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) self2 = weakSelf;
+                if (!self2) return;
+                // Discard if the page was resumed/closed/re-suspended
+                // while the snapshot was in flight.
+                NSDictionary *profile = [self2 profileWithID:pid];
+                if (![profile[@"suspended"] boolValue] ||
+                    fabs([profile[@"suspendedAt"] doubleValue] - suspendedAt) > 0.01)
+                    return;
+                if ([jpeg writeToFile:path atomically:YES]) {
+                    [NSFileManager.defaultManager
+                        setAttributes:@{NSFileProtectionKey:
+                            NSFileProtectionCompleteUntilFirstUserAuthentication}
+                        ofItemAtPath:path error:nil];
+                    NSURL *url = [NSURL fileURLWithPath:path];
+                    [url setResourceValue:@YES
+                                   forKey:NSURLIsExcludedFromBackupKey
+                                    error:nil];
+                    [self2->_suspendedThumbCache removeObjectForKey:pid];
+                    self2->_suspendedSignature = nil;
+                    [self2 refreshSuspendedPreviews];
+                    HSLog(NSLocalizedString(@"挂起预览已保存（%@）", nil),
+                          HSByteString(jpeg.length));
+                }
+            });
+        });
+    }];
+}
+- (void)installSuspendedBar {
+    self.suspendedBar = [[UIView alloc] init];
+    self.suspendedBar.hidden = YES;
+    self.suspendedTitleLabel = HSLabel(
+        NSLocalizedString(@"挂起的页面", nil), 13, UIFontWeightSemibold,
+        HSTextPrimary());
+    [self.suspendedBar addSubview:self.suspendedTitleLabel];
+    self.suspendedScroll = [[UIScrollView alloc] init];
+    self.suspendedScroll.showsHorizontalScrollIndicator = NO;
+    self.suspendedScroll.alwaysBounceHorizontal = YES;
+    [self.suspendedBar addSubview:self.suspendedScroll];
+    [self.view addSubview:self.suspendedBar];
+}
+- (void)layoutSuspendedBar {
+    if (!self.suspendedBar || self.suspendedBar.hidden) return;
+    CGRect safe = [self dockSafeRect];
+    CGFloat height = 166;
+    CGFloat leftInset = [self dockOnLeft] ? 76 : 16;
+    CGFloat rightInset = [self dockOnLeft] ? 16 : 76;
+    CGFloat width = MAX(0, self.view.bounds.size.width - leftInset - rightInset);
+    self.suspendedBar.frame = CGRectMake(
+        leftInset, safe.origin.y + safe.size.height - height - 8,
+        width, height);
+    self.suspendedTitleLabel.frame = CGRectMake(4, 0, width - 8, 20);
+    self.suspendedScroll.frame = CGRectMake(0, 24, width, height - 24);
+}
+- (NSArray<NSDictionary *> *)suspendedProfiles {
+    NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
+    for (NSDictionary *p in self.profiles)
+        if ([p[@"suspended"] boolValue]) [list addObject:p];
+    [list sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                   NSDictionary *b) {
+        NSTimeInterval ta = [a[@"suspendedAt"] doubleValue];
+        NSTimeInterval tb = [b[@"suspendedAt"] doubleValue];
+        return ta < tb ? NSOrderedDescending
+             : (ta > tb ? NSOrderedAscending : NSOrderedSame);
+    }];
+    return list;
+}
+- (void)refreshSuspendedPreviews {
+    if (!self.suspendedBar) return;
+    NSArray<NSDictionary *> *list = self.guideShowing
+        ? [self suspendedProfiles] : @[];
+    if (list.count == 0) {
+        self.suspendedBar.hidden = YES;
+        _suspendedSignature = nil;
+        return;
+    }
+    NSMutableString *sig = [NSMutableString string];
+    for (NSDictionary *p in list) {
+        NSString *path = [self suspendedPreviewPathForProfileID:p[@"id"]];
+        BOOL hasThumb = [NSFileManager.defaultManager fileExistsAtPath:path];
+        [sig appendFormat:@"%@|%.0f|%@|%@|%d;", p[@"id"],
+         [p[@"suspendedAt"] doubleValue], p[@"suspendedTitle"] ?: @"",
+         p[@"name"] ?: @"", hasThumb];
+    }
+    [sig appendFormat:@"dark=%d",
+     self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark];
+    BOOL wasHidden = self.suspendedBar.hidden;
+    self.suspendedBar.hidden = NO;
+    if ([sig isEqualToString:_suspendedSignature]) {
+        [self layoutSuspendedBar];
+        return;
+    }
+    _suspendedSignature = [sig copy];
+    if (!_suspendedThumbCache) {
+        _suspendedThumbCache = [[NSCache alloc] init];
+        _suspendedThumbCache.countLimit = 12;
+    }
+    for (UIView *sub in [self.suspendedScroll.subviews copy])
+        [sub removeFromSuperview];
+    self.suspendedTitleLabel.text = [NSString stringWithFormat:
+        NSLocalizedString(@"挂起的页面（%lu）", nil),
+        (unsigned long)list.count];
+    // v3.4 card hierarchy (design panel + user snapshot request):
+    // thumbnail left; right column = 已挂起·相对时间 micro label,
+    // title, config, 继续 primary + 放弃 text button. Whole card tap
+    // also resumes. Buttons are 44pt tall.
+    CGFloat cardW = 304, cardH = 136, gap = 12;
+    CGFloat x = 2;
+    for (NSDictionary *p in list) {
+        NSString *pid = p[@"id"];
+        UIView *card = [[UIView alloc] initWithFrame:
+            CGRectMake(x, 2, cardW, cardH)];
+        HSInstallGlassBackground(card, 24,
+                                 UIBlurEffectStyleSystemMaterial);
+        NSString *title = [p[@"suspendedTitle"] length]
+            ? p[@"suspendedTitle"] : (p[@"name"] ?: @"");
+        NSString *when = HSRelativeTime([p[@"suspendedAt"] doubleValue]);
+        card.isAccessibilityElement = NO;
+        objc_setAssociatedObject(card, "suspendedProfileID", pid,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(suspendedCardTapped:)];
+        [card addGestureRecognizer:tap];
+        UIImageView *thumbView = [[UIImageView alloc]
+            initWithFrame:CGRectMake(8, 8, 84, cardH - 16)];
+        thumbView.contentMode = UIViewContentModeScaleAspectFill;
+        thumbView.clipsToBounds = YES;
+        thumbView.layer.cornerRadius = 16;
+        thumbView.layer.cornerCurve = kCACornerCurveContinuous;
+        thumbView.backgroundColor = HSCardStrong();
+        thumbView.isAccessibilityElement = NO;
+        UIImage *thumb = [_suspendedThumbCache objectForKey:pid];
+        if (!thumb) {
+            thumb = [UIImage imageWithContentsOfFile:
+                        [self suspendedPreviewPathForProfileID:pid]];
+            if (thumb) [_suspendedThumbCache setObject:thumb forKey:pid];
+        }
+        thumbView.image = thumb ?: HSStarImage();
+        if (!thumb) thumbView.contentMode = UIViewContentModeScaleAspectFit;
+        [card addSubview:thumbView];
+        CGFloat tx = 104, tw = cardW - tx - 12;
+        UILabel *micro = HSLabel([NSString stringWithFormat:
+            NSLocalizedString(@"已挂起 · %@", nil), when],
+            11, UIFontWeightBold, HSMintDeep());
+        micro.numberOfLines = 1;
+        micro.frame = CGRectMake(tx, 10, tw, 16);
+        [card addSubview:micro];
+        UILabel *titleLabel = HSLabel(title, 16, UIFontWeightSemibold,
+                                      HSTextPrimary());
+        titleLabel.numberOfLines = 2;
+        titleLabel.frame = CGRectMake(tx, 28, tw, 40);
+        [card addSubview:titleLabel];
+        UILabel *meta = HSLabel(p[@"name"] ?: @"",
+                                13, UIFontWeightRegular, HSTextSecondary());
+        meta.numberOfLines = 1;
+        meta.frame = CGRectMake(tx, 70, tw, 18);
+        [card addSubview:meta];
+        UIButton *resume = [UIButton buttonWithType:UIButtonTypeSystem];
+        [resume setTitle:NSLocalizedString(@"继续", nil)
+                forState:UIControlStateNormal];
+        [resume setTitleColor:HSCreamInk() forState:UIControlStateNormal];
+        resume.titleLabel.font = [UIFont systemFontOfSize:15
+                                                   weight:UIFontWeightBold];
+        resume.backgroundColor = HSCream();
+        resume.layer.cornerRadius = 22;
+        resume.layer.cornerCurve = kCACornerCurveContinuous;
+        resume.frame = CGRectMake(tx, cardH - 52, 84, 44);
+        resume.accessibilityLabel = [NSString stringWithFormat:
+            NSLocalizedString(@"已挂起，%@，%@，%@，点按继续", nil),
+            title, p[@"name"] ?: @"", when];
+        objc_setAssociatedObject(resume, "suspendedProfileID", pid,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [resume addTarget:self action:@selector(suspendedResumeTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:resume];
+        UIButton *abandon = [UIButton buttonWithType:UIButtonTypeSystem];
+        [abandon setTitle:NSLocalizedString(@"放弃挂起", nil)
+                 forState:UIControlStateNormal];
+        [abandon setTitleColor:HSTextSecondary()
+                      forState:UIControlStateNormal];
+        abandon.titleLabel.font = [UIFont systemFontOfSize:14
+                                                    weight:UIFontWeightMedium];
+        abandon.frame = CGRectMake(tx + 92, cardH - 52, 76, 44);
+        abandon.accessibilityLabel = NSLocalizedString(@"放弃这个挂起页面（站点与数据保留）", nil);
+        objc_setAssociatedObject(abandon, "suspendedProfileID", pid,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
+        [abandon addTarget:self action:@selector(suspendedCloseTapped:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [card addSubview:abandon];
+        [self.suspendedScroll addSubview:card];
+        x += cardW + gap;
+    }
+    self.suspendedScroll.contentSize = CGSizeMake(MAX(x - gap + 2, 0), cardH + 4);
+    [self layoutSuspendedBar];
+    [self bringChromeToFront];
+    if (wasHidden && !UIAccessibilityIsReduceMotionEnabled()) {
+        self.suspendedBar.alpha = 0;
+        self.suspendedBar.transform = CGAffineTransformMakeTranslation(0, 16);
+        [UIView animateWithDuration:0.38 delay:0
+             usingSpringWithDamping:0.82 initialSpringVelocity:0.5
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.suspendedBar.alpha = 1;
+            self.suspendedBar.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        self.suspendedBar.alpha = 1;
+        self.suspendedBar.transform = CGAffineTransformIdentity;
+    }
+}
+- (void)suspendedCardTapped:(UITapGestureRecognizer *)gesture {
+    NSString *pid = objc_getAssociatedObject(gesture.view,
+                                             "suspendedProfileID");
+    if (!pid || ![self profileWithID:pid]) return;
+    HSFeedbackImpact(UIImpactFeedbackStyleSoft);
+    [self resumeSuspendedProfileID:pid];
+}
+- (void)suspendedResumeTapped:(UIButton *)sender {
+    NSString *pid = objc_getAssociatedObject(sender, "suspendedProfileID");
+    if (!pid || ![self profileWithID:pid]) return;
+    HSFeedbackImpact(UIImpactFeedbackStyleSoft);
+    [self resumeSuspendedProfileID:pid];
+}
+- (void)suspendedCloseTapped:(UIButton *)sender {
+    NSString *pid = objc_getAssociatedObject(sender, "suspendedProfileID");
+    if (!pid || ![self profileWithID:pid]) return;
+    HSFeedbackImpact(UIImpactFeedbackStyleLight);
+    // Closing discards the suspended restore point + snapshot;
+    // site files and website data are kept.
+    [self clearSuspendedStateForProfileID:pid];
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:pid]) {
+            [p removeObjectForKey:@"interactionState"];
+            [p removeObjectForKey:@"lastURL"];
+        }
+    }
+    [self clearSavedPageStateForProfileID:pid];
+    [self saveProfiles];
+    HSLog(NSLocalizedString(@"关闭挂起页面（配置 %@）", nil), pid);
+    if ([pid isEqualToString:self.currentProfileID] && self.guideShowing)
+        [self loadGuideHomePage];
+    else
+        [self refreshSuspendedPreviews];
+    [self showToast:NSLocalizedString(@"已关闭挂起页面，站点与数据保留", nil)
+            success:YES];
+}
+- (void)resumeSuspendedProfileID:(NSString *)pid {
+    [self clearSuspendedStateForProfileID:pid];
+    [self saveProfiles];
+    self.suspendedBar.hidden = YES;
+    if ([pid isEqualToString:self.currentProfileID]) {
+        [self animateWebTransitionFromRight:NO];
+        [self loadCurrentProfilePage];
+        [self showToast:NSLocalizedString(@"已回到挂起的页面", nil) success:YES];
+    } else {
+        __weak typeof(self) weakSelf = self;
+        [self switchToProfileID:pid completion:^{
+            [weakSelf animateWebTransitionFromRight:YES];
+            [weakSelf showToast:NSLocalizedString(@"已回到挂起的页面", nil)
+                        success:YES];
+        }];
+    }
+}
+// v3.4 page transition: transform/opacity only, never layout.
+- (void)animateWebTransitionFromRight:(BOOL)fromRight {
+    if (!self.webView || UIAccessibilityIsReduceMotionEnabled() ||
+        HSGlassTier() >= 2) return;
+    self.webView.alpha = 0.35;
+    self.webView.transform = CGAffineTransformMakeTranslation(
+        fromRight ? 18 : -18, 0);
+    [UIView animateWithDuration:0.36 delay:0
+         usingSpringWithDamping:0.86 initialSpringVelocity:0.4
+                        options:UIViewAnimationOptionBeginFromCurrentState |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        self.webView.alpha = 1;
+        self.webView.transform = CGAffineTransformIdentity;
+    } completion:nil];
 }
 - (void)switchToProfileID:(NSString *)profileID {
     [self switchToProfileID:profileID completion:nil];
@@ -3069,7 +3842,9 @@ static void HSRegisterDefaults(void) {
         self2.previousProfileID = self2.currentProfileID;
         self2.currentProfileID = profileID;
         [self2 saveProfiles];
+        HSFeedbackSelection();
         [self2 rebuildWebViewAndLoad];
+        [self2 animateWebTransitionFromRight:YES];
         [self2 showToast:[NSString stringWithFormat:NSLocalizedString(@"已切换到「%@」· 单独存储", nil),
                          self2.currentProfile[@"name"]] success:YES];
         if (completion) completion();
@@ -3105,6 +3880,7 @@ static void HSRegisterDefaults(void) {
                 [p removeObjectForKey:@"lastURL"];
             }
         }
+        [self2 clearSuspendedStateForProfileID:self2.currentProfileID];
         [self2 clearSavedPageStateForProfileID:self2.currentProfileID];
         [self2 saveProfiles];
         [self2 loadCurrentProfilePage];
@@ -3123,11 +3899,11 @@ static void HSRegisterDefaults(void) {
 }
 - (CGFloat)dockHandleDiameter {
     NSInteger size = [NSUserDefaults.standardUserDefaults integerForKey:kDockSize];
-    return size == 0 ? 40 : (size == 2 ? 56 : 48);
+    return size == 0 ? 44 : (size == 2 ? 60 : 52);
 }
 - (CGFloat)dockCapsuleWidth {
     NSInteger size = [NSUserDefaults.standardUserDefaults integerForKey:kDockSize];
-    return size == 0 ? 54 : (size == 2 ? 68 : 60);
+    return size == 0 ? 58 : (size == 2 ? 72 : 64);
 }
 - (CGFloat)dockKeyHeight {
     BOOL landscape = self.view.bounds.size.width > self.view.bounds.size.height;
@@ -3151,7 +3927,18 @@ static void HSRegisterDefaults(void) {
     self.dockTeachLight.alpha = 0;
     self.dockTeachLight.userInteractionEnabled = NO;
     [self.view addSubview:self.dockTeachLight];
-    // Expanded capsule.
+    // v3.4: expanded capsule (glass + 7 keys) is built lazily on
+    // first expand / idle prewarm, not on the launch path.
+    self.dockHandle = [[DockHandleView alloc] init];
+    self.dockHandle.delegate = self;
+    [self.view addSubview:self.dockHandle];
+    self.dockState = DockStateBright;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self ensureDockCapsule]; // idle prewarm after first frame
+    });
+}
+- (void)ensureDockCapsule {
+    if (self.dockCapsule) return;
     self.dockCapsule = [[UIView alloc] init];
     self.dockCapsule.backgroundColor = UIColor.clearColor;
     self.dockCapsule.layer.shadowColor = UIColor.blackColor.CGColor;
@@ -3165,6 +3952,10 @@ static void HSRegisterDefaults(void) {
         initWithRadius:30 style:UIBlurEffectStyleSystemMaterial];
     blur.tag = 100;
     [self.dockCapsule addSubview:blur];
+    self.dockScroll = [[UIScrollView alloc] init];
+    self.dockScroll.showsVerticalScrollIndicator = NO;
+    self.dockScroll.alwaysBounceVertical = NO;
+    [self.dockCapsule addSubview:self.dockScroll];
     // v3.2 seven keys. Navigation group (return / forward / reload /
     // exit-to-home), separator, app group (import / profiles /
     // settings). Return = web history back; Home = guide/profile
@@ -3191,18 +3982,19 @@ static void HSRegisterDefaults(void) {
         if (i == 5 || i == 6) {
             UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
                 initWithTarget:self action:@selector(dockButtonLongPressed:)];
-            lp.minimumPressDuration = 0.5;
+            lp.minimumPressDuration = 0.45;
+            lp.allowableMovement = 12; // finger jitter must not cancel it
             lp.cancelsTouchesInView = NO; // never swallow the tap (v3.1)
             [b addGestureRecognizer:lp];
         }
-        [self.dockCapsule addSubview:b];
+        [self.dockScroll addSubview:b];
         [buttons addObject:b];
     }
     self.dockButtons = buttons;
     UIView *separator = [[UIView alloc] init];
     separator.tag = 101;
     separator.backgroundColor = HSHairline();
-    [self.dockCapsule addSubview:separator];
+    [self.dockScroll addSubview:separator];
     UITapGestureRecognizer *capsuleTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(capsuleBackgroundTapped:)];
     // v3.1 root-cause fix: cancelsTouchesInView defaults to YES, which
@@ -3212,14 +4004,13 @@ static void HSRegisterDefaults(void) {
     capsuleTap.cancelsTouchesInView = NO;
     capsuleTap.delegate = self;
     [self.dockCapsule addGestureRecognizer:capsuleTap];
-    for (DockButton *b in buttons) [self.dockCapsule bringSubviewToFront:b];
-    self.dockCapsule.hidden = YES;
+    for (DockButton *b in buttons) [self.dockScroll bringSubviewToFront:b];
+    self.dockCapsule.hidden = self.dockState != DockStateExpanded;
     [self.view addSubview:self.dockCapsule];
-    // Collapsed handle.
-    self.dockHandle = [[DockHandleView alloc] init];
-    self.dockHandle.delegate = self;
-    [self.view addSubview:self.dockHandle];
-    self.dockState = DockStateBright;
+    [self updateDockButtons];
+    [self updateDockBadge];
+    [self layoutDockAnimated:NO];
+    [self bringChromeToFront];
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
     [super traitCollectionDidChange:previous];
@@ -3234,11 +4025,14 @@ static void HSRegisterDefaults(void) {
     [self.dockHandle.blurView refreshGlassColors];
     HSGlassSurfaceView *blur = [self.dockCapsule viewWithTag:100];
     [blur refreshGlassColors];
+    _suspendedSignature = nil;
+    [self refreshSuspendedPreviews];
     self.view.backgroundColor = HSBgBase();
     self.webView.backgroundColor = HSBgBase();
     [self layoutDockAnimated:NO];
 }
 - (void)bringChromeToFront {
+    if (self.suspendedBar) [self.view bringSubviewToFront:self.suspendedBar];
     if (self.dockEdge) [self.view bringSubviewToFront:self.dockEdge];
     if (self.dockTeachLight) [self.view bringSubviewToFront:self.dockTeachLight];
     if (self.dockHandle) [self.view bringSubviewToFront:self.dockHandle];
@@ -3314,8 +4108,11 @@ static void HSRegisterDefaults(void) {
     // height (floor 40pt, pointInside still expands the hit area)
     // rather than letting the capsule overflow the safe area.
     CGFloat maxKeyH = (safe.size.height - 24 - 17) / 7.0;
-    keyH = MIN(keyH, MAX(40.0, maxKeyH));
-    CGFloat capsuleH = 7 * keyH + 17;
+    // v3.4: key height floor 44pt; if 7 keys cannot fit (landscape
+    // small height), the capsule scrolls instead of shrinking keys.
+    keyH = MIN(keyH, MAX(44.0, maxKeyH));
+    CGFloat capsuleContentH = 7 * keyH + 17;
+    CGFloat capsuleH = MIN(capsuleContentH, safe.size.height - 24);
     CGFloat capsuleX = left ? safe.origin.x + 10
                             : safe.origin.x + safe.size.width - 10 - capsuleW;
     CGFloat capsuleY = centerY - capsuleH / 2;
@@ -3329,10 +4126,10 @@ static void HSRegisterDefaults(void) {
     CGRect capsuleFrame = CGRectMake(capsuleX, capsuleY, capsuleW, capsuleH);
     // Edge zone: 16pt wide at the docked edge, handle Y ± 90, outside
     // top safe area and bottom 34pt home-indicator zone.
-    CGFloat edgeX = left ? 0 : self.view.bounds.size.width - 16;
+    CGFloat edgeX = left ? 0 : self.view.bounds.size.width - 20;
     CGFloat edgeTop = MAX(safe.origin.y, centerY - 90);
     CGFloat edgeBottom = MIN(self.view.bounds.size.height - 34, centerY + 90);
-    CGRect edgeFrame = CGRectMake(edgeX, edgeTop, 16, MAX(0, edgeBottom - edgeTop));
+    CGRect edgeFrame = CGRectMake(edgeX, edgeTop, 20, MAX(0, edgeBottom - edgeTop));
     self.dockEdge.frame = edgeFrame;
     self.dockEdge.onLeftSide = left;
     self.dockEdge.tapWakeEnabled =
@@ -3347,7 +4144,10 @@ static void HSRegisterDefaults(void) {
     HSGlassSurfaceView *blur = [self.dockCapsule viewWithTag:100];
     blur.frame = CGRectMake(0, 0, capsuleW, capsuleH);
     blur.glassRadius = capsuleW / 2;
-    UIView *separator = [self.dockCapsule viewWithTag:101];
+    self.dockScroll.frame = CGRectMake(0, 0, capsuleW, capsuleH);
+    self.dockScroll.contentSize = CGSizeMake(capsuleW, capsuleContentH);
+    self.dockScroll.scrollEnabled = capsuleContentH > capsuleH + 0.5;
+    UIView *separator = [self.dockScroll viewWithTag:101];
     CGFloat y = 4;
     for (NSInteger i = 0; i < (NSInteger)self.dockButtons.count; i++) {
         if (i == 4) {
@@ -3422,13 +4222,13 @@ static void HSRegisterDefaults(void) {
             DockButton *b = self.dockButtons[i];
             // v3.1: entrance is transform-only. Alpha must never hit 0
             // (a key at alpha ~0 cannot be tapped during the stagger).
-            // Stagger 24ms, translateY 8->0 (spec 3.5). Alpha starts
+            // Stagger 18ms, translateY 8->0 (spec 3.5). Alpha starts
             // at 0.35, not 0: a key at alpha ~0 cannot be tapped
             // during the stagger (v3.1 tap-safety rule wins here).
             b.alpha = b.dimmed ? 0.45 : 0.35;
             b.transform = CGAffineTransformMakeTranslation(0, 8);
-            [self.dockCapsule bringSubviewToFront:b];
-            [UIView animateWithDuration:0.30 delay:0.024 * i
+            [self.dockScroll bringSubviewToFront:b];
+            [UIView animateWithDuration:0.26 delay:0.018 * i
                  usingSpringWithDamping:0.82 initialSpringVelocity:0.4
                                 options:0 animations:^{
                 b.alpha = b.dimmed ? 0.45 : 1;
@@ -3490,6 +4290,7 @@ static void HSRegisterDefaults(void) {
     [self setDockState:DockStateBright animated:YES];
 }
 - (void)dockExpand {
+    [self ensureDockCapsule];
     [self hapticLight];
     [self setDockState:DockStateExpanded animated:YES];
     [self updateDockButtons];
@@ -3497,14 +4298,8 @@ static void HSRegisterDefaults(void) {
 - (void)dockCollapse {
     [self setDockState:DockStateBright animated:YES];
 }
-- (void)hapticLight {
-    [[[UIImpactFeedbackGenerator alloc]
-        initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
-}
-- (void)hapticSoft {
-    [[[UIImpactFeedbackGenerator alloc]
-        initWithStyle:UIImpactFeedbackStyleSoft] impactOccurred];
-}
+- (void)hapticLight { HSFeedbackImpact(UIImpactFeedbackStyleLight); }
+- (void)hapticSoft { HSFeedbackImpact(UIImpactFeedbackStyleSoft); }
 - (void)updateDockButtons {
     if (self.dockButtons.count < 7) return;
     // Always enabled: no key is ever a dead key. Back with no web
@@ -3620,7 +4415,7 @@ static void HSRegisterDefaults(void) {
         HSLog(NSLocalizedString(@"星坞按键长按已触发，吞掉随后的点按", nil));
         return;
     }
-    [self hapticSoft];
+    // Press-down already gave the selection tick (DockButton).
     [self scheduleDockTimer]; // reset auto-collapse
     NSArray<NSString *> *names = @[NSLocalizedString(@"返回", nil), NSLocalizedString(@"前进", nil), NSLocalizedString(@"刷新/停止", nil),
                                    NSLocalizedString(@"主页", nil), NSLocalizedString(@"导入", nil),
@@ -3797,6 +4592,7 @@ static void HSRegisterDefaults(void) {
     }
 }
 - (void)dockHandleDragBegan {
+    [self hapticSoft];
     self.dockDragging = YES;
     [_dockTimer invalidate];
     [UIView animateWithDuration:0.15 animations:^{
@@ -3848,7 +4644,21 @@ static void HSRegisterDefaults(void) {
     self.progressBar.trackTintColor = UIColor.clearColor;
     self.progressBar.alpha = 0;
     [self.view addSubview:self.progressBar];
-    // Toast
+    // v3.4: toast + find-bar glass are built on first use, not at
+    // launch (two fewer UIVisualEffectViews before first frame).
+    self.domainPill = HSLabel(@"", 12, UIFontWeightMedium, HSTextSecondary());
+    self.domainPill.textAlignment = NSTextAlignmentCenter;
+    self.domainPill.backgroundColor = [HSBgElevated() colorWithAlphaComponent:0.72];
+    self.domainPill.layer.cornerRadius = 12;
+    self.domainPill.layer.cornerCurve = kCACornerCurveContinuous;
+    self.domainPill.layer.borderWidth = 0.5;
+    self.domainPill.layer.borderColor = HSGlassBorder().CGColor;
+    self.domainPill.layer.masksToBounds = YES;
+    self.domainPill.alpha = 0;
+    [self.view addSubview:self.domainPill];
+}
+- (void)ensureToast {
+    if (self.toastView) return;
     self.toastView = [[UIView alloc] init];
     HSInstallGlassBackground(self.toastView, 24,
                              UIBlurEffectStyleSystemMaterial);
@@ -3861,18 +4671,9 @@ static void HSRegisterDefaults(void) {
     self.toastLabel.textAlignment = NSTextAlignmentCenter;
     [self.toastView addSubview:self.toastLabel];
     [self.view addSubview:self.toastView];
-    // Domain pill (transient, external pages)
-    self.domainPill = HSLabel(@"", 12, UIFontWeightMedium, HSTextSecondary());
-    self.domainPill.textAlignment = NSTextAlignmentCenter;
-    self.domainPill.backgroundColor = [HSBgElevated() colorWithAlphaComponent:0.72];
-    self.domainPill.layer.cornerRadius = 12;
-    self.domainPill.layer.cornerCurve = kCACornerCurveContinuous;
-    self.domainPill.layer.borderWidth = 0.5;
-    self.domainPill.layer.borderColor = HSGlassBorder().CGColor;
-    self.domainPill.layer.masksToBounds = YES;
-    self.domainPill.alpha = 0;
-    [self.view addSubview:self.domainPill];
-    // Find bar
+}
+- (void)ensureFindBar {
+    if (self.findBar) return;
     self.findBar = [[UIView alloc] init];
     HSInstallGlassBackground(self.findBar, 24,
                              UIBlurEffectStyleSystemMaterial);
@@ -3903,6 +4704,7 @@ static void HSRegisterDefaults(void) {
     [self.view addSubview:self.findBar];
 }
 - (void)layoutChrome {
+    [self layoutSuspendedBar];
     CGRect safe = [self dockSafeRect];
     self.progressBar.frame = CGRectMake(0, safe.origin.y,
                                         self.view.bounds.size.width, 3);
@@ -3933,6 +4735,8 @@ static void HSRegisterDefaults(void) {
     CGFloat h = MAX(44, textSize.height + 24);
     CGRect safe = [self dockSafeRect];
     CGFloat bottom = safe.origin.y + safe.size.height - 24;
+    if (self.suspendedBar && !self.suspendedBar.hidden)
+        bottom = MIN(bottom, CGRectGetMinY(self.suspendedBar.frame) - 12);
     if (_keyboardHeight > 0) {
         bottom = MIN(bottom, self.view.bounds.size.height - _keyboardHeight - 16);
     }
@@ -3950,11 +4754,14 @@ static void HSRegisterDefaults(void) {
 }
 - (void)showNextToast {
     if (_toastQueue.count == 0) { _toastShowing = NO; return; }
+    [self ensureToast];
     _toastShowing = YES;
     NSDictionary *item = _toastQueue.firstObject;
     [_toastQueue removeObjectAtIndex:0];
     BOOL success = [item[@"success"] boolValue];
     self.toastLabel.text = item[@"text"];
+    UIAccessibilityPostNotification(
+        UIAccessibilityAnnouncementNotification, item[@"text"]);
     self.toastIcon.image = HSSymbol(success ? @"checkmark.circle.fill" : @"info.circle",
                                     18, success ? HSMint() : HSCream());
     [self layoutToast];
@@ -4047,6 +4854,7 @@ static void HSRegisterDefaults(void) {
             return;
         }
     }
+    [self ensureFindBar];
     self.findBar.hidden = NO;
     [self layoutChrome];
     [self bringChromeToFront];
@@ -4149,9 +4957,15 @@ static void HSRegisterDefaults(void) {
         double progress = self.webView.estimatedProgress;
         self.progressBar.progress = (float)progress;
         BOOL show = progress > 0.01 && progress < 0.999;
-        [UIView animateWithDuration:0.2 animations:^{
-            self.progressBar.alpha = show ? 1 : 0;
-        }];
+        // v3.4: KVO fires per progress tick; only animate alpha when
+        // visibility actually flips.
+        CGFloat target = show ? 1 : 0;
+        if (fabs(self.progressBar.alpha - target) > 0.01 &&
+            !self.progressBar.layer.animationKeys.count) {
+            [UIView animateWithDuration:0.2 animations:^{
+                self.progressBar.alpha = target;
+            }];
+        }
     } else if ([keyPath isEqualToString:@"canGoBack"] ||
                [keyPath isEqualToString:@"canGoForward"] ||
                [keyPath isEqualToString:@"loading"]) {
@@ -4176,16 +4990,25 @@ static void HSRegisterDefaults(void) {
 #pragma mark Import engine （全解析）
 
 - (NSString *)extractSiteTitle:(NSString *)indexPath {
-    NSData *data = [NSData dataWithContentsOfFile:indexPath];
-    if (!data) return nil;
-    if (data.length > 256 * 1024) data = [data subdataWithRange:NSMakeRange(0, 256 * 1024)];
+    // v3.4: read at most 256KB (a multi-MB single-file app used to
+    // be loaded whole just to find <title>).
+    NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:indexPath];
+    if (!handle) return nil;
+    NSData *data = [handle readDataOfLength:256 * 1024];
+    [handle closeFile];
+    if (!data.length) return nil;
     NSString *html = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
     if (!html) html = [[NSString alloc] initWithData:data
                                            encoding:NSISOLatin1StringEncoding];
     if (!html) return nil;
-    NSRegularExpression *re = [NSRegularExpression
-        regularExpressionWithPattern:@"<title[^>]*>([^<]{1,120})</title>"
-                             options:NSRegularExpressionCaseInsensitive error:nil];
+    static NSRegularExpression *re;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        re = [NSRegularExpression
+            regularExpressionWithPattern:@"<title[^>]*>([^<]{1,120})</title>"
+                                 options:NSRegularExpressionCaseInsensitive
+                                   error:nil];
+    });
     NSTextCheckingResult *m = [re firstMatchInString:html options:0
                                                range:NSMakeRange(0, html.length)];
     if (!m || m.numberOfRanges < 2) return nil;
@@ -4679,6 +5502,7 @@ static void HSRegisterDefaults(void) {
                         if (title) p[@"siteTitle"] = title;
                         [p removeObjectForKey:@"interactionState"];
                         [p removeObjectForKey:@"lastURL"];
+                        [self clearSuspendedStateForProfileID:profileID];
                         [self clearSavedPageStateForProfileID:profileID];
                         [self writeProfileMeta:p];
                     }
@@ -4736,6 +5560,12 @@ static void HSRegisterDefaults(void) {
                   completion:(void (^)(BOOL, NSDictionary *, NSError *))completion {
     NSURLSessionConfiguration *cfg =
         [NSURLSessionConfiguration defaultSessionConfiguration];
+    // Import downloads are one-shot: never serve a stale cached ZIP,
+    // and do not park a large download in the shared URL cache.
+    cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    cfg.URLCache = nil;
+    cfg.timeoutIntervalForRequest = 60;
+    cfg.HTTPMaximumConnectionsPerHost = 4;
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
     __weak typeof(self) weakSelf = self;
     NSURLSessionDownloadTask *task = [session downloadTaskWithURL:remoteURL
@@ -5624,10 +6454,24 @@ static void HSRegisterDefaults(void) {
         [self printCurrentPage];
     } else if ([action isEqualToString:@"clipboardWrite"] && mainFrame) {
         NSString *text = body[@"text"];
-        if ([text isKindOfClass:NSString.class]) {
+        NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
+            ? body[@"id"] : nil;
+        BOOL ok = NO;
+        if ([text isKindOfClass:NSString.class] &&
+            text.length <= 2 * 1024 * 1024) {
             UIPasteboard.generalPasteboard.string = text;
+            ok = [UIPasteboard.generalPasteboard.string isEqualToString:text];
+        }
+        if (clipID) {
+            NSString *js = [NSString stringWithFormat:
+                @"if(window.__shellClipDone)window.__shellClipDone(%lld,%@,%@);",
+                clipID.longLongValue, ok ? @"true" : @"false",
+                ok ? @"undefined" : @"'clipboard write failed'"];
+            [self.webView evaluateJavaScript:js completionHandler:nil];
         }
     } else if ([action isEqualToString:@"clipboardRead"] && mainFrame) {
+        NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
+            ? body[@"id"] : nil;
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:NSLocalizedString(@"允许读取剪贴板？", nil)
                              message:[NSString stringWithFormat:
@@ -5636,10 +6480,10 @@ static void HSRegisterDefaults(void) {
         [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"不允许", nil)
                                                   style:UIAlertActionStyleCancel
                                                 handler:^(UIAlertAction *a) {
-            [self.webView evaluateJavaScript:
-                @"if(window.__shellClipReject)window.__shellClipReject(new Error('denied'));"
-                "window.__shellClipResolve=null;window.__shellClipReject=null;"
-                           completionHandler:nil];
+            NSString *js = [NSString stringWithFormat:
+                @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'denied');",
+                clipID.longLongValue];
+            [self.webView evaluateJavaScript:js completionHandler:nil];
         }]];
         [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"允许", nil)
                                                   style:UIAlertActionStyleDefault
@@ -5650,9 +6494,8 @@ static void HSRegisterDefaults(void) {
             NSString *jsonString = [[NSString alloc] initWithData:json
                                                          encoding:NSUTF8StringEncoding];
             NSString *js = [NSString stringWithFormat:
-                @"if(window.__shellClipResolve)window.__shellClipResolve(%@[0]);"
-                "window.__shellClipResolve=null;window.__shellClipReject=null;",
-                jsonString ?: @"[\"\"]"];
+                @"if(window.__shellClipDone)window.__shellClipDone(%lld,true,%@[0]);",
+                clipID.longLongValue, jsonString ?: @"[\"\"]"];
             [self.webView evaluateJavaScript:js completionHandler:nil];
         }]];
         [self presentAlertQueued:alert];
@@ -6008,12 +6851,18 @@ static UIView *HSRow(NSString *title, NSString *subtitle, UIView *control) {
     label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [row addSubview:label];
     if (subtitle) {
-        UILabel *sub = HSLabel(subtitle, 13, UIFontWeightRegular, HSTextTertiary());
-        sub.frame = CGRectMake(16, 30, 260, 16);
+        UILabel *sub = HSLabel(subtitle, 13, UIFontWeightRegular, HSTextSecondary());
+        sub.numberOfLines = 2;
+        sub.frame = CGRectMake(16, 28, 260, 22);
         sub.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         [row addSubview:sub];
     }
     if (control) {
+        // VoiceOver: switches/sliders/segmented get the row's name.
+        if (!control.accessibilityLabel.length)
+            control.accessibilityLabel = subtitle
+                ? [NSString stringWithFormat:@"%@，%@", title, subtitle]
+                : title;
         CGSize size = control.bounds.size;
         if (CGSizeEqualToSize(size, CGSizeZero)) {
             size = [control sizeThatFits:CGSizeMake(200, 44)];
@@ -6041,7 +6890,7 @@ static void HSLayoutRowControl(UIView *row, CGFloat width) {
     }
 }
 static UILabel *HSSectionTitle(NSString *title) {
-    UILabel *l = HSLabel(title, 13, UIFontWeightSemibold, HSTextTertiary());
+    UILabel *l = HSLabel(title, 13, UIFontWeightSemibold, HSTextSecondary());
     return l;
 }
 
@@ -6142,7 +6991,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithCustomView:plus];
     UILabel *subtitle = HSLabel(NSLocalizedString(@"点选切换 · 每个配置单独存储，互不影响", nil),
-                                13, UIFontWeightRegular, HSTextTertiary());
+                                13, UIFontWeightRegular, HSTextSecondary());
     subtitle.tag = 501;
     subtitle.frame = CGRectMake(20, 4, self.view.bounds.size.width - 40, 20);
     subtitle.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -6174,7 +7023,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self.view addSubview:self.tableView];
     UILabel *footer = HSLabel(
         NSLocalizedString(@"iOS 17+ 每配置独立网站数据存储；更低版本按独立 origin 隔离。", nil),
-        11, UIFontWeightRegular, HSTextTertiary());
+        11, UIFontWeightRegular, HSTextSecondary());
     footer.tag = 503;
     footer.textAlignment = NSTextAlignmentCenter;
     footer.frame = CGRectMake(20, self.view.bounds.size.height - 36,
@@ -6186,23 +7035,29 @@ static UILabel *HSSectionTitle(NSString *title) {
     UIView *empty = [[UIView alloc] init];
     empty.tag = 504;
     empty.hidden = YES;
-    empty.userInteractionEnabled = NO;
     UIImageView *emptyStar = [[UIImageView alloc] initWithImage:HSStarImage()];
     emptyStar.contentMode = UIViewContentModeScaleAspectFit;
     emptyStar.frame = CGRectMake(0, 0, 72, 72);
-    emptyStar.center = CGPointMake(110, 40);
+    emptyStar.center = CGPointMake(140, 40);
+    emptyStar.isAccessibilityElement = NO;
     [empty addSubview:emptyStar];
     HSStartStarBreathing(emptyStar);
     UILabel *emptyTitle = HSLabel(NSLocalizedString(@"没有匹配的配置", nil),
                                   20, UIFontWeightSemibold, HSTextPrimary());
     emptyTitle.textAlignment = NSTextAlignmentCenter;
-    emptyTitle.frame = CGRectMake(0, 88, 220, 26);
+    emptyTitle.frame = CGRectMake(0, 88, 280, 26);
     [empty addSubview:emptyTitle];
     UILabel *emptySub = HSLabel(NSLocalizedString(@"换个关键词试试，或点右上角新建配置。", nil),
                                 13, UIFontWeightRegular, HSTextSecondary());
     emptySub.textAlignment = NSTextAlignmentCenter;
-    emptySub.frame = CGRectMake(0, 118, 220, 20);
+    emptySub.frame = CGRectMake(0, 118, 280, 20);
     [empty addSubview:emptySub];
+    UIButton *clearSearch = HSGhostButton(
+        NSLocalizedString(@"清除搜索", nil), nil);
+    clearSearch.frame = CGRectMake(60, 148, 160, 44);
+    [clearSearch addTarget:self action:@selector(clearSearchTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [empty addSubview:clearSearch];
     [self.view addSubview:empty];
     self.stats = [NSMutableDictionary dictionary];
     [self refreshStats];
@@ -6230,9 +7085,15 @@ static UILabel *HSSectionTitle(NSString *title) {
         self.view.safeAreaInsets.bottom - 32,
         self.view.bounds.size.width - 40, 28);
     UIView *empty = [self.view viewWithTag:504];
-    empty.frame = CGRectMake((self.view.bounds.size.width - 220) / 2,
-                             top + 72, 220, 144);
-    empty.hidden = [self visibleProfiles].count > 0;
+    CGFloat emptyW = MIN(280.0, self.view.bounds.size.width - 40);
+    empty.frame = CGRectMake((self.view.bounds.size.width - emptyW) / 2,
+                             top + 72, emptyW, 200);
+    BOOL showEmpty = [self visibleProfiles].count == 0;
+    if (showEmpty && empty.hidden)
+        UIAccessibilityPostNotification(
+            UIAccessibilityAnnouncementNotification,
+            NSLocalizedString(@"没有匹配的配置", nil));
+    empty.hidden = !showEmpty;
 }
 - (void)refreshStats {
     NSArray *profiles = [self.shell.profiles copy];
@@ -6258,6 +7119,13 @@ static UILabel *HSSectionTitle(NSString *title) {
         }
     }
     return out;
+}
+- (void)clearSearchTapped {
+    UISearchBar *search = [self.view viewWithTag:502];
+    search.text = @"";
+    self.searchText = @"";
+    [self.tableView reloadData];
+    [self.view setNeedsLayout];
 }
 - (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)searchText {
     self.searchText = searchText;
@@ -6375,6 +7243,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *p = [self profileAtIndexPath:indexPath];
     if (!p) return;
+    HSFeedbackSelection();
     [self dismissViewControllerAnimated:YES completion:^{
         [self.shell switchToProfileID:p[@"id"]];
         [self.shell sheetDidDismiss];
@@ -6594,21 +7463,21 @@ static UILabel *HSSectionTitle(NSString *title) {
     CGFloat y = 16;
     // Target profile pill (must be prominent).
     UIView *targetCard = HSCardView();
-    targetCard.frame = CGRectMake(0, y, w, 96);
-    UILabel *targetTitle = HSLabel(NSLocalizedString(@"导入目标", nil), 13, UIFontWeightSemibold, HSTextTertiary());
+    targetCard.frame = CGRectMake(0, y, w, 108);
+    UILabel *targetTitle = HSLabel(NSLocalizedString(@"导入目标", nil), 13, UIFontWeightSemibold, HSTextSecondary());
     targetTitle.frame = CGRectMake(16, 12, w - 32, 18);
     [targetCard addSubview:targetTitle];
     self.targetLabel = HSLabel(@"", 20, UIFontWeightSemibold, HSMint()); // v3.3 title size
     self.targetLabel.frame = CGRectMake(16, 30, w - 32, 26);
     [targetCard addSubview:self.targetLabel];
     self.targetModeSeg = HSSegmented(@[NSLocalizedString(@"覆盖当前配置", nil), NSLocalizedString(@"新建配置导入", nil)]);
-    self.targetModeSeg.frame = CGRectMake(16, 58, w - 32, 32);
+    self.targetModeSeg.frame = CGRectMake(16, 56, w - 32, 44);
     self.targetModeSeg.selectedSegmentIndex = 0;
     [self.targetModeSeg addTarget:self action:@selector(targetModeChanged)
                  forControlEvents:UIControlEventValueChanged];
     [targetCard addSubview:self.targetModeSeg];
     [self.optionsView addSubview:targetCard];
-    y += 96 + 12;
+    y += 108 + 12;
     self.nameFieldForNew = [[UITextField alloc] init];
     self.nameFieldForNew.placeholder = NSLocalizedString(@"新配置名称（留空自动命名）", nil);
     self.nameFieldForNew.textColor = HSTextPrimary();
@@ -6698,7 +7567,11 @@ static UILabel *HSSectionTitle(NSString *title) {
             [card addSubview:title];
             UILabel *sub = HSLabel(options[i][2], 13, UIFontWeightRegular,
                                    HSTextSecondary());
-            sub.frame = CGRectMake(76, 42, w - 92, 18);
+            sub.numberOfLines = 2;
+            sub.frame = CGRectMake(76, 40, w - 92, 32);
+            card.accessibilityLabel = [NSString stringWithFormat:@"%@，%@",
+                                       options[i][1], options[i][2]];
+            iconBox.isAccessibilityElement = NO;
             sub.userInteractionEnabled = NO;
             [card addSubview:sub];
             [card addTarget:self action:@selector(optionCardTapped:)
@@ -6717,7 +7590,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     }
     UILabel *footnote = HSLabel(
         NSLocalizedString(@"ZIP/文件夹会整包替换目标配置的站点；导入失败不会动原站点，成功后保留上一版，可在配置列表长按「恢复上一版站点」。也可从其他 App 分享 .html/.zip 进来（会先确认）。", nil),
-        12, UIFontWeightRegular, HSTextTertiary());
+        12, UIFontWeightRegular, HSTextSecondary());
     footnote.frame = CGRectMake(0, y, w, 54);
     [self.optionsView addSubview:footnote];
     y += 54 + 24;
@@ -6729,6 +7602,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.progressView = [[UIView alloc] init];
     CGFloat w = [self contentWidth];
     UIImageView *star = [[UIImageView alloc] initWithImage:HSStarImage()];
+    star.tag = 310;
     star.frame = CGRectMake((w - 64) / 2, 40, 64, 64);
     star.contentMode = UIViewContentModeScaleAspectFit;
     [self.progressView addSubview:star];
@@ -6782,6 +7656,21 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.optionsView.hidden = state != self.optionsView;
     self.progressView.hidden = state != self.progressView;
     self.resultView.hidden = state != self.resultView;
+    // v3.4: state change entrance (transform/opacity only).
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        state.alpha = 0;
+        state.transform = CGAffineTransformMakeTranslation(0, 10);
+        [UIView animateWithDuration:0.32 delay:0
+             usingSpringWithDamping:0.86 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            state.alpha = 1;
+            state.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        state.alpha = 1;
+        state.transform = CGAffineTransformIdentity;
+    }
     self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width,
                                              state.frame.size.height + 24);
     self.navigationItem.leftBarButtonItem.enabled = state != self.progressView;
@@ -7096,13 +7985,15 @@ static UILabel *HSSectionTitle(NSString *title) {
     job.progress = ^(double fraction, NSString *detail) {
         __strong typeof(weakSelf) self2 = weakSelf;
         if (!self2) return;
-        self2.importProgress.progress = (float)fraction;
-        self2.progressDetail.text = detail;
+        [self2.importProgress setProgress:(float)fraction animated:YES];
+        if (![self2.progressDetail.text isEqualToString:detail])
+            self2.progressDetail.text = detail;
     };
     self.job = job;
     return job;
 }
 - (void)beginProgressWithTitle:(NSString *)title {
+    HSStartStarBreathing([self.progressView viewWithTag:310]);
     self.progressTitle.text = title;
     self.importProgress.progress = 0;
     self.progressDetail.text = NSLocalizedString(@"准备中…", nil);
@@ -7150,6 +8041,8 @@ static UILabel *HSSectionTitle(NSString *title) {
           ok ? (report[@"profileName"] ?: @"")
              : (error.localizedDescription ?: NSLocalizedString(@"未知错误", nil)));
     if (ok) {
+        HSFeedbackNotification(UINotificationFeedbackTypeSuccess);
+        [self.importProgress setProgress:1 animated:YES];
         NSMutableString *text = [NSMutableString stringWithFormat:
             NSLocalizedString(@"已导入到「%@」\n", nil), report[@"profileName"] ?: @""];
         if ([report[@"siteTitle"] length]) {
@@ -7192,6 +8085,7 @@ static UILabel *HSSectionTitle(NSString *title) {
                                                 handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
     } else {
+        HSFeedbackNotification(UINotificationFeedbackTypeError);
         NSString *message = error.localizedDescription ?: NSLocalizedString(@"导入失败，原站点未动。", nil);
         [self showResultError:message];
         UIAlertController *alert = [UIAlertController
@@ -7298,7 +8192,7 @@ static UILabel *HSSectionTitle(NSString *title) {
         [self.previewFrame addSubview:line];
     }
     UILabel *previewHint = HSLabel(NSLocalizedString(@"预览 · 点星星试展开", nil), 11,
-                                   UIFontWeightRegular, HSTextTertiary());
+                                   UIFontWeightRegular, HSTextSecondary());
     previewHint.frame = CGRectMake(16, 96, 160, 16);
     [self.previewFrame addSubview:previewHint];
     self.previewCapsule = [[UIView alloc] init];
@@ -7363,7 +8257,9 @@ static UILabel *HSSectionTitle(NSString *title) {
     opacitySlider.maximumValue = 0.80;
     opacitySlider.value = [defaults doubleForKey:kDockIdleOpacity];
     opacitySlider.minimumTrackTintColor = HSMintDeep();
-    opacitySlider.frame = CGRectMake(120, 11, w - 120 - 70, 30);
+    opacitySlider.accessibilityLabel =
+        NSLocalizedString(@"闲置透明度", nil);
+    opacitySlider.frame = CGRectMake(120, 8, w - 120 - 70, 36);
     [opacitySlider addTarget:self action:@selector(opacityChanged:)
             forControlEvents:UIControlEventValueChanged];
     [opacityRow addSubview:opacitySlider];
@@ -7382,7 +8278,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.positionLabel.frame = CGRectMake(16, 30, 180, 18);
     [posRow addSubview:self.positionLabel];
     UIButton *reset = HSGhostButton(NSLocalizedString(@"重置位置", nil), nil);
-    reset.frame = CGRectMake(w - 16 - 104, 8, 104, 38);
+    reset.frame = CGRectMake(w - 16 - 104, 4, 104, 44);
     [reset addTarget:self action:@selector(resetPositionTapped)
         forControlEvents:UIControlEventTouchUpInside];
     [posRow addSubview:reset];
@@ -7455,6 +8351,21 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.zoomValue.frame = CGRectMake(w - 64, 15, 48, 22);
     [zoomRow addSubview:self.zoomValue];
     [card2 addSubview:zoomRow];
+    cy += 52;
+    // v3.4 glass quality: auto tiers by device/thermal/low-power;
+    // manual override for users who prefer looks or smoothness.
+    UIView *glassRow = HSRow(NSLocalizedString(@"玻璃效果", nil),
+        NSLocalizedString(@"自动按机型与发热调整；轻量更省电流畅", nil), nil);
+    glassRow.frame = CGRectMake(0, cy, w, 52);
+    UISegmentedControl *glassSeg = HSSegmented(@[
+        NSLocalizedString(@"自动", nil), NSLocalizedString(@"完整", nil),
+        NSLocalizedString(@"均衡", nil), NSLocalizedString(@"轻量", nil)]);
+    glassSeg.frame = CGRectMake(w - 16 - 208, 6, 208, 40);
+    glassSeg.selectedSegmentIndex = [defaults integerForKey:kGlassQuality];
+    [glassSeg addTarget:self action:@selector(glassQualityChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [glassRow addSubview:glassSeg];
+    [card2 addSubview:glassRow];
     cy += 52 + 8;
     card2.frame = CGRectMake(0, y, w, cy);
     y += cy + 22;
@@ -7637,6 +8548,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     });
 }
 - (void)modeChanged:(UISegmentedControl *)seg {
+    HSFeedbackSelection();
     [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex
                                              forKey:kDockMode];
     [self.shell applyDockSettings];
@@ -7648,6 +8560,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     }
 }
 - (void)sizeChanged:(UISegmentedControl *)seg {
+    HSFeedbackSelection();
     [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex
                                              forKey:kDockSize];
     [self.shell applyDockSettings];
@@ -7697,6 +8610,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self.shell showToast:NSLocalizedString(@"跨源隔离设置已生效，刷新页面后应用", nil) success:YES];
 }
 - (void)orientationChanged:(UISegmentedControl *)seg {
+    HSFeedbackSelection();
     [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex
                                              forKey:kOrientationMode];
     [self.shell applyOrientationLock];
@@ -7704,6 +8618,15 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)zoomChanged:(UISlider *)slider {
     [self.shell applyPageZoom:slider.value];
     [self refreshPreview];
+}
+- (void)glassQualityChanged:(UISegmentedControl *)seg {
+    [NSUserDefaults.standardUserDefaults setInteger:seg.selectedSegmentIndex
+                                             forKey:kGlassQuality];
+    HSFeedbackSelection();
+    // Live-apply to every glass surface (dock, cards, sheets).
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:HSGlassQualityChangedNotification object:nil];
+    [self.shell showToast:NSLocalizedString(@"玻璃效果已更新", nil) success:YES];
 }
 - (void)gestureSwitchChanged:(UISwitch *)sw {
     NSArray<NSString *> *keys = @[kDockEdgeTap, kDockTwoFinger, kDockLongPress];

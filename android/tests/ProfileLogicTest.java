@@ -12,7 +12,7 @@ import java.nio.file.Files;
  * behaviour (activity restart, WebView suffix) cannot run here and is
  * covered by the on-device checklist in TESTING.md.
  *
- * Run: javac -cp <android.jar> -d /tmp/t \
+ * Run: javac -encoding UTF-8 -cp <android.jar> -d /tmp/t \
  *        app/src/main/java/com/mystar/htmlshell/Profiles.java \
  *        app/src/main/java/com/mystar/htmlshell/CrashLog.java \
  *        tests/ProfileLogicTest.java

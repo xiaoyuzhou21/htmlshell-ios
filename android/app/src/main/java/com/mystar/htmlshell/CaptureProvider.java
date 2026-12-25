@@ -1,0 +1,100 @@
+package com.mystar.htmlshell;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+
+import java.io.File;
+import java.io.FileNotFoundException;
+
+/**
+ * Minimal content provider for camera capture uploads (1.3): the
+ * system camera app needs a writable content:// URI for
+ * EXTRA_OUTPUT, and the project has no AndroidX FileProvider.
+ *
+ * Deliberately tiny attack surface: it serves exactly one directory
+ * (cache/capture/), only files whose names pass isSafeCaptureName,
+ * only for read/write of that single file, and is not exported
+ * (access is via per-URI grants to the camera app and to our own
+ * WebView). No query/insert/update/delete surface at all.
+ */
+public class CaptureProvider extends ContentProvider {
+
+    public static final String AUTHORITY = "com.mystar.htmlshell.capture";
+
+    @Override
+    public boolean onCreate() {
+        return true;
+    }
+
+    private File fileFor(Uri uri) {
+        if (getContext() == null || uri == null) return null;
+        String name = uri.getLastPathSegment();
+        if (!isSafeCaptureName(name)) return null;
+        File dir = new File(getContext().getCacheDir(), "capture");
+        return new File(dir, name);
+    }
+
+    /** Pure name check (unit-tested): a single generated file name,
+     *  no separators, no traversal, image/video extension only. */
+    static boolean isSafeCaptureName(String name) {
+        if (name == null || name.isEmpty() || name.length() > 80) {
+            return false;
+        }
+        if (name.contains("/") || name.contains("\\")
+                || name.contains("..")) {
+            return false;
+        }
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                || lower.endsWith(".png") || lower.endsWith(".mp4");
+    }
+
+    @Override
+    public ParcelFileDescriptor openFile(Uri uri, String mode)
+            throws FileNotFoundException {
+        File file = fileFor(uri);
+        if (file == null) throw new FileNotFoundException("bad uri");
+        File parent = file.getParentFile();
+        if (parent != null) {
+            //noinspection ResultOfMethodCallIgnored
+            parent.mkdirs();
+        }
+        int flags = ParcelFileDescriptor.parseMode(mode);
+        return ParcelFileDescriptor.open(file, flags);
+    }
+
+    @Override
+    public String getType(Uri uri) {
+        String name = uri == null ? null : uri.getLastPathSegment();
+        if (name == null) return null;
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        return "image/jpeg";
+    }
+
+    @Override
+    public Cursor query(Uri uri, String[] projection, String selection,
+                        String[] selectionArgs, String sortOrder) {
+        return null;
+    }
+
+    @Override
+    public Uri insert(Uri uri, ContentValues values) {
+        return null;
+    }
+
+    @Override
+    public int delete(Uri uri, String selection, String[] selectionArgs) {
+        return 0;
+    }
+
+    @Override
+    public int update(Uri uri, ContentValues values, String selection,
+                      String[] selectionArgs) {
+        return 0;
+    }
+}

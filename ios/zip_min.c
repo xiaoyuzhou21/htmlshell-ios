@@ -50,6 +50,7 @@ hs_zip_writer *hs_zip_create(const char *path) {
     if (!w) return NULL;
     w->path = strdup(path);
     w->f = fopen(path, "wb");
+    if (w->f) setvbuf(w->f, NULL, _IOFBF, 128 * 1024);
     if (!w->f || !w->path) {
         if (w->f) fclose(w->f);
         free(w->path);
@@ -113,26 +114,34 @@ int hs_zip_add_file(hs_zip_writer *w, const char *arcName, const char *diskPath)
     // First pass: size + CRC (stored entries need both in the header).
     uint32_t crc = (uint32_t)crc32(0L, Z_NULL, 0);
     uint64_t size = 0;
-    unsigned char buf[65536];
+    // v3.4: 128 KiB heap buffer (was 64 KiB stack) + buffered IO.
+    unsigned char *buf = malloc(128 * 1024);
+    if (!buf) { fclose(in); w->failed = 1; return 1; }
+    setvbuf(in, NULL, _IOFBF, 128 * 1024);
     size_t got;
-    while ((got = fread(buf, 1, sizeof(buf), in)) > 0) {
+    while ((got = fread(buf, 1, 128 * 1024, in)) > 0) {
         crc = (uint32_t)crc32(crc, buf, (uInt)got);
         size += got;
     }
-    if (ferror(in)) { fclose(in); w->failed = 1; return 1; }
-    if (begin_entry(w, arcName, crc, size) != 0) { fclose(in); return 1; }
+    if (ferror(in)) { free(buf); fclose(in); w->failed = 1; return 1; }
+    if (begin_entry(w, arcName, crc, size) != 0) {
+        free(buf); fclose(in); return 1;
+    }
     rewind(in);
     uint64_t remaining = size;
     while (remaining > 0) {
-        size_t want = remaining > sizeof(buf) ? sizeof(buf) : (size_t)remaining;
+        size_t want = remaining > 128 * 1024
+            ? 128 * 1024 : (size_t)remaining;
         got = fread(buf, 1, want, in);
         if (got == 0 || fwrite(buf, 1, got, w->f) != got) {
+            free(buf);
             fclose(in);
             w->failed = 1;
             return 1;
         }
         remaining -= got;
     }
+    free(buf);
     fclose(in);
     w->offset += size;
     return 0;

@@ -138,6 +138,90 @@ static time_t dos_time_to_unix(uint16_t dosTime, uint16_t dosDate) {
     return mktime(&tmv);
 }
 
+// v3.4: central directory is streamed entry-by-entry from disk
+// instead of malloc'ing the whole directory (was up to 64 MiB for a
+// crafted archive). Only the current entry's name (<=64 KiB by the
+// format) and the first 1 KiB of its extra field (enough for the
+// ZIP64 sizes, which lead the extra field in practice) are held.
+typedef struct {
+    uint16_t flags, method, dosTime, dosDate;
+    uint32_t crc, extAttrs;
+    uint64_t compSize, rawSize, localOff;
+    uint16_t nameLen, extraLen, commentLen;
+    unsigned char *rawName;      // malloc'd, caller frees
+    unsigned char extra[1024];
+    uint16_t extraRead;
+} hs_cd_entry;
+
+// Returns 0 on success, -1 if the directory is corrupt/truncated.
+static int read_cd_entry(FILE *f, uint64_t cdOffset, uint64_t cdSize,
+                         uint64_t pos, hs_cd_entry *e, uint64_t *nextPos) {
+    memset(e, 0, sizeof(*e));
+    if (pos + 46 > cdSize) return -1;
+    unsigned char head[46];
+    if (fseek(f, (long)(cdOffset + pos), SEEK_SET) != 0) return -1;
+    if (fread(head, 1, 46, f) != 46 || rd32(head) != 0x02014b50) return -1;
+    e->flags = rd16(head + 8);
+    e->method = rd16(head + 10);
+    e->dosTime = rd16(head + 12);
+    e->dosDate = rd16(head + 14);
+    e->crc = rd32(head + 16);
+    e->compSize = rd32(head + 20);
+    e->rawSize = rd32(head + 24);
+    e->nameLen = rd16(head + 28);
+    e->extraLen = rd16(head + 30);
+    e->commentLen = rd16(head + 32);
+    e->extAttrs = rd32(head + 38);
+    e->localOff = rd32(head + 42);
+    uint64_t total = 46ULL + e->nameLen + e->extraLen + e->commentLen;
+    if (pos + total > cdSize) return -1;
+    if (e->nameLen > 0) {
+        e->rawName = malloc(e->nameLen);
+        if (!e->rawName) return -1;
+        if (fread(e->rawName, 1, e->nameLen, f) != e->nameLen) {
+            free(e->rawName); e->rawName = NULL; return -1;
+        }
+    }
+    e->extraRead = e->extraLen < sizeof(e->extra)
+        ? e->extraLen : (uint16_t)sizeof(e->extra);
+    if (e->extraRead > 0 &&
+        fread(e->extra, 1, e->extraRead, f) != e->extraRead) {
+        free(e->rawName); e->rawName = NULL; return -1;
+    }
+    // ZIP64 extra (0x0001): rawSize, compSize, localOff in order,
+    // only for fields that are 0xFFFFFFFF.
+    if (e->rawSize == 0xFFFFFFFFULL || e->compSize == 0xFFFFFFFFULL ||
+        e->localOff == 0xFFFFFFFFULL) {
+        uint16_t q = 0;
+        while (q + 4 <= e->extraRead) {
+            uint16_t tag = rd16(e->extra + q);
+            uint16_t sz = rd16(e->extra + q + 2);
+            if (tag == 0x0001) {
+                const unsigned char *v = e->extra + q + 4;
+                const unsigned char *vend = v + sz;
+                if (vend > e->extra + e->extraRead)
+                    vend = e->extra + e->extraRead;
+                if (e->rawSize == 0xFFFFFFFFULL && v + 8 <= vend) {
+                    e->rawSize = (uint64_t)rd32(v) |
+                                 ((uint64_t)rd32(v + 4) << 32); v += 8;
+                }
+                if (e->compSize == 0xFFFFFFFFULL && v + 8 <= vend) {
+                    e->compSize = (uint64_t)rd32(v) |
+                                  ((uint64_t)rd32(v + 4) << 32); v += 8;
+                }
+                if (e->localOff == 0xFFFFFFFFULL && v + 8 <= vend) {
+                    e->localOff = (uint64_t)rd32(v) |
+                                  ((uint64_t)rd32(v + 4) << 32); v += 8;
+                }
+                break;
+            }
+            q += 4 + sz;
+        }
+    }
+    if (nextPos) *nextPos = pos + total;
+    return 0;
+}
+
 int hs_unzip2(const char *zipPath, const char *destDir,
               char *errBuf, size_t errLen,
               hs_unzip_progress_fn progress, void *progressCtx,
@@ -196,67 +280,51 @@ int hs_unzip2(const char *zipPath, const char *destDir,
         return fail(errBuf, errLen, "ZIP 目录损坏");
     }
 
-    unsigned char *cd = malloc(cdSize ? cdSize : 1);
-    if (!cd) { fclose(f); return fail(errBuf, errLen, "内存不足"); }
-    fseek(f, (long)cdOffset, SEEK_SET);
-    if (cdSize && fread(cd, 1, cdSize, f) != cdSize) {
-        free(cd); fclose(f);
-        return fail(errBuf, errLen, "读取 ZIP 目录失败");
-    }
-
+    setvbuf(f, NULL, _IOFBF, 256 * 1024);
     if (make_dirs(destDir) != 0) {
-        free(cd); fclose(f);
+        fclose(f);
         return fail(errBuf, errLen, "无法创建解压目录");
     }
+    // Reused streaming buffers (stored + deflate share them).
+    unsigned char *inBuf = malloc(128 * 1024);
+    unsigned char *outBuf = malloc(128 * 1024);
+    if (!inBuf || !outBuf) {
+        free(inBuf); free(outBuf); fclose(f);
+        return fail(errBuf, errLen, "内存不足");
+    }
 
-    // Pre-scan central directory: totals for progress + zip-bomb ratio.
+    // Pre-scan central directory (streamed): totals for progress +
+    // zip-bomb ratio.
     {
         uint64_t scanPos = 0;
         uint64_t declaredTotal = 0;
         uint64_t declaredComp = 0;
         int fileEntries = 0;
         for (uint32_t i = 0; i < totalEntries; i++) {
-            if (scanPos + 46 > cdSize || rd32(cd + scanPos) != 0x02014b50) break;
-            const unsigned char *e = cd + scanPos;
-            uint16_t nameLen = rd16(e + 28);
-            uint16_t extraLen = rd16(e + 30);
-            uint16_t commentLen = rd16(e + 32);
-            if (scanPos + 46 + nameLen + extraLen + commentLen > cdSize) break;
-            int isDirEntry = nameLen > 0 && e[46 + nameLen - 1] == '/';
+            hs_cd_entry e;
+            uint64_t nextPos = scanPos;
+            if (read_cd_entry(f, cdOffset, cdSize, scanPos, &e,
+                              &nextPos) != 0) break;
+            int isDirEntry = e.nameLen > 0 &&
+                             e.rawName[e.nameLen - 1] == '/';
             if (!isDirEntry) {
                 fileEntries++;
-                uint64_t raw = rd32(e + 24);
-                uint64_t comp = rd32(e + 20);
-                // ZIP64 extra may hold the real raw size.
-                if (raw == 0xFFFFFFFFULL) {
-                    const unsigned char *extra = e + 46 + nameLen;
-                    uint16_t q = 0;
-                    while (q + 4 <= extraLen) {
-                        uint16_t tag = rd16(extra + q);
-                        uint16_t sz = rd16(extra + q + 2);
-                        if (tag == 0x0001 && sz >= 8 && q + 4 + 8 <= extraLen) {
-                            raw = (uint64_t)rd32(extra + q + 4) |
-                                  ((uint64_t)rd32(extra + q + 8) << 32);
-                            break;
-                        }
-                        q += 4 + sz;
-                    }
-                }
-                declaredTotal += raw;
-                declaredComp += comp;
+                declaredTotal += e.rawSize;
+                declaredComp += e.compSize;
             }
-            scanPos += 46 + nameLen + extraLen + commentLen;
+            free(e.rawName);
+            scanPos = nextPos;
         }
         result->totalEntries = fileEntries;
         result->totalBytes = declaredTotal;
         if (declaredTotal > HS_MAX_TOTAL_BYTES) {
-            free(cd); fclose(f);
+            free(inBuf); free(outBuf); fclose(f);
             return fail(errBuf, errLen, "ZIP 解压后太大（超过 2GB），已拒绝");
         }
         // Extreme compression ratio at large scale = zip bomb pattern.
         if (declaredTotal > 512ULL * 1024 * 1024 && declaredComp > 0 &&
             declaredTotal / declaredComp > 500) {
-            free(cd); fclose(f);
+            free(inBuf); free(outBuf); fclose(f);
             return fail(errBuf, errLen, "ZIP 压缩比异常（疑似 zip 炸弹），已拒绝");
         }
     }
@@ -269,60 +337,31 @@ int hs_unzip2(const char *zipPath, const char *destDir,
     int rc = 0;
 
     for (uint32_t idx = 0; idx < totalEntries && rc == 0; idx++) {
-        if (pos + 46 > cdSize || rd32(cd + pos) != 0x02014b50) {
+        hs_cd_entry entry;
+        uint64_t nextPos = pos;
+        if (read_cd_entry(f, cdOffset, cdSize, pos, &entry,
+                          &nextPos) != 0) {
             rc = fail(errBuf, errLen, "ZIP 目录条目损坏");
             break;
         }
-        const unsigned char *e = cd + pos;
-        uint16_t flags    = rd16(e + 8);
-        uint16_t method   = rd16(e + 10);
-        uint16_t dosTime  = rd16(e + 12);
-        uint16_t dosDate  = rd16(e + 14);
-        uint32_t crc      = rd32(e + 16);
-        uint64_t compSize = rd32(e + 20);
-        uint64_t rawSize  = rd32(e + 24);
-        uint16_t nameLen  = rd16(e + 28);
-        uint16_t extraLen = rd16(e + 30);
-        uint16_t commentLen = rd16(e + 32);
-        uint32_t extAttrs = rd32(e + 38);
-        uint64_t localOff = rd32(e + 42);
-        if (pos + 46 + nameLen + extraLen + commentLen > cdSize) {
-            rc = fail(errBuf, errLen, "ZIP 目录条目损坏");
-            break;
-        }
-        const unsigned char *rawName = e + 46;
-        const unsigned char *extra = e + 46 + nameLen;
+        pos = nextPos;
+        uint16_t flags    = entry.flags;
+        uint16_t method   = entry.method;
+        uint16_t dosTime  = entry.dosTime;
+        uint16_t dosDate  = entry.dosDate;
+        uint32_t crc      = entry.crc;
+        uint64_t compSize = entry.compSize;
+        uint64_t rawSize  = entry.rawSize;
+        uint16_t nameLen  = entry.nameLen;
+        uint32_t extAttrs = entry.extAttrs;
+        uint64_t localOff = entry.localOff;
+        const unsigned char *rawName = entry.rawName;
 
-        // ZIP64 extra field (0x0001): values in order rawSize, compSize,
-        // localOff, disk — only for fields that are 0xFFFFFFFF.
-        if (rawSize == 0xFFFFFFFFULL || compSize == 0xFFFFFFFFULL ||
-            localOff == 0xFFFFFFFFULL) {
-            uint16_t p = 0;
-            int done = 0;
-            while (p + 4 <= extraLen && !done) {
-                uint16_t tag = rd16(extra + p);
-                uint16_t sz = rd16(extra + p + 2);
-                if (tag == 0x0001) {
-                    const unsigned char *v = extra + p + 4;
-                    const unsigned char *vend = v + sz;
-                    if (rawSize == 0xFFFFFFFFULL && v + 8 <= vend) {
-                        rawSize = (uint64_t)rd32(v) | ((uint64_t)rd32(v + 4) << 32); v += 8;
-                    }
-                    if (compSize == 0xFFFFFFFFULL && v + 8 <= vend) {
-                        compSize = (uint64_t)rd32(v) | ((uint64_t)rd32(v + 4) << 32); v += 8;
-                    }
-                    if (localOff == 0xFFFFFFFFULL && v + 8 <= vend) {
-                        localOff = (uint64_t)rd32(v) | ((uint64_t)rd32(v + 4) << 32); v += 8;
-                    }
-                    done = 1;
-                }
-                p += 4 + sz;
-            }
+        if (nameLen == 0 || nameLen > HS_MAX_NAME) {
+            free(entry.rawName); skipped++; continue;
         }
-        pos += 46 + nameLen + extraLen + commentLen;
-
-        if (nameLen == 0 || nameLen > HS_MAX_NAME) { skipped++; continue; }
         char *name = decode_name(rawName, nameLen, (flags & 0x800) != 0);
+        free(entry.rawName); entry.rawName = NULL;
         if (!name) { rc = fail(errBuf, errLen, "ZIP 内文件名编码无法识别"); break; }
 
         int isDir = name[strlen(name) - 1] == '/';
@@ -420,6 +459,7 @@ int hs_unzip2(const char *zipPath, const char *destDir,
             break;
         }
         FILE *out = fopen(outPath, "wb");
+        if (out) setvbuf(out, NULL, _IOFBF, 128 * 1024);
         if (!out) {
             rc = failf(errBuf, errLen, "无法写入文件：%s", name);
             free(name);
@@ -433,13 +473,16 @@ int hs_unzip2(const char *zipPath, const char *destDir,
 
         if (method == 0) {
             uint64_t remaining = compSize;
-            unsigned char buf[65536];
             while (remaining > 0 && rc == 0) {
-                size_t want = remaining > sizeof(buf) ? sizeof(buf) : (size_t)remaining;
-                size_t got = fread(buf, 1, want, f);
+                size_t want = remaining > 128 * 1024
+                    ? 128 * 1024 : (size_t)remaining;
+                size_t got = fread(inBuf, 1, want, f);
                 if (got == 0) { rc = failf(errBuf, errLen, "ZIP 读取中断：%s", name); break; }
-                fwrite(buf, 1, got, out);
-                crcActual = crc32(crcActual, buf, (uInt)got);
+                if (fwrite(inBuf, 1, got, out) != got) {
+                    rc = failf(errBuf, errLen, "无法写入文件：%s", name);
+                    break;
+                }
+                crcActual = crc32(crcActual, inBuf, (uInt)got);
                 written += got;
                 if (totalWritten + written > HS_MAX_TOTAL_BYTES) {
                     rc = fail(errBuf, errLen, "ZIP 实际解压总量超过 2GB，已中止");
@@ -467,13 +510,12 @@ int hs_unzip2(const char *zipPath, const char *destDir,
                 break;
             }
             uint64_t remaining = compSize;
-            unsigned char inBuf[65536];
-            unsigned char outBuf[65536];
             int zret = Z_OK;
             while (zret == Z_OK) {
                 if (zs.avail_in == 0) {
                     if (remaining == 0) { zret = Z_BUF_ERROR; break; }
-                    size_t want = remaining > sizeof(inBuf) ? sizeof(inBuf) : (size_t)remaining;
+                    size_t want = remaining > 128 * 1024
+                        ? 128 * 1024 : (size_t)remaining;
                     size_t got = fread(inBuf, 1, want, f);
                     if (got == 0) { zret = Z_BUF_ERROR; break; }
                     remaining -= got;
@@ -481,11 +523,14 @@ int hs_unzip2(const char *zipPath, const char *destDir,
                     zs.avail_in = (uInt)got;
                 }
                 zs.next_out = outBuf;
-                zs.avail_out = sizeof(outBuf);
+                zs.avail_out = 128 * 1024;
                 zret = inflate(&zs, Z_NO_FLUSH);
-                size_t produced = sizeof(outBuf) - zs.avail_out;
+                size_t produced = 128 * 1024 - zs.avail_out;
                 if (produced > 0) {
-                    fwrite(outBuf, 1, produced, out);
+                    if (fwrite(outBuf, 1, produced, out) != produced) {
+                        rc = failf(errBuf, errLen, "无法写入文件：%s", name);
+                        break;
+                    }
                     crcActual = crc32(crcActual, outBuf, (uInt)produced);
                     written += produced;
                     if (totalWritten + written > HS_MAX_TOTAL_BYTES) { zret = Z_BUF_ERROR; break; }
@@ -539,7 +584,8 @@ int hs_unzip2(const char *zipPath, const char *destDir,
         free(name);
     }
 
-    free(cd);
+    free(inBuf);
+    free(outBuf);
     fclose(f);
     if (rc == 0 && extracted == 0) {
         rc = fail(errBuf, errLen, "ZIP 里没有可解压的文件");
@@ -601,47 +647,24 @@ int hs_unzip_info(const char *zipPath, char *errBuf, size_t errLen,
         fclose(f);
         return fail(errBuf, errLen, "ZIP 目录损坏或过大");
     }
-    unsigned char *cd = malloc(cdSize ? cdSize : 1);
-    if (!cd) { fclose(f); return fail(errBuf, errLen, "内存不足"); }
-    fseek(f, (long)cdOffset, SEEK_SET);
-    if (cdSize && fread(cd, 1, cdSize, f) != cdSize) {
-        free(cd); fclose(f);
-        return fail(errBuf, errLen, "读取 ZIP 目录失败");
-    }
-    fclose(f);
+    setvbuf(f, NULL, _IOFBF, 128 * 1024);
     uint64_t pos = 0;
     int files = 0;
     uint64_t total = 0;
     for (uint32_t i = 0; i < entries; i++) {
-        if (pos + 46 > cdSize || rd32(cd + pos) != 0x02014b50) break;
-        const unsigned char *e = cd + pos;
-        uint16_t nameLen = rd16(e + 28);
-        uint16_t extraLen = rd16(e + 30);
-        uint16_t commentLen = rd16(e + 32);
-        if (pos + 46 + nameLen + extraLen + commentLen > cdSize) break;
-        int isDirEntry = nameLen > 0 && e[46 + nameLen - 1] == '/';
+        hs_cd_entry e;
+        uint64_t nextPos = pos;
+        if (read_cd_entry(f, cdOffset, cdSize, pos, &e, &nextPos) != 0)
+            break;
+        int isDirEntry = e.nameLen > 0 && e.rawName[e.nameLen - 1] == '/';
         if (!isDirEntry) {
             files++;
-            uint64_t raw = rd32(e + 24);
-            if (raw == 0xFFFFFFFFULL) {
-                const unsigned char *extra = e + 46 + nameLen;
-                uint16_t q = 0;
-                while (q + 4 <= extraLen) {
-                    uint16_t tag = rd16(extra + q);
-                    uint16_t sz = rd16(extra + q + 2);
-                    if (tag == 0x0001 && sz >= 8 && q + 4 + 8 <= extraLen) {
-                        raw = (uint64_t)rd32(extra + q + 4) |
-                              ((uint64_t)rd32(extra + q + 8) << 32);
-                        break;
-                    }
-                    q += 4 + sz;
-                }
-            }
-            total += raw;
+            total += e.rawSize;
         }
-        pos += 46 + nameLen + extraLen + commentLen;
+        free(e.rawName);
+        pos = nextPos;
     }
-    free(cd);
+    fclose(f);
     if (totalEntries) *totalEntries = files;
     if (totalBytes) *totalBytes = total;
     return 0;
