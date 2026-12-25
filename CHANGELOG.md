@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.9.5 — 国内访问兜底（iOS 3.9.5 / Android 1.7.5 / 桌面 1.2.5）
+
+- 三端更新自检兜底链：GitHub API → jsDelivr 镜像 version.json → raw version.json，全部失败才报失败，无网静默不误报
+- version.json 随发版自动同步；精选库/内容包下载镜像优先、失败回源
+
 ## v3.9.4 — 三轮轮审修复（iOS 3.9.4 / Android 1.7.4 / 桌面 1.2.4）
 
 - 崩溃/安全/交互/桌面遮罩三轮轮审全部 P0/P1 修复，最终无 P0/P1 残留；汇总见 `docs/crash-audit-2026-12-25.md`
