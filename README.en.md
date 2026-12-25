@@ -40,13 +40,17 @@ a dock where your star of a page can berth and shine.
 
 ## Screenshots
 
-> The images below are **design mockups, not device screenshots**（设计稿，非真机截图）, shown to illustrate the UI and brand. The actual interface is what you see in the app.
+> The images below are **real runtime renders**, not design mockups: the desktop shot is the Electron app actually running; the PWA and example are real browser renders at phone size (simulated rendering). They are not passed off as phone device screenshots.
 
 <div align="center">
 
-| Import | Profiles | Liquid-glass dock |
+| Desktop home (real app) | PWA lite (browser render) | Example game (simulated render) |
 | --- | --- | --- |
-| <img src="assets/mockup-import.png" alt="Design mockup: import screen (not a device screenshot)" width="240"> | <img src="assets/mockup-profiles.png" alt="Design mockup: profiles screen (not a device screenshot)" width="240"> | <img src="assets/mockup-dock.png" alt="Design mockup: liquid-glass floating dock (not a device screenshot)" width="240"> |
+| <img src="assets/shot-desktop-home.png" alt="Desktop app actually running: import and profiles" width="420"> | <img src="assets/shot-pwa.png" alt="PWA lite real browser render" width="200"> | <img src="assets/shot-example-mobile.png" alt="Example game simulated phone-size render" width="200"> |
+
+| Install page (browser render) |
+| --- |
+| <img src="assets/shot-install.png" alt="GitHub Pages install page real browser render" width="640"> |
 
 </div>
 
@@ -105,7 +109,7 @@ desktop/   Desktop app source (Electron, Mac DMG / Windows EXE)
 ios/       iOS app source (Objective-C, WKWebView)
 android/   Android app source (Java, WebView) — experimental
 docs/      signing guide (EN/中文), Android community testing checklist
-assets/    README hero, social preview and UI design mockups
+assets/    README hero, social preview and real runtime renders
 ```
 
 ## AI assistant skills (mobile + desktop)

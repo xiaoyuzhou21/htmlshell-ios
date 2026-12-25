@@ -41,13 +41,17 @@
 
 ## 界面展示
 
-> 以下为**设计稿，非真机截图**（Design mockups, not device screenshots），用于示意界面与品牌视觉；实际界面以 App 内为准。
+> 以下为**真实运行渲染图**，非设计稿：电脑版为 Electron 应用实际运行截图，PWA 与示例为浏览器实际渲染（手机尺寸模拟渲染）；不冒充手机真机截图，手机端界面以 App 内为准。
 
 <div align="center">
 
-| 导入 | 多开配置 | 液态玻璃悬窗 |
+| 电脑版主页（桌面实拍） | PWA 轻量版（浏览器实拍） | 示例小游戏（模拟渲染） |
 | --- | --- | --- |
-| <img src="assets/mockup-import.png" alt="设计稿：导入界面示意（非真机截图）" width="240"> | <img src="assets/mockup-profiles.png" alt="设计稿：多开配置界面示意（非真机截图）" width="240"> | <img src="assets/mockup-dock.png" alt="设计稿：液态玻璃悬窗示意（非真机截图）" width="240"> |
+| <img src="assets/shot-desktop-home.png" alt="电脑版实际运行截图：导入与多开配置" width="420"> | <img src="assets/shot-pwa.png" alt="PWA 轻量版浏览器实际渲染" width="200"> | <img src="assets/shot-example-mobile.png" alt="示例小游戏手机尺寸模拟渲染" width="200"> |
+
+| 安装页（浏览器实拍） |
+| --- |
+| <img src="assets/shot-install.png" alt="GitHub Pages 安装页浏览器实际渲染" width="640"> |
 
 </div>
 
@@ -117,7 +121,7 @@ desktop/   电脑版源码（Electron，Mac DMG / Windows EXE）
 ios/       iOS 源码（Objective-C，WKWebView）
 android/   Android 源码（Java，WebView）— 实验版
 docs/      自签指南（中英）、Android 社区测试清单
-assets/    README 头图、社交预览与界面设计稿
+assets/    README 头图、社交预览与真实运行渲染图
 ```
 
 ## AI 助手 Skill（手机端 + 电脑端）
