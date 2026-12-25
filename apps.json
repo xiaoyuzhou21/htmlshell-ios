@@ -7,7 +7,7 @@
       },
       "bundleIdentifier": "com.mystar.htmlshell",
       "developerName": "xiaoyuzhou21",
-      "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.9.2/StarDock-3.9.2-unsigned.ipa",
+      "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.9.3/StarDock-3.9.3-unsigned.ipa",
       "iconURL": "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/icon-1024.png",
       "localizedDescription": "星坞默认是空的：App 内导入单个 .html 或整站 .zip，全解析直接打开；App 内多开、单独存储；液态玻璃悬窗；屏幕适配；局域网联机（试验性）。中文默认，中英双语。未签名 IPA，需用自己的证书或免费 Apple ID 自签（Feather / SideStore / AltStore / KSign 均可添加本源）。",
       "name": "星坞 StarDock",
@@ -16,13 +16,21 @@
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-example-mobile.png",
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-desktop-home.png"
       ],
-      "size": 766579,
+      "size": 766769,
       "subtitle": "在 iPhone 上运行本地 HTML 的源码开放空壳 App（source-available，非商业许可：自用免费，商用需授权）",
       "tintColor": "0B2A4A",
-      "version": "3.9.2",
-      "versionDate": "2026-12-25T06:36:08Z",
+      "version": "3.9.3",
+      "versionDate": "2026-12-25T06:57:23Z",
       "versionDescription": "第四版：试验性局域网组网联机（同一 Wi-Fi 建房/加入，4 位配对码）。",
       "versions": [
+        {
+          "version": "3.9.3",
+          "date": "2026-12-25T06:57:23Z",
+          "localizedDescription": "第四版：试验性局域网组网联机（同一 Wi-Fi 建房/加入，4 位配对码）。",
+          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.9.3/StarDock-3.9.3-unsigned.ipa",
+          "size": 766769,
+          "minOSVersion": "15.0"
+        },
         {
           "version": "3.9.2",
           "date": "2026-12-25T06:36:08Z",
