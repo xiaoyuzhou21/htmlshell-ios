@@ -1,3 +1,5 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+// PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
 /*
  * zip.js — 零依赖 ZIP 解压（Node 内置 zlib）

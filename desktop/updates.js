@@ -1,3 +1,5 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+// PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
 /* updates.js — GitHub Release 更新自检（零依赖）
  * 查仓库最新 Release，从桌面安装包资产名提取电脑版版本号与当前版本对比。

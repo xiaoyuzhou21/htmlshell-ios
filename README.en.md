@@ -9,7 +9,7 @@ An open-source empty-shell app for running local HTML on iPhone & Android — no
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![License: MIT](https://img.shields.io/github/license/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/github/license/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
 [![iOS 15+](https://img.shields.io/badge/iOS-15%2B-0b2a4a?style=flat-square&logo=apple&logoColor=white)](#download--install)
 [![Android 9+ · experimental](https://img.shields.io/badge/Android-9%2B_%C2%B7_experimental-0b2a4a?style=flat-square&logo=android&logoColor=7fe3c3)](#download--install)
@@ -114,9 +114,24 @@ Bug reports, Android test reports and pull requests are welcome — see
 [CONTRIBUTING.md](CONTRIBUTING.md), in English or Chinese.
 Please never commit certificates, passwords or tokens.
 
-## License
+## .stardock package format
 
-[MIT](LICENSE). Design ideas were informed by open-source projects such as
+ZIP + `manifest.json` (name, icon, entry, permission declarations,
+LAN marker); import shows icon and permission confirmation,
+undeclared permissions are denied. Spec:
+[docs/stardock-package.en.md](docs/stardock-package.en.md), sample
+[examples/stardock-hello.stardock](examples/stardock-hello.stardock),
+tool [tools/pack-stardock](tools/pack-stardock).
+
+## License & copyright
+
+Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock. **Free for personal
+use; commercial use requires written permission** under the
+[PolyForm Noncommercial License 1.0.0](LICENSE) — contact
+xiaoyuzhou21 to negotiate ([docs/commercial-licensing.md](docs/commercial-licensing.md)).
+Earlier MIT-licensed copies keep their MIT rights. Name, icon and
+origami-star artwork reserved ([COPYRIGHT.md](COPYRIGHT.md)).
+Design ideas were informed by open-source projects such as
 [WebSpace](https://github.com/theoden8/webspace_app) (MIT); no code was
 copied from GPL/AGPL or unlicensed projects. See
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

@@ -1,0 +1,31 @@
+name: 商业授权申请 / Commercial Licensing
+description: 商业使用星坞 StarDock 前联系作者交涉书面授权
+title: "[商业授权] "
+labels: ["commercial-licensing"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        个人自用免费；商业使用需作者 xiaoyuzhou21 书面授权。
+        Free for personal use; commercial use needs written permission.
+  - type: textarea
+    id: use-case
+    attributes:
+      label: 用途 / Use case
+      description: 计划如何商业使用（售卖/预装/付费服务/企业部署等）
+    validations:
+      required: true
+  - type: input
+    id: scale
+    attributes:
+      label: 规模 / Scale
+      description: 预计用户量、营收模式、期限
+    validations:
+      required: true
+  - type: input
+    id: contact
+    attributes:
+      label: 联系方式 / Contact
+      description: GitHub 账号或可公开的联系方式（勿填私人敏感信息）
+    validations:
+      required: true

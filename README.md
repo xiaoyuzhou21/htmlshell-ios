@@ -9,7 +9,7 @@
 
 [简体中文](README.md) · [English](README.en.md)
 
-[![License: MIT](https://img.shields.io/github/license/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](LICENSE)
+[![License: PolyForm Noncommercial](https://img.shields.io/github/license/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/xiaoyuzhou21/htmlshell-ios?style=flat-square&color=0b2a4a)](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
 [![iOS 15+](https://img.shields.io/badge/iOS-15%2B-0b2a4a?style=flat-square&logo=apple&logoColor=white)](#下载与安装)
 [![Android 9+ · 实验版](https://img.shields.io/badge/Android-9%2B_%C2%B7_%E5%AE%9E%E9%AA%8C%E7%89%88-0b2a4a?style=flat-square&logo=android&logoColor=7fe3c3)](#下载与安装)
@@ -132,9 +132,22 @@ assets/    README 头图、社交预览与界面设计稿
 欢迎提 bug、Android 测试反馈和 PR，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 中英文均可。请勿提交证书、密码或令牌。
 
-## 许可证
+## .stardock 包格式
 
-[MIT](LICENSE)。设计思路参考了
+星坞应用包格式定版：ZIP + `manifest.json`（名称、图标、入口、
+权限声明、联机标记），导入前显示图标与权限确认，未声明权限
+默认拒绝。规范见 [docs/stardock-package.md](docs/stardock-package.md)，
+示例包 [examples/stardock-hello.stardock](examples/stardock-hello.stardock)，
+打包工具 [tools/pack-stardock](tools/pack-stardock)。
+
+## 许可证与版权
+
+Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock。**个人自用免费，
+商业使用不行**：以 [PolyForm Noncommercial License 1.0.0](LICENSE)
+发布；想商业使用需联系作者 xiaoyuzhou21 交涉取得书面授权，见
+[docs/commercial-licensing.md](docs/commercial-licensing.md)。
+此前 MIT 旧版本副本权利不追溯撤销。名称、图标与折纸星形象
+保留权利，见 [COPYRIGHT.md](COPYRIGHT.md)。设计思路参考了
 [WebSpace](https://github.com/theoden8/webspace_app)（MIT）等开源项目经验，
 未抄录 GPL/AGPL 或无许可证项目的代码，见
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

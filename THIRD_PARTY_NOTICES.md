@@ -45,7 +45,7 @@ GPL/AGPL/无许可证项目的代码。以下为借鉴的思路与工程经验�
 ## 素材与设计语言
 
 - 图标、启动图、星星把手、引导页星星 SVG 均为本项目自生成
-  （`make_icons.py` 程序绘制 + 手写 SVG），随 MIT 源码再分发。
+  （`make_icons.py` 程序绘制 + 手写 SVG），随本项目源码按 PolyForm Noncommercial 再分发（品牌资产保留权利，见 assets/COPYRIGHT.md）。
 - Liquid Glass 为 Apple 设计语言名称；v3.1 仅用系统公开的
   `UIVisualEffectView` 语义材质 API 实现相近的毛玻璃视觉，
   未使用 Apple 专有素材或 iOS 26 专有 API。
@@ -64,7 +64,7 @@ manager details, independently reimplemented), and design references
 only (GlassHTMLStudio, PixelShelf, Dysprosium, Capacitor/Cordova,
 Tsumigeya/Feather release practices). Icons, launch image, Star Dock
 handle and the guide-page star SVG are generated in-project
-(`make_icons.py` + hand-written SVG) and redistributable under MIT.
+(`make_icons.py` + hand-written SVG) and redistributable under PolyForm Noncommercial (brand assets reserved, see assets/COPYRIGHT.md).
 "Liquid Glass" is Apple's design-language name; v3.1 approximates the
 look with public `UIVisualEffectView` semantic materials only, using
 no Apple proprietary assets or iOS 26-only APIs.

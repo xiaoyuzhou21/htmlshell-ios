@@ -1,3 +1,5 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+// PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
 /* 星坞 StarDock 电脑版 — 渲染层（vanilla JS，无构建步骤） */
 (function () {

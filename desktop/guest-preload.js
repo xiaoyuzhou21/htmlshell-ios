@@ -1,3 +1,5 @@
+// Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+// PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
 /*
  * guest-preload.js — 注入每个打开的 HTML 页面（webview guest）
