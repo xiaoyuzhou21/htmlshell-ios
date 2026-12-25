@@ -1,88 +1,82 @@
-# HTMLShell — run local HTML on iPhone & Android
+# HTML空壳（HTMLShell）— 在 iPhone 和 Android 上运行本地 HTML
 
-[English](README.md) · [简体中文](README.zh-CN.md)
+[简体中文](README.md) · [English](README.en.md)
 
-An open-source **empty-shell app** for running your own local HTML on your
-phone. It starts empty — you import HTML **inside the app**, no computer and
-no repackaging needed. Import a single `.html` file or a whole-site `.zip`
-(css/js/images included), and it is parsed and loaded in full.
+开源**空壳 App**：在手机上运行你自己的本地 HTML。壳默认是空的，HTML 全部
+在 **App 内导入**，不用电脑、不用重新打包。导入单个 `.html` 或整站 `.zip`
+（含 css/js/图片），全解析直接打开。
 
-> ⚠️ **Android build is EXPERIMENTAL — not yet verified on a real device.**
-> The author cannot test Android, so **community testing is warmly invited**.
-> Please try the checklist in [docs/testing-android.md](docs/testing-android.md)
-> and report results via [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
-> (device model / Android version / what happened).
+> ⚠️ **Android 版为实验版 — 尚未经真机验证。** 作者无法测试 Android，
+> **诚邀社区共同测试**。请按
+> [docs/testing-android.md](docs/testing-android.md) 的清单试一遍，
+> 通过 [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
+> 反馈（机型 / Android 版本 / 问题描述）。
 
-## Features
+## 功能
 
-- **In-app import** — `.html` / `.htm` / `.zip` whole site / folder (iOS) /
-  URL / clipboard / paste code. Automatic `index.html` discovery, Chinese
-  (GBK) filenames, path-traversal protection, staging + rollback on failure.
-- **Full parsing** — relative paths, `localStorage`, cookies, fetch, media
-  playback, JS dialogs, file upload/download, camera/mic/location prompts.
-- **Multi-open profiles, separate storage** — create / switch / rename /
-  delete profiles inside one app; each profile keeps its own files and web
-  data, fully isolated.
-- **Liquid-glass floating dock** — native buttons (back / forward / reload /
-  import / profiles / settings), auto-hide / always-show / fully-hidden
-  modes, drag to either edge, position remembered. Never blocks content.
-- **Bilingual UI** — Simplified Chinese + English, follows system language;
-  other languages fall back to English.
+- **App 内导入** — `.html` / `.htm` / `.zip` 整站 / 文件夹（iOS）/ 链接 /
+  剪贴板 / 粘贴代码；自动找 `index.html`，支持中文（GBK）文件名，
+  路径穿越防护，导入失败不破坏原站点。
+- **全解析** — 相对路径、localStorage、cookie、fetch、媒体播放、JS 弹窗、
+  文件上传/下载、相机/麦克风/定位权限。
+- **App 内多开，单独存储** — 一个 App 内新建/切换/重命名/删除配置，
+  每配置文件与网页数据完全隔离，互不串。
+- **液态玻璃悬窗** — 原生按键（后退/前进/刷新/导入/多开/设置），
+  自动隐藏/常显/完全隐藏三模式，可拖动换边并记住位置，不挡内容。
+- **中英双语界面** — 简体中文 + English，跟随系统语言，其他语言回退英文。
 
-## Download
+## 下载
 
-Get the latest build from
-[Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases):
+到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版：
 
-| Platform | File | Install |
+| 平台 | 文件 | 安装方式 |
 | --- | --- | --- |
-| iOS 15+ | `HTMLShell-3.1-unsigned.ipa` | Unsigned — sign it yourself, see the [signing guide](docs/signing-guide.md) |
-| Android 9+ (API 28+) | `HTMLShell-android-1.0-debug.apk` | Debug-signed, installs directly. **Experimental, community testing invited** |
+| iOS 15+ | `HTMLShell-3.1-unsigned.ipa` | 未签名，需自签，见[自签指南](docs/signing-guide.zh-CN.md) |
+| Android 9+（API 28+） | `HTMLShell-android-1.0-debug.apk` | debug 签名可直接安装。**实验版，邀请社区测试** |
 
-### iOS: signing the unsigned IPA
+### iOS：未签名 IPA 怎么自签
 
-iOS only installs signed apps, and signing is tied to *your own* certificate
-or Apple ID, so this project ships an unsigned IPA like most open-source iOS
-projects. Recommended open-source signing tools:
+iOS 只允许安装带签名的 App，而签名绑定的是**你自己的**证书或 Apple ID，
+无法随开源项目分发，所以本项目和绝大多数开源 iOS 项目一样只发未签名 IPA。
+推荐的开源自签工具：
 
-- **[Feather](https://github.com/claration/Feather)** (GPL-3.0) — you already
-  have a `.p12` + `.mobileprovision` certificate: sign on-device.
-- **[SideStore](https://github.com/SideStore/SideStore)** (AGPL-3.0) — only a
-  free Apple ID: pair once with a computer, then auto-refresh on-device.
-- **[KSign](https://github.com/Nyasami/Ksign)** (GPL-3.0) — Feather-based,
-  ESign-style UI.
+- **[Feather](https://github.com/claration/Feather)**（GPL-3.0）— 已有
+  `.p12` + `.mobileprovision` 证书：手机端直接签。
+- **[SideStore](https://github.com/SideStore/SideStore)**（AGPL-3.0）— 只有
+  免费 Apple ID：首次电脑配对，之后手机端自动续签。
+- **[KSign](https://github.com/Nyasami/Ksign)**（GPL-3.0）— 基于 Feather，
+  操作习惯接近 ESign。
 
-Step-by-step routes, limits and troubleshooting:
-**[docs/signing-guide.md](docs/signing-guide.md)**.
-Never send your certificate password to anyone.
+三条路线的逐步操作、限制与常见报错：
+**[docs/signing-guide.zh-CN.md](docs/signing-guide.zh-CN.md)**。
+证书密码不要发给任何人。
 
-## Build from source
+## 从源码构建
 
-- **iOS** (Linux, no Xcode): clang + `ld64.lld` + a theos-style iPhoneOS SDK.
-  See [ios/README.md](ios/README.md). CI builds the unsigned IPA on Ubuntu.
-- **Android** (no Android Studio/Gradle): JDK 17 + Android SDK 34,
-  `aapt2 + javac + d8 + zipalign + apksigner`. See
-  [android/README.md](android/README.md). CI builds the debug APK.
+- **iOS**（Linux，无需 Xcode）：clang + `ld64.lld` + theos 风格 iPhoneOS SDK，
+  见 [ios/README.md](ios/README.md)；CI 在 Ubuntu 上构建未签名 IPA。
+- **Android**（无需 Android Studio/Gradle）：JDK 17 + Android SDK 34，
+  `aapt2 + javac + d8 + zipalign + apksigner`，见
+  [android/README.md](android/README.md)；CI 自动构建 debug APK。
 
-## Repository layout
+## 仓库结构
 
 ```
-ios/       iOS app source (Objective-C, WKWebView)
-android/   Android app source (Java, WebView) — experimental
-docs/      signing guide (EN/中文), Android community testing checklist
+ios/       iOS 源码（Objective-C，WKWebView）
+android/   Android 源码（Java，WebView）— 实验版
+docs/      自签指南（中英）、Android 社区测试清单
 ```
 
-## Contributing
+## 参与贡献
 
-Bug reports, Android test reports and pull requests are welcome — see
-[CONTRIBUTING.md](CONTRIBUTING.md). Please never commit certificates,
-passwords or tokens.
+欢迎提 bug、Android 测试反馈和 PR，见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+请勿提交证书、密码或令牌。
 
-## License
+## 许可证
 
-[MIT](LICENSE). Design ideas were informed by open-source projects such as
-[WebSpace](https://github.com/theoden8/webspace_app) (MIT); no code was
-copied from GPL/AGPL or unlicensed projects. See
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+[MIT](LICENSE)。设计思路参考了
+[WebSpace](https://github.com/theoden8/webspace_app)（MIT）等开源项目经验，
+未抄录 GPL/AGPL 或无许可证项目的代码，见
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
-This project is not affiliated with Apple or Google.
+本项目与 Apple、Google 无隶属关系。
