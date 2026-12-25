@@ -72,4 +72,5 @@ python3 tools/check_crash_audit.py
 python3 tools/check_skill_center.py
 python3 tests/test_import_defaults.py
 python3 tests/test_permissions.py
+python3 tools/check_bridge_identity.py
 echo "ALL TESTS OK"

@@ -144,10 +144,9 @@
 "正在生成 PDF…" = "Generating PDF…";
 "PDF 生成失败" = "PDF generation failed";
 "拒绝脚本桥消息 action=%@ frame=%@" = "Rejected script bridge message action=%@ frame=%@";
+"拒绝非本地源脚本桥消息 action=%@ frame=%@" = "Rejected non-local-origin script bridge message action=%@ frame=%@";
 "引导页按钮：%@" = "Guide page button: %@";
 "(空)" = "(empty)";
-"允许读取剪贴板？" = "Allow Clipboard Access?";
-"%@ 想读取剪贴板内容。" = "%@ wants to read the clipboard.";
 "下载文件太大，已取消" = "Download too large; cancelled";
 "下载文件超过 50MB，暂不支持网页内保存" = "Downloads over 50 MB can't be saved in-page yet";
 "JS 错误 %@ %@" = "JS error %@ %@";

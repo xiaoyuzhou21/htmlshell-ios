@@ -2556,6 +2556,23 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
                      fromViewController:(UIViewController *)presenter;
 - (BOOL)checkPackagePermission:(NSString *)permission;
 - (BOOL)checkPackagePermissionWithAlert:(NSString *)permission;
+// Bridge identity: profile + app:// origin + main web view/frame +
+// navigation generation. Remote pages, popups and the catalog have
+// no native bridge by default.
+- (BOOL)isLocalProfileURL:(NSURL *)url;
+- (BOOL)isBridgeIdentityValidForWebView:(WKWebView *)webView
+                                  frame:(WKFrameInfo *)frame
+                            mainFrame:(BOOL)mainFrame;
+// Native tier state machine (once/session/always). forUse=NO is an
+// authorize() pre-flight: a "once" answer mints a short-lived,
+// generation-bound grant the following real uses share, so the
+// JS authorize-then-call pair prompts once, while a direct native
+// call without authorize() prompts at the use itself.
+- (void)authorizePermission:(NSString *)perm forUse:(BOOL)forUse
+                 completion:(void (^)(BOOL granted))completion;
+- (NSString *)sessionApprovalKeyForProfileID:(NSString *)pid
+                                         perm:(NSString *)perm;
+- (void)clearSessionApprovalsForProfileID:(NSString *)pid;
 - (void)pushLANStateToPage;
 - (void)pushLANMessageToPage:(NSDictionary *)detail;
 - (void)pushLANEventToPage:(NSDictionary *)event;
@@ -3846,7 +3863,12 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSTimeInterval _sdLastOpenExternal;
     NSTimeInterval _lastShareCardTime;
     NSString *_lastPackageDenyPermission;
-    NSMutableSet<NSString *> *_sdSessionApproved;
+    NSMutableSet<NSString *> *_sdSessionApproved; // profile|origin|perm keys
+    NSMutableDictionary<NSString *, NSDictionary *> *_sdOnceGrants;
+    NSMutableDictionary<NSNumber *, NSDictionary *> *_sdReplyContexts;
+    NSUInteger _bridgeGeneration; // bumps on main-frame navigation
+    NSHashTable<WKWebView *> *_popupWebViews; // weak: popup identity
+    __weak WKWebView *_catalogWebView; // catalog identity
     NSNumber *_sdPendingPickID;
     NSString *_sdPendingSaveDataUrl;
     CBCentralManager *_sdCentral;
@@ -4979,11 +5001,176 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         [NSUserDefaults.standardUserDefaults boolForKey:kKeepAwake] ||
         _sdKeepAwake;
 }
+
+#pragma mark Bridge identity + native tier gate
+
+// The only origin that may use the native bridge: the current
+// profile's own app:// host, while profile content (not the guide
+// home page) is showing. A local page that navigates to a remote
+// https origin leaves the bridge behind: the remote main frame,
+// popups and the catalog all fail this check.
+- (BOOL)isLocalProfileURL:(NSURL *)url {
+    if (self.guideShowing || !url) return NO;
+    return [url.scheme.lowercaseString isEqualToString:@"app"] &&
+        [url.host.lowercaseString isEqualToString:
+            [self hostForProfileID:self.currentProfileID]];
+}
+- (BOOL)isBridgeIdentityValidForWebView:(WKWebView *)webView
+                                  frame:(WKFrameInfo *)frame
+                            mainFrame:(BOOL)mainFrame {
+    if (webView != self.webView || !frame) return NO;
+    if (mainFrame && !frame.isMainFrame) return NO;
+    // Sender frame and the currently committed main-frame document
+    // must both be the profile origin, so a message queued by a
+    // local page cannot land after navigation to a remote page.
+    return [self isLocalProfileURL:frame.request.URL] &&
+           [self isLocalProfileURL:self.webView.URL];
+}
+- (NSString *)sessionApprovalKeyForProfileID:(NSString *)pid
+                                         perm:(NSString *)perm {
+    // Session approvals are bound to profile + origin + permission;
+    // approving in one profile never authorizes another.
+    return [NSString stringWithFormat:@"%@|app://%@|%@",
+        pid ?: @"?", [self hostForProfileID:pid ?: @""], perm ?: @""];
+}
+- (void)clearSessionApprovalsForProfileID:(NSString *)pid {
+    if (!pid) { // nil = every profile (global revoke)
+        [_sdSessionApproved removeAllObjects];
+        [_sdOnceGrants removeAllObjects];
+        return;
+    }
+    NSString *prefix = [pid stringByAppendingString:@"|"];
+    for (NSString *key in [_sdSessionApproved.allObjects copy])
+        if ([key hasPrefix:prefix])
+            [_sdSessionApproved removeObject:key];
+    for (NSString *key in [_sdOnceGrants.allKeys copy])
+        if ([key hasPrefix:prefix])
+            [_sdOnceGrants removeObjectForKey:key];
+}
+// Tier state machine, enforced natively at every sensitive use
+// (sdCall, clipboard/geo/download/LAN bridge actions, media/motion/
+// geolocation delegates, navigation downloads). The JS layer's
+// authorize() is only a pre-flight; skipping it changes nothing.
+- (void)authorizePermission:(NSString *)perm forUse:(BOOL)forUse
+                 completion:(void (^)(BOOL granted))completion {
+    if (!completion) return;
+    NSDictionary *profile = self.currentProfile;
+    NSString *pid = self.currentProfileID;
+    NSUInteger generation = _bridgeGeneration;
+    if (!perm || ![HSPackagePermissionNames() containsObject:perm] ||
+        ![self checkPackagePermission:perm]) {
+        [self logAccessType:@"deny" perm:perm host:nil
+                     result:@"deny" detail:nil];
+        completion(NO);
+        return;
+    }
+    NSString *tier = HSProfileTier(profile, perm);
+    NSString *key = [self sessionApprovalKeyForProfileID:pid perm:perm];
+    if ([tier isEqualToString:@"always"] ||
+        ([tier isEqualToString:@"session"] &&
+         [_sdSessionApproved containsObject:key])) {
+        completion(YES);
+        return;
+    }
+    // A "once" approval is a 60s, generation-bound window: the
+    // authorize()-then-call pair and short polling loops (location
+    // watch) prompt once, navigation or expiry prompts again.
+    NSDictionary *once = _sdOnceGrants[key];
+    if (once &&
+        [once[@"generation"] unsignedIntegerValue] == generation &&
+        [once[@"expiry"] doubleValue] >
+            NSDate.date.timeIntervalSince1970) {
+        completion(YES);
+        return;
+    }
+    if (once) [_sdOnceGrants removeObjectForKey:key];
+    NSString *reason = profile[@"pkgPermissionReasons"][perm];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"「%@」请求%@权限", nil),
+            profile[@"name"] ?: @"", HSPackagePermissionDisplayName(perm)]
+                         message:reason.length ? reason
+            : NSLocalizedString(@"作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __block BOOL answered = NO;
+    void (^finish)(NSInteger) = ^(NSInteger choice) {
+        if (answered) return;
+        answered = YES;
+        // Navigation / profile switch while the prompt was up: the
+        // answer belonged to the old document, grant nothing.
+        if (generation != _bridgeGeneration ||
+            ![pid isEqualToString:self.currentProfileID]) {
+            completion(NO);
+            return;
+        }
+        if (choice < 0 || choice > 2) {
+            [self logAccessType:@"deny" perm:perm host:nil
+                         result:@"deny" detail:nil];
+            completion(NO);
+            return;
+        }
+        if (choice == 0) {
+            if (!_sdOnceGrants)
+                _sdOnceGrants = [NSMutableDictionary dictionary];
+            _sdOnceGrants[key] = @{
+                @"generation": @(generation),
+                @"expiry": @(NSDate.date.timeIntervalSince1970 + 60),
+            };
+        } else if (choice == 1) {
+            if (!_sdSessionApproved)
+                _sdSessionApproved = [NSMutableSet set];
+            [_sdSessionApproved addObject:key];
+        } else if (choice == 2) {
+            for (NSMutableDictionary *prof in self.profiles) {
+                if ([prof[@"id"] isEqualToString:pid]) {
+                    NSMutableDictionary *tiers =
+                        [prof[@"pkgTiers"]
+                            isKindOfClass:NSDictionary.class]
+                            ? [prof[@"pkgTiers"] mutableCopy]
+                            : [NSMutableDictionary dictionary];
+                    tiers[perm] = @"always";
+                    prof[@"pkgTiers"] = tiers;
+                }
+            }
+            [self saveProfiles];
+        }
+        [self logAccessType:@"grant" perm:perm host:nil
+                     result:@"allow"
+                     detail:@[@"once", @"session", @"always"][choice]];
+        completion(YES);
+    };
+    NSArray *choices = @[NSLocalizedString(@"仅本次", nil),
+        NSLocalizedString(@"本次运行", nil),
+        NSLocalizedString(@"始终允许", nil),
+        NSLocalizedString(@"拒绝", nil)];
+    for (NSInteger i = 0; i < (NSInteger)choices.count; i++) {
+        [alert addAction:[UIAlertAction
+            actionWithTitle:choices[i]
+                      style:i == 3 ? UIAlertActionStyleCancel
+                                   : UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+            finish(i == 3 ? -1 : i);
+        }]];
+    }
+    [self presentAlertQueued:alert onCancel:^{ finish(-1); }];
+}
 - (void)replyStarDockID:(NSNumber *)sdID ok:(BOOL)ok {
     [self replyStarDockID:sdID result:ok ? @YES : @NO];
 }
 - (void)replyStarDockID:(NSNumber *)sdID result:(id)result {
     if (![sdID isKindOfClass:NSNumber.class]) return;
+    // Replies (picker file data, secure-store values, clipboard)
+    // only ever evaluate into the same profile document that asked:
+    // a navigation to a remote page or another profile drops them,
+    // even if that page defines its own window.__sdDone.
+    NSDictionary *context = _sdReplyContexts[sdID];
+    [_sdReplyContexts removeObjectForKey:sdID];
+    if (context &&
+        (![context[@"profileID"] isEqualToString:self.currentProfileID] ||
+         [context[@"generation"] unsignedIntegerValue] !=
+             _bridgeGeneration))
+        return;
+    if (![self isLocalProfileURL:self.webView.URL]) return;
     NSData *json = [NSJSONSerialization
         dataWithJSONObject:@[result ?: [NSNull null]]
                    options:0 error:nil];
@@ -4997,6 +5184,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 - (void)pushStarDockPermissions {
+    if (![self isLocalProfileURL:self.webView.URL]) return;
     NSData *json = [NSJSONSerialization
         dataWithJSONObject:
             HSProfileEffectivePermissions(self.currentProfile)
@@ -5010,6 +5198,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 - (void)resetStarDockPageState {
+    [_sdOnceGrants removeAllObjects]; // once tokens die with the page
     _sdKeepAwake = NO;
     _sdVibrateGeneration++; // drop any scheduled vibrate pulses
     [self applyIdleTimerState];
@@ -5227,7 +5416,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 // for the 'stardock:screen' CustomEvent. env(safe-area-inset-*)
 // keeps working natively via viewport-fit=cover.
 - (void)pushScreenInfoToPage {
-    if (!self.webView) return;
+    // Screen geometry only: profile pages and the bundled guide
+    // (same app:// host) may receive it; remote pages may not.
+    NSURL *current = self.webView.URL;
+    if (!self.webView ||
+        ![current.scheme.lowercaseString isEqualToString:@"app"] ||
+        ![current.host.lowercaseString isEqualToString:
+            [self hostForProfileID:self.currentProfileID]]) return;
     NSDictionary *cfg = [self effectiveScreenSettings];
     ScreenMode mode = (ScreenMode)[cfg[@"mode"] integerValue];
     NSString *modeName = mode == ScreenModeImmersive ? @"immersive"
@@ -5277,7 +5472,14 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // Bridge polyfills + fullscreen/video/theme reporting + geolocation
     // gating. Defensive: every block is try/caught so a hostile or odd
     // page cannot break injection for the rest.
+    // Origin gate inside the injected script itself: remote pages
+    // (and other profiles' origins) never even see the bridge
+    // polyfills / window.StarDock, so their standard web APIs
+    // (clipboard, share, geolocation) stay the browser's own.
+    // Native re-checks identity on every message regardless.
     NSString *script = @"(function(){"
+    "if(location.protocol!=='app:'||"
+    "location.hostname!=='__SD_HOST__')return;"
     "if(window.__shellInjected)return;window.__shellInjected=true;"
     "function post(m){try{window.webkit.messageHandlers.shellBridge.postMessage(m);}catch(e){}}"
     // viewport: ensure viewport-fit=cover so env(safe-area-inset-*)
@@ -5558,6 +5760,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         .infoDictionary[@"CFBundleShortVersionString"] ?: @"");
     NSString *model = clean(UIDevice.currentDevice.model ?: @"iPhone");
     NSString *os = clean(UIDevice.currentDevice.systemVersion ?: @"");
+    script = [script stringByReplacingOccurrencesOfString:@"__SD_HOST__"
+        withString:[self hostForProfileID:self.currentProfileID]];
     script = [script stringByReplacingOccurrencesOfString:@"__SD_VERSION__"
                                                withString:version];
     script = [script stringByReplacingOccurrencesOfString:@"__SD_MODEL__"
@@ -5581,6 +5785,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     return [apiJs stringByAppendingString:script];
 }
 - (void)rebuildWebViewAndLoad {
+    _bridgeGeneration++;
     [self resetStarDockPageState]; // v3.12: page exit resets keepAwake
     if (self.webView) {
         [self saveInteractionState];
@@ -5945,6 +6150,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     }];
 }
 - (void)loadCurrentProfilePage {
+    _bridgeGeneration++;
     if (_coldStartHomePending) {
         _coldStartHomePending = NO;
         if ([self profileHasSite:self.currentProfileID]) {
@@ -6036,6 +6242,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 // "open current site" (or Back on the home page) returns to the exact
 // page left. Imported site files are untouched.
 - (void)loadGuideHomePage {
+    _bridgeGeneration++;
     BOOL hasSite = [self profileHasSite:self.currentProfileID];
     self.guideShowing = YES;
     self.schemeHandler.rootDirectory =
@@ -10389,20 +10596,46 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 
 #pragma mark Navigation / UI delegate
 
+- (void)confirmExternalAppURL:(NSURL *)url {
+    // External app link: confirm with the full target shown.
+    NSString *target = url.absoluteString;
+    if (target.length > 160) target = [[target substringToIndex:160]
+        stringByAppendingString:@"…"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"打开外部 App？", nil)
+                         message:[NSString stringWithFormat:
+                             NSLocalizedString(@"网页想打开：\n%@", nil), target]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"打开", nil)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+        [UIApplication.sharedApplication openURL:url options:@{}
+                               completionHandler:^(BOOL success) {
+            if (!success) {
+                [self showToast:NSLocalizedString(@"没有能打开这个链接的 App", nil)];
+            }
+        }];
+    }]];
+    [self presentAlertQueued:alert];
+}
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = navigationAction.request.URL;
     NSString *scheme = url.scheme.lowercaseString ?: @"";
-    if (webView != self.webView) {
-        // Catalog sheet web view: bundled page + https catalog/icons;
-        // import taps route into confirm-first deep-link import.
+    // Three distinct identities, never one bucket: the catalog
+    // sheet, popups, and the profile's main web view. Anything
+    // else (off-screen/backup web views) gets no navigation here.
+    if (webView == _catalogWebView) {
+        // Catalog: bundled file page only. Import/share taps route
+        // into the confirm-first deep-link flow; remote links leave
+        // through the external-app confirmation, never in-sheet,
+        // and catalog content inherits no profile permissions.
         if ([scheme isEqualToString:@"stardock"]) {
             decisionHandler(WKNavigationActionPolicyCancel);
             if ([url.host.lowercaseString isEqualToString:@"share-card"]) {
-                // v3.12: catalog detail 分享卡. Params are untrusted
-                // page data: sanitized/capped in the presenter, the
-                // catalog sheet stays open under the share sheet.
                 NSMutableDictionary<NSString *, NSString *> *params =
                     [NSMutableDictionary dictionary];
                 NSURLComponents *components = [NSURLComponents
@@ -10427,26 +10660,47 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 }];
             return;
         }
-        decisionHandler(WKNavigationActionPolicyAllow);
-        return;
-    }
-    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-    if (navigationAction.shouldPerformDownload) {
-        // v3.7: package must declare downloads.
-        if (![self checkPackagePermission:@"downloads"]) {
-            decisionHandler(WKNavigationActionPolicyCancel);
+        if ([scheme isEqualToString:@"file"]) {
+            NSString *www = [[NSBundle.mainBundle.bundlePath
+                stringByAppendingPathComponent:@"www"]
+                stringByStandardizingPath];
+            NSString *path = url.path.stringByStandardizingPath ?: @"";
+            decisionHandler([path hasPrefix:
+                [www stringByAppendingString:@"/"]]
+                ? WKNavigationActionPolicyAllow
+                : WKNavigationActionPolicyCancel);
             return;
         }
-        decisionHandler(WKNavigationActionPolicyDownload);
+        decisionHandler(WKNavigationActionPolicyCancel);
+        if (([scheme isEqualToString:@"https"] ||
+             [scheme isEqualToString:@"http"]) && url.host.length)
+            [self confirmExternalAppURL:url];
+        return;
+    }
+    BOOL isPopup = [_popupWebViews containsObject:webView];
+    if (webView != self.webView && !isPopup) {
+        decisionHandler(WKNavigationActionPolicyCancel);
+        return;
+    }
+    // Main web view and popups share the profile's navigation
+    // policy (network permission + allowlist, http setting,
+    // external-app confirmation, downloads tier). Popups differ
+    // only in having no native bridge (stripped at creation).
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if (navigationAction.shouldPerformDownload) {
+        [self authorizePermission:@"downloads" forUse:YES
+                       completion:^(BOOL granted) {
+            decisionHandler(granted
+                ? WKNavigationActionPolicyDownload
+                : WKNavigationActionPolicyCancel);
+        }];
         return;
     }
     // v3.7: package without network may not navigate to http/https
-    // (subresource fetch/XHR cannot be intercepted in WKWebView; this
-    // covers page-level navigation, the part native code controls).
+    // in any frame (subresource fetch/XHR cannot be intercepted in
+    // WKWebView; navigation is the part native code controls).
     if (([scheme isEqualToString:@"http"] ||
          [scheme isEqualToString:@"https"]) &&
-        (!navigationAction.targetFrame ||
-         navigationAction.targetFrame.isMainFrame) &&
         ![self networkHostAllowed:url.host]) {
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
@@ -10462,28 +10716,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                          @"about", @"data", @"blob", nil];
     if (scheme.length > 0 && ![webSchemes containsObject:scheme]) {
         decisionHandler(WKNavigationActionPolicyCancel);
-        // External app link: confirm with the full target shown.
-        NSString *target = url.absoluteString;
-        if (target.length > 160) target = [[target substringToIndex:160]
-            stringByAppendingString:@"…"];
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:NSLocalizedString(@"打开外部 App？", nil)
-                             message:[NSString stringWithFormat:
-                                 NSLocalizedString(@"网页想打开：\n%@", nil), target]
-                      preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
-                                                  style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"打开", nil)
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *a) {
-            [UIApplication.sharedApplication openURL:url options:@{}
-                                   completionHandler:^(BOOL success) {
-                if (!success) {
-                    [self showToast:NSLocalizedString(@"没有能打开这个链接的 App", nil)];
-                }
-            }];
-        }]];
-        [self presentAlertQueued:alert];
+        // Only a main-frame (or new-window) navigation may ask to
+        // open an external app; subframes are cancelled silently.
+        if (!navigationAction.targetFrame ||
+            navigationAction.targetFrame.isMainFrame)
+            [self confirmExternalAppURL:url];
         return;
     }
     decisionHandler(WKNavigationActionPolicyAllow);
@@ -10500,11 +10737,19 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     BOOL attachment = disposition &&
         [disposition.lowercaseString containsString:@"attachment"];
     if (attachment || !navigationResponse.canShowMIMEType) {
-        if (![self checkPackagePermission:@"downloads"]) {
+        // Catalog/unknown web views never download under the
+        // current profile's downloads permission.
+        if (webView != self.webView &&
+            ![_popupWebViews containsObject:webView]) {
             decisionHandler(WKNavigationResponsePolicyCancel);
             return;
         }
-        decisionHandler(WKNavigationResponsePolicyDownload);
+        [self authorizePermission:@"downloads" forUse:YES
+                       completion:^(BOOL granted) {
+            decisionHandler(granted
+                ? WKNavigationResponsePolicyDownload
+                : WKNavigationResponsePolicyCancel);
+        }];
         return;
     }
     decisionHandler(WKNavigationResponsePolicyAllow);
@@ -10522,6 +10767,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     [self showToast:NSLocalizedString(@"开始下载…", nil)];
 }
 - (void)webView:(WKWebView *)webView didStartProvisionalNavigation:(WKNavigation *)navigation {
+    if (webView == self.webView) _bridgeGeneration++;
     [self hideErrorCard];
     [self updateDockButtons];
 }
@@ -10711,10 +10957,24 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         HSLog(NSLocalizedString(@"已拦截过多的弹窗请求", nil));
         return nil;
     }
+    if (webView != self.webView &&
+        ![_popupWebViews containsObject:webView])
+        return nil; // catalog/unknown web views open no popups
     _lastPopupTime = now;
     _openPopupCount++;
+    // Popups get no native bridge by default: strip the inherited
+    // script-message handlers and injected scripts from the copied
+    // configuration. Storage/opener are preserved; navigation
+    // policy still applies via the shell delegate.
+    // Replace (never mutate) the controller: the copied
+    // configuration may share it with the opener web view.
+    configuration.userContentController =
+        [[WKUserContentController alloc] init];
     PopupWebViewController *popup = [[PopupWebViewController alloc]
         initWithConfiguration:configuration shell:self];
+    if (!_popupWebViews)
+        _popupWebViews = [NSHashTable weakObjectsHashTable];
+    [_popupWebViews addObject:popup.webView];
     __weak typeof(self) weakSelf = self;
     popup.onClose = ^{
         __strong typeof(weakSelf) self2 = weakSelf;
@@ -10965,49 +11225,99 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     return [NSString stringWithFormat:@"%@://%@:%ld",
             origin.protocol, origin.host, (long)origin.port];
 }
+// Web-platform permission delegates (media/motion/geolocation)
+// share the bridge identity: main web view, main frame, current
+// profile app:// origin. Remote pages, popups and the catalog are
+// denied here regardless of remembered grants.
+- (BOOL)isWebPermissionIdentityValidForWebView:(WKWebView *)webView
+                                         frame:(WKFrameInfo *)frame
+                                        origin:(WKSecurityOrigin *)origin {
+    return [self isBridgeIdentityValidForWebView:webView
+                                           frame:frame mainFrame:YES] &&
+        [origin.protocol.lowercaseString isEqualToString:@"app"] &&
+        [origin.host.lowercaseString isEqualToString:
+            [self hostForProfileID:self.currentProfileID]];
+}
+// Gate a list of permissions through the tier machine in order.
+- (void)authorizePermissions:(NSArray<NSString *> *)perms
+                  completion:(void (^)(BOOL granted))completion {
+    if (!perms.count) { completion(YES); return; }
+    [self authorizePermission:perms.firstObject forUse:YES
+                   completion:^(BOOL granted) {
+        if (!granted) { completion(NO); return; }
+        [self authorizePermissions:
+            [perms subarrayWithRange:NSMakeRange(1, perms.count - 1)]
+                        completion:completion];
+    }];
+}
 - (void)webView:(WKWebView *)webView
     requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin
                           initiatedByFrame:(WKFrameInfo *)frame
                                       type:(WKMediaCaptureType)type
                            decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
-    // v3.7: package must declare camera/microphone as requested.
-    if ((type == WKMediaCaptureTypeCamera ||
-         type == WKMediaCaptureTypeCameraAndMicrophone) &&
-        ![self checkPackagePermission:@"camera"]) {
+    if (![self isWebPermissionIdentityValidForWebView:webView
+                                                 frame:frame
+                                                origin:origin]) {
         decisionHandler(WKPermissionDecisionDeny);
         return;
     }
-    if ((type == WKMediaCaptureTypeMicrophone ||
-         type == WKMediaCaptureTypeCameraAndMicrophone) &&
-        ![self checkPackagePermission:@"microphone"]) {
-        decisionHandler(WKPermissionDecisionDeny);
-        return;
-    }
+    NSMutableArray<NSString *> *perms = [NSMutableArray array];
+    if (type == WKMediaCaptureTypeCamera ||
+        type == WKMediaCaptureTypeCameraAndMicrophone)
+        [perms addObject:@"camera"];
+    if (type == WKMediaCaptureTypeMicrophone ||
+        type == WKMediaCaptureTypeCameraAndMicrophone)
+        [perms addObject:@"microphone"];
     NSString *what = type == WKMediaCaptureTypeCamera ? NSLocalizedString(@"摄像头", nil)
                    : type == WKMediaCaptureTypeMicrophone ? NSLocalizedString(@"麦克风", nil)
                    : NSLocalizedString(@"摄像头和麦克风", nil);
-    NSString *key = [NSString stringWithFormat:@"media.%ld.%@",
-                     (long)type, [self originKey:origin]];
-    [self askPermissionWithTitle:[NSString stringWithFormat:NSLocalizedString(@"允许使用%@？", nil), what]
-                         message:[NSString stringWithFormat:
-                             NSLocalizedString(@"%@ 请求使用%@。选择会被记住，可在系统设置里改 App 权限。", nil),
-                             origin.host, what]
-                             key:key
-                      completion:^(BOOL granted) {
-        decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+    // Tier first (once prompts every capture), then the remembered
+    // web-permission grant. Memory key includes the profile ID, so
+    // a grant in one profile never carries into another.
+    [self authorizePermissions:perms completion:^(BOOL tierGranted) {
+        if (!tierGranted) {
+            decisionHandler(WKPermissionDecisionDeny);
+            return;
+        }
+        NSString *key = [NSString stringWithFormat:@"media.%@.%ld.%@",
+                         self.currentProfileID ?: @"?", (long)type,
+                         [self originKey:origin]];
+        [self askPermissionWithTitle:[NSString stringWithFormat:NSLocalizedString(@"允许使用%@？", nil), what]
+                             message:[NSString stringWithFormat:
+                                 NSLocalizedString(@"%@ 请求使用%@。选择会被记住，可在系统设置里改 App 权限。", nil),
+                                 origin.host, what]
+                                 key:key
+                          completion:^(BOOL granted) {
+            decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+        }];
     }];
 }
 - (void)webView:(WKWebView *)webView
     requestDeviceOrientationAndMotionPermissionForOrigin:(WKSecurityOrigin *)origin
                                         initiatedByFrame:(WKFrameInfo *)frame
                                          decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
-    NSString *key = [NSString stringWithFormat:@"motion.%@", [self originKey:origin]];
-    [self askPermissionWithTitle:NSLocalizedString(@"允许使用动作传感器？", nil)
-                         message:[NSString stringWithFormat:
-                             NSLocalizedString(@"%@ 请求动作与方向传感器数据。", nil), origin.host]
-                             key:key
-                      completion:^(BOOL granted) {
-        decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+    if (![self isWebPermissionIdentityValidForWebView:webView
+                                                 frame:frame
+                                                origin:origin]) {
+        decisionHandler(WKPermissionDecisionDeny);
+        return;
+    }
+    [self authorizePermission:@"sensors" forUse:YES
+                   completion:^(BOOL tierGranted) {
+        if (!tierGranted) {
+            decisionHandler(WKPermissionDecisionDeny);
+            return;
+        }
+        NSString *key = [NSString stringWithFormat:@"motion.%@.%@",
+                         self.currentProfileID ?: @"?",
+                         [self originKey:origin]];
+        [self askPermissionWithTitle:NSLocalizedString(@"允许使用动作传感器？", nil)
+                             message:[NSString stringWithFormat:
+                                 NSLocalizedString(@"%@ 请求动作与方向传感器数据。", nil), origin.host]
+                                 key:key
+                          completion:^(BOOL granted) {
+            decisionHandler(granted ? WKPermissionDecisionGrant : WKPermissionDecisionDeny);
+        }];
     }];
 }
 - (void)handleGeolocationRequest:(void (^)(WKPermissionDecision))decisionHandler {
@@ -11057,18 +11367,43 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     });
     [_locationManager requestWhenInUseAuthorization];
 }
+- (void)requestGeolocationForWebView:(WKWebView *)webView
+                               frame:(WKFrameInfo *)frame
+                              origin:(WKSecurityOrigin *)origin
+                     decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
+    if (![self isWebPermissionIdentityValidForWebView:webView
+                                                 frame:frame
+                                                origin:origin]) {
+        decisionHandler(WKPermissionDecisionDeny);
+        return;
+    }
+    // Shares the once grant the JS geo gate minted (or prompts
+    // here when the page reached WebKit geolocation directly).
+    [self authorizePermission:@"location" forUse:YES
+                   completion:^(BOOL granted) {
+        if (!granted) {
+            decisionHandler(WKPermissionDecisionDeny);
+            return;
+        }
+        [self handleGeolocationRequest:decisionHandler];
+    }];
+}
 - (void)webView:(WKWebView *)webView
     requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
                         initiatedByFrame:(WKFrameInfo *)frame
                          decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
-    [self handleGeolocationRequest:decisionHandler];
+    [self requestGeolocationForWebView:webView frame:frame
+                                origin:origin
+                       decisionHandler:decisionHandler];
 }
 // SPI variant used by older WebKit.
 - (void)_webView:(WKWebView *)webView
     requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)origin
                         initiatedByFrame:(WKFrameInfo *)frame
                          decisionHandler:(void (^)(WKPermissionDecision))decisionHandler {
-    [self handleGeolocationRequest:decisionHandler];
+    [self requestGeolocationForWebView:webView frame:frame
+                                origin:origin
+                       decisionHandler:decisionHandler];
 }
 - (void)locationManagerDidChangeAuthorization:(CLLocationManager *)manager {
     CLAuthorizationStatus status = manager.authorizationStatus;
@@ -11359,6 +11694,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         // Guide-page bridge: only the bundled guide (main frame, app scheme,
         // current profile host, guide showing, correct token) may drive UI.
         BOOL valid = self.guideShowing &&
+            message.webView == self.webView &&
             message.frameInfo.isMainFrame &&
             [frameURL.scheme isEqualToString:@"app"] &&
             [frameURL.host.lowercaseString isEqualToString:
@@ -11388,7 +11724,24 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         }
         return;
     }
-    // shellBridge: page-facing polyfills. Main frame for sensitive ones.
+    // shellBridge identity: current profile + app:// origin +
+    // main web view. Remote main frames, popups, the catalog and
+    // the guide page have no bridge at all; sensitive actions
+    // additionally require the main frame. Non-sensitive playback
+    // reporting (fullscreen/video) may come from a local subframe.
+    BOOL localIdentity = [self isBridgeIdentityValidForWebView:message.webView
+                                                          frame:message.frameInfo
+                                                    mainFrame:NO];
+    if (!localIdentity) {
+        static NSTimeInterval lastBridgeDenyLog = 0;
+        NSTimeInterval denyNow = NSDate.date.timeIntervalSince1970;
+        if (denyNow - lastBridgeDenyLog > 5) {
+            lastBridgeDenyLog = denyNow;
+            HSLog(NSLocalizedString(@"拒绝非本地源脚本桥消息 action=%@ frame=%@", nil),
+                  action, frameURL.absoluteString);
+        }
+        return;
+    }
     BOOL mainFrame = message.frameInfo.isMainFrame;
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if ([action isEqualToString:@"sdCall"] && mainFrame) {
@@ -11451,67 +11804,43 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         _lastPrintTime = now;
         [self printCurrentPage];
     } else if ([action isEqualToString:@"clipboardWrite"] && mainFrame) {
-        if (![self checkPackagePermission:@"clipboard"]) {
-            NSNumber *denyID = [body[@"id"] isKindOfClass:NSNumber.class]
-                ? body[@"id"] : nil;
-            if (denyID) {
-                NSString *js = [NSString stringWithFormat:
-                    @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'clipboard not declared');",
-                    denyID.longLongValue];
-                [self.webView evaluateJavaScript:js completionHandler:nil];
-            }
-            return;
-        }
-        NSString *text = HSStringValue(body[@"text"], 2 * 1024 * 1024);
+        // One clipboard path: polyfill and StarDock API both go
+        // through the native tier gate (session by default).
         NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
-        BOOL ok = NO;
-        if (text.length) {
-            UIPasteboard.generalPasteboard.string = text;
-            ok = [UIPasteboard.generalPasteboard.string isEqualToString:text];
-        }
-        if (clipID) {
-            NSString *js = [NSString stringWithFormat:
-                @"if(window.__shellClipDone)window.__shellClipDone(%lld,%@,%@);",
-                clipID.longLongValue, ok ? @"true" : @"false",
-                ok ? @"undefined" : @"'clipboard write failed'"];
-            [self.webView evaluateJavaScript:js completionHandler:nil];
-        }
+        NSString *text = HSStringValue(body[@"text"], 2 * 1024 * 1024);
+        [self authorizePermission:@"clipboard" forUse:YES
+                       completion:^(BOOL granted) {
+            BOOL ok = NO;
+            if (granted && text.length) {
+                UIPasteboard.generalPasteboard.string = text;
+                ok = [UIPasteboard.generalPasteboard.string
+                    isEqualToString:text];
+            }
+            if (clipID && [self isLocalProfileURL:self.webView.URL]) {
+                NSString *js = [NSString stringWithFormat:
+                    @"if(window.__shellClipDone)window.__shellClipDone(%lld,%@,%@);",
+                    clipID.longLongValue, ok ? @"true" : @"false",
+                    ok ? @"undefined" : @"'clipboard denied'"];
+                [self.webView evaluateJavaScript:js completionHandler:nil];
+            }
+        }];
     } else if ([action isEqualToString:@"clipboardRead"] && mainFrame) {
         NSNumber *clipID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
         if (!clipID) return;
-        if (![self checkPackagePermission:@"clipboard"]) {
-            NSString *js = [NSString stringWithFormat:
-                @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'clipboard not declared');",
-                clipID.longLongValue];
-            [self.webView evaluateJavaScript:js completionHandler:nil];
-            return;
-        }
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:NSLocalizedString(@"允许读取剪贴板？", nil)
-                             message:[NSString stringWithFormat:
-                                 NSLocalizedString(@"%@ 想读取剪贴板内容。", nil), frameURL.host ?: NSLocalizedString(@"网页", nil)]
-                      preferredStyle:UIAlertControllerStyleAlert];
-        __block BOOL clipAnswered = NO;
-        void (^clipDeny)(void) = ^{
-            if (clipAnswered) return;
-            clipAnswered = YES;
-            NSString *js = [NSString stringWithFormat:
-                @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'denied');",
-                clipID.longLongValue];
-            [self.webView evaluateJavaScript:js completionHandler:nil];
-        };
-        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"不允许", nil)
-                                                  style:UIAlertActionStyleCancel
-                                                handler:^(UIAlertAction *a) {
-            clipDeny();
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"允许", nil)
-                                                  style:UIAlertActionStyleDefault
-                                                handler:^(UIAlertAction *a) {
-            if (clipAnswered) return;
-            clipAnswered = YES;
+        [self authorizePermission:@"clipboard" forUse:YES
+                       completion:^(BOOL granted) {
+            if (![self isLocalProfileURL:self.webView.URL]) return;
+            if (!granted) {
+                NSString *js = [NSString stringWithFormat:
+                    @"if(window.__shellClipDone)window.__shellClipDone(%lld,false,'denied');",
+                    clipID.longLongValue];
+                [self.webView evaluateJavaScript:js completionHandler:nil];
+                return;
+            }
+            [self logAccessType:@"use" perm:@"clipboard" host:nil
+                         result:@"allow" detail:nil];
             NSString *text = HSTruncateComposed(
                 UIPasteboard.generalPasteboard.string ?: @"", 1000000);
             NSData *json = [NSJSONSerialization dataWithJSONObject:@[text]
@@ -11522,9 +11851,20 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 @"if(window.__shellClipDone)window.__shellClipDone(%lld,true,%@[0]);",
                 clipID.longLongValue, jsonString ?: @"[\"\"]"];
             [self.webView evaluateJavaScript:js completionHandler:nil];
-        }]];
-        [self presentAlertQueued:alert onCancel:clipDeny];
+        }];
     } else if ([action isEqualToString:@"geoRequest"] && mainFrame) {
+        [self authorizePermission:@"location" forUse:NO
+                       completion:^(BOOL granted) {
+        if (!granted) {
+            // Resume gated JS so it gets the denial, not a hang.
+            if ([self isLocalProfileURL:self.webView.URL])
+                [self.webView evaluateJavaScript:
+                    @"(function(){var p=window.__shellGeoPending||[];"
+                    "window.__shellGeoPending=[];"
+                    "p.forEach(function(cb){try{cb();}catch(e){}});})();"
+                               completionHandler:nil];
+            return;
+        }
         [self handleGeolocationRequest:^(WKPermissionDecision decision) {
             // JS gate resumes via locationManagerDidChangeAuthorization;
             // if already authorized, resume immediately.
@@ -11536,42 +11876,49 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                                completionHandler:nil];
             }
         }];
+        }];
     } else if ([action isEqualToString:@"downloadBlob"] && mainFrame) {
-        if (![self checkPackagePermission:@"downloads"]) return;
         NSString *base64 = HSStringValue(body[@"data"], 70 * 1024 * 1024);
         NSString *name = HSStringValue(body[@"name"], 200) ?: @"download";
-        if (!base64.length) {
-            [self showToast:NSLocalizedString(@"下载文件太大，已取消", nil)];
-            return;
-        }
-        // Base64 decode of up to ~50MB happens off the main thread.
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSData *data = [[NSData alloc]
-                initWithBase64EncodedString:base64 options:0];
-            if (!data) return;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [self saveDownloadedData:data filename:name];
+        [self authorizePermission:@"downloads" forUse:YES
+                       completion:^(BOOL granted) {
+            if (!granted) return;
+            if (!base64.length) {
+                [self showToast:NSLocalizedString(@"下载文件太大，已取消", nil)];
+                return;
+            }
+            // Base64 decode of up to ~50MB happens off the main thread.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                NSData *data = [[NSData alloc]
+                    initWithBase64EncodedString:base64 options:0];
+                if (!data) return;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self saveDownloadedData:data filename:name];
+                });
             });
-        });
-    } else if ([action isEqualToString:@"downloadTooBig"]) {
+        }];
+    } else if ([action isEqualToString:@"downloadTooBig"] && mainFrame) {
         [self showToast:NSLocalizedString(@"下载文件超过 50MB，暂不支持网页内保存", nil)];
     } else if ([action isEqualToString:@"lanSend"] && mainFrame) {
-        if (![self checkPackagePermission:@"lan"]) {
-            [self pushLANEventToPage:@{
-                @"kind": @"error", @"code": @"not_connected",
-                @"error": @"not_connected",
-                @"message": @"LAN permission is not declared"}];
-            return;
-        }
-        // Page -> LAN. Main frame only; size/JSON caps are
-        // enforced again inside HSLANManager (256KB line cap),
-        // which fires a kind:'error' event on failure.
         id data = body[@"data"];
         NSString *to = HSStringValue(body[@"to"], 128);
         if (data == nil) data = NSNull.null;
-        if (![HSLANManager.sharedManager sendData:data to:to]) {
-            HSLog(NSLocalizedString(@"局域网消息未发送（未联机或消息过大）", nil));
-        }
+        [self authorizePermission:@"lan" forUse:YES
+                       completion:^(BOOL granted) {
+            if (!granted) {
+                [self pushLANEventToPage:@{
+                    @"kind": @"error", @"code": @"not_connected",
+                    @"error": @"not_connected",
+                    @"message": @"LAN permission is not declared"}];
+                return;
+            }
+            // Page -> LAN. Main frame only; size/JSON caps are
+            // enforced again inside HSLANManager (256KB line cap),
+            // which fires a kind:'error' event on failure.
+            if (![HSLANManager.sharedManager sendData:data to:to]) {
+                HSLog(NSLocalizedString(@"局域网消息未发送（未联机或消息过大）", nil));
+            }
+        }];
     } else if ([action isEqualToString:@"lanStateRequest"] && mainFrame) {
         // Silent for state probes (every page load asks); sending and
         // the host/join UI are the gated, user-visible actions.
@@ -12260,6 +12607,39 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 
 - (void)handleSdCall:(NSDictionary *)body {
+    // Identity was verified by the script-message handler
+    // (profile + app:// origin + main frame + main web view).
+    NSString *sdAction = HSStringValue(body[@"sdAction"], 64);
+    NSNumber *sdID = [body[@"id"] isKindOfClass:NSNumber.class]
+        ? body[@"id"] : nil;
+    if (!sdAction || !sdID) return;
+    if (!_sdReplyContexts)
+        _sdReplyContexts = [NSMutableDictionary dictionary];
+    if (_sdReplyContexts.count > 256)
+        [_sdReplyContexts removeAllObjects];
+    _sdReplyContexts[sdID] = @{
+        @"profileID": self.currentProfileID ?: @"?",
+        @"generation": @(_bridgeGeneration),
+    };
+    NSString *perm = [self sdActionPerm:sdAction];
+    if (perm) {
+        // Native tier enforcement at the use itself: a direct
+        // sdCall that skips JS authorize() prompts here.
+        [self authorizePermission:perm forUse:YES
+                       completion:^(BOOL granted) {
+            if (!granted) {
+                [self replyStarDockID:sdID ok:NO];
+                return;
+            }
+            [self logAccessType:@"use" perm:perm host:nil
+                         result:@"allow" detail:nil];
+            [self handleSdCallAuthorized:body];
+        }];
+        return;
+    }
+    [self handleSdCallAuthorized:body];
+}
+- (void)handleSdCallAuthorized:(NSDictionary *)body {
     NSString *sdAction = HSStringValue(body[@"sdAction"], 64);
     NSDictionary *payload =
         [body[@"payload"] isKindOfClass:NSDictionary.class]
@@ -12315,17 +12695,6 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             [self sdOpenExternalPayload:payload id:sdID];
         }
         return;
-    }
-    NSString *perm = [self sdActionPerm:sdAction];
-    if (perm) {
-        if (![self packageAllowsPermission:perm]) {
-            [self logAccessType:@"deny" perm:perm host:nil
-                         result:@"deny" detail:nil];
-            [self replyStarDockID:sdID ok:NO];
-            return;
-        }
-        [self logAccessType:@"use" perm:perm host:nil
-                     result:@"allow" detail:nil];
     }
     if ([sdAction isEqualToString:@"notify"]) {
         NSString *title = HSStringValue(payload[@"title"], 120);
@@ -12572,10 +12941,26 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             [self replyStarDockID:sdID ok:NO];
             return;
         }
-        NSString *name = HSStringValue(payload[@"name"], 200)
+        // Basename only: a page-supplied name must never traverse
+        // out of the temp directory ("../../x", "/abs/path").
+        NSString *rawName = HSStringValue(payload[@"name"], 200)
             ?: @"download";
-        NSString *tmp = [NSTemporaryDirectory()
-            stringByAppendingPathComponent:name];
+        NSString *name = HSSanitizedDisplayString(
+            rawName.lastPathComponent, 200);
+        name = [[name componentsSeparatedByCharactersInSet:
+            [NSCharacterSet characterSetWithCharactersInString:@"/\\:"]]
+            componentsJoinedByString:@"-"];
+        if (!name.length || [name isEqualToString:@"."] ||
+            [name isEqualToString:@".."])
+            name = @"download";
+        NSString *tmp = [[NSTemporaryDirectory()
+            stringByAppendingPathComponent:name]
+            stringByStandardizingPath];
+        if (![tmp hasPrefix:[NSTemporaryDirectory()
+                stringByStandardizingPath]]) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
         NSString *b64 = [dataUrl componentsSeparatedByString:@","]
             .lastObject;
         NSData *data = [[NSData alloc]
@@ -13158,72 +13543,17 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 }
 
 - (void)sdAuthorize:(NSString *)perm id:(NSNumber *)sdID {
-    NSDictionary *profile = self.currentProfile;
+    // Pre-flight only: mints the once grant / session approval the
+    // following real uses share. Enforcement lives in
+    // authorizePermission:forUse:completion:, not in JS.
     if (!perm || ![HSPackagePermissionNames() containsObject:perm]) {
         [self replyStarDockID:sdID ok:NO];
         return;
     }
-    if (![self packageAllowsPermission:perm]) {
-        [self logAccessType:@"deny" perm:perm host:nil
-                     result:@"deny" detail:nil];
-        [self replyStarDockID:sdID ok:NO];
-        return;
-    }
-    NSString *tier = HSProfileTier(profile, perm);
-    if ([tier isEqualToString:@"always"] ||
-        ([tier isEqualToString:@"session"] &&
-         [_sdSessionApproved containsObject:perm])) {
-        [self replyStarDockID:sdID ok:YES];
-        return;
-    }
-    NSString *reason = profile[@"pkgPermissionReasons"][perm];
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:[NSString stringWithFormat:
-            NSLocalizedString(@"「%@」请求%@权限", nil),
-            profile[@"name"] ?: @"", HSPackagePermissionDisplayName(perm)]
-                         message:reason.length ? reason
-            : NSLocalizedString(@"作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。", nil)
-                  preferredStyle:UIAlertControllerStyleAlert];
-    NSArray *choices = @[NSLocalizedString(@"仅本次", nil), NSLocalizedString(@"本次运行", nil), NSLocalizedString(@"始终允许", nil), NSLocalizedString(@"拒绝", nil)];
-    for (NSInteger i = 0; i < choices.count; i++) {
-        [alert addAction:[UIAlertAction
-            actionWithTitle:NSLocalizedString(choices[i], nil)
-                      style:i == 3 ? UIAlertActionStyleCancel
-                                   : UIAlertActionStyleDefault
-                    handler:^(UIAlertAction *a) {
-            if (i == 3) {
-                [self logAccessType:@"deny" perm:perm host:nil
-                             result:@"deny" detail:nil];
-                [self replyStarDockID:sdID ok:NO];
-                return;
-            }
-            if (i == 1) {
-                if (!_sdSessionApproved)
-                    _sdSessionApproved = [NSMutableSet set];
-                [_sdSessionApproved addObject:perm];
-            } else if (i == 2) {
-                for (NSMutableDictionary *p in self.profiles) {
-                    if ([p[@"id"] isEqualToString:
-                            self.currentProfileID]) {
-                        NSMutableDictionary *tiers =
-                            [p[@"pkgTiers"]
-                                isKindOfClass:NSDictionary.class]
-                                ? [p[@"pkgTiers"] mutableCopy]
-                                : [NSMutableDictionary dictionary];
-                        tiers[perm] = @"always";
-                        p[@"pkgTiers"] = tiers;
-                    }
-                }
-                [self saveProfiles];
-            }
-            [self logAccessType:@"grant" perm:perm host:nil
-                         result:@"allow"
-                         detail:@[@"once", @"session",
-                                  @"always"][i]];
-            [self replyStarDockID:sdID ok:YES];
-        }]];
-    }
-    [self presentAlertQueued:alert];
+    [self authorizePermission:perm forUse:NO
+                   completion:^(BOOL granted) {
+        [self replyStarDockID:sdID ok:granted];
+    }];
 }
 
 // Keychain-backed encrypted store (per profile namespace).
@@ -13317,7 +13647,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         NSMutableDictionary *g = [NSMutableDictionary dictionary];
         for (NSString *perm in declared) g[perm] = @NO;
         live[@"pkgGranted"] = g;
-        [_sdSessionApproved removeAllObjects];
+        [self clearSessionApprovalsForProfileID:live[@"id"]];
         [self appendLogToProfile:live type:@"revoke" perm:nil
                           result:@"deny" detail:@"app"];
         [self saveProfiles];
@@ -13356,7 +13686,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                               result:@"deny"
                               detail:@"global sensitive"];
         }
-        [_sdSessionApproved removeAllObjects];
+        [self clearSessionApprovalsForProfileID:nil];
         [self saveProfiles];
         [self pushStarDockPermissions];
         [self presentPermissionPanelForProfile:live
@@ -13460,7 +13790,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             } else if (i == 0) {
                 granted[perm] = @NO;
                 live[@"pkgGranted"] = granted;
-                [_sdSessionApproved removeObject:perm];
+                [_sdSessionApproved removeObject:
+                    [self sessionApprovalKeyForProfileID:live[@"id"]
+                                                    perm:perm]];
                 [self appendLogToProfile:live type:@"revoke" perm:perm
                                   result:@"deny" detail:nil];
             } else {
@@ -13470,7 +13802,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         : [NSMutableDictionary dictionary];
                 tiers[perm] = @[@"once", @"session", @"always"][i - 1];
                 live[@"pkgTiers"] = tiers;
-                [_sdSessionApproved removeObject:perm];
+                [_sdSessionApproved removeObject:
+                    [self sessionApprovalKeyForProfileID:live[@"id"]
+                                                    perm:perm]];
             }
             [self saveProfiles];
             [self pushStarDockPermissions];
@@ -13568,7 +13902,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 // literal ([0] unwraps) so arbitrary strings stay safely escaped.
 - (void)pushLANJSON:(NSDictionary *)dict
            toFunction:(NSString *)function {
-    if (!self.webView || !dict) return;
+    if (!self.webView || !dict ||
+        ![self isLocalProfileURL:self.webView.URL]) return;
     NSData *json = [NSJSONSerialization dataWithJSONObject:@[dict]
                                                    options:0 error:nil];
     if (!json) return;
@@ -13647,6 +13982,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     WKWebView *wv = [[WKWebView alloc] initWithFrame:vc.view.bounds
                                        configuration:cfg];
+    _catalogWebView = wv; // catalog identity, no bridge handlers
     wv.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleHeight;
     wv.navigationDelegate = (id<WKNavigationDelegate>)self;
