@@ -1,6 +1,6 @@
 # 星坞 StarDock 电脑版使用说明
 
-> **简体中文（默认）** · [English](使用说明.en.md)
+> **简体中文（默认）** · [English](desktop-guide.en.md)
 >
 > ⚠️ **电脑版安装包未签名**（macOS DMG 与 Windows EXE 均是）：本项目没有
 > Apple Developer ID 与 Windows 代码签名证书，首次打开时系统会弹出

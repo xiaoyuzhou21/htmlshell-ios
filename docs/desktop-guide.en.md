@@ -1,6 +1,6 @@
 # StarDock Desktop User Guide
 
-> [简体中文（默认）](使用说明.md) · **English**
+> [简体中文（默认）](desktop-guide.zh-CN.md) · **English**
 >
 > ⚠️ **The desktop builds are unsigned** (both the macOS DMG and the
 > Windows EXE): this project holds no Apple Developer ID and no Windows

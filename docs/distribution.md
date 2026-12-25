@@ -23,7 +23,7 @@
 
 ## ✅ Android 正式签名（已迁移，2026-12-25）
 
-自 Android 1.8.1 起 APK 使用**正式 release 签名**（推广前完成，无存量用户受影响）：
+自 Android 1.8.1 起 APK 使用**正式 release 签名**（无存量用户受影响）：
 证书 CN=StarDock, O=xiaoyuzhou21, C=CN，RSA 4096，有效期至 2056 年，
 SHA256 指纹 `6C:B3:4D:16:01:BF:54:A0:29:A9:2D:8D:B3:D1:48:9B:8F:25:5B:8E:48:EB:B0:1E:44:D0:DA:F0:27:9F:C1:A9`。
 CI 通过 GitHub Actions Secrets 注入 keystore 签名，私钥永不进仓库。

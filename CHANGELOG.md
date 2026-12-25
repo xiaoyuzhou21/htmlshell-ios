@@ -1,9 +1,9 @@
 # Changelog
 
-## v3.15.0 — 分享零门槛与战略七条推进 (iOS 3.15.0 + Android 1.13.0 + 桌面 1.7.0)
+## v3.15.0 — 分享零门槛 (iOS 3.15.0 + Android 1.13.0 + 桌面 1.7.0)
 
 - 分享零门槛：分享链接「立即玩（免安装）」浏览器内下载解包沙箱运行（镜像优先、加密包引导装 App、联机件单人试玩标注、用时显示），装了星坞深链导入保存进度；PWA `?id=/?url=` 打开即玩，60 秒标准实测见 docs/share-card.md
-- 战略七条路线图入仓 docs/strategy-absolute-advantage.md；兼容公开测试集 81 项/12 类目、StarDock API 版本化规范与权限审计设计、LAN 社交路线与邀请协议、AI 创作闭环 CLI+MCP 雏形、旗舰 10 名单与联邦目录协议
+- 兼容公开测试集 81 项/12 类目、StarDock API 版本化规范与权限审计设计、LAN 社交路线与邀请协议、AI 创作闭环 CLI+MCP 雏形、旗舰 10 名单与联邦目录协议
 - 现行 PolyForm Noncommercial 不变
 - 未验证：真机微信/Safari 分享试玩手感待实测
 
@@ -35,12 +35,12 @@
 - iOS：系统不允许 App 直接放主屏幕图标，配置长按菜单「添加到主屏幕」提供复制直达链接 + 「快捷指令」打开 URL 引导步骤；无 Swift/App Intents 构建链，官方动作后续再评估
 - 未验证：真机主屏幕图标点击手感与各家安卓桌面固定弹窗需实测
 
-## v3.12.0 — 分享裂变与内容能力 API (iOS 3.12.0 + Android 1.10.0 + 桌面 1.5.0)
+## v3.12.0 — 分享卡与内容能力 API (iOS 3.12.0 + Android 1.10.0 + 桌面 1.5.0)
 
 - 分享卡 + HTTPS 落地页：精选/配置一键生成海报卡（图标/名称/作者/二维码）与分享链接，接收方在聊天软件里先看懂再决定；有星坞深链一键导入（仍弹权限确认），没星坞看预览装 App/PWA；本地内容链接只含预览、文件需另发 .stardock 包，如实标注不假装直达
 - 内容能力 API `window.StarDock` 三端同形：capabilities/haptics/vibrate/keepAwake/device/share/openExternal，不支持如实返回 false，限频防滥用，规范见 docs/capability-api.md
 - Android .stardock 打开方式/MIME 注册补齐，分享菜单能选到星坞；桌面补齐 stardock://import?url= 深链承接（来源明示+权限确认）
-- 专家研讨记录见 docs/capability-deepening.md；未验证：真机分享卡手感与扫码落地转化需实测
+- 未验证：真机分享卡手感与扫码落地需实测
 
 ## v3.11.2 — 三端加密互验 (iOS 3.11.2 + Android 1.9.2 + 桌面 1.4.2)
 
@@ -67,7 +67,7 @@
 ## v3.10.1 — Android 正式签名迁移（iOS 3.10.0 / Android 1.8.1 / 桌面 1.3.0）
 
 - Android 自 1.8.1 起改用正式 release 签名（RSA 4096，有效期至 2056 年，SHA256 指纹 6C:B3:…:C1:A9），CI 经 GitHub Secrets 注入，私钥不进仓库
-- ⚠️ 旧 debug 签名版需卸载后装正式版（数据不保留，推广前迁移）；此后覆盖升级保数据
+- ⚠️ 旧 debug 签名版需卸载后装正式版（数据不保留，正式签名迁移时）；此后覆盖升级保数据
 - iOS / 桌面无功能变更，沿用 3.10.0 / 1.3.0
 
 ## v3.10.0 — LAN v2 加密与续传（iOS 3.10.0 / Android 1.8.0 / 桌面 1.3.0）
@@ -94,7 +94,7 @@
 - 三端新增崩溃回归测试（含 ASan+UBSan）；未修 P2/P3 与待真机项见审计汇总
 ## v3.9.3 — 官方默认 .stardock + 分享可溯源（iOS 3.9.3 / Android 1.7.3 / 桌面 1.2.3）
 
-- 格式策略定稿（六组专家研讨一致）：官方默认 .stardock；HTML 照常不限制；官方精选上架须 .stardock；App 内分享默认打包 .stardock；Skill 默认交付 .stardock
+- 格式口径：官方默认 .stardock；HTML 照常不限制；官方精选上架须 .stardock；App 内分享默认打包 .stardock；Skill 默认交付 .stardock
 - manifest 新增 provenance 溯源（author/source/sharedBy/sharedAt/packageSha256/parentSha256），规范全内容哈希，导入确认显示来源，哈希不一致警告，旧包来源未知照常导入
 - 桌面分享/发送注入 provenance 并校验；移动双端导入弹窗显示溯源；tools/pack-stardock --provenance
 
@@ -109,7 +109,7 @@
 
 - 修复桌面建房 + Android 加入必失败（welcome 缺 v）、lan-party.html 移动端发不出消息（state 形状不一致）
 - iOS 房主配对码限流、异步写 + 背压、心跳统一；三端自动重连 + resumeToken、错误码统一
-- 护城河示例库 6 精品与战略/路线图/FAQ 文档入仓；Android 边缘内滑 P1 修复
+- 联机示例库 6 件与路线图/FAQ 文档入仓；Android 边缘内滑 P1 修复
 - 协议标准文档与测试向量（53 条）入仓，桌面向量认证 55 passed
 
 ## v3.9.0 — 电脑开发→手机直接导入一条龙（iOS 3.9 / Android 1.7 / 桌面 1.2）

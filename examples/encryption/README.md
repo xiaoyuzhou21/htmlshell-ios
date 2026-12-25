@@ -12,7 +12,7 @@ cd examples
 # 1) 普通包（默认不加密）：自用/分享走这条
 ../tools/pack-stardock stardock-hello -o hello.stardock --provenance
 
-# 2) 官方精选/付费：每位接收者单独打包一份（唯一指纹+水印+钥匙）
+# 2) 官方精选/加密分发：每位接收者单独打包一份（唯一指纹+水印+钥匙）
 ../tools/pack-stardock stardock-hello -o hello-curated.stardock \
     --encrypt --provenance author=xiaoyuzhou21
 # 产出 hello-curated.stardock + hello-curated.key（0600）

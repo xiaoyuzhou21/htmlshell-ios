@@ -6,11 +6,11 @@
 
 用法:
   pack-stardock <文件夹> [-o 输出.stardock] [--provenance [字段]]
-  pack-stardock <文件夹> --encrypt [--key-out 授权.key]   # 仅官方精选/付费
+  pack-stardock <文件夹> --encrypt [--key-out 授权.key]   # 仅官方精选/加密分发
   pack-stardock --check <包.stardock> [--key 授权.key]
 
 默认不加密：普通自用/分享包不加密、不设限，裸 HTML/普通 ZIP 照常导入。
---encrypt 仅用于上架官方精选（及作者自愿的付费分发）场景：内容
+--encrypt 仅用于上架官方精选（及作者自愿的加密分发）场景：内容
 AES-256-GCM 加密、每份分发包唯一指纹水印，授权密钥写入单独的 .key
 文件交付（切勿与包同渠道同发）。规范 docs/package-encryption.md。
 
@@ -22,7 +22,7 @@ AES-256-GCM 加密、每份分发包唯一指纹水印，授权密钥写入单�
   可写字段: author / source / createdAt / sharedBy / sharedAt / parentSha256 / officialSource
   packageSha256 由工具按规范自动计算写入，手填会被忽略并提示；
   distributionId（加密分发指纹）同理由 --encrypt 随机生成。
---encrypt 选项（仅官方精选/付费，见 docs/package-encryption.md）:
+--encrypt 选项（仅官方精选/加密分发，见 docs/package-encryption.md）:
   --key-out <授权.key>      授权密钥文件路径（默认与包同名 .key，拒绝覆盖）
   --bind-device <设备指纹>  绑定设备：换设备即使有 .key 也解不开
   --plain <包内路径>        该文件明文存放（如预览图标），可重复，有代价提示
@@ -506,7 +506,7 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
             print(f"✗ 授权密钥文件已存在，拒绝覆盖（覆盖即丢失旧钥匙）: "
                   f"{clean(key_out)}，请换 --key-out 路径")
             return 1
-        print("⚠ --encrypt 仅用于上架官方精选/付费分发；普通自用/分享"
+        print("⚠ --encrypt 仅用于上架官方精选/加密分发；普通自用/分享"
               "请勿加密。授权 .key 须与包分开交付，丢失无法恢复。")
 
     existing = manifest.get("provenance")

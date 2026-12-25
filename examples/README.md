@@ -1,6 +1,6 @@
 # 星坞联机派对示例 · lan-party.html 使用说明
 
-> ⚠️ **试验性功能**：局域网联机为试验性功能，仅同一 Wi-Fi 内可用，LAN v2 加密分级（扫码已验证/手动码未验证/旧端明文标注），请勿发送敏感信息。协议见 [`../docs/lan-protocol.md`](../docs/lan-protocol.md)，选型调研见 [`../research/调研报告.md`](../research/调研报告.md)。
+> ⚠️ **试验性功能**：局域网联机为试验性功能，仅同一 Wi-Fi 内可用，LAN v2 加密分级（扫码已验证/手动码未验证/旧端明文标注），请勿发送敏感信息。协议见 [`../docs/lan-protocol.md`](../docs/lan-protocol.md)。
 >
 > English summary at the bottom.
 
