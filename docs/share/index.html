@@ -231,8 +231,13 @@ async function render() {
     addTag(app.lan && app.lan.supported ? t('lan') : t('solo'));
     (Array.isArray(app.permissions) ? app.permissions : []).slice(0, 8)
       .forEach(function (p) { addTag(t('perm') + clip(p, 40)); });
-    setOpenLink(mirrorURL(app.downloadURL), app.name);
-    setPlay([mirrorURL(app.downloadURL), app.downloadURL], 'package');
+    var dl = null;
+    try { var du = new URL(app.downloadURL);
+      if (du.protocol === 'https:' && /\.(zip|stardock)$/i.test(du.pathname)) dl = du.href;
+    } catch (e) { dl = null; }
+    if (!dl) { showItem(app.name, '', app.description, t('loadFail')); hideOpen(); renderPicks(apps); return; }
+    setOpenLink(mirrorURL(dl), app.name);
+    setPlay([mirrorURL(dl), dl], 'package');
     if (app.lan && app.lan.supported) $('playStatus').textContent = t('lanPlay');
     if (qs.get('autoplay') === '1') $('playBtn').click();
     renderPicks(apps.filter(function (a) { return String(a.id) !== id; }));
@@ -250,7 +255,7 @@ async function render() {
         t('hostedNote') + hosted.hostname);
       setOpenLink(hosted.href, name);
       setPlay([hosted.href], /\.(zip|stardock)$/i.test(hosted.pathname) ? 'package' : 'html');
-      if (qs.get('autoplay') === '1') $('playBtn').click();
+      /* 任意外链不自动播放：必须用户看清来源域名后手动点「立即玩」 */
     } else {
       showItem(name || t('unnamed'), author ? t('by') + author : '', desc, t('localNote'));
       hideOpen();

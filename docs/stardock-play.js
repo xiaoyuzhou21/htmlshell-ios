@@ -120,14 +120,14 @@
     var baseDir = entry.includes('/') ? entry.slice(0, entry.lastIndexOf('/') + 1) : '';
     var html = dec.decode(files.get(entry));
     var blobURLs = [];
-    html = html.replace(/(src|href)\s*=\s*(["'])([^"']+)\2/gi, function (m, attr, q, ref) {
+    html = html.replace(/<(script|link|img|audio|video|source|track)([^>]*?)\b(src|href)\s*=\s*(["'])([^"']+)\4/gi, function (m, tag, pre, attr, q, ref) {
       if (/^(https?:|data:|blob:|#|mailto:|javascript:)/i.test(ref)) return m;
       var clean = ref.split(/[?#]/)[0].replace(/^\.\//, '').replace(/^\//, '');
       var key = files.has(baseDir + clean) ? baseDir + clean : (files.has(clean) ? clean : null);
       if (!key) return m;
       var url = URL.createObjectURL(new Blob([files.get(key)], { type: mime(key) }));
       blobURLs.push(url);
-      return attr + '=' + q + url + q;
+      return '<' + tag + pre + attr + '=' + q + url + q;
     });
     return { html: html, entry: entry, blobURLs: blobURLs };
   }

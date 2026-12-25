@@ -85,7 +85,12 @@ render();
     }else if(url){
       var parsed=new URL(url);
       if(parsed.protocol==='https:'&&/\.(html?|zip|stardock)$/i.test(parsed.pathname)){
-        var prep2=await StarDockPlay.preparePlay([parsed.href],/\.(zip|stardock)$/i.test(parsed.pathname)?'package':'html');open(prep2.html);}
+        var btn=document.createElement('button');btn.className='btn';
+        btn.textContent='试玩外部链接（来源 '+parsed.hostname+'）';
+        btn.onclick=async function(){btn.disabled=true;
+          try{var prep2=await StarDockPlay.preparePlay([parsed.href],/\.(zip|stardock)$/i.test(parsed.pathname)?'package':'html');open(prep2.html);}
+          catch(e){btn.textContent='试玩没打开，可装星坞导入';}};
+        document.querySelector('.wrap').prepend(btn);}
     }
   }catch(e){/* 失败留在PWA首页，可手动导入 */}
 })();
