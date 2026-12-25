@@ -240,7 +240,7 @@ Please tick off what you tried / 请逐项试并反馈结果：
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.4 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.5 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:
@@ -278,3 +278,33 @@ Self-check log screenshot / 自检日志截图:
 - [ ] (1.4 回归) 1.4 覆盖安装 1.3.1 数据保留；导入可选、冷启动主页、
   挂起预览展开收起、退出选择、多开隔离、新建配置不闪退 /
   Overlay install keeps data; import/home/suspend/exit/multi-open regressions
+
+## 1.5 局域网联机（试验性）/ LAN multiplayer checklist
+
+> 需要两台真机（或一台 Android + 一台 iOS）在同一 Wi-Fi 下测；
+> 模拟器多播受限，搜不到房间属预期，先测手动加入。
+
+- [ ] (1.5) 主页/设置进入「局域网联机（试验性）」面板：试验性标注
+      醒目，中英双语随系统 / Panel opens from home and Settings,
+      experimental labelling prominent, bilingual
+- [ ] (1.5) A 创建房间显示 4 位配对码+手动地址；B 搜索附近房间能
+      看到该房间，输码加入，双方成员名单一致 / Host shows code +
+      address; peer finds room via discovery and joins, rosters match
+- [ ] (1.5) 配对码输错被拒并有明确提示；连错多次后被限速 /
+      Wrong code rejected with a clear message; repeated failures throttled
+- [ ] (1.5) 搜不到时手动输入房主 IP:端口+配对码可加入 /
+      Manual IP:port + code join works when discovery finds nothing
+- [ ] (1.5) 双方打开同一导入页面，`StarDockLAN.broadcast/send`
+      互发消息，`onMessage` 与 `stardock-lan` 事件都收到，`from`
+      正确；`peers()/state()` 与面板一致 / Page API round-trip both
+      ways with correct from/peers/state
+- [ ] (1.5) 第三台加入/离开，成员名单与 peers 事件实时更新；
+      房主解散后同伴收到断开提示 / Third device join/leave updates
+      roster live; host closing notifies peers
+- [ ] (1.5) 断开后可重新建房/加入；关面板不掉线；切 Wi-Fi/锁屏
+      一段时间后状态正确（不假死）/ Rejoin after disconnect; closing
+      panel keeps connection; Wi-Fi switch / lock behaviour sane
+- [ ] (1.5) Android 与 iOS 互通：互建房、互加入、互发消息 /
+      Android <-> iOS host/join/message interop
+- [ ] (1.5 回归) 1.5 覆盖安装 1.4 数据保留；导入/多开/挂起/屏幕
+      适配/悬浮坞无回归 / Overlay install keeps data; no regressions

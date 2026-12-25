@@ -1,4 +1,4 @@
-# 星坞 StarDock v3.3 — 源码
+# 星坞 StarDock v3.6 — 源码
 
 **星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
@@ -7,9 +7,20 @@
 iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.3（build 330），
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.6（build 360），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
+
+v3.6 更新：**试验性局域网组网联机**（设置 →「局域网联机（试验性）」）。
+同一 Wi-Fi 下一台设备建房显示 4 位配对码，其他设备搜索房间输码加入；
+发现走 Bonjour `_stardock._tcp`（TXT `v=1/room/host`，实例名
+`StarDock-<短id>`），传输为 TCP newline-delimited JSON（UTF-8，
+≤256KB/行）协议 v1，主机中继广播并补 `from`，与 Android 版互通。
+网页零改动即可在原生面板/状态胶囊看到联机状态；网页可用
+`window.StarDockLAN`（`send/broadcast/onMessage/peers/state`）收发
+消息，收到消息派发 `CustomEvent('stardock-lan')`。仅局域网、配对码
+确认、断开清理；试验性功能，不影响导入/多开/冷启动/挂起/屏幕适配。
+实现见 `HSLAN.h/.m`。
 
 v3.3 更新：**精致化升级，液态玻璃攻坚**。设计系统落地（深蓝
 `#0A0F24→#16204A` / 雾蓝白 `#F4F7FF→#E8EEFC` 渐变+双光晕、奶油黄

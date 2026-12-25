@@ -34,6 +34,7 @@ a dock where your star of a page can berth and shine.
 | 🧩 | **Full parsing** | Relative paths, `localStorage`, cookies, fetch, media playback, JS dialogs, file upload / download, camera / mic / location prompts — whole sites run as-is |
 | 🗂️ | **Multi-open profiles, separate storage** | Create / switch / rename / delete profiles inside one app; each profile keeps its own files and web data, fully isolated |
 | 🫧 | **Liquid-glass floating dock** | Native buttons (back / forward / reload / home / import / profiles / settings); exiting via back or home never loses data; auto-hide / always-show / fully-hidden modes, drag to either edge, position remembered, never blocks content |
+| 🌐 | **LAN multiplayer (experimental)** | Create/join a room on the same Wi-Fi (4-digit pairing code), sync state across devices, multiplayer mini-game message channel; pages can use the `window.StarDockLAN` API — see [examples/lan-party.html](examples/lan-party.html) and [docs/lan-protocol.en.md](docs/lan-protocol.en.md). ⚠️ Experimental: plaintext on the local network, do not send sensitive data on public Wi-Fi |
 | 🌏 | **Bilingual UI** | Simplified Chinese (default) + English, follows system language; other system languages fall back to Chinese |
 | ✍️ | **Self-signing friendly** | iOS ships as an unsigned IPA you sign with your own certificate or free Apple ID (see below); Android is a debug-signed APK that installs directly |
 

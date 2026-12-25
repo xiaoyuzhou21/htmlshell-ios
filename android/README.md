@@ -34,7 +34,7 @@
 
 ## 安装
 
-`StarDock-android-1.4-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.5-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -49,7 +49,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.4-debug.apk
+./build.sh                              # -> build/StarDock-android-1.5-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -244,6 +244,29 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   debug 签名不变，可覆盖安装保留数据。Android 版仅经模拟器轻度
   验证，可能存在潜在问题，邀请社区真机测试反馈。
 
+## 局域网联机（1.5，试验性）
+
+- **同一 Wi-Fi 建房/加入**（主页或设置 →「局域网联机（试验性）」）：
+  房主创建房间后显示 4 位配对码与手动加入地址；同伴可搜索附近
+  房间（NSD/mDNS `_stardock._tcp`，TXT `v=1/room/host`）点选输码
+  加入，搜不到时手动输入房主 `IP:端口` + 配对码兜底（模拟器与
+  部分厂商系统/路由器会拦截多播发现）。面板显示状态、成员与
+  断开/解散；关闭面板不离开房间，断开须显式操作。
+- **协议 v1（与 iOS 互通）**：TCP newline-delimited JSON、UTF-8、
+  每行 ≤256KB；客户端首包 `hello`（含配对码/名字/id），主机回
+  `welcome`（含成员名单）或 `reject bad_code`；`msg` 由主机中继
+  广播并补 `from`，可带 `to` 定向；另有 `peers/ping/pong/bye`。
+  仅允许局域网地址、配对码错误限速、成员上限 16、断开清理。
+- **网页 API**：导入的本地页面可用 `window.StarDockLAN`
+  `{available, send(data[,to]), broadcast(data), onMessage(cb),
+  peers(), state()}`；收到消息回调并派发
+  `CustomEvent('stardock-lan')`（含 `msg/peers/state` 信封）。
+  发送仅限本地站点页面，远程页面不能往房间注入流量。
+- 1.5（versionCode 12）包名 `com.mystar.htmlshell`、minSdk 28 与
+  debug 签名不变，可覆盖安装保留数据。试验性功能：Android 版仅
+  经模拟器轻度验证，局域网联机未经真机双机验证，可能存在潜在
+  问题，邀请社区真机测试反馈。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
@@ -308,7 +331,7 @@ English, any other system language falls back to Chinese (default
 
 ## Install
 
-`StarDock-android-1.4-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.5-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -325,7 +348,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.4-debug.apk
+./build.sh                              # -> build/StarDock-android-1.5-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -596,6 +619,36 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   previous version to keep data. The Android version has only
   been lightly verified on an emulator and may contain potential
   issues; community testing on real devices is welcome.
+
+## LAN multiplayer (1.5, experimental)
+
+- **Host or join on the same Wi-Fi** (home page or Settings ->
+  "LAN Multiplayer (Experimental)"): the host creates a room and
+  shows a 4-digit pairing code plus a manual-join address; others
+  search nearby rooms (NSD/mDNS `_stardock._tcp`, TXT
+  `v=1/room/host`) and join with the code, or fall back to manual
+  `IP:port` + code entry when multicast discovery is blocked
+  (emulators, some OEM ROMs/routers). The panel shows status,
+  members and disconnect/close; closing the panel does not leave
+  the room.
+- **Protocol v1 (shared with iOS)**: TCP newline-delimited JSON,
+  UTF-8, at most 256KB per line; client `hello` first (code,
+  name, id), host replies `welcome` (with the roster) or
+  `reject bad_code`; `msg` is relayed by the host with `from`
+  stamped, optional `to` for directed delivery; plus
+  `peers/ping/pong/bye`. LAN addresses only, pairing-code
+  failure throttling, 16-client cap, cleanup on disconnect.
+- **Page API**: imported local pages get `window.StarDockLAN`
+  `{available, send(data[,to]), broadcast(data), onMessage(cb),
+  peers(), state()}`; incoming envelopes (`msg`/`peers`/`state`)
+  reach callbacks and a `CustomEvent('stardock-lan')`. Sending is
+  restricted to local-site pages.
+- 1.5 (versionCode 12) keeps package `com.mystar.htmlshell`,
+  minSdk 28 and the same debug signature; install over the
+  previous version to keep data. Experimental: the Android
+  version has only been lightly verified on an emulator and LAN
+  multiplayer is not yet verified on two real devices; community
+  testing on real devices is welcome.
 
 ## Known limitations
 

@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>星坞联机派对 · StarDock LAN Party</title>
+<style>
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",Segoe UI,Roboto,sans-serif;
+    color:#14213d;min-height:100vh;padding:18px 14px 40px;position:relative;overflow-x:hidden;
+    background:linear-gradient(160deg,#dbeafe 0%,#e0e7ff 35%,#fce7f3 70%,#fef3c7 100%);
+  }
+  .blob{position:fixed;border-radius:50%;filter:blur(60px);opacity:.55;pointer-events:none;z-index:0}
+  .blob.a{width:340px;height:340px;background:#7dd3fc;top:-90px;left:-80px}
+  .blob.b{width:300px;height:300px;background:#f9a8d4;bottom:-70px;right:-60px}
+  .blob.c{width:220px;height:220px;background:#fde68a;top:42%;left:58%}
+  .wrap{position:relative;z-index:1;max-width:760px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+  .glass{
+    background:rgba(255,255,255,.42);
+    -webkit-backdrop-filter:blur(22px) saturate(160%);backdrop-filter:blur(22px) saturate(160%);
+    border:1px solid rgba(255,255,255,.65);border-radius:24px;
+    box-shadow:0 12px 36px rgba(31,41,90,.14),inset 0 1px 0 rgba(255,255,255,.8);
+    padding:18px;
+  }
+  header.glass{display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+  h1{font-size:22px;margin:0;letter-spacing:.02em}
+  .sub{font-size:13px;color:#475569;margin-top:4px;line-height:1.5}
+  .badge{display:inline-block;font-size:11px;font-weight:700;color:#92400e;background:rgba(253,224,171,.75);
+    border:1px solid rgba(217,164,65,.55);padding:3px 9px;border-radius:999px;vertical-align:2px;margin-left:6px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  button{
+    font:inherit;font-size:14px;font-weight:600;color:#1e3a5f;cursor:pointer;
+    background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.75);border-radius:14px;
+    padding:9px 16px;box-shadow:0 4px 14px rgba(31,41,90,.10),inset 0 1px 0 rgba(255,255,255,.9);
+    -webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px);transition:transform .08s ease,background .15s ease;
+  }
+  button:active{transform:scale(.96)}
+  button.primary{background:linear-gradient(135deg,rgba(56,189,248,.85),rgba(129,140,248,.85));color:#fff;border-color:rgba(255,255,255,.5)}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  .pill{font-size:12.5px;font-weight:600;padding:6px 12px;border-radius:999px;
+    background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.7)}
+  .pill.ok{color:#166534}.pill.warn{color:#92400e}.pill.off{color:#9f1239}
+  #banner{display:none;font-size:14px;line-height:1.65;color:#7c2d12;
+    background:rgba(255,237,213,.72);border:1px solid rgba(251,146,60,.55)}
+  #banner.show{display:block}
+  h2{font-size:16px;margin:0 0 10px}
+  #peers{display:flex;gap:6px;flex-wrap:wrap}
+  .peer{font-size:12.5px;padding:5px 11px;border-radius:999px;background:rgba(255,255,255,.6);
+    border:1px solid rgba(255,255,255,.75)}
+  .peer.host{font-weight:700}
+  #chatLog{height:180px;overflow-y:auto;display:flex;flex-direction:column;gap:7px;padding:4px 2px}
+  .msg{max-width:82%;padding:8px 12px;border-radius:16px;font-size:14px;line-height:1.45;word-break:break-word;
+    background:rgba(255,255,255,.68);border:1px solid rgba(255,255,255,.8);align-self:flex-start}
+  .msg.me{align-self:flex-end;background:linear-gradient(135deg,rgba(56,189,248,.75),rgba(129,140,248,.75));color:#fff}
+  .msg .who{display:block;font-size:11px;opacity:.75;margin-bottom:2px;font-weight:700}
+  .sys{align-self:center;font-size:12px;color:#64748b;background:transparent;border:none;box-shadow:none}
+  .inputRow{display:flex;gap:8px;margin-top:10px}
+  input[type=text]{flex:1;font:inherit;font-size:15px;padding:11px 14px;border-radius:14px;color:#14213d;
+    background:rgba(255,255,255,.65);border:1px solid rgba(255,255,255,.8);outline:none;min-width:0}
+  input[type=text]:focus{border-color:#38bdf8}
+  #board{width:100%;height:300px;display:block;border-radius:18px;touch-action:none;cursor:crosshair;
+    background:rgba(255,255,255,.72);border:1px solid rgba(255,255,255,.85)}
+  .swatches{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+  .sw{width:30px;height:30px;border-radius:50%;padding:0;border:2px solid rgba(255,255,255,.9);
+    box-shadow:0 3px 9px rgba(31,41,90,.18)}
+  .sw.sel{outline:3px solid rgba(56,189,248,.75);outline-offset:2px}
+  #raceBtn{width:100%;padding:26px 16px;font-size:20px;border-radius:22px}
+  #raceInfo{font-size:14px;color:#334155;min-height:22px;text-align:center;font-weight:600}
+  #board2{list-style:none;margin:10px 0 0;padding:0;display:flex;flex-direction:column;gap:6px}
+  #board2 li{display:flex;justify-content:space-between;font-size:14px;padding:8px 13px;border-radius:13px;
+    background:rgba(255,255,255,.55);border:1px solid rgba(255,255,255,.7)}
+  footer{font-size:12px;color:#64748b;text-align:center;line-height:1.7;padding:0 8px}
+  @media (prefers-color-scheme:dark){
+    body{color:#e8edf7;background:linear-gradient(160deg,#0b1226 0%,#131a38 40%,#2a1530 75%,#2b2110 100%)}
+    .glass{background:rgba(255,255,255,.10);border-color:rgba(255,255,255,.22);
+      box-shadow:0 12px 36px rgba(0,0,0,.4),inset 0 1px 0 rgba(255,255,255,.25)}
+    .sub,#raceInfo{color:#b6c0d8} button{color:#e8edf7;background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.3)}
+    .pill,.peer,#board2 li{background:rgba(255,255,255,.13);border-color:rgba(255,255,255,.25)}
+    .pill.ok{color:#86efac}.pill.warn{color:#fcd34d}.pill.off{color:#fda4af}
+    .msg{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.25)}
+    input[type=text]{background:rgba(255,255,255,.14);border-color:rgba(255,255,255,.3);color:#e8edf7}
+    #board{background:rgba(255,255,255,.9)}
+    #banner{background:rgba(124,45,18,.45);color:#fed7aa;border-color:rgba(251,146,60,.6)}
+    footer{color:#94a3b8}
+  }
+</style>
+</head>
+<body>
+<div class="blob a"></div><div class="blob b"></div><div class="blob c"></div>
+<div class="wrap">
+
+  <header class="glass">
+    <div>
+      <h1><span data-i18n="title">星坞联机派对</span><span class="badge" data-i18n="exp">试验性</span></h1>
+      <div class="sub" data-i18n="subtitle">同一 Wi-Fi 下聊天、同步画板、点击竞速。局域网明文传输，请勿发送敏感信息。</div>
+    </div>
+    <div class="row">
+      <span class="pill off" id="statusPill">…</span>
+      <button id="langBtn" type="button">EN</button>
+    </div>
+  </header>
+
+  <div class="glass" id="banner" role="alert"></div>
+
+  <section class="glass">
+    <h2 data-i18n="members">房间成员</h2>
+    <div id="peers"><span class="peer" data-i18n="noMembers">尚未连接</span></div>
+  </section>
+
+  <section class="glass">
+    <h2 data-i18n="chat">💬 聊天</h2>
+    <div id="chatLog"></div>
+    <div class="inputRow">
+      <input type="text" id="chatInput" maxlength="500" data-i18n-ph="chatPh" placeholder="说点什么…">
+      <button class="primary" id="chatSend" type="button" data-i18n="send">发送</button>
+    </div>
+  </section>
+
+  <section class="glass">
+    <h2 data-i18n="canvas">🎨 同步画板</h2>
+    <canvas id="board"></canvas>
+    <div class="row" style="margin-top:12px;justify-content:space-between">
+      <div class="swatches" id="swatches"></div>
+      <button id="clearBtn" type="button" data-i18n="clear">清空画板</button>
+    </div>
+  </section>
+
+  <section class="glass">
+    <h2 data-i18n="race">⚡ 点击竞速（10 秒）</h2>
+    <div id="raceInfo" data-i18n="raceIdle">任意一人点「开始比赛」，倒计时后疯狂点击！</div>
+    <div style="height:10px"></div>
+    <button class="primary" id="raceBtn" type="button" data-i18n="raceStart">开始比赛</button>
+    <ul id="board2"></ul>
+  </section>
+
+  <footer data-i18n="footer">星坞 StarDock 局域网联机示例 · 协议 v1（试验性）· 建房/加入在 App 原生界面完成，本页只负责玩。</footer>
+</div>
+
+<script>
+(function(){
+"use strict";
+/* ---------- i18n：中文默认，可切换 EN ---------- */
+var I18N = {
+  zh:{title:"星坞联机派对",exp:"试验性",
+    subtitle:"同一 Wi-Fi 下聊天、同步画板、点击竞速。局域网明文传输，请勿发送敏感信息。",
+    members:"房间成员",noMembers:"尚未连接",chat:"💬 聊天",chatPh:"说点什么…",send:"发送",
+    canvas:"🎨 同步画板",clear:"清空画板",race:"⚡ 点击竞速（10 秒）",
+    raceIdle:"任意一人点「开始比赛」，倒计时后疯狂点击！",raceStart:"开始比赛",
+    footer:"星坞 StarDock 局域网联机示例 · 协议 v1（试验性）· 建房/加入在 App 原生界面完成，本页只负责玩。",
+    noApi:"⚠️ 未检测到星坞局域网联机能力（window.StarDockLAN）。请在星坞 App 内打开本页，并先在 App 里建房或加入房间。现在是单机演示模式：聊天、画板、竞速只能自己玩，不会发给任何人。",
+    notConnected:"⚠️ 已在星坞 App 内，但还没有连接房间。请先在 App 的联机界面建房（把 4 位配对码告诉朋友）或加入朋友的房间，再回来玩。现在的操作只在本机显示。",
+    connectedHost:"已连接 · 你是主机",connectedPeer:"已连接 · 已加入房间",offline:"未连接",
+    me:"我",hostTag:"主机",joined:"成员已更新",sysClear:"画板已清空",
+    raceCount:function(n){return "准备… "+n;},raceGo:"点点点！",raceLeft:function(s){return "剩余 "+s+" 秒";},
+    raceDone:function(n){return "比赛结束！你点了 "+n+" 次";},raceAgain:"再来一局",
+    winner:function(name,n){return "🏆 本局第一："+name+"（"+n+" 次）";},clicks:"次",you:"（你）"},
+  en:{title:"StarDock LAN Party",exp:"Experimental",
+    subtitle:"Chat, shared canvas and a click race on the same Wi-Fi. Plaintext on your LAN — do not send sensitive information.",
+    members:"Room members",noMembers:"Not connected yet",chat:"💬 Chat",chatPh:"Say something…",send:"Send",
+    canvas:"🎨 Shared canvas",clear:"Clear canvas",race:"⚡ Click race (10s)",
+    raceIdle:"Anyone taps “Start race”, then click like crazy after the countdown!",raceStart:"Start race",
+    footer:"StarDock LAN example · Protocol v1 (experimental) · Create/join rooms in the native app UI; this page is just for playing.",
+    noApi:"⚠️ StarDock LAN capability not detected (window.StarDockLAN). Open this page inside the StarDock app and create or join a room first. You are in solo demo mode: chat, canvas and race stay on this device only.",
+    notConnected:"⚠️ Inside the StarDock app, but not in a room yet. Create a room (share the 4-digit code) or join a friend's room in the app's LAN screen, then come back. Actions currently stay on this device.",
+    connectedHost:"Connected · You are host",connectedPeer:"Connected · In a room",offline:"Offline",
+    me:"Me",hostTag:"host",joined:"Members updated",sysClear:"Canvas cleared",
+    raceCount:function(n){return "Get ready… "+n;},raceGo:"CLICK!",raceLeft:function(s){return s+"s left";},
+    raceDone:function(n){return "Race over! You clicked "+n+" times";},raceAgain:"Race again",
+    winner:function(name,n){return "🏆 Winner: "+name+" ("+n+")";},clicks:"clicks",you:" (you)"}
+};
+var lang="zh";
+try{ var saved=localStorage.getItem("lan-party-lang"); if(saved==="en"||saved==="zh") lang=saved; }catch(e){}
+function t(k){ return I18N[lang][k]; }
+function applyLang(){
+  document.documentElement.lang = lang==="zh" ? "zh-CN" : "en";
+  document.querySelectorAll("[data-i18n]").forEach(function(el){
+    var v=t(el.getAttribute("data-i18n")); if(typeof v==="string") el.textContent=v;
+  });
+  document.querySelectorAll("[data-i18n-ph]").forEach(function(el){
+    el.placeholder=t(el.getAttribute("data-i18n-ph"));
+  });
+  document.getElementById("langBtn").textContent = lang==="zh" ? "EN" : "中文";
+  refreshStatus(); renderPeers(); renderScores();
+  if(race.phase==="idle") document.getElementById("raceInfo").textContent=t("raceIdle");
+  if(race.phase==="idle"||race.phase==="done")
+    document.getElementById("raceBtn").textContent = race.phase==="done" ? t("raceAgain") : t("raceStart");
+}
+document.getElementById("langBtn").addEventListener("click",function(){
+  lang = lang==="zh" ? "en" : "zh";
+  try{ localStorage.setItem("lan-party-lang",lang); }catch(e){}
+  applyLang();
+});
+
+/* ---------- StarDockLAN 接入 ---------- */
+var LAN = window.StarDockLAN || null;
+var hasApi = !!(LAN && LAN.available);
+function isConnected(){
+  if(!hasApi) return false;
+  try{ var s=LAN.state(); return !!(s && s.connected); }catch(e){ return false; }
+}
+function broadcast(data){
+  if(!isConnected()) return false;
+  try{ LAN.broadcast(data); return true; }catch(e){ return false; }
+}
+function peerName(id){
+  if(hasApi){ try{
+    var ps=LAN.peers()||[];
+    for(var i=0;i<ps.length;i++) if(ps[i].id===id) return ps[i].name||id;
+  }catch(e){} }
+  return String(id||"?").slice(0,8);
+}
+function selfId(){
+  if(hasApi){ try{ var s=LAN.state(); if(s&&s.selfId) return s.selfId; }catch(e){} }
+  return "local";
+}
+
+/* 状态横幅 + 状态丸 */
+function refreshStatus(){
+  var pill=document.getElementById("statusPill"), banner=document.getElementById("banner");
+  if(!hasApi){
+    pill.textContent=t("offline"); pill.className="pill off";
+    banner.textContent=t("noApi"); banner.className="glass show"; return;
+  }
+  var s={}; try{ s=LAN.state()||{}; }catch(e){}
+  if(s.connected){
+    pill.textContent=(s.role==="host"?t("connectedHost"):t("connectedPeer"))+(s.room?" · "+s.room:"");
+    pill.className="pill ok"; banner.className="glass"; banner.textContent="";
+  }else{
+    pill.textContent=t("offline"); pill.className="pill warn";
+    banner.textContent=t("notConnected"); banner.className="glass show";
+  }
+}
+function renderPeers(){
+  var box=document.getElementById("peers"); box.textContent="";
+  var ps=[];
+  if(hasApi){ try{ ps=LAN.peers()||[]; }catch(e){} }
+  if(!ps.length){
+    var sp=document.createElement("span"); sp.className="peer"; sp.textContent=t("noMembers");
+    box.appendChild(sp); return;
+  }
+  ps.slice().sort(function(a,b){ return (b.host?1:0)-(a.host?1:0); }).forEach(function(p){
+    var sp=document.createElement("span");
+    sp.className="peer"+(p.host?" host":"");
+    sp.textContent=(p.host?"⭐ ":"")+ (p.name||p.id) + (p.host?" · "+t("hostTag"):"")
+      + (p.id===selfId()?t("you"):"");
+    box.appendChild(sp);
+  });
+}
+
+/* ---------- 聊天 ---------- */
+var chatLog=document.getElementById("chatLog");
+function addChat(who,text,mine){
+  var d=document.createElement("div"); d.className="msg"+(mine?" me":"");
+  var w=document.createElement("span"); w.className="who"; w.textContent=who;
+  var b=document.createElement("span"); b.textContent=text;   /* textContent 防注入 */
+  d.appendChild(w); d.appendChild(b); chatLog.appendChild(d);
+  chatLog.scrollTop=chatLog.scrollHeight;
+}
+function addSys(text){
+  var d=document.createElement("div"); d.className="msg sys"; d.textContent=text;
+  chatLog.appendChild(d); chatLog.scrollTop=chatLog.scrollHeight;
+}
+function sendChat(){
+  var input=document.getElementById("chatInput");
+  var text=input.value.trim(); if(!text) return;
+  input.value="";
+  addChat(t("me"),text,true);                 /* 本地回显（协议不回显发送者） */
+  broadcast({kind:"chat",text:text});
+}
+document.getElementById("chatSend").addEventListener("click",sendChat);
+document.getElementById("chatInput").addEventListener("keydown",function(e){
+  if(e.key==="Enter") sendChat();
+});
+
+/* ---------- 同步画板 ---------- */
+var canvas=document.getElementById("board"), ctx=canvas.getContext("2d");
+var COLORS=["#0ea5e9","#6366f1","#ec4899","#f59e0b","#10b981","#ef4444","#111827"];
+var myColor=COLORS[0];
+var swBox=document.getElementById("swatches");
+COLORS.forEach(function(c,i){
+  var b=document.createElement("button"); b.type="button"; b.className="sw"+(i===0?" sel":"");
+  b.style.background=c; b.setAttribute("aria-label",c);
+  b.addEventListener("click",function(){
+    myColor=c;
+    swBox.querySelectorAll(".sw").forEach(function(x){x.classList.remove("sel");});
+    b.classList.add("sel");
+  });
+  swBox.appendChild(b);
+});
+function fitCanvas(){
+  var r=canvas.getBoundingClientRect(), dpr=window.devicePixelRatio||1;
+  var snapshot=null;
+  if(canvas.width>0){ snapshot=document.createElement("canvas");
+    snapshot.width=canvas.width; snapshot.height=canvas.height;
+    snapshot.getContext("2d").drawImage(canvas,0,0); }
+  canvas.width=Math.round(r.width*dpr); canvas.height=Math.round(r.height*dpr);
+  ctx.lineCap="round"; ctx.lineJoin="round";
+  if(snapshot) ctx.drawImage(snapshot,0,0,canvas.width,canvas.height);
+}
+window.addEventListener("resize",fitCanvas);
+function drawSeg(x0,y0,x1,y1,color,w){          /* 坐标为 0~1 归一化，各屏尺寸自适应 */
+  ctx.strokeStyle=color; ctx.lineWidth=(w||4)*(window.devicePixelRatio||1);
+  ctx.beginPath();
+  ctx.moveTo(x0*canvas.width,y0*canvas.height);
+  ctx.lineTo(x1*canvas.width,y1*canvas.height);
+  ctx.stroke();
+}
+var drawing=false,last=null;
+function posOf(e){
+  var r=canvas.getBoundingClientRect();
+  return {x:(e.clientX-r.left)/r.width, y:(e.clientY-r.top)/r.height};
+}
+canvas.addEventListener("pointerdown",function(e){
+  drawing=true; last=posOf(e); canvas.setPointerCapture(e.pointerId);
+  drawSeg(last.x,last.y,last.x+0.0001,last.y+0.0001,myColor,4);
+  broadcast({kind:"draw",x0:last.x,y0:last.y,x1:last.x,y1:last.y,color:myColor,w:4});
+});
+canvas.addEventListener("pointermove",function(e){
+  if(!drawing) return;
+  var p=posOf(e);
+  drawSeg(last.x,last.y,p.x,p.y,myColor,4);
+  broadcast({kind:"draw",x0:last.x,y0:last.y,x1:p.x,y1:p.y,color:myColor,w:4});
+  last=p;
+});
+["pointerup","pointercancel"].forEach(function(ev){
+  canvas.addEventListener(ev,function(){ drawing=false; });
+});
+document.getElementById("clearBtn").addEventListener("click",function(){
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  broadcast({kind:"clear"});
+});
+
+/* ---------- 点击竞速 ---------- */
+var race={phase:"idle",round:0,count:0,scores:{},timer:null};
+var raceBtn=document.getElementById("raceBtn"), raceInfo=document.getElementById("raceInfo");
+function renderScores(){
+  var ul=document.getElementById("board2"); ul.textContent="";
+  var rows=Object.keys(race.scores).map(function(id){
+    return {id:id,count:race.scores[id]};
+  }).sort(function(a,b){return b.count-a.count;});
+  rows.forEach(function(r,i){
+    var li=document.createElement("li");
+    var name=document.createElement("span");
+    name.textContent=(i===0&&race.phase==="done"?"🏆 ":"")
+      +(r.id===selfId()?t("me"):peerName(r.id))+(r.id===selfId()?t("you"):"");
+    var num=document.createElement("b"); num.textContent=r.count+" "+t("clicks");
+    li.appendChild(name); li.appendChild(num); ul.appendChild(li);
+  });
+}
+function startRace(round){
+  if(race.phase==="count"||race.phase==="go") return;
+  race.phase="count"; race.round=round; race.count=0; race.scores={};
+  race.scores[selfId()]=0; renderScores();
+  var n=3; raceBtn.disabled=true; raceBtn.textContent="…";
+  raceInfo.textContent=t("raceCount")(n);
+  clearInterval(race.timer);
+  race.timer=setInterval(function(){
+    n--;
+    if(n>0){ raceInfo.textContent=t("raceCount")(n); return; }
+    clearInterval(race.timer);
+    race.phase="go"; raceBtn.disabled=false; raceBtn.textContent=t("raceGo")+" 0";
+    var left=10; raceInfo.textContent=t("raceLeft")(left);
+    race.timer=setInterval(function(){
+      left--;
+      if(left>0){ raceInfo.textContent=t("raceLeft")(left); return; }
+      clearInterval(race.timer);
+      race.phase="done"; raceBtn.disabled=false; raceBtn.textContent=t("raceAgain");
+      raceInfo.textContent=t("raceDone")(race.count);
+      broadcast({kind:"race-score",round:race.round,count:race.count});
+      renderScores();
+      var rows=Object.keys(race.scores).sort(function(a,b){return race.scores[b]-race.scores[a];});
+      if(rows.length>1){
+        var w=rows[0];
+        addSys(t("winner")(w===selfId()?t("me"):peerName(w),race.scores[w]));
+      }
+    },1000);
+  },1000);
+}
+raceBtn.addEventListener("click",function(){
+  if(race.phase==="go"){
+    race.count++; race.scores[selfId()]=race.count;
+    raceBtn.textContent=t("raceGo")+" "+race.count;
+    renderScores();
+    if(race.count%5===0) broadcast({kind:"race-score",round:race.round,count:race.count});
+    return;
+  }
+  if(race.phase==="count") return;
+  var round=Date.now();
+  broadcast({kind:"race-start",round:round});
+  startRace(round);
+});
+
+/* ---------- 收消息：onMessage 优先，否则 CustomEvent，避免重复 ---------- */
+function handleMessage(data,from){
+  if(!data||typeof data!=="object") return;
+  if(data.kind==="chat"&&typeof data.text==="string"){
+    addChat(peerName(from),data.text.slice(0,500),false);
+  }else if(data.kind==="draw"){
+    drawSeg(+data.x0||0,+data.y0||0,+data.x1||0,+data.y1||0,
+      typeof data.color==="string"?data.color:"#111827",+data.w||4);
+  }else if(data.kind==="clear"){
+    ctx.clearRect(0,0,canvas.width,canvas.height); addSys(t("sysClear"));
+  }else if(data.kind==="race-start"){
+    startRace(data.round);
+  }else if(data.kind==="race-score"&&data.round===race.round){
+    race.scores[from]=+data.count||0; renderScores();
+  }
+}
+if(hasApi&&typeof LAN.onMessage==="function"){
+  LAN.onMessage(function(m){ handleMessage(m&&m.data,m&&m.from); });
+}else{
+  window.addEventListener("stardock-lan",function(e){
+    var d=e.detail||{};
+    if(d.kind==="message") handleMessage(d.data,d.from);
+  });
+}
+window.addEventListener("stardock-lan",function(e){
+  var d=e.detail||{};
+  if(d.kind==="peers"||d.kind==="state"){ refreshStatus(); renderPeers(); }
+  if(d.kind==="error") addSys("⚠️ "+String(d.reason||"error"));
+});
+
+/* ---------- 初始化 ---------- */
+fitCanvas();
+applyLang();
+setInterval(function(){ refreshStatus(); renderPeers(); },1500);
+})();
+</script>
+</body>
+</html>

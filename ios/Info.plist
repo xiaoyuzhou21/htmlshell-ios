@@ -101,9 +101,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.5</string>
+	<string>3.6</string>
 	<key>CFBundleVersion</key>
-	<string>350</string>
+	<string>360</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -123,11 +123,12 @@
 	<array>
 		<string>_http._tcp</string>
 		<string>_https._tcp</string>
+		<string>_stardock._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>网页请求使用摄像头时申请权限（例如扫码、拍照上传）</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>网页请求访问局域网设备或本地开发服务器时申请权限</string>
+	<string>用于局域网联机（试验性）发现同一 Wi-Fi 下的星坞房间并互发消息，也用于网页访问局域网设备或本地开发服务器</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>网页请求定位时申请权限（例如地图、打卡）。只在你允许后、网页使用期间提供</string>
 	<key>NSMicrophoneUsageDescription</key>

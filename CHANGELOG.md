@@ -3,6 +3,29 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [v3.6.0] - 2026-12-25
+
+Experimental LAN multiplayer release. iOS app version 3.6,
+Android app version 1.5.
+
+- **Experimental / 试验性** LAN rooms: create or join a room on the
+  same Wi-Fi with a 4-digit pairing code; mDNS/Bonjour (iOS) + NSD
+  (Android) discovery, TCP newline-JSON host relay, iOS <-> Android
+  interoperable protocol v1 (docs/lan-protocol.md), reserved for the
+  future desktop DMG/EXE builds.
+- Pages get a `window.StarDockLAN` JS API (send/broadcast/onMessage/
+  peers/state) for synced state and multiplayer mini-games; bundled
+  example examples/lan-party.html (chat + synced drawing + click race).
+- Plaintext on the local network by design in v1 — do not send
+  sensitive data on public Wi-Fi. Host leaving ends the room.
+- Research and expert design/security reports in docs/lan/.
+  第四版试验性局域网组网联机：建房/加入、配对码、多设备同步、
+  联机示例；明文传输，公共 Wi-Fi 勿传敏感数据。
+- Android build remains only lightly verified on an emulator;
+  potential issues may exist — community real-device testing
+  invited / Android 版仅经模拟器轻度验证，可能存在潜在问题，
+  邀请社区真机测试反馈。
+
 ## [v3.5.0] - 2026-12-25
 
 Screen adaptation release. iOS app version 3.5, Android app version 1.4.

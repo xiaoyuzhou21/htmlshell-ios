@@ -235,6 +235,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 return t;
             });
     private ShellBridge bridge;
+    // 1.5 experimental LAN multiplayer panel/engine state.
+    private LanManager lan;
+    private LanManager.State lanPrevState = LanManager.State.IDLE;
+    private AlertDialog lanDialog;
+    private TextView lanStatusText, lanCodeLabel, lanCodeText;
+    private TextView lanAddressText, lanPeersTitle;
+    private LinearLayout lanPeersBox, lanDiscoveredBox;
+    private LinearLayout lanInputsBox, lanActionBox;
+    private Button lanDiscoverBtn, lanDisconnectBtn;
+    private EditText lanNameInput, lanManualAddrInput;
+    private EditText lanManualCodeInput;
     private long lastShareAt = 0;
     private long lastPrintAt = 0;
     private GeolocationPermissions.Callback pendingGeoCallback;
@@ -264,6 +275,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 == Configuration.UI_MODE_NIGHT_YES;
         prefs = getSharedPreferences(ShellApp.PREFS, MODE_PRIVATE);
         suspendedExpanded = prefs.getBoolean(KEY_SUSPENDED_EXPANDED, true);
+        initLan();
         profiles = new Profiles(this);
         String curId = prefs.getString(ShellApp.KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
         current = profiles.byId(curId);
@@ -827,6 +839,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             if (b != null && !b.isRecycled()) b.recycle();
         }
         thumbCache.clear();
+        if (lan != null) lan.shutdown();
         if (bridge != null) bridge.shutdown();
         bgExecutor.shutdownNow();
         if (fileCallback != null) {
@@ -1452,7 +1465,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 false);
         pasteBtn.setContentDescription(getString(R.string.import_paste));
         pasteBtn.setOnClickListener(v -> showPasteDialog());
-        col.addView(pasteBtn, matchWrap(0, 0, 0, dp(8)));
+        col.addView(pasteBtn, matchWrap(0, 0, 0, dp(12)));
+
+        // 1.5 experimental LAN multiplayer entry (also in Settings).
+        Button lanBtn = bigButton("◎  "
+                + getString(R.string.lan_settings), false);
+        lanBtn.setContentDescription(
+                getString(R.string.lan_settings));
+        lanBtn.setOnClickListener(v -> showLanPanel());
+        col.addView(lanBtn, matchWrap(0, 0, 0, dp(8)));
 
         // Minimize demoted to a footer text button.
         guideMinBtn = new Button(this);
@@ -3607,6 +3628,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 getString(screenModeNameRes(screenFit.mode))),
                         getString(R.string.settings_screen_fit_desc), false,
                         this::showScreenFitSettings),
+                new SheetItem("◎", getString(R.string.lan_settings),
+                        getString(R.string.lan_settings_desc), false,
+                        this::showLanPanel),
                 new SheetItem("↻", getString(R.string.settings_clear_cache),
                         getString(R.string.settings_clear_cache_desc), false,
                         () -> builder()
@@ -5677,6 +5701,454 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
     }
 
+    // ------------------------------------- 1.5 LAN multiplayer (试验性)
+    // Experimental same-Wi-Fi rooms: NSD discovery + TCP relay via
+    // LanManager, page API window.StarDockLAN via ShellBridge.
+    // Closing the panel does not leave the room — the page needs
+    // the connection while it runs; disconnect is explicit.
+
+    private void initLan() {
+        String id = prefs.getString("lan_id", null);
+        if (id == null || id.isEmpty()) {
+            id = java.util.UUID.randomUUID().toString();
+            prefs.edit().putString("lan_id", id).apply();
+        }
+        String name = prefs.getString("lan_name", null);
+        if (name == null || name.trim().isEmpty()) name = Build.MODEL;
+        lan = new LanManager(this, new LanManager.Listener() {
+            @Override
+            public void onLanStateChanged() {
+                if (destroyed) return;
+                LanManager.State now = lan.state();
+                if (now == LanManager.State.HOSTING
+                        || now == LanManager.State.CONNECTED) {
+                    lan.stopDiscovery();
+                }
+                if (now == LanManager.State.HOSTING
+                        && lanPrevState != LanManager.State.HOSTING) {
+                    Toast.makeText(MainActivity.this,
+                            R.string.lan_toast_hosting,
+                            Toast.LENGTH_SHORT).show();
+                }
+                if (now == LanManager.State.CONNECTED
+                        && lanPrevState != LanManager.State.CONNECTED) {
+                    Toast.makeText(MainActivity.this,
+                            R.string.lan_toast_connected,
+                            Toast.LENGTH_SHORT).show();
+                }
+                lanPrevState = now;
+                log("lan state=" + now);
+                refreshLanPanel();
+                pushLanStateToPage();
+            }
+
+            @Override
+            public void onLanPeersChanged() {
+                refreshLanPanel();
+            }
+
+            @Override
+            public void onLanDiscoveredChanged() {
+                refreshLanPanel();
+            }
+
+            @Override
+            public void onLanMessage(org.json.JSONObject envelope) {
+                dispatchLanToPage(envelope);
+            }
+
+            @Override
+            public void onLanError(String error) {
+                if (destroyed) return;
+                log("lan error=" + error);
+                int msg;
+                switch (error) {
+                    case "bad_code":
+                        msg = R.string.lan_err_bad_code;
+                        break;
+                    case "room_full":
+                        msg = R.string.lan_err_room_full;
+                        break;
+                    case "host_closed":
+                        msg = R.string.lan_err_host_closed;
+                        break;
+                    case "discovery_failed":
+                        msg = R.string.lan_err_discovery;
+                        break;
+                    case "host_failed":
+                        msg = R.string.lan_err_host;
+                        break;
+                    case "not_lan":
+                        msg = R.string.lan_err_not_lan;
+                        break;
+                    case "nsd_register_failed":
+                        msg = R.string.lan_err_nsd;
+                        break;
+                    default:
+                        msg = R.string.lan_err_connect;
+                        break;
+                }
+                Toast.makeText(MainActivity.this, msg,
+                        Toast.LENGTH_LONG).show();
+                refreshLanPanel();
+            }
+        }, id, name);
+    }
+
+    // ShellBridge.Host LAN methods. Sending is local-site only:
+    // a remote page must not inject traffic into a room the user
+    // joined for their imported page. State/peers are read-only.
+    @Override
+    public boolean bridgeLanSend(String dataJson, String toId) {
+        if (!isLocalTopPage() || lan == null) return false;
+        return lan.sendData(dataJson, toId);
+    }
+
+    @Override
+    public String bridgeLanState() {
+        return lan == null ? "{\"state\":\"idle\"}" : lan.stateJson();
+    }
+
+    @Override
+    public String bridgeLanPeers() {
+        return lan == null ? "[]" : lan.peersJson();
+    }
+
+    /** Forward one envelope to the page (onMessage + CustomEvent). */
+    private void dispatchLanToPage(org.json.JSONObject envelope) {
+        if (web == null || destroyed || envelope == null) return;
+        try {
+            web.evaluateJavascript(
+                    "window.__sdLanDispatch&&window.__sdLanDispatch("
+                            + org.json.JSONObject.quote(
+                            envelope.toString()) + ");", null);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** {t:"state", ...state()} so pages can react to join/leave. */
+    private void pushLanStateToPage() {
+        if (lan == null) return;
+        try {
+            org.json.JSONObject env =
+                    new org.json.JSONObject(lan.stateJson());
+            env.put("t", "state");
+            dispatchLanToPage(env);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveLanNameFromInput() {
+        if (lanNameInput == null || lan == null) return;
+        String name = LanProtocol.sanitizeName(
+                lanNameInput.getText().toString(), lan.selfName());
+        prefs.edit().putString("lan_name", name).apply();
+        lan.setSelfName(name);
+    }
+
+    private void showLanPanel() {
+        if (lan == null) return;
+        if (lanDialog != null && lanDialog.isShowing()) return;
+        LinearLayout col = sheetColumn();
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text(getString(R.string.lan_title), 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        titleRow.addView(title, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView badge = text(getString(R.string.lan_badge), 12,
+                amberText());
+        badge.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        badge.setBackground(Glass.surface(glassSpec(999, true)));
+        badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        titleRow.addView(badge);
+        col.addView(titleRow, matchWrap(0, 0, 0, dp(8)));
+
+        TextView desc = text(getString(R.string.lan_desc), 13, ink2());
+        desc.setLineSpacing(0, 1.25f);
+        col.addView(desc, matchWrap(0, 0, 0, dp(8)));
+        TextView note = text(getString(
+                R.string.lan_experimental_note), 13, amberText());
+        note.setLineSpacing(0, 1.25f);
+        note.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        col.addView(note, matchWrap(0, 0, 0, dp(16)));
+
+        // Status card: state, pairing code, manual address.
+        LinearLayout statusCard = new LinearLayout(this);
+        statusCard.setOrientation(LinearLayout.VERTICAL);
+        statusCard.setBackground(Glass.surface(glassSpec(18, false)));
+        statusCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        lanStatusText = text("", 15, ink());
+        lanStatusText.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        statusCard.addView(lanStatusText, matchWrap(0, 0, 0, 0));
+        lanCodeLabel = text(getString(R.string.lan_code_label), 12,
+                ink2());
+        lanCodeLabel.setGravity(Gravity.CENTER);
+        statusCard.addView(lanCodeLabel, matchWrap(0, dp(10), 0, 0));
+        lanCodeText = text("", 34, accentText());
+        lanCodeText.setTypeface(Typeface.create("sans-serif",
+                Typeface.BOLD));
+        lanCodeText.setGravity(Gravity.CENTER);
+        lanCodeText.setLetterSpacing(0.3f);
+        statusCard.addView(lanCodeText, matchWrap(0, 0, 0, 0));
+        lanAddressText = text("", 13, ink2());
+        lanAddressText.setGravity(Gravity.CENTER);
+        lanAddressText.setTextIsSelectable(true);
+        statusCard.addView(lanAddressText, matchWrap(0, dp(6), 0, 0));
+        col.addView(statusCard, matchWrap(0, 0, 0, dp(16)));
+
+        lanPeersTitle = text("", 13, ink2());
+        lanPeersTitle.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        col.addView(lanPeersTitle, matchWrap(dp(4), 0, 0, dp(8)));
+        lanPeersBox = new LinearLayout(this);
+        lanPeersBox.setOrientation(LinearLayout.VERTICAL);
+        col.addView(lanPeersBox, matchWrap(0, 0, 0, dp(8)));
+
+        // Idle-only inputs: name / create / discover / manual join.
+        lanInputsBox = new LinearLayout(this);
+        lanInputsBox.setOrientation(LinearLayout.VERTICAL);
+        TextView nameLabel = text(getString(R.string.lan_name_label),
+                13, ink2());
+        lanInputsBox.addView(nameLabel, matchWrap(dp(4), 0, 0, dp(6)));
+        lanNameInput = glassInput(getString(R.string.lan_name_hint),
+                false);
+        lanNameInput.setText(lan.selfName());
+        lanNameInput.setSingleLine(true);
+        lanInputsBox.addView(lanNameInput, matchWrap(0, 0, 0, dp(12)));
+        Button createBtn = bigButton(getString(R.string.lan_create),
+                true);
+        createBtn.setOnClickListener(v -> {
+            saveLanNameFromInput();
+            lan.startHosting(lan.selfName());
+        });
+        lanInputsBox.addView(createBtn, matchWrap(0, 0, 0, dp(12)));
+        lanDiscoverBtn = bigButton(
+                getString(R.string.lan_discover), false);
+        lanDiscoverBtn.setOnClickListener(v -> {
+            if (lan.isDiscovering()) {
+                lan.stopDiscovery();
+            } else {
+                saveLanNameFromInput();
+                lan.startDiscovery();
+            }
+            refreshLanPanel();
+        });
+        lanInputsBox.addView(lanDiscoverBtn, matchWrap(0, 0, 0, dp(16)));
+        TextView discoveredTitle = text(
+                getString(R.string.lan_discovered_title), 13, ink2());
+        discoveredTitle.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        lanInputsBox.addView(discoveredTitle,
+                matchWrap(dp(4), 0, 0, dp(8)));
+        lanDiscoveredBox = new LinearLayout(this);
+        lanDiscoveredBox.setOrientation(LinearLayout.VERTICAL);
+        lanInputsBox.addView(lanDiscoveredBox, matchWrap(0, 0, 0, dp(8)));
+        TextView manualTitle = text(
+                getString(R.string.lan_manual_title), 13, ink2());
+        manualTitle.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        lanInputsBox.addView(manualTitle, matchWrap(dp(4), dp(8), 0,
+                dp(8)));
+        lanManualAddrInput = glassInput(
+                getString(R.string.lan_manual_addr_hint), false);
+        lanManualAddrInput.setSingleLine(true);
+        lanManualAddrInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_URI);
+        lanInputsBox.addView(lanManualAddrInput,
+                matchWrap(0, 0, 0, dp(8)));
+        lanManualCodeInput = glassInput(
+                getString(R.string.lan_manual_code_hint), false);
+        lanManualCodeInput.setSingleLine(true);
+        lanManualCodeInput.setInputType(
+                InputType.TYPE_CLASS_NUMBER);
+        lanInputsBox.addView(lanManualCodeInput,
+                matchWrap(0, 0, 0, dp(12)));
+        Button manualJoinBtn = bigButton(
+                getString(R.string.lan_join), false);
+        manualJoinBtn.setOnClickListener(v -> {
+            String[] hp = LanProtocol.parseHostPort(
+                    lanManualAddrInput.getText().toString());
+            String joinCode =
+                    lanManualCodeInput.getText().toString().trim();
+            if (hp == null || !LanProtocol.isValidCode(joinCode)) {
+                Toast.makeText(this, R.string.lan_err_invalid,
+                        Toast.LENGTH_SHORT).show();
+                return;
+            }
+            saveLanNameFromInput();
+            lan.join(hp[0], Integer.parseInt(hp[1]), joinCode, "");
+        });
+        lanInputsBox.addView(manualJoinBtn, matchWrap(0, 0, 0, dp(8)));
+        col.addView(lanInputsBox, matchWrap(0, 0, 0, 0));
+
+        lanActionBox = new LinearLayout(this);
+        lanActionBox.setOrientation(LinearLayout.VERTICAL);
+        lanDisconnectBtn = bigButton(
+                getString(R.string.lan_disconnect), false);
+        lanDisconnectBtn.setTextColor(dangerText());
+        lanDisconnectBtn.setOnClickListener(v -> {
+            lan.disconnect();
+            refreshLanPanel();
+        });
+        lanActionBox.addView(lanDisconnectBtn, matchWrap(0, 0, 0,
+                dp(8)));
+        col.addView(lanActionBox, matchWrap(0, 0, 0, 0));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        lanDialog = builder().setView(scroll)
+                .setNegativeButton(R.string.lan_close, null)
+                .create();
+        lanDialog.setOnDismissListener(d -> {
+            lanDialog = null;
+            // Panel closed while merely searching: stop the
+            // multicast scan. An active room stays connected.
+            if (lan != null
+                    && lan.state() == LanManager.State.IDLE) {
+                lan.stopDiscovery();
+            }
+        });
+        lanDialog.show();
+        refreshLanPanel();
+    }
+
+    private void refreshLanPanel() {
+        if (lan == null || lanDialog == null
+                || !lanDialog.isShowing()) {
+            return;
+        }
+        LanManager.State state = lan.state();
+        String status;
+        switch (state) {
+            case HOSTING:
+                status = getString(R.string.lan_status_hosting);
+                break;
+            case JOINING:
+                status = getString(R.string.lan_status_joining);
+                break;
+            case CONNECTED:
+                status = getString(R.string.lan_status_connected);
+                break;
+            default:
+                status = lan.isDiscovering()
+                        ? getString(R.string.lan_status_discovering)
+                        : getString(R.string.lan_status_idle);
+                break;
+        }
+        if (!lan.room().isEmpty()
+                && state != LanManager.State.IDLE) {
+            status += "\n" + getString(R.string.lan_room, lan.room());
+        }
+        lanStatusText.setText(status);
+        boolean hosting = state == LanManager.State.HOSTING;
+        lanCodeLabel.setVisibility(hosting ? View.VISIBLE : View.GONE);
+        lanCodeText.setVisibility(hosting ? View.VISIBLE : View.GONE);
+        if (hosting) lanCodeText.setText(lan.code());
+        String address = hosting ? lan.localAddress() : null;
+        lanAddressText.setVisibility(address == null
+                ? View.GONE : View.VISIBLE);
+        if (address != null) {
+            lanAddressText.setText(getString(
+                    R.string.lan_address, address));
+        }
+
+        // Members.
+        List<LanManager.Peer> peers = lan.peers();
+        lanPeersTitle.setVisibility(peers.isEmpty()
+                ? View.GONE : View.VISIBLE);
+        lanPeersTitle.setText(getString(R.string.lan_peers_title,
+                peers.size()));
+        lanPeersBox.removeAllViews();
+        for (LanManager.Peer peer : peers) {
+            String label = peer.name;
+            if (lan.isHostPeer(peer.id)) {
+                label += " · " + getString(R.string.lan_peer_host);
+            }
+            if (peer.id.equals(lan.selfId())) {
+                label += " · " + getString(R.string.lan_peer_me);
+            }
+            TextView row = text("●  " + label, 14, ink());
+            row.setBackground(Glass.surface(glassSpec(14, false)));
+            row.setPadding(dp(14), dp(10), dp(14), dp(10));
+            lanPeersBox.addView(row, matchWrap(0, 0, 0, dp(6)));
+        }
+
+        boolean idle = state == LanManager.State.IDLE;
+        lanInputsBox.setVisibility(idle ? View.VISIBLE : View.GONE);
+        lanActionBox.setVisibility(idle ? View.GONE : View.VISIBLE);
+        lanDisconnectBtn.setText(hosting
+                ? R.string.lan_close_room : R.string.lan_disconnect);
+        if (idle) {
+            lanDiscoverBtn.setText(lan.isDiscovering()
+                    ? R.string.lan_discover_stop
+                    : R.string.lan_discover);
+            lanDiscoveredBox.removeAllViews();
+            List<LanManager.Discovered> rooms =
+                    lan.discoveredRooms();
+            if (rooms.isEmpty()) {
+                TextView empty = text(
+                        getString(R.string.lan_no_rooms), 13, ink2());
+                empty.setLineSpacing(0, 1.25f);
+                lanDiscoveredBox.addView(empty,
+                        matchWrap(dp(4), 0, 0, dp(8)));
+            }
+            for (final LanManager.Discovered roomInfo : rooms) {
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setBackground(Glass.button(glassSpec(18, false),
+                        darkMode ? Color.argb(80, 255, 255, 255)
+                                : Color.argb(60, 60, 90, 180)));
+                row.setElevation(dp(3));
+                row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                row.setClickable(true);
+                row.setFocusable(true);
+                TextView name = text(roomInfo.room, 15, ink());
+                name.setTypeface(Typeface.create(
+                        "sans-serif-medium", Typeface.NORMAL));
+                row.addView(name, matchWrap(0, 0, 0, dp(2)));
+                TextView sub = text(roomInfo.address + ":"
+                        + roomInfo.port, 13, ink2());
+                row.addView(sub, matchWrap(0, 0, 0, 0));
+                row.setContentDescription(roomInfo.room + "，"
+                        + roomInfo.address + ":" + roomInfo.port);
+                row.setOnClickListener(v -> promptLanCode(roomInfo));
+                installPressScale(row);
+                lanDiscoveredBox.addView(row, matchWrap(0, 0, 0,
+                        dp(8)));
+            }
+        }
+    }
+
+    private void promptLanCode(final LanManager.Discovered roomInfo) {
+        EditText input = glassInput(
+                getString(R.string.lan_code_input_hint), false);
+        input.setSingleLine(true);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        builder().setTitle(getString(R.string.lan_join_room,
+                        roomInfo.room))
+                .setView(padInput(input))
+                .setPositiveButton(R.string.lan_join, (d, i) -> {
+                    String joinCode =
+                            input.getText().toString().trim();
+                    if (!LanProtocol.isValidCode(joinCode)) {
+                        Toast.makeText(this, R.string.lan_err_invalid,
+                                Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    saveLanNameFromInput();
+                    lan.join(roomInfo.address, roomInfo.port,
+                            joinCode, roomInfo.room);
+                })
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
     // --------------------------------------------------- injected script
 
     private void injectShellScript(WebView view) {
@@ -5685,6 +6157,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             view.evaluateJavascript(INJECTED_JS, null);
         } catch (Throwable ignored) {
         }
+        // Page (re)loaded while in a LAN room: tell it right away.
+        if (lan != null && lan.isActive()) pushLanStateToPage();
         // Exact native safe-area vars on top of the env() fallback.
         pushSafeAreaToPage(true);
     }
@@ -5773,6 +6247,25 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "requestPermission:function(){return Promise.resolve('denied');}};}}catch(e){}"
             + "try{if(navigator.vibrate){var vibrate=navigator.vibrate.bind(navigator);"
             + "navigator.vibrate=function(p){try{return vibrate(p);}catch(e){return false;}};}}catch(e){}"
+            // 1.5 experimental LAN multiplayer: window.StarDockLAN
+            // {available, send(data[,to]), broadcast(data),
+            //  onMessage(cb), peers(), state()}; incoming envelopes
+            // ({t:'msg',data,from,fromName[,to]}, {t:'peers',peers},
+            // {t:'state',...}) go to callbacks and a
+            // CustomEvent('stardock-lan') on window.
+            + "try{var lanCbs=window.__sdLanCbs||(window.__sdLanCbs=[]);"
+            + "window.__sdLanDispatch=function(s){try{var m=JSON.parse(s);"
+            + "for(var i=0;i<lanCbs.length;i++){try{lanCbs[i](m);}catch(e){}}"
+            + "window.dispatchEvent(new CustomEvent('stardock-lan',{detail:m}));}catch(e){}};"
+            + "if(!window.StarDockLAN){window.StarDockLAN={available:true,"
+            + "send:function(data,to){try{return !!bridge().lanSend("
+            + "JSON.stringify(data===undefined?null:data),"
+            + "to?String(to):'');}catch(e){return false;}},"
+            + "broadcast:function(data){return window.StarDockLAN.send(data);},"
+            + "onMessage:function(cb){if(typeof cb==='function')lanCbs.push(cb);},"
+            + "peers:function(){try{return JSON.parse(bridge().lanPeers());}catch(e){return[];}},"
+            + "state:function(){try{return JSON.parse(bridge().lanState());}catch(e){return{state:'idle'};}}"
+            + "};}}catch(e){}"
             + "})();";
 
 

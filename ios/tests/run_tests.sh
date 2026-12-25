@@ -32,4 +32,5 @@ python3 tests/test_language_policy.py
 python3 tools/check_dock_and_data.py
 python3 tools/check_perf_suspended.py
 python3 tools/check_screen_fit.py
+python3 tools/check_lan.py
 echo "ALL TESTS OK"

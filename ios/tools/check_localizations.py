@@ -47,13 +47,13 @@ def specs(s):
     return re.findall(r'%%|%(?:lld|ld|lu|d|@|\.1f)', s)
 
 
-main = (ROOT / 'main.m').read_text(encoding='utf-8')
+main = (ROOT / 'main.m').read_text(encoding='utf-8') + '\n' + (ROOT / 'HSLAN.m').read_text(encoding='utf-8')
 code_keys = [decode(m.group(1)) for m in
-             re.finditer(r'NSLocalizedString\(@"((?:\\.|[^"\\])*)"', main)]
+             re.finditer(r'(?:NSLocalizedString|L)\(@"((?:\\.|[^"\\])*)"', main)]
 check(len(code_keys) > 0, f'main.m: {len(code_keys)} NSLocalizedString call sites, '
                           f'{len(set(code_keys))} unique keys')
 
-stripped = re.sub(r'NSLocalizedString\(@"(?:\\.|[^"\\])*", nil\)', '', main)
+stripped = re.sub(r'(?:NSLocalizedString|L)\(@"(?:\\.|[^"\\])*"', '', main)
 stray = [m.group(1) for m in re.finditer(r'@"((?:\\.|[^"\\])*)"', stripped)
          if re.search(r'[\u4e00-\u9fff]', m.group(1))]
 check(not stray, f'main.m: no CJK literal bypasses NSLocalizedString {stray[:3]}')
@@ -74,15 +74,17 @@ check(info.get('CFBundleLocalizations') == ['zh-Hans', 'en'],
       'Info.plist: CFBundleLocalizations = [zh-Hans, en]')
 check(info.get('CFBundleDevelopmentRegion') == 'zh-Hans',
       'Info.plist: CFBundleDevelopmentRegion = zh-Hans (Chinese default/fallback)')
-check(info.get('CFBundleShortVersionString') == '3.5'
-      and info.get('CFBundleVersion') == "350",
-      'Info.plist: version 3.5 (350)')
+check(info.get('CFBundleShortVersionString') == '3.6'
+      and info.get('CFBundleVersion') == "360",
+      'Info.plist: version 3.6 (360)')
 check(info.get('CFBundleDisplayName') == '星坞'
       and info.get('CFBundleName') == '星坞'
       and info.get('CFBundleIdentifier') == 'com.mystar.htmlshell',
       'Info.plist: base display/bundle name 星坞 (Chinese), Bundle ID unchanged')
 # Chinese-default policy must be enforced in native code, not only by
 # bundle fallback (a ja-primary/en-secondary device must get Chinese).
+check('_stardock._tcp' in info.get('NSBonjourServices', []),
+      'Info.plist: NSBonjourServices includes _stardock._tcp (v3.6 LAN)')
 check('HSAppLanguage' in main
       and '[primary.lowercaseString hasPrefix:@"en"]' in main
       and '? @"en" : @"zh-Hans"' in main,

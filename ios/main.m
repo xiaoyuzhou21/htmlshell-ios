@@ -1,4 +1,8 @@
-// 星坞 StarDock v3.5 — HTML runner shell
+// 星坞 StarDock v3.6 — HTML runner shell
+// v3.6 试验性局域网组网联机：Bonjour _stardock._tcp 发现 + TCP
+// newline-JSON 协议 v1（与 Android 互通），4 位配对码建房/加入、
+// 主机中继广播、window.StarDockLAN JS 桥 + stardock-lan 事件、
+// 设置入口与联机状态胶囊。实现见 HSLAN.h/.m；仅局域网。
 // v3.5 屏幕适配：安全区/沉浸全屏/全屏+状态栏三模式（旧状态栏+全屏铺满
 // 双开关自动迁移）、四边边距/顶部底部避让/悬浮坞距边缘/大屏最大宽度
 // 微调（滑杆+数值+实时预览+恢复默认）、全局或按配置独立保存、灵动岛/
@@ -81,6 +85,7 @@
 #import <sys/utsname.h>
 #import <stdlib.h>
 #import "unzip_min.h"
+#import "HSLAN.h"
 #import "zip_min.h"
 
 #pragma mark - Language policy (Chinese default, v3.2.1)
@@ -1928,6 +1933,7 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 @property (nonatomic, strong) UITextField *findField;
 @property (nonatomic, strong) UILabel *domainPill;
 @property (nonatomic, strong) UIButton *exitImmersiveButton;
+@property (nonatomic, strong) UIButton *lanPill; // v3.6 LAN status
 @property (nonatomic, strong) UIView *statusScrim;
 @property (nonatomic, strong) UIView *suspendedBar;
 @property (nonatomic, strong) UIScrollView *suspendedScroll;
@@ -1982,6 +1988,10 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)presentProfileManager;
 - (void)presentSettings;
 - (void)presentTools;
+- (void)presentLAN; // v3.6 experimental LAN panel
+- (void)pushLANStateToPage;
+- (void)pushLANMessageToPage:(NSDictionary *)detail;
+- (void)updateLANPill;
 - (void)showToast:(NSString *)text;
 - (void)showToast:(NSString *)text success:(BOOL)success;
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message;
@@ -2880,6 +2890,22 @@ static void HSRegisterDefaults(void) {
     // after launch and refreshes Home when it lands.
     [self installChrome];
     [self installDock];
+    // v3.6 experimental LAN: manager callbacks push into the page
+    // (window.StarDockLAN) and refresh the native status pill, so
+    // basic state is visible even for pages with zero LAN code.
+    {
+        __weak typeof(self) weakSelf = self;
+        HSLANManager.sharedManager.onMessage =
+            ^(NSDictionary *detail) {
+                [weakSelf pushLANMessageToPage:detail];
+            };
+        HSLANManager.sharedManager.onState =
+            ^(NSDictionary *state) {
+                [weakSelf pushLANStateToPage];
+                [weakSelf updateLANPill];
+            };
+        [self updateLANPill];
+    }
     [self installSuspendedBar];
     // Cold start (process was killed / first launch): land on the
     // guide/profile Home page, never auto-jump back into the last
@@ -2952,6 +2978,7 @@ static void HSRegisterDefaults(void) {
     // notification, which is why every exit/switch/background flushes.
     [self saveInteractionState];
     [self saveProfiles];
+    [HSLANManager.sharedManager disconnect]; // v3.6: say bye, clean up
     [NSUserDefaults.standardUserDefaults setBool:NO
                                           forKey:@"shell.sessionRunning"];
     [NSUserDefaults.standardUserDefaults synchronize];
@@ -3257,6 +3284,23 @@ static void HSRegisterDefaults(void) {
     "data:s.substring(s.indexOf(',')+1)});};"
     "reader.readAsDataURL(b);}).catch(function(){});"
     "}},true);}catch(e){}"
+    // v3.6 experimental LAN bridge: window.StarDockLAN.
+    // send(data[,to]) / broadcast(data) go through shellBridge;
+    // incoming packets dispatch CustomEvent('stardock-lan') and
+    // call onMessage callbacks with {data, from, fromName, to?}.
+    "try{var lanCbs=[];var lanState={state:'idle',isHost:false,peers:[]};"
+    "window.StarDockLAN={available:true,"
+    "send:function(data,to){post({action:'lanSend',data:data,to:to||null});},"
+    "broadcast:function(data){post({action:'lanSend',data:data,to:null});},"
+    "onMessage:function(cb){if(typeof cb==='function')lanCbs.push(cb);"
+    "return function(){var i=lanCbs.indexOf(cb);if(i>=0)lanCbs.splice(i,1);};},"
+    "peers:function(){return (lanState.peers||[]).slice();},"
+    "state:function(){return JSON.parse(JSON.stringify(lanState));},"
+    "_recv:function(d){try{window.dispatchEvent(new CustomEvent('stardock-lan',{detail:d}));}catch(e){}"
+    "lanCbs.slice().forEach(function(cb){try{cb(d);}catch(e){}});},"
+    "_setState:function(s){lanState=s||lanState;"
+    "try{window.dispatchEvent(new CustomEvent('stardock-lan-state',{detail:lanState}));}catch(e){}}};"
+    "post({action:'lanStateRequest'});}catch(e){}"
     // JS error reporting (throttled native-side)
     "try{window.addEventListener('error',function(e){"
     "post({action:'jsError',message:String(e.message||'').slice(0,300)});});}catch(e){}"
@@ -4633,6 +4677,7 @@ static void HSRegisterDefaults(void) {
     if (self.toastView) [self.view bringSubviewToFront:self.toastView];
     if (self.exitImmersiveButton)
         [self.view bringSubviewToFront:self.exitImmersiveButton];
+    if (self.lanPill) [self.view bringSubviewToFront:self.lanPill];
 }
 - (CGRect)dockSafeRect {
     CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
@@ -4992,6 +5037,7 @@ static void HSRegisterDefaults(void) {
 - (void)setVideoFullscreen:(BOOL)fullscreen {
     if (_videoFullscreen == fullscreen) return;
     _videoFullscreen = fullscreen;
+    [self updateLANPill]; // v3.6: pill hides during video fullscreen
     [_dockTimer invalidate];
     [self layoutDockAnimated:YES];
     if (!fullscreen) {
@@ -5298,6 +5344,28 @@ static void HSRegisterDefaults(void) {
     [self.exitImmersiveButton addTarget:self action:@selector(exitImmersive)
                        forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.exitImmersiveButton];
+    // v3.6 LAN status pill: visible over any page while hosting /
+    // joining / connected (zero page changes needed); tap opens
+    // the experimental LAN panel. Hidden when idle.
+    self.lanPill = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.lanPill.titleLabel.font =
+        [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [self.lanPill setTitleColor:HSTextPrimary()
+                       forState:UIControlStateNormal];
+    self.lanPill.backgroundColor =
+        [HSBgElevated() colorWithAlphaComponent:0.82];
+    self.lanPill.layer.cornerRadius = 17;
+    self.lanPill.layer.cornerCurve = kCACornerCurveContinuous;
+    self.lanPill.layer.borderWidth = 0.8;
+    self.lanPill.layer.borderColor = HSMint().CGColor;
+    self.lanPill.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.lanPill.layer.shadowOpacity = 0.25;
+    self.lanPill.layer.shadowRadius = 10;
+    self.lanPill.layer.shadowOffset = CGSizeMake(0, 3);
+    self.lanPill.hidden = YES;
+    [self.lanPill addTarget:self action:@selector(presentLAN)
+           forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.lanPill];
     // Immersive exit, path 1 of 3: swipe up from the bottom edge.
     // (Path 2 is the system home gesture / app switcher, which iOS
     // owns; the home indicator auto-hides but stays reachable.)
@@ -5374,6 +5442,15 @@ static void HSRegisterDefaults(void) {
     CGFloat pillW = MIN(self.view.bounds.size.width * 0.7, 320);
     self.domainPill.frame = CGRectMake((self.view.bounds.size.width - pillW) / 2,
                                        safe.origin.y + 10, pillW, 24);
+    if (self.lanPill && !self.lanPill.hidden) {
+        CGSize fit = [self.lanPill sizeThatFits:
+            CGSizeMake(self.view.bounds.size.width - 32, 34)];
+        CGFloat lanW = MIN(fit.width + 28,
+                           self.view.bounds.size.width - 32);
+        self.lanPill.frame = CGRectMake(
+            self.view.bounds.size.width - 16 - lanW,
+            safe.origin.y + safe.size.height - 34 - 16, lanW, 34);
+    }
     CGFloat findW = MIN(self.view.bounds.size.width - 32, 520);
     self.findBar.frame = CGRectMake((self.view.bounds.size.width - findW) / 2,
                                     safe.origin.y + 10, findW, 48);
@@ -6473,6 +6550,7 @@ static void HSRegisterDefaults(void) {
     if (webView == self.webView) {
         _lastScreenSignature = nil;
         [self pushScreenInfoToPage];
+        [self pushLANStateToPage]; // v3.6
     }
     [self updateDockButtons];
     self.progressBar.alpha = 0;
@@ -7214,6 +7292,18 @@ static void HSRegisterDefaults(void) {
         if (data) [self saveDownloadedData:data filename:name ?: @"download"];
     } else if ([action isEqualToString:@"downloadTooBig"]) {
         [self showToast:NSLocalizedString(@"下载文件超过 50MB，暂不支持网页内保存", nil)];
+    } else if ([action isEqualToString:@"lanSend"] && mainFrame) {
+        // v3.6: page -> LAN. Main frame only; size/JSON caps are
+        // enforced again inside HSLANManager (256KB line cap).
+        id data = body[@"data"];
+        NSString *to = [body[@"to"] isKindOfClass:NSString.class]
+            ? body[@"to"] : nil;
+        if (data != nil &&
+            ![HSLANManager.sharedManager sendData:data to:to]) {
+            HSLog(NSLocalizedString(@"局域网消息未发送（未联机或消息过大）", nil));
+        }
+    } else if ([action isEqualToString:@"lanStateRequest"] && mainFrame) {
+        [self pushLANStateToPage];
     } else if ([action isEqualToString:@"jsError"] && mainFrame) {
         static NSTimeInterval lastLog = 0;
         if (now - lastLog > 5) {
@@ -7321,6 +7411,61 @@ static void HSRegisterDefaults(void) {
     ToolsViewController *tools = [[ToolsViewController alloc] init];
     tools.shell = self;
     [self presentSheet:tools];
+}
+- (void)presentLAN {
+    HSLog(NSLocalizedString(@"打开局域网联机（试验性）", nil));
+    HSLANViewController *lan = [[HSLANViewController alloc] init];
+    lan.showsCloseButton = YES;
+    [self presentSheet:lan];
+}
+// v3.6: native -> page LAN pushes. JSON is embedded as an array
+// literal ([0] unwraps) so arbitrary strings stay safely escaped.
+- (void)pushLANJSON:(NSDictionary *)dict
+           toFunction:(NSString *)function {
+    if (!self.webView || !dict) return;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:@[dict]
+                                                   options:0 error:nil];
+    if (!json) return;
+    NSString *jsonString = [[NSString alloc] initWithData:json
+                                                 encoding:NSUTF8StringEncoding];
+    if (!jsonString) return;
+    NSString *js = [NSString stringWithFormat:
+        @"if(window.StarDockLAN&&window.StarDockLAN.%@)"
+        @"window.StarDockLAN.%@(%@[0]);",
+        function, function, jsonString];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+- (void)pushLANStateToPage {
+    [self pushLANJSON:HSLANManager.sharedManager.stateDictionary
+           toFunction:@"_setState"];
+}
+- (void)pushLANMessageToPage:(NSDictionary *)detail {
+    [self pushLANJSON:detail toFunction:@"_recv"];
+}
+- (void)updateLANPill {
+    if (!self.lanPill) return;
+    HSLANManager *manager = HSLANManager.sharedManager;
+    BOOL active = ![manager.state isEqualToString:@"idle"];
+    self.lanPill.hidden = !active || self.videoFullscreen;
+    if (!active) return;
+    NSString *title;
+    if ([manager.state isEqualToString:@"hosting"]) {
+        title = [NSString stringWithFormat:
+            NSLocalizedString(@"联机 · 房主 %@ · %lu 人", nil),
+            manager.pairingCode ?: @"",
+            (unsigned long)manager.peers.count];
+    } else if ([manager.state isEqualToString:@"joining"]) {
+        title = NSLocalizedString(@"联机 · 加入中…", nil);
+    } else {
+        title = [NSString stringWithFormat:
+            NSLocalizedString(@"联机 · %lu 人", nil),
+            (unsigned long)manager.peers.count];
+    }
+    [self.lanPill setTitle:title forState:UIControlStateNormal];
+    self.lanPill.accessibilityLabel = [NSString stringWithFormat:
+        NSLocalizedString(@"%@，点按打开局域网联机面板", nil), title];
+    [self layoutChrome];
+    [self bringChromeToFront];
 }
 - (void)presentImportSheet {
     [self presentImportSheetWithInitialAction:nil];
@@ -9354,6 +9499,47 @@ static UILabel *HSSectionTitle(NSString *title) {
     card4.frame = CGRectMake(0, y, w, cy);
     y += cy + 22;
 
+    // --- 局域网联机（试验性，v3.6） ---
+    UILabel *titleLAN = HSSectionTitle(
+        NSLocalizedString(@"局域网联机（试验性）", nil));
+    titleLAN.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:titleLAN];
+    y += 24;
+    UIView *cardLAN = HSCardView();
+    [content addSubview:cardLAN];
+    {
+        HSLANManager *lan = HSLANManager.sharedManager;
+        NSString *lanStatus;
+        if ([lan.state isEqualToString:@"hosting"]) {
+            lanStatus = [NSString stringWithFormat:
+                NSLocalizedString(@"已创建房间 · 配对码 %@ · 共 %lu 人", nil),
+                lan.pairingCode ?: @"",
+                (unsigned long)lan.peers.count];
+        } else if ([lan.state isEqualToString:@"connected"]) {
+            lanStatus = [NSString stringWithFormat:
+                NSLocalizedString(@"已加入「%@」· 共 %lu 人", nil),
+                lan.roomName ?: @"",
+                (unsigned long)lan.peers.count];
+        } else if ([lan.state isEqualToString:@"joining"]) {
+            lanStatus = NSLocalizedString(@"正在加入房间…", nil);
+        } else {
+            lanStatus = NSLocalizedString(@"同一 Wi-Fi 多设备互联，网页可用 window.StarDockLAN 收发消息。", nil);
+        }
+        UILabel *lanHint = HSLabel(lanStatus, 13, UIFontWeightRegular,
+                                   HSTextSecondary());
+        lanHint.frame = CGRectMake(16, 12, w - 32, 40);
+        [cardLAN addSubview:lanHint];
+        UIButton *lanButton = HSPrimaryButton(
+            NSLocalizedString(@"打开局域网联机（试验性）", nil),
+            @"person.2.wave.2");
+        lanButton.frame = CGRectMake(14, 58, w - 28, 50);
+        [lanButton addTarget:self action:@selector(lanTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+        [cardLAN addSubview:lanButton];
+        cardLAN.frame = CGRectMake(0, y, w, 58 + 50 + 14);
+        y += 58 + 50 + 14 + 22;
+    }
+
     // --- 操作日志 (v3.1 self-check) ---
     UILabel *titleLog = HSSectionTitle(NSLocalizedString(@"自检 · 操作日志", nil));
     titleLog.frame = CGRectMake(4, y, w - 8, 18);
@@ -9780,6 +9966,11 @@ static UILabel *HSSectionTitle(NSString *title) {
     }
     [self.shell restoreBackupForProfile:self.shell.currentProfile];
     [self refreshStorageLabel];
+}
+- (void)lanTapped {
+    HSLANViewController *lan = [[HSLANViewController alloc] init];
+    lan.showsCloseButton = NO;
+    [self.navigationController pushViewController:lan animated:YES];
 }
 - (void)operationLogTapped {
     HSLog(NSLocalizedString(@"打开操作日志页", nil));

@@ -57,6 +57,14 @@ final class ShellBridge {
         void bridgeDownloadTooBig();
 
         void bridgeLog(String message);
+
+        // 1.5 experimental LAN multiplayer (window.StarDockLAN).
+        // Host enforces local-top-page-only for sending.
+        boolean bridgeLanSend(String dataJson, String toId);
+
+        String bridgeLanState();
+
+        String bridgeLanPeers();
     }
 
     private final Context appContext;
@@ -112,6 +120,29 @@ final class ShellBridge {
     @JavascriptInterface
     public void downloadTooBig() {
         host.bridgeDownloadTooBig();
+    }
+
+    // --------------------------------- 1.5 LAN multiplayer bridge
+
+    /**
+     * StarDockLAN.send/broadcast: dataJson is the page's data
+     * already JSON-stringified by the injected script; toId empty
+     * means broadcast. Size cap and room routing live in
+     * LanManager; the host refuses non-local top pages.
+     */
+    @JavascriptInterface
+    public boolean lanSend(String dataJson, String toId) {
+        return host.bridgeLanSend(dataJson, toId);
+    }
+
+    @JavascriptInterface
+    public String lanState() {
+        return host.bridgeLanState();
+    }
+
+    @JavascriptInterface
+    public String lanPeers() {
+        return host.bridgeLanPeers();
     }
 
     // ------------------------------------------- chunked blob download
