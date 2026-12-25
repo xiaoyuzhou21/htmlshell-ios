@@ -48,16 +48,21 @@ sandbox.clearTimeout = clearTimeout;
 sandbox.URL = URL;
 sandbox.addEventListener = () => {};
 sandbox.removeEventListener = () => {};
+// Every bridge method takes the main-frame capability token
+// first; the mock records it so the test can assert no call
+// goes out without it.
+const TOK = 'test-bridge-token';
 sandbox.shellBridge = {
-  appVersion: () => '1.9.0',
-  haptics: (s) => { calls.push(['haptics', s]); return true; },
-  vibrate: (csv) => { calls.push(['vibrate', csv]); return true; },
-  keepAwake: (on) => { calls.push(['keepAwake', on]); return on; },
-  deviceInfo: () => JSON.stringify({ platform: 'android', model: 'X' }),
-  share: (t, x, u) => { calls.push(['share', t, x, u]); },
-  openExternal: (u) => { calls.push(['openExternal', u]); return true; },
-  sdCall: (action, payloadJson, id) => {
-    calls.push(['sdCall', action, payloadJson]);
+  appVersion: (tok) => { calls.push(['appVersion', tok]); return '1.9.0'; },
+  haptics: (tok, s) => { calls.push(['haptics', s, tok]); return true; },
+  vibrate: (tok, csv) => { calls.push(['vibrate', csv, tok]); return true; },
+  keepAwake: (tok, on) => { calls.push(['keepAwake', on, tok]); return on; },
+  deviceInfo: (tok) => { calls.push(['deviceInfo', tok]);
+    return JSON.stringify({ platform: 'android', model: 'X' }); },
+  share: (tok, t, x, u) => { calls.push(['share', t, x, u, tok]); },
+  openExternal: (tok, u) => { calls.push(['openExternal', u, tok]); return true; },
+  sdCall: (tok, action, payloadJson, id) => {
+    calls.push(['sdCall', action, payloadJson, tok]);
     const payload = JSON.parse(payloadJson);
     const result = action === 'authorize' ? true
       : action === 'notify' ? true
@@ -65,11 +70,25 @@ sandbox.shellBridge = {
     setImmediate(() => sandbox.__sdReply(id, JSON.stringify(result)));
   },
 };
-// The injected script resolves the bridge via bridge().
+// The injected script resolves the bridge via bridge() and
+// holds the token + sdCall/authorize helpers in its closure;
+// mirror that prelude here.
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(path.join(__dirname, '..',
   'app/src/main/assets/stardock-api.js'), 'utf8'), sandbox);
-vm.runInContext('function bridge(){return window.shellBridge;}\n' + js,
+vm.runInContext(
+  'var __sdTok=' + JSON.stringify(TOK) + ';'
+  + 'function bridge(){return window.shellBridge;}'
+  + 'var sdSeq=0;window.__sdCb={};'
+  + 'function sdCall(action,payload){return new Promise(function(res){'
+  + 'var id=++sdSeq;window.__sdCb[id]=res;'
+  + 'try{bridge().sdCall(__sdTok,action,JSON.stringify(payload||{}),id);}'
+  + 'catch(e){delete window.__sdCb[id];res(false);}});}'
+  + 'window.__sdReply=function(id,json){var cb=window.__sdCb[id];'
+  + 'if(!cb)return;delete window.__sdCb[id];'
+  + 'try{cb(JSON.parse(json));}catch(e){cb(false);}};'
+  + 'function authorizePerm(perm){return sdCall("authorize",{perm:perm})'
+  + '.then(function(r){return !!r;});}\n' + js,
   sandbox);
 const navigator = sandbox.navigator;
 const sd = sandbox.StarDock;
@@ -139,6 +158,9 @@ new Promise((r) => setTimeout(r, 50)).then(() =>
     check(notifyOk === true, 'notify via sdCall host bridge');
     check(calls.some((c) => c[0] === 'sdCall' && c[1] === 'authorize'),
       'authorize gate before sensitive call');
+    check(calls.length > 0
+      && calls.every((c) => c[c.length - 1] === TOK),
+      'every bridge call presents the capability token');
     console.log(passed + ' checks passed');
     process.exit(0);
   });

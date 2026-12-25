@@ -52,6 +52,13 @@
   权限未声明默认拒绝（网络/联机/存储/相机/麦克风/定位/剪贴板/
   下载等运行时拦截），无 manifest 的普通 ZIP 照常导入。配置列表
   显示包图标与联机标记。
+- **身份边界（安全审计）** — 原生桥只属于本地站点主框架：每次导航
+  生成绑定配置+源+代次的能力令牌，只进注入脚本闭包；远程顶层页
+  不注入桥、远程子框架直调 `shellBridge` 一律拒绝。once/session
+  时效在原生层执行（直调桥同样弹窗），剪贴板每次读取都确认；
+  相机/麦克风/定位/文件选择绑请求源；本地站点文件不再跨源开放
+  （无通配 CORS，跨站子资源/嵌入拒绝）。异步回复绑导航代次，
+  跳转后不投递到新页面。
 
 - **官方精选加密包（1.8.2）** — 只有官方精选包加密，普通自用/分享包
   不加密、不设限，导入行为与以前完全一致。加密包导入时先弹权限确认，
@@ -456,6 +463,20 @@ English, any other system language falls back to Chinese (default
   microphone/location/clipboard/downloads gates), and plain ZIPs
   without a manifest import as before. The profile list shows the
   package icon and LAN badge.
+- **Identity boundary (security audit)** — the native bridge
+  belongs to the local site's main frame only: each navigation
+  mints a capability token bound to profile + origin +
+  generation, handed only to the injected script's closure.
+  Remote top pages get no bridge injection and remote
+  sub-frames calling `shellBridge` directly are refused.
+  once/session tiers are enforced natively (direct bridge
+  calls prompt too), every clipboard read confirms, and
+  camera/microphone/geolocation/file-chooser are bound to the
+  requesting origin. Local site files are no longer readable
+  cross-origin (no wildcard CORS; cross-site subresource and
+  embedding requests are refused), and async replies are bound
+  to the navigation generation so they never land in a later
+  page.
 
 - **Encrypted official packages (1.8.2)** — only official curated
   packages are encrypted; ordinary self-made/shared packages are

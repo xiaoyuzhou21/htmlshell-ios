@@ -29,12 +29,19 @@ import java.util.regex.Pattern;
  * Gives imported pages a secure context (localStorage / fetch / modules),
  * correct relative paths, MIME types and HTTP Range for media seeking.
  *
- * 1.3: CORS headers (align iOS), wider MIME table, ETag/Last-Modified
- * conditional responses (304) so repeat loads of unchanged local
- * assets skip the file read, buffered streams, a cached canonical
- * root, and charset sniffing so GBK/GB18030 pages are not force-fed
- * as UTF-8 (align iOS: BOM > meta declaration > UTF-8 validity >
- * GB18030 fallback).
+ * Wider MIME table, ETag/Last-Modified conditional responses
+ * (304) so repeat loads of unchanged local assets skip the file
+ * read, buffered streams, a cached canonical root, and charset
+ * sniffing so GBK/GB18030 pages are not force-fed as UTF-8
+ * (BOM > meta declaration > UTF-8 validity > GB18030 fallback).
+ *
+ * Identity boundary: profile files are served to the local
+ * origin only. There is no wildcard CORS (a remote page used to
+ * fetch profile files cross-origin and read them); cross-site
+ * subresource/iframe requests are refused, responses carry
+ * Cross-Origin-Resource-Policy: same-origin, and documents carry
+ * frame-ancestors 'self' so a remote page cannot embed the
+ * local site. See BridgeGuard for the pure policy.
  */
 public class LocalSite {
     public static final String HOST = "app.htmlshell.local";
@@ -85,6 +92,14 @@ public class LocalSite {
 
     public WebResourceResponse serve(WebResourceRequest request) {
         try {
+            Map<String, String> reqHeaders =
+                    request.getRequestHeaders();
+            String requestOrigin = header(reqHeaders, "Origin");
+            if (BridgeGuard.crossSiteBlocked(requestOrigin,
+                    header(reqHeaders, "Sec-Fetch-Site"),
+                    header(reqHeaders, "Sec-Fetch-Dest"))) {
+                return text(403, "Forbidden", "403");
+            }
             String path = Uri.decode(request.getUrl().getPath());
             if (path == null || path.equals("/")) path = "/" + (entry == null ? "index.html" : entry);
             // Directory without trailing slash: 301 so relative
@@ -99,6 +114,8 @@ public class LocalSite {
                                 .startsWith("index.")) {
                     Map<String, String> h = new HashMap<>();
                     h.put("Location", path + "/");
+                    h.put("Cross-Origin-Resource-Policy",
+                            "same-origin");
                     return new WebResourceResponse("text/plain", null,
                             301, "Moved", h,
                             new ByteArrayInputStream(new byte[0]));
@@ -123,17 +140,27 @@ public class LocalSite {
                 return text(404, "Not Found", "404 — " + path);
             }
             if ("OPTIONS".equalsIgnoreCase(request.getMethod())) {
+                // Preflight: only the local origin itself may be
+                // reflected; anything else was refused above.
+                String allowOrigin =
+                        BridgeGuard.corsAllowOrigin(requestOrigin);
+                if (allowOrigin == null) {
+                    return text(403, "Forbidden", "403");
+                }
                 Map<String, String> headers = new HashMap<>();
-                headers.put("Access-Control-Allow-Origin", "*");
+                headers.put("Access-Control-Allow-Origin",
+                        allowOrigin);
+                headers.put("Vary", "Origin");
                 headers.put("Access-Control-Allow-Methods",
                         "GET, HEAD, OPTIONS");
-                headers.put("Access-Control-Allow-Headers", "*");
+                headers.put("Access-Control-Allow-Headers",
+                        "Content-Type, Range");
                 headers.put("Content-Length", "0");
                 return new WebResourceResponse("text/plain", null, 204,
                         "No Content", headers,
                         new ByteArrayInputStream(new byte[0]));
             }
-            return fileResponse(file, request.getRequestHeaders());
+            return fileResponse(file, reqHeaders);
         } catch (Throwable e) {
             return text(500, "Error", "500");
         }
@@ -227,14 +254,26 @@ public class LocalSite {
         headers.put("Cache-Control", "no-cache");
         headers.put("ETag", etag);
         headers.put("Last-Modified", httpDate(modified));
-        // Align iOS: local assets may be read cross-origin (remote
-        // page / cross-origin iframe fetch, @font-face). The site is
-        // the user's own imported files on a virtual origin.
-        headers.put("Access-Control-Allow-Origin", "*");
-        headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-        headers.put("Access-Control-Allow-Headers", "*");
-        headers.put("Access-Control-Expose-Headers",
-                "Content-Length, Content-Range, ETag");
+        // Profile files belong to the local origin only: reflect
+        // CORS for that origin alone (never "*"), and tell the
+        // browser to refuse no-cors embedding from other sites.
+        String allowOrigin = BridgeGuard.corsAllowOrigin(
+                header(reqHeaders, "Origin"));
+        if (allowOrigin != null) {
+            headers.put("Access-Control-Allow-Origin", allowOrigin);
+            headers.put("Vary", "Origin");
+            headers.put("Access-Control-Allow-Methods",
+                    "GET, HEAD, OPTIONS");
+            headers.put("Access-Control-Expose-Headers",
+                    "Content-Length, Content-Range, ETag");
+        }
+        headers.put("Cross-Origin-Resource-Policy", "same-origin");
+        headers.put("X-Content-Type-Options", "nosniff");
+        if (isHtmlMime(mime)) {
+            headers.put("Content-Security-Policy",
+                    "frame-ancestors 'self'");
+            headers.put("X-Frame-Options", "SAMEORIGIN");
+        }
 
         String range = header(reqHeaders, "Range");
         if (range == null) {

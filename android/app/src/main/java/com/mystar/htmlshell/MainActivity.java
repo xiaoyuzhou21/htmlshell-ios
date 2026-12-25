@@ -214,7 +214,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private View customView;
     private WebChromeClient.CustomViewCallback customCallback;
     private ValueCallback<Uri[]> fileCallback;
+    /** Session the open file chooser belongs to; a result that
+     *  arrives after navigation/profile change is dropped. */
+    private BridgeGuard.Session fileCallbackSession;
     private PermissionRequest pendingPermission;
+    private BridgeGuard.Session pendingPermissionSession;
+    private String pendingPermissionOrigin;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Runnable fadeRunnable;
     private boolean dockExpanded = false;
@@ -336,6 +341,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private boolean updateCheckManualPending = false;
     private boolean updateDialogShowing = false;
     private GeolocationPermissions.Callback pendingGeoCallback;
+    private BridgeGuard.Session pendingGeoSession;
     // 1.6 .stardock permission gates: last denial toast time, so a
     // page hammering a denied API cannot spam toasts.
     private long lastPkgDenyToastAt = 0;
@@ -381,8 +387,30 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private String lastRecordedUrl;
     // ---- crash-audit hardening state ----
     /** Top-page URL mirrored on the main thread; bridge threads
-     *  read this instead of calling web.getUrl() off-thread. */
+     *  read this instead of calling web.getUrl() off-thread. It
+     *  is only ever a hint for UI/backup checks — bridge identity
+     *  is the session below, never this URL alone. */
     private volatile String currentTopUrl;
+    /** Live main-frame bridge session (local origin only), or
+     *  null on a remote/blank top page. Minted per navigation,
+     *  bound to (profile, origin, generation); the capability
+     *  token inside it is handed only to the injected script's
+     *  closure. Bridge threads read this snapshot atomically. */
+    private volatile BridgeGuard.Session bridgeSession;
+    private final java.util.concurrent.atomic.AtomicLong
+            bridgeGeneration =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final java.security.SecureRandom bridgeRandom =
+            new java.security.SecureRandom();
+    /** One-shot authorize() approvals awaiting the action they
+     *  approved: perm -> {generation, expiryMillis}. Consumed by
+     *  the native tier gate; direct bridge calls without a prior
+     *  authorize prompt natively instead of slipping through. */
+    private final Map<String, long[]> sdAuthorizeGrants =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    /** Tier confirmation dialog currently on screen (UI thread);
+     *  further prompt-needing calls are refused, not stacked. */
+    private boolean tierPromptShowing = false;
     private int renderCrashCount = 0;
     private long lastRenderCrashAt = 0;
     private boolean activityResumed = false;
@@ -970,6 +998,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      */
     private void exitPageDirectly() {
         pageClosed = true;
+        invalidateBridgeSession();
         try {
             CookieManager.getInstance().flush();
         } catch (Exception ignored) {
@@ -1276,10 +1305,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (fileCallback != null) {
             fileCallback.onReceiveValue(null);
             fileCallback = null;
+            fileCallbackSession = null;
         }
         if (pendingPermission != null) {
             pendingPermission.deny();
             pendingPermission = null;
+            pendingPermissionSession = null;
+            pendingPermissionOrigin = null;
         }
         if (pendingGeoCallback != null) {
             try {
@@ -1290,6 +1322,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         pendingGeoCallback = null;
         pendingGeoOrigin = null;
+        pendingGeoSession = null;
+        invalidateBridgeSession();
         if (web != null) {
             ViewGroup parent = (ViewGroup) web.getParent();
             if (parent != null) parent.removeView(web);
@@ -1351,7 +1385,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         s.setDomStorageEnabled(storageAllowed);
         s.setDatabaseEnabled(storageAllowed);
         s.setAllowFileAccess(false);
-        s.setAllowContentAccess(true);
+        // No content:// reads from page JS: file inputs still
+        // deliver user-picked files through the chooser callback.
+        s.setAllowContentAccess(false);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setLoadsImagesAutomatically(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
@@ -1360,7 +1396,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         s.setGeolocationEnabled(true);
-        s.setJavaScriptCanOpenWindowsAutomatically(true);
+        // window.open is handled by the injected script on the
+        // local site; remote pages get no automatic windows.
+        s.setJavaScriptCanOpenWindowsAutomatically(false);
         s.setSupportMultipleWindows(false);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
         // 1.3 WebView tuning: hardware acceleration is the platform
@@ -1422,6 +1460,25 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri uri = req.getUrl();
                 String scheme = uri.getScheme();
+                if (!req.isForMainFrame()) {
+                    // A sub-frame may not navigate itself into the
+                    // local site (embedding it under a remote top
+                    // page) nor trigger external-app prompts; only
+                    // the main frame speaks for the shell.
+                    if (site.isLocal(uri)
+                            && !BridgeGuard.isLocalOrigin(
+                                    currentTopUrl)) {
+                        return true;
+                    }
+                    if (!"http".equals(scheme)
+                            && !"https".equals(scheme)
+                            && !"about".equals(scheme)
+                            && !"data".equals(scheme)
+                            && !"blob".equals(scheme)) {
+                        return true;
+                    }
+                    return false;
+                }
                 if (("http".equals(scheme) || "https".equals(scheme))
                         && !site.isLocal(uri)
                         && !pkgAllows(PackageManifest.PERM_NETWORK)) {
@@ -1440,7 +1497,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public void onPageStarted(WebView view, String url,
                                       Bitmap favicon) {
+                // New navigation = new identity: mint a fresh
+                // session for the local origin, or none at all
+                // for a remote/blank top page. Any async reply
+                // still holding the old session is now stale and
+                // will be dropped instead of landing here.
                 currentTopUrl = url;
+                bridgeSession = BridgeGuard.isLocalOrigin(url)
+                        ? mintBridgeSession() : null;
+                if (bridgeSession == null) {
+                    bridgeGeneration.incrementAndGet();
+                    sdAuthorizeGrants.clear();
+                }
                 // Early injection attempt (viewport fallback works
                 // best before layout); the script is idempotent and
                 // re-arms itself on DOMContentLoaded. onPageFinished
@@ -1450,8 +1518,35 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
 
             @Override
+            public void doUpdateVisitedHistory(WebView view,
+                                               String url,
+                                               boolean isReload) {
+                // SPA/history navigation stays in the same
+                // document (same session); only the URL mirror
+                // moves. A cross-origin history entry cannot
+                // happen, but if the origin ever stops being
+                // local the session dies with it.
+                currentTopUrl = url;
+                if (!BridgeGuard.isLocalOrigin(url)
+                        && bridgeSession != null) {
+                    bridgeSession = null;
+                    bridgeGeneration.incrementAndGet();
+                    sdAuthorizeGrants.clear();
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 currentTopUrl = url;
+                if (BridgeGuard.isLocalOrigin(url)) {
+                    if (bridgeSession == null) {
+                        bridgeSession = mintBridgeSession();
+                    }
+                } else if (bridgeSession != null) {
+                    bridgeSession = null;
+                    bridgeGeneration.incrementAndGet();
+                    sdAuthorizeGrants.clear();
+                }
                 renderCrashCount = 0;
                 injectShellScript(view);
                 if (pageClosed && "about:blank".equals(url)) {
@@ -1545,6 +1640,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
                 if (web == view) web = null;
                 currentTopUrl = null;
+                bridgeSession = null;
+                bridgeGeneration.incrementAndGet();
+                sdAuthorizeGrants.clear();
                 try {
                     view.setWebViewClient(null);
                     view.setWebChromeClient(null);
@@ -1591,11 +1689,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean onJsAlert(WebView view, String url, String message,
                                      final JsResult result) {
-                if (destroyed || isFinishing()) {
+                if (destroyed || isFinishing()
+                        || !BridgeGuard.jsDialogAllowed(url,
+                                currentTopUrl)) {
                     result.cancel();
                     return true;
                 }
                 builder()
+                        .setTitle(jsDialogTitle(url))
                         .setMessage(truncateForDialog(message))
                         .setPositiveButton(R.string.ok, (d, i) -> result.confirm())
                         .setOnCancelListener(d -> result.cancel())
@@ -1606,11 +1707,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean onJsConfirm(WebView view, String url, String message,
                                        final JsResult result) {
-                if (destroyed || isFinishing()) {
+                if (destroyed || isFinishing()
+                        || !BridgeGuard.jsDialogAllowed(url,
+                                currentTopUrl)) {
                     result.cancel();
                     return true;
                 }
                 builder()
+                        .setTitle(jsDialogTitle(url))
                         .setMessage(truncateForDialog(message))
                         .setPositiveButton(R.string.ok, (d, i) -> result.confirm())
                         .setNegativeButton(R.string.cancel, (d, i) -> result.cancel())
@@ -1622,7 +1726,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             @Override
             public boolean onJsPrompt(WebView view, String url, String message,
                                       String defaultValue, final JsPromptResult result) {
-                if (destroyed || isFinishing()) {
+                if (destroyed || isFinishing()
+                        || !BridgeGuard.jsDialogAllowed(url,
+                                currentTopUrl)) {
                     result.cancel();
                     return true;
                 }
@@ -1630,6 +1736,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 input.setText(defaultValue == null ? ""
                         : truncateForDialog(defaultValue));
                 builder()
+                        .setTitle(jsDialogTitle(url))
                         .setMessage(truncateForDialog(message))
                         .setView(padInput(input))
                         .setPositiveButton(R.string.ok,
@@ -1644,60 +1751,72 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             public boolean onShowFileChooser(WebView view,
                                              ValueCallback<Uri[]> callback,
                                              FileChooserParams params) {
-                if (fileCallback != null) fileCallback.onReceiveValue(null);
-                fileCallback = callback;
-                // 1.3: honour accept + capture instead of always */*.
-                String[] accepts = params != null
-                        ? params.getAcceptTypes() : null;
-                boolean capture = params != null && params.isCaptureEnabled();
-                if (capture && !pkgAllows(
-                        PackageManifest.PERM_CAMERA)) {
-                    // Package did not declare camera: no direct
-                    // capture, the plain file picker still works.
-                    denyPkgPermission(PackageManifest.PERM_CAMERA);
-                    capture = false;
-                }
-                if (capture && startCapture(accepts)) {
+                // The platform gives no requesting origin/frame,
+                // so bind to the local top page + live session,
+                // then confirm with the user (or run the declared
+                // files/photos/camera tier gate) before any
+                // picker opens. A remote top page gets no chooser;
+                // a remote sub-frame cannot silently trigger one
+                // either — the confirmation names the local site.
+                final BridgeGuard.Session session = bridgeSession;
+                if (session == null
+                        || !BridgeGuard.fileChooserAllowed(
+                                currentTopUrl)
+                        || !isLiveSession(session)) {
+                    callback.onReceiveValue(null);
                     return true;
                 }
-                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-                intent.addCategory(Intent.CATEGORY_OPENABLE);
-                String[] mimes = acceptMimes(accepts);
-                if (mimes.length == 1) {
-                    intent.setType(mimes[0]);
-                } else if (mimes.length > 1) {
-                    intent.setType("*/*");
-                    intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
-                } else {
-                    intent.setType("*/*");
+                if (fileCallback != null) {
+                    fileCallback.onReceiveValue(null);
+                    fileCallback = null;
+                    fileCallbackSession = null;
                 }
-                if (params != null && params.getMode()
-                        == FileChooserParams.MODE_OPEN_MULTIPLE) {
-                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                final String[] accepts = params != null
+                        ? params.getAcceptTypes() : null;
+                boolean capture = params != null
+                        && params.isCaptureEnabled();
+                Runnable openPicker = () -> openFilePicker(
+                        session, callback, params, accepts, false);
+                if (capture && pkgAllows(
+                        PackageManifest.PERM_CAMERA)) {
+                    enforceTier(session,
+                            PackageManifest.PERM_CAMERA, false,
+                            () -> openFilePicker(session, callback,
+                                    params, accepts, true),
+                            () -> callback.onReceiveValue(null));
+                    return true;
                 }
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                try {
-                    startActivityForResult(intent, REQ_FILE_CHOOSER);
-                } catch (Exception e) {
-                    // Some OEM ROMs lack a DocumentsUI: fall back to
-                    // the generic content picker before giving up.
-                    try {
-                        Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
-                        fallback.addCategory(Intent.CATEGORY_OPENABLE);
-                        fallback.setType(intent.getType());
-                        if (mimes.length > 1) {
-                            fallback.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
-                        }
-                        if (params != null && params.getMode()
-                                == FileChooserParams.MODE_OPEN_MULTIPLE) {
-                            fallback.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                        }
-                        startActivityForResult(fallback, REQ_FILE_CHOOSER);
-                    } catch (Exception e2) {
-                        fileCallback = null;
-                        return false;
-                    }
+                if (capture) {
+                    // Camera not declared: no direct capture; the
+                    // plain picker below still needs confirmation.
+                    denyPkgPermission(PackageManifest.PERM_CAMERA);
                 }
+                String perm = fileChooserPerm(accepts);
+                PackageManifest pkg = current == null
+                        ? null : current.pkg;
+                if (pkg != null
+                        && pkg.declaredPermissions().contains(perm)) {
+                    enforceTier(session, perm, false, openPicker,
+                            () -> callback.onReceiveValue(null));
+                    return true;
+                }
+                builder()
+                        .setTitle(displayName(current))
+                        .setMessage("本地站点请求选择文件，选中的文件将交给该站点。")
+                        .setPositiveButton(R.string.allow,
+                                (d, i) -> {
+                                    if (isLiveSession(session)) {
+                                        openPicker.run();
+                                    } else {
+                                        callback.onReceiveValue(null);
+                                    }
+                                })
+                        .setNegativeButton(R.string.deny,
+                                (d, i) -> callback
+                                        .onReceiveValue(null))
+                        .setOnCancelListener(d -> callback
+                                .onReceiveValue(null))
+                        .show();
                 return true;
             }
 
@@ -1705,32 +1824,42 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             public void onGeolocationPermissionsShowPrompt(
                     final String origin,
                     final GeolocationPermissions.Callback callback) {
-                if (!pkgAllows(PackageManifest.PERM_LOCATION)) {
-                    denyPkgPermission(PackageManifest.PERM_LOCATION);
+                // Bound to the requesting origin: only the local
+                // site origin, under a local top page, may ask.
+                // Remote top pages and remote sub-frames are
+                // denied without a prompt.
+                final BridgeGuard.Session session = bridgeSession;
+                if (session == null || !isLiveSession(session)
+                        || !BridgeGuard.webPermissionOriginAllowed(
+                                origin, currentTopUrl)) {
                     callback.invoke(origin, false, false);
                     return;
                 }
-                // 1.3 timing fix: the old code invoked the callback
-                // BEFORE the runtime permission was granted (and the
-                // result shared the media request code, so nobody
-                // received it) — first use almost always failed. Now:
-                // ask the user, then request the runtime permission
-                // on its own code, and only invoke with the real
-                // result. Retain stays false (ask every time).
-                if (destroyed || isFinishing()) {
-                    callback.invoke(origin, false, false);
-                    return;
-                }
-                builder()
-                        .setMessage(R.string.geo_prompt)
-                        .setPositiveButton(R.string.allow, (d, i) -> {
+                // Native tier gate first (once/session/always),
+                // then the runtime permission on its own code;
+                // only invoke with the real result. Retain stays
+                // false so Chromium asks again next time and the
+                // tier decides.
+                enforceTier(session,
+                        PackageManifest.PERM_LOCATION, false,
+                        () -> {
+                            if (!isLiveSession(session)) {
+                                callback.invoke(origin, false,
+                                        false);
+                                return;
+                            }
                             if (checkSelfPermission(
-                                    Manifest.permission.ACCESS_FINE_LOCATION)
-                                    == PackageManager.PERMISSION_GRANTED
+                                    Manifest.permission
+                                            .ACCESS_FINE_LOCATION)
+                                    == PackageManager
+                                            .PERMISSION_GRANTED
                                     || checkSelfPermission(
-                                    Manifest.permission.ACCESS_COARSE_LOCATION)
-                                    == PackageManager.PERMISSION_GRANTED) {
-                                callback.invoke(origin, true, false);
+                                    Manifest.permission
+                                            .ACCESS_COARSE_LOCATION)
+                                    == PackageManager
+                                            .PERMISSION_GRANTED) {
+                                callback.invoke(origin, true,
+                                        false);
                                 return;
                             }
                             if (pendingGeoCallback != null) {
@@ -1743,74 +1872,89 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             }
                             pendingGeoCallback = callback;
                             pendingGeoOrigin = origin;
+                            pendingGeoSession = session;
                             try {
                                 requestPermissions(new String[]{
-                                        Manifest.permission.ACCESS_FINE_LOCATION,
-                                        Manifest.permission.ACCESS_COARSE_LOCATION},
+                                        Manifest.permission
+                                                .ACCESS_FINE_LOCATION,
+                                        Manifest.permission
+                                                .ACCESS_COARSE_LOCATION},
                                         REQ_GEO_PERMISSIONS);
                             } catch (Exception e) {
                                 pendingGeoCallback = null;
                                 pendingGeoOrigin = null;
-                                callback.invoke(origin, false, false);
+                                pendingGeoSession = null;
+                                callback.invoke(origin, false,
+                                        false);
                             }
-                        })
-                        .setNegativeButton(R.string.deny,
-                                (d, i) -> callback.invoke(origin, false, false))
-                        .setOnCancelListener(
-                                d -> callback.invoke(origin, false, false))
-                        .show();
+                        },
+                        () -> callback.invoke(origin, false, false));
             }
 
             @Override
-            public void onPermissionRequest(final PermissionRequest request) {
-                // 1.6: undeclared camera/microphone is denied before
-                // any system permission prompt.
-                for (String res : request.getResources()) {
-                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE
-                                    .equals(res)
-                            && !pkgAllows(
-                                    PackageManifest.PERM_CAMERA)) {
-                        denyPkgPermission(
-                                PackageManifest.PERM_CAMERA);
-                        request.deny();
-                        return;
-                    }
-                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE
-                                    .equals(res)
-                            && !pkgAllows(
-                                    PackageManifest.PERM_MICROPHONE)) {
-                        denyPkgPermission(
-                                PackageManifest.PERM_MICROPHONE);
-                        request.deny();
-                        return;
-                    }
-                }
-                List<String> need = new ArrayList<>();
-                for (String res : request.getResources()) {
-                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
-                        need.add(Manifest.permission.CAMERA);
-                    } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
-                        need.add(Manifest.permission.RECORD_AUDIO);
-                    }
-                }
-                if (need.isEmpty()) {
-                    request.grant(request.getResources());
+            public void onPermissionRequest(
+                    final PermissionRequest request) {
+                // Bound to the requesting frame's origin: only
+                // the local site origin under a local top page.
+                // A remote iframe asking for camera/mic inside
+                // the local app, and any remote top page, are
+                // denied before any prompt. Unknown resources
+                // (MIDI, protected media) are denied, not granted.
+                final String origin = request.getOrigin() == null
+                        ? null : request.getOrigin().toString();
+                final BridgeGuard.Session session = bridgeSession;
+                if (session == null || !isLiveSession(session)
+                        || !BridgeGuard.webPermissionOriginAllowed(
+                                origin, currentTopUrl)) {
+                    request.deny();
                     return;
                 }
-                if (pendingPermission != null) {
-                    try {
-                        pendingPermission.deny();
-                    } catch (Throwable ignored) {
+                List<String> perms = new ArrayList<>();
+                List<String> runtime = new ArrayList<>();
+                for (String res : request.getResources()) {
+                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                            .equals(res)) {
+                        perms.add(PackageManifest.PERM_CAMERA);
+                        runtime.add(Manifest.permission.CAMERA);
+                    } else if (PermissionRequest
+                            .RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                        perms.add(PackageManifest.PERM_MICROPHONE);
+                        runtime.add(Manifest.permission
+                                .RECORD_AUDIO);
+                    } else {
+                        request.deny();
+                        return;
                     }
                 }
-                pendingPermission = request;
-                try {
-                    requestPermissions(need.toArray(new String[0]),
-                            REQ_PERMISSIONS);
-                } catch (Exception e) {
-                    pendingPermission = null;
+                if (perms.isEmpty()) {
                     request.deny();
+                    return;
                 }
+                enforceTiers(session, perms, 0, () -> {
+                    if (!isLiveSession(session)) {
+                        request.deny();
+                        return;
+                    }
+                    if (pendingPermission != null) {
+                        try {
+                            pendingPermission.deny();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    pendingPermission = request;
+                    pendingPermissionSession = session;
+                    pendingPermissionOrigin = origin;
+                    try {
+                        requestPermissions(
+                                runtime.toArray(new String[0]),
+                                REQ_PERMISSIONS);
+                    } catch (Exception e) {
+                        pendingPermission = null;
+                        pendingPermissionSession = null;
+                        pendingPermissionOrigin = null;
+                        request.deny();
+                    }
+                }, request::deny);
             }
 
             @Override
@@ -1871,71 +2015,118 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         applyDisplayMode();
     }
 
-    private void startDownload(String url, String disposition, String mime) {
-        if (!pkgAllows(PackageManifest.PERM_DOWNLOADS)) {
-            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
-            return;
-        }
+    private void startDownload(String url, String disposition,
+                               String mime) {
+        // DownloadListener carries no frame/origin. Local files
+        // need the live local session; remote URLs always need
+        // an explicit confirmation naming the host (a sub-frame
+        // or remote page must not silently drop files into
+        // Downloads, with the page's cookies attached).
         try {
             Uri uri = Uri.parse(url);
             if (site.isLocal(uri)) {
-                // Local site file: read it from www/ directly (the
-                // virtual host does not exist on the real network, so
-                // DownloadManager could never fetch it).
+                BridgeGuard.Session session = bridgeSession;
+                if (!isLiveSession(session)) return;
                 String name = uri.getLastPathSegment();
-                bridgeDownloadLocal(uri.getPath(),
+                bridgeDownloadLocal(session, uri.getPath(),
                         name == null ? "download" : name);
                 return;
             }
             if (url.startsWith("blob:") || url.startsWith("data:")) {
-                // Normally intercepted by the injected script before
-                // it reaches here; a JS-driven navigation to blob:
-                // cannot be read back natively.
+                // Normally intercepted by the injected script
+                // before it reaches here; a JS-driven navigation
+                // to blob: cannot be read back natively.
                 Toast.makeText(this, R.string.download_unsupported,
                         Toast.LENGTH_LONG).show();
                 log("blob/data download via listener (unintercepted)");
                 return;
             }
-            if (url.startsWith("http://") || url.startsWith("https://")) {
-                String name = downloadNameFromDisposition(disposition);
-                if (name == null) name = Uri.parse(url).getLastPathSegment();
-                name = ShellBridge.sanitizeFileName(
-                        name == null || name.isEmpty() ? "download" : name, mime);
-                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                req.setNotificationVisibility(
-                        DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name);
-                if (mime != null) req.setMimeType(mime);
-                // Forward the page's cookies + UA so login-gated
-                // downloads work (1.3; previously they failed).
-                try {
-                    String cookie = CookieManager.getInstance().getCookie(url);
-                    if (cookie != null) req.addRequestHeader("Cookie", cookie);
-                    if (web != null) {
-                        req.addRequestHeader("User-Agent",
-                                web.getSettings().getUserAgentString());
-                    }
-                } catch (Exception ignored) {
+            if (url.startsWith("http://")
+                    || url.startsWith("https://")) {
+                BridgeGuard.Session session = bridgeSession;
+                if (isLiveSession(session)
+                        && !enforceTierSync(session,
+                                PackageManifest.PERM_DOWNLOADS)) {
+                    return;
                 }
-                DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                if (dm == null) throw new Exception("no download manager");
-                dm.enqueue(req);
-                log("download " + url);
-                Toast.makeText(this, getString(R.string.download_started, name),
-                        Toast.LENGTH_SHORT).show();
-            } else {
-                Toast.makeText(this, R.string.download_unsupported, Toast.LENGTH_LONG).show();
-                log("unsupported download " + url);
+                String name = downloadNameFromDisposition(
+                        disposition);
+                if (name == null) {
+                    name = Uri.parse(url).getLastPathSegment();
+                }
+                final String safeName = ShellBridge
+                        .sanitizeFileName(name == null
+                                || name.isEmpty() ? "download"
+                                        : name, mime);
+                String host = uri.getHost();
+                builder()
+                        .setMessage(getString(
+                                R.string.download_confirm,
+                                safeName + "（"
+                                        + (host == null ? ""
+                                                : host)
+                                        + "）"))
+                        .setPositiveButton(R.string.download_save,
+                                (d, i) -> enqueueRemoteDownload(
+                                        url, safeName, mime))
+                        .setNegativeButton(R.string.cancel, null)
+                        .show();
+                return;
             }
+            Toast.makeText(this, R.string.download_unsupported,
+                    Toast.LENGTH_LONG).show();
+            log("unsupported download " + url);
         } catch (Exception e) {
-            // OEM ROMs with DownloadManager disabled: hand the URL to
-            // the browser instead of dead-ending.
-            log("download failed " + e.getMessage());
+            log("download failed " + e.getClass().getSimpleName());
+            Toast.makeText(this, R.string.download_unsupported,
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void enqueueRemoteDownload(String url, String name,
+                                       String mime) {
+        try {
+            DownloadManager.Request req =
+                    new DownloadManager.Request(Uri.parse(url));
+            req.setNotificationVisibility(
+                    DownloadManager.Request
+                            .VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalPublicDir(
+                    Environment.DIRECTORY_DOWNLOADS, name);
+            if (mime != null) req.setMimeType(mime);
+            // Forward the page's cookies + UA so login-gated
+            // downloads work — only after the confirmation above.
             try {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+                String cookie = CookieManager.getInstance()
+                        .getCookie(url);
+                if (cookie != null) {
+                    req.addRequestHeader("Cookie", cookie);
+                }
+                if (web != null) {
+                    req.addRequestHeader("User-Agent",
+                            web.getSettings()
+                                    .getUserAgentString());
+                }
+            } catch (Exception ignored) {
+            }
+            DownloadManager dm = (DownloadManager)
+                    getSystemService(DOWNLOAD_SERVICE);
+            if (dm == null) throw new Exception("no download manager");
+            dm.enqueue(req);
+            log("download confirmed " + Uri.parse(url).getHost());
+            Toast.makeText(this,
+                    getString(R.string.download_started, name),
+                    Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            // OEM ROMs with DownloadManager disabled: hand the
+            // URL to the browser instead of dead-ending. The user
+            // already confirmed this exact download.
+            log("download failed " + e.getClass().getSimpleName());
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse(url)));
             } catch (Exception e2) {
-                Toast.makeText(this,
-                        getString(R.string.import_failed, e.getMessage()),
+                Toast.makeText(this, R.string.download_unsupported,
                         Toast.LENGTH_LONG).show();
             }
         }
@@ -5345,6 +5536,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     suspendedSignature = "";
                     pageClosed = false;
                     homeShown = false;
+                    invalidateBridgeSession();
+                    sdSessionApproved.clear();
                     site = new LocalSite(profiles.wwwDir(current.id), current.entry);
                     refreshGuide();
                     if (ensureWebView()) {
@@ -8426,12 +8619,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_SD_PICK || requestCode == REQ_SD_SAVE) {
             int callbackId = sdPendingCallback;
+            final BridgeGuard.Session caller = sdPendingSession;
             sdPendingCallback = -1;
+            sdPendingSession = null;
             if (callbackId < 0) return;
+            if (!isLiveSession(caller)) {
+                // Page navigated/profile changed while the picker
+                // was open: drop the result, write nothing.
+                sdPendingSaveDataUrl = null;
+                return;
+            }
             if (resultCode != RESULT_OK || data == null
                     || data.getData() == null) {
                 sdPendingSaveDataUrl = null;
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
                 return;
             }
             final Uri uri = data.getData();
@@ -8452,7 +8653,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     .IOException("no stream");
                             out.write(bytes);
                         }
-                        sdReply(callbackId, "true");
+                        sdReply(caller, callbackId, "true");
                         return;
                     }
                     java.util.List<Uri> uris = new java.util.ArrayList<>();
@@ -8501,9 +8702,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                                         .NO_WRAP));
                         out.put(item);
                     }
-                    sdReply(callbackId, out.toString());
+                    sdReply(caller, callbackId, out.toString());
                 } catch (Throwable e) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                 }
             }).start();
             return;
@@ -8557,8 +8758,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 result = new Uri[]{captureUri};
             }
             if (fileCallback != null) {
-                fileCallback.onReceiveValue(result);
+                fileCallback.onReceiveValue(
+                        isLiveSession(fileCallbackSession)
+                                ? result : null);
                 fileCallback = null;
+                fileCallbackSession = null;
             }
             if (result == null && captureFile != null) {
                 //noinspection ResultOfMethodCallIgnored
@@ -8590,8 +8794,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
             }
             if (fileCallback != null) {
-                fileCallback.onReceiveValue(result);
+                fileCallback.onReceiveValue(
+                        isLiveSession(fileCallbackSession)
+                                ? result : null);
                 fileCallback = null;
+                fileCallbackSession = null;
             }
         }
     }
@@ -8606,10 +8813,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             for (int r : grantResults) {
                 if (r == PackageManager.PERMISSION_GRANTED) granted = true;
             }
-            // Only now invoke: the runtime permission result is real.
-            pendingGeoCallback.invoke(pendingGeoOrigin, granted, false);
+            // Only now invoke: the runtime permission result is
+            // real — and only for the session/origin that asked.
+            boolean live = isLiveSession(pendingGeoSession)
+                    && BridgeGuard.webPermissionOriginAllowed(
+                            pendingGeoOrigin, currentTopUrl);
+            pendingGeoCallback.invoke(pendingGeoOrigin,
+                    granted && live, false);
             pendingGeoCallback = null;
             pendingGeoOrigin = null;
+            pendingGeoSession = null;
             return;
         }
         if (requestCode == REQ_WRITE_DOWNLOADS) {
@@ -8634,9 +8847,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             for (int r : grantResults) {
                 if (r != PackageManager.PERMISSION_GRANTED) all = false;
             }
-            if (all) pendingPermission.grant(pendingPermission.getResources());
-            else pendingPermission.deny();
+            boolean live = isLiveSession(pendingPermissionSession)
+                    && BridgeGuard.webPermissionOriginAllowed(
+                            pendingPermissionOrigin, currentTopUrl);
+            if (all && live) {
+                pendingPermission.grant(
+                        pendingPermission.getResources());
+            } else {
+                pendingPermission.deny();
+            }
             pendingPermission = null;
+            pendingPermissionSession = null;
+            pendingPermissionOrigin = null;
         }
     }
 
@@ -9296,6 +9518,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 // Closing the live suspended page = direct exit for
                 // that page (data kept, preview + snapshot deleted).
                 pageClosed = true;
+                invalidateBridgeSession();
                 try {
                     CookieManager.getInstance().flush();
                 } catch (Exception ignored) {
@@ -9571,22 +9794,356 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     // ------------------------------------------------ shell bridge host
 
-    @Override
-    public boolean isLocalTopPage() {
-        try {
-            String url = currentTopUrl;
-            return url != null && site != null
-                    && site.isLocal(Uri.parse(url));
-        } catch (Throwable e) {
-            return false;
+    /** Mint the main-frame session for a fresh local navigation.
+     *  The token is 256 bits from SecureRandom, hex-encoded; it
+     *  reaches page JS only inside the injected closure. */
+    private BridgeGuard.Session mintBridgeSession() {
+        byte[] raw = new byte[32];
+        bridgeRandom.nextBytes(raw);
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : raw) {
+            hex.append(Character.forDigit((b >> 4) & 0xF, 16));
+            hex.append(Character.forDigit(b & 0xF, 16));
         }
+        sdAuthorizeGrants.clear();
+        return new BridgeGuard.Session(
+                current == null ? "" : current.id,
+                BridgeGuard.LOCAL_ORIGIN,
+                bridgeGeneration.incrementAndGet(),
+                hex.toString());
+    }
+
+    /** Invalidate the live session (site replaced by an import,
+     *  direct exit, profile content swap): outstanding tokens
+     *  and async replies die with it. */
+    private void invalidateBridgeSession() {
+        bridgeSession = null;
+        bridgeGeneration.incrementAndGet();
+        sdAuthorizeGrants.clear();
     }
 
     @Override
-    public void bridgeShare(String title, String text, String url) {
+    public BridgeGuard.Session bridgeSessionForToken(String token) {
+        BridgeGuard.Session session = bridgeSession;
+        if (session == null || !session.tokenMatches(token)) {
+            return null;
+        }
+        // Bound to the current profile and the local origin, not
+        // merely to whoever once held the token.
+        if (current == null
+                || !session.profileId.equals(current.id)
+                || !BridgeGuard.LOCAL_ORIGIN.equals(session.origin)
+                || !BridgeGuard.isLocalOrigin(currentTopUrl)) {
+            return null;
+        }
+        return session;
+    }
+
+    /** True while {@code caller} is still the live session: the
+     *  gate every asynchronous reply / dialog result must pass
+     *  before it may land in the page. */
+    private boolean isLiveSession(BridgeGuard.Session caller) {
+        BridgeGuard.Session session = bridgeSession;
+        return caller != null && session != null
+                && caller.sameBinding(session)
+                && current != null
+                && caller.profileId.equals(current.id)
+                && BridgeGuard.isLocalOrigin(currentTopUrl);
+    }
+
+    private boolean isLocalTopPage() {
+        return bridgeSession != null
+                && BridgeGuard.isLocalOrigin(currentTopUrl);
+    }
+
+    // ---- native tier enforcement (once/session/always) ----
+    // The JS authorize() pre-ask is a convenience only. Every
+    // native entry point that needs a permission runs this gate
+    // itself, so calling shellBridge.sdCall (or the clipboard /
+    // download / LAN bridges) directly, skipping window.StarDock,
+    // prompts or is denied exactly the same way.
+
+    /** Consume a one-shot authorize() approval for {@code perm}
+     *  bound to this session; true when one was waiting. */
+    private boolean consumeAuthorizeGrant(
+            BridgeGuard.Session caller, String perm) {
+        long[] grant = sdAuthorizeGrants.remove(perm);
+        return grant != null && caller != null
+                && grant[0] == caller.generation
+                && System.currentTimeMillis() <= grant[1];
+    }
+
+    private void recordAuthorizeGrant(
+            BridgeGuard.Session caller, String perm) {
+        if (caller == null || perm == null) return;
+        sdAuthorizeGrants.put(perm, new long[]{
+                caller.generation,
+                System.currentTimeMillis() + 60_000L});
+    }
+
+    /**
+     * Run {@code onAllow} only when the permission's tier allows
+     * this call, prompting natively first when the tier says so.
+     * {@code clipboardRead} forces a per-read prompt (no silent
+     * clipboard path) unless the user just approved authorize().
+     * UI thread only. Exactly one of onAllow/onDeny runs, and
+     * only while the caller's session is still live.
+     */
+    private void enforceTier(final BridgeGuard.Session caller,
+                             final String perm,
+                             final boolean clipboardRead,
+                             final Runnable onAllow,
+                             final Runnable onDeny) {
+        if (!isLiveSession(caller)) {
+            if (onDeny != null) onDeny.run();
+            return;
+        }
+        PackageManifest pkg = current == null ? null : current.pkg;
+        if (pkg == null) {
+            // Undeclared content: baseline only, never promptable
+            // into a sensitive permission it never declared.
+            if (PackageManifest.undeclaredAllows(perm)
+                    && !clipboardRead) {
+                onAllow.run();
+            } else if (onDeny != null) {
+                onDeny.run();
+            }
+            return;
+        }
+        boolean justAuthorized = consumeAuthorizeGrant(caller, perm);
+        String decision = BridgeGuard.tierDecision(
+                pkg.declaredPermissions(), pkg.granted, pkg.tiers,
+                perm, sdSessionApproved, clipboardRead,
+                justAuthorized);
+        if ("allow".equals(decision)) {
+            pkg.logAccess("use", perm, null, "allow", null);
+            profiles.save();
+            onAllow.run();
+            return;
+        }
+        if ("deny".equals(decision)) {
+            pkg.logAccess("deny", perm, null, "deny", null);
+            profiles.save();
+            denyPkgPermission(perm);
+            if (onDeny != null) onDeny.run();
+            return;
+        }
+        promptTier(caller, perm, clipboardRead, onAllow, onDeny);
+    }
+
+    /** Synchronous variant for bridge methods that must answer
+     *  in the same turn (downloads/LAN/clipboard-write): true
+     *  only when the tier already allows; when a prompt is due
+     *  it is shown and the call is refused — approval records
+     *  session/always (or a one-shot grant the retry consumes),
+     *  so the page's next attempt proceeds. */
+    private boolean enforceTierSync(
+            final BridgeGuard.Session caller, final String perm) {
+        if (!isLiveSession(caller)) return false;
+        PackageManifest pkg = current == null ? null : current.pkg;
+        if (pkg == null) {
+            return PackageManifest.undeclaredAllows(perm);
+        }
+        boolean justAuthorized = consumeAuthorizeGrant(caller, perm);
+        String decision = BridgeGuard.tierDecision(
+                pkg.declaredPermissions(), pkg.granted, pkg.tiers,
+                perm, sdSessionApproved, false, justAuthorized);
+        if ("allow".equals(decision)) {
+            // No per-call access log here: LAN sends and similar
+            // sync paths are high-frequency; prompts and denials
+            // are logged, routine allowed calls are not.
+            return true;
+        }
+        if ("deny".equals(decision)) {
+            pkg.logAccess("deny", perm, null, "deny", null);
+            profiles.save();
+            denyPkgPermission(perm);
+            return false;
+        }
+        runOnUiThread(() -> promptTier(caller, perm, false,
+                () -> recordAuthorizeGrant(caller, perm), null));
+        return false;
+    }
+
+    /** The once/session/always/deny confirmation. For clipboard
+     *  reads the choices collapse to allow-once/deny: approving
+     *  a read never makes future reads silent. */
+    private void promptTier(final BridgeGuard.Session caller,
+                            final String perm,
+                            final boolean clipboardRead,
+                            final Runnable onAllow,
+                            final Runnable onDeny) {
+        if (destroyed || isFinishing() || tierPromptShowing
+                || !isLiveSession(caller)) {
+            if (onDeny != null) onDeny.run();
+            return;
+        }
+        final PackageManifest pkg =
+                current == null ? null : current.pkg;
+        if (pkg == null) {
+            if (onDeny != null) onDeny.run();
+            return;
+        }
+        tierPromptShowing = true;
+        String reason = pkg.permissionReasons.get(perm);
+        String[] choices = clipboardRead
+                ? new String[]{"仅本次", "拒绝"}
+                : new String[]{"仅本次", "本次运行", "始终允许",
+                        "拒绝"};
+        builder()
+                .setTitle(displayName(current) + " 请求"
+                        + permLabel(perm) + "权限")
+                .setMessage(reason != null ? reason
+                        : "作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。")
+                .setItems(choices, (d, which) -> {
+                    tierPromptShowing = false;
+                    boolean denied = clipboardRead
+                            ? which == 1 : which == 3;
+                    if (denied || !isLiveSession(caller)) {
+                        pkg.logAccess("deny", perm, null, "deny",
+                                null);
+                        profiles.save();
+                        if (onDeny != null) onDeny.run();
+                        return;
+                    }
+                    if (!clipboardRead && which == 1) {
+                        sdSessionApproved.add(perm);
+                    }
+                    if (!clipboardRead && which == 2) {
+                        if (pkg.tiers == null) {
+                            pkg.tiers = new java.util
+                                    .LinkedHashMap<>();
+                        }
+                        pkg.tiers.put(perm, "always");
+                    }
+                    pkg.logAccess("grant", perm, null, "allow",
+                            clipboardRead ? "once"
+                                    : new String[]{"once", "session",
+                                            "always"}[which]);
+                    profiles.save();
+                    onAllow.run();
+                })
+                .setOnCancelListener(d -> {
+                    tierPromptShowing = false;
+                    if (onDeny != null) onDeny.run();
+                })
+                .show();
+    }
+
+    /** Dialog title identifying who is asking: the local app by
+     *  name, a remote page by its origin host. */
+    private String jsDialogTitle(String url) {
+        if (BridgeGuard.isLocalOrigin(url)) {
+            return current == null ? getString(R.string.app_name)
+                    : displayName(current);
+        }
+        String origin = BridgeGuard.normalizeOrigin(url);
+        return origin == null ? getString(R.string.app_name)
+                : origin;
+    }
+
+    /** Which declared permission a file chooser maps to. */
+    private String fileChooserPerm(String[] accepts) {
+        if (accepts != null) {
+            for (String accept : accepts) {
+                if (accept == null) continue;
+                String a = accept.trim().toLowerCase(
+                        java.util.Locale.ROOT);
+                if (a.startsWith("image/") || a.startsWith("video/")
+                        || a.equals(".png") || a.equals(".jpg")
+                        || a.equals(".jpeg") || a.equals(".gif")
+                        || a.equals(".webp") || a.equals(".mp4")
+                        || a.equals(".mov")) {
+                    return PackageManifest.PERM_PHOTOS;
+                }
+            }
+        }
+        return PackageManifest.PERM_FILES;
+    }
+
+    /** Open the system picker/capture for an already-confirmed
+     *  file chooser, bound to the session that asked. */
+    private void openFilePicker(BridgeGuard.Session session,
+                                ValueCallback<Uri[]> callback,
+                                WebChromeClient.FileChooserParams params,
+                                String[] accepts, boolean capture) {
+        if (!isLiveSession(session)) {
+            callback.onReceiveValue(null);
+            return;
+        }
+        fileCallback = callback;
+        fileCallbackSession = session;
+        if (capture && startCapture(accepts)) {
+            return;
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        String[] mimes = acceptMimes(accepts);
+        if (mimes.length == 1) {
+            intent.setType(mimes[0]);
+        } else if (mimes.length > 1) {
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+        } else {
+            intent.setType("*/*");
+        }
+        if (params != null && params.getMode()
+                == WebChromeClient.FileChooserParams
+                        .MODE_OPEN_MULTIPLE) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQ_FILE_CHOOSER);
+        } catch (Exception e) {
+            // Some OEM ROMs lack a DocumentsUI: fall back to
+            // the generic content picker before giving up.
+            try {
+                Intent fallback = new Intent(Intent.ACTION_GET_CONTENT);
+                fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                fallback.setType(intent.getType());
+                if (mimes.length > 1) {
+                    fallback.putExtra(Intent.EXTRA_MIME_TYPES, mimes);
+                }
+                if (params != null && params.getMode()
+                        == WebChromeClient.FileChooserParams
+                                .MODE_OPEN_MULTIPLE) {
+                    fallback.putExtra(Intent.EXTRA_ALLOW_MULTIPLE,
+                            true);
+                }
+                startActivityForResult(fallback, REQ_FILE_CHOOSER);
+            } catch (Exception e2) {
+                fileCallback = null;
+                fileCallbackSession = null;
+                callback.onReceiveValue(null);
+            }
+        }
+    }
+
+    /** enforceTier for several permissions in sequence (camera +
+     *  microphone in one getUserMedia request). */
+    private void enforceTiers(final BridgeGuard.Session caller,
+                              final List<String> perms,
+                              final int index,
+                              final Runnable onAllow,
+                              final Runnable onDeny) {
+        if (index >= perms.size()) {
+            onAllow.run();
+            return;
+        }
+        enforceTier(caller, perms.get(index), false,
+                () -> enforceTiers(caller, perms, index + 1,
+                        onAllow, onDeny),
+                onDeny);
+    }
+
+    @Override
+    public void bridgeShare(BridgeGuard.Session caller, String title,
+                            String text, String url) {
         runOnUiThread(() -> {
             long now = System.currentTimeMillis();
-            if (now - lastShareAt < 1000 || destroyed) return;
+            if (now - lastShareAt < 1000 || destroyed
+                    || !isLiveSession(caller)) return;
             lastShareAt = now;
             StringBuilder body = new StringBuilder();
             if (text != null && !text.isEmpty()) {
@@ -9622,10 +10179,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public void bridgePrint() {
+    public void bridgePrint(BridgeGuard.Session caller) {
         runOnUiThread(() -> {
             long now = System.currentTimeMillis();
-            if (now - lastPrintAt < 1000 || destroyed || web == null) return;
+            if (now - lastPrintAt < 1000 || destroyed || web == null
+                    || !isLiveSession(caller)) return;
             lastPrintAt = now;
             try {
                 PrintManager pm = (PrintManager)
@@ -9643,22 +10201,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public void bridgeClipboardWrite(String text) {
-        if (!pkgAllows(PackageManifest.PERM_CLIPBOARD)) {
-            denyPkgPermission(PackageManifest.PERM_CLIPBOARD);
-            return;
-        }
-        // The polyfill bypasses Chromium's gesture gate, so only the
-        // imported local site may write silently; remote pages keep
-        // their native (gesture-gated) clipboard path.
-        if (!isLocalTopPage()) return;
+    public void bridgeClipboardWrite(BridgeGuard.Session caller,
+                                     String text) {
+        // The polyfill bypasses Chromium's gesture gate, so the
+        // write needs the local main-frame session plus the
+        // clipboard permission's native tier decision.
         if (text == null || text.length() > 1024 * 1024) return;
+        if (!enforceTierSync(caller,
+                PackageManifest.PERM_CLIPBOARD)) return;
         long now = System.currentTimeMillis();
         synchronized (this) {
             if (now - lastClipboardWriteAt < 250) return;
             lastClipboardWriteAt = now;
         }
         runOnUiThread(() -> {
+            if (!isLiveSession(caller)) return;
             try {
                 ClipboardManager cm = (ClipboardManager)
                         getSystemService(CLIPBOARD_SERVICE);
@@ -9672,71 +10229,57 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public void bridgeClipboardRead() {
-        if (!pkgAllows(PackageManifest.PERM_CLIPBOARD)) {
-            denyPkgPermission(PackageManifest.PERM_CLIPBOARD);
-            runOnUiThread(this::rejectClipboardRead);
-            return;
-        }
+    public void bridgeClipboardRead(
+            final BridgeGuard.Session caller) {
         runOnUiThread(() -> {
-            if (destroyed) {
-                rejectClipboardRead();
+            if (destroyed || !isLiveSession(caller)) {
+                rejectClipboardRead(caller);
                 return;
             }
             long now = System.currentTimeMillis();
             if (clipboardReadPending
                     || now - lastClipboardReadAt < 1000) {
-                rejectClipboardRead();
+                rejectClipboardRead(caller);
                 return;
             }
             clipboardReadPending = true;
             lastClipboardReadAt = now;
-            String host = "";
-            try {
-                if (currentTopUrl != null) {
-                    host = Uri.parse(currentTopUrl).getHost();
-                }
-            } catch (Throwable ignored) {
-            }
-            builder()
-                    .setMessage(getString(R.string.clipboard_read_prompt,
-                            host == null || host.isEmpty()
-                                    ? getString(R.string.clipboard_page)
-                                    : host))
-                    .setPositiveButton(R.string.allow, (d, i) -> {
+            // Per-read confirmation, same gate as the StarDock
+            // clipboard path: no silent-read route exists.
+            enforceTier(caller, PackageManifest.PERM_CLIPBOARD,
+                    true, () -> {
                         clipboardReadPending = false;
-                        String text = "";
-                        try {
-                            ClipboardManager cm = (ClipboardManager)
-                                    getSystemService(CLIPBOARD_SERVICE);
-                            if (cm != null && cm.hasPrimaryClip()
-                                    && cm.getPrimaryClip() != null
-                                    && cm.getPrimaryClip().getItemCount() > 0) {
-                                CharSequence cs = cm.getPrimaryClip()
-                                        .getItemAt(0).coerceToText(this);
-                                text = cs == null ? "" : cs.toString();
-                            }
-                        } catch (Throwable ignored) {
-                        }
-                        if (text.length() > 1024 * 1024) {
-                            text = text.substring(0, 1024 * 1024);
-                        }
-                        resolveClipboardRead(text);
-                    })
-                    .setNegativeButton(R.string.deny, (d, i) -> {
+                        if (!isLiveSession(caller)) return;
+                        String text = readClipboardText();
+                        resolveClipboardRead(caller, text);
+                    }, () -> {
                         clipboardReadPending = false;
-                        rejectClipboardRead();
-                    })
-                    .setOnCancelListener(d -> {
-                        clipboardReadPending = false;
-                        rejectClipboardRead();
-                    })
-                    .show();
+                        rejectClipboardRead(caller);
+                    });
         });
     }
 
-    private void resolveClipboardRead(String text) {
-        if (web == null) return;
+    private String readClipboardText() {
+        String text = "";
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()
+                    && cm.getPrimaryClip() != null
+                    && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence cs = cm.getPrimaryClip()
+                        .getItemAt(0).coerceToText(this);
+                text = cs == null ? "" : cs.toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        return text.length() > 1024 * 1024
+                ? text.substring(0, 1024 * 1024) : text;
+    }
+
+    private void resolveClipboardRead(BridgeGuard.Session caller,
+                                      String text) {
+        if (web == null || !isLiveSession(caller)) return;
         String quoted = org.json.JSONObject.quote(text == null ? "" : text);
         web.evaluateJavascript(
                 "if(window.__shellClipResolve)window.__shellClipResolve("
@@ -9745,8 +10288,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         + "window.__shellClipReject=null;", null);
     }
 
-    private void rejectClipboardRead() {
-        if (web == null) return;
+    private void rejectClipboardRead(BridgeGuard.Session caller) {
+        if (web == null || !isLiveSession(caller)) return;
         web.evaluateJavascript(
                 "if(window.__shellClipReject)window.__shellClipReject("
                         + "new Error('denied'));"
@@ -9755,14 +10298,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public void bridgeThemeColor(String color) {
+    public void bridgeThemeColor(BridgeGuard.Session caller,
+                                 String color) {
+        if (!isLiveSession(caller)) return;
         if (color == null || color.length() > 64) return;
         long now = System.currentTimeMillis();
         synchronized (this) {
             if (now - lastThemeColorAt < 250) return;
             lastThemeColorAt = now;
         }
-        runOnUiThread(() -> applyThemeColor(color));
+        runOnUiThread(() -> {
+            if (isLiveSession(caller)) applyThemeColor(color);
+        });
     }
 
 
@@ -9770,8 +10317,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // Same shape as iOS: {available, version, platform, haptics,
     // vibrate, keepAwake, device, share, openExternal}. Gated to
     // the imported local site (like silent clipboard writes);
-    // remote pages keep their native web APIs. Everything is
-    // rate-limited so a page cannot buzz/pin/redirect-spam.
+    // remote pages keep their native web APIs and get no bridge
+    // at all. Everything is rate-limited so a page cannot
+    // buzz/pin/redirect-spam.
 
     /** Sliding window: at most 20 haptic/vibrate calls per 5s. */
     private synchronized boolean capVibrateAllowed() {
@@ -9805,21 +10353,28 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public boolean bridgeHaptics(String style) {
-        if (!isLocalTopPage() || !capVibrateAllowed()) return false;
+    public boolean bridgeHaptics(BridgeGuard.Session caller,
+                                 String style) {
+        if (!isLiveSession(caller) || !capVibrateAllowed()) {
+            return false;
+        }
         return vibratePattern(ShellBridge.hapticPattern(style));
     }
 
     @Override
-    public boolean bridgeVibrate(String patternCsv) {
-        if (!isLocalTopPage() || !capVibrateAllowed()) return false;
+    public boolean bridgeVibrate(BridgeGuard.Session caller,
+                                 String patternCsv) {
+        if (!isLiveSession(caller) || !capVibrateAllowed()) {
+            return false;
+        }
         return vibratePattern(
                 ShellBridge.parseVibratePattern(patternCsv));
     }
 
     @Override
-    public boolean bridgeKeepAwake(boolean on) {
-        if (!isLocalTopPage() && on) return false;
+    public boolean bridgeKeepAwake(BridgeGuard.Session caller,
+                                   boolean on) {
+        if (!isLiveSession(caller)) return false;
         long now = System.currentTimeMillis();
         synchronized (this) {
             if (now - lastKeepAwakeToggleAt < 250
@@ -9866,7 +10421,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     };
 
     @Override
-    public String bridgeAppVersion() {
+    public String bridgeAppVersion(BridgeGuard.Session caller) {
+        return isLiveSession(caller) ? appVersionValue() : "";
+    }
+
+    private String appVersionValue() {
         if (cachedAppVersion == null) {
             try {
                 cachedAppVersion = getPackageManager()
@@ -9881,11 +10440,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public String bridgeDeviceInfo() {
+    public String bridgeDeviceInfo(BridgeGuard.Session caller) {
+        // Device fingerprint: local main-frame session only.
+        if (!isLiveSession(caller)) return "{}";
         try {
             org.json.JSONObject o = new org.json.JSONObject();
             o.put("platform", "android");
-            o.put("appVersion", bridgeAppVersion());
+            o.put("appVersion", appVersionValue());
             o.put("model", Build.MODEL == null ? "" : Build.MODEL);
             o.put("manufacturer", Build.MANUFACTURER == null
                     ? "" : Build.MANUFACTURER);
@@ -9912,8 +10473,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public boolean bridgeOpenExternal(String url) {
-        if (!isLocalTopPage() || !ShellBridge.isHttpUrl(url)) {
+    public boolean bridgeOpenExternal(BridgeGuard.Session caller,
+                                      String url) {
+        if (!isLiveSession(caller) || !ShellBridge.isHttpUrl(url)) {
             return false;
         }
         long now = System.currentTimeMillis();
@@ -9922,7 +10484,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             lastOpenExternalAt = now;
         }
         runOnUiThread(() -> {
-            if (destroyed) return;
+            if (destroyed || !isLiveSession(caller)) return;
             try {
                 Intent view = new Intent(Intent.ACTION_VIEW,
                         Uri.parse(url));
@@ -9938,16 +10500,31 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     // ------------------------------------- StarDock API v2 host bridge
 
+    /** Session-tier approvals for the current profile (process
+     *  restart on profile switch clears them; permission UI
+     *  revoke/tier changes remove entries). Synchronized: sync
+     *  bridge gates read it off the UI thread. */
     private final java.util.Set<String> sdSessionApproved =
-            new java.util.HashSet<>();
+            java.util.Collections.synchronizedSet(
+                    new java.util.HashSet<>());
     private int sdPendingCallback = -1;
+    private BridgeGuard.Session sdPendingSession;
     private String sdPendingSaveDataUrl;
-    private static final int REQ_SD_PICK = 1007;
-    private static final int REQ_SD_SAVE = 1008;
+    // Unique request codes: these used to collide with
+    // REQ_IMPORT_TREE/REQ_QR_SCAN, so a picker result could be
+    // delivered to the wrong flow.
+    private static final int REQ_SD_PICK = 1021;
+    private static final int REQ_SD_SAVE = 1022;
 
-    private void sdReply(int callbackId, String json) {
+    /** Reply only into the navigation that asked: if the page
+     *  navigated, the profile changed or the origin left the
+     *  local site meanwhile, the reply is dropped rather than
+     *  evaluated in whatever page is current now. */
+    private void sdReply(BridgeGuard.Session caller, int callbackId,
+                         String json) {
         runOnUiThread(() -> {
-            if (web == null || destroyed) return;
+            if (web == null || destroyed
+                    || !isLiveSession(caller)) return;
             web.evaluateJavascript("if(window.__sdReply)window.__sdReply("
                     + callbackId + "," + org.json.JSONObject.quote(json)
                     + ");", null);
@@ -9955,7 +10532,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void pushStarDockPermissions(WebView view) {
-        if (view == null || current == null) return;
+        if (view == null || current == null
+                || !isLocalTopPage()) return;
         java.util.Set<String> effective = current.pkg == null
                 ? new java.util.LinkedHashSet<>(java.util.Arrays.asList(
                         PackageManifest.UNDECLARED_DEFAULTS))
@@ -9978,63 +10556,37 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
     }
 
-    private String sdActionPerm(String action) {
-        switch (action) {
-            case "notify": return PackageManifest.PERM_NOTIFICATIONS;
-            case "secureGet":
-            case "secureSet":
-            case "secureRemove": return PackageManifest.PERM_SECURE_STORE;
-            case "pickFile":
-            case "saveFile": return PackageManifest.PERM_FILES;
-            case "pickMedia": return PackageManifest.PERM_PHOTOS;
-            case "takePhoto": return PackageManifest.PERM_CAMERA;
-            case "getLocation": return PackageManifest.PERM_LOCATION;
-            case "clipboardRead":
-            case "clipboardWrite": return PackageManifest.PERM_CLIPBOARD;
-            case "requestBluetooth": return PackageManifest.PERM_BLUETOOTH;
-            case "nfcRead":
-            case "nfcWrite": return PackageManifest.PERM_NFC;
-            case "discoverLAN": return PackageManifest.PERM_LAN;
-            case "backgroundSyncRegister":
-            case "backgroundSyncUnregister":
-            case "backgroundSyncList":
-            case "backgroundSyncPending":
-                return PackageManifest.PERM_BACKGROUND_SYNC;
-            default: return null;
-        }
-    }
-
     @Override
-    public void bridgeSdCall(String action, String payloadJson,
+    public void bridgeSdCall(BridgeGuard.Session caller,
+                             String action, String payloadJson,
                              int callbackId) {
-        if (!isLocalTopPage()) {
-            sdReply(callbackId, "false");
-            return;
-        }
         org.json.JSONObject payload;
         try {
             payload = new org.json.JSONObject(payloadJson);
         } catch (Exception e) {
-            sdReply(callbackId, "false");
+            sdReply(caller, callbackId, "false");
             return;
         }
         runOnUiThread(() -> {
             try {
-                sdHandle(action, payload, callbackId);
+                sdHandle(caller, action, payload, callbackId);
             } catch (Throwable e) {
                 log("sdCall " + action + " failed "
                         + e.getClass().getSimpleName());
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
             }
         });
     }
 
-    private void sdHandle(String action, org.json.JSONObject payload,
-                          int callbackId) throws Exception {
+    private void sdHandle(final BridgeGuard.Session caller,
+                          final String action,
+                          final org.json.JSONObject payload,
+                          final int callbackId) throws Exception {
+        if (!isLiveSession(caller)) return;
         PackageManifest pkg = current == null ? null : current.pkg;
         if ("hostInfo".equals(action)) {
             org.json.JSONObject out = new org.json.JSONObject();
-            out.put("appVersion", bridgeAppVersion());
+            out.put("appVersion", appVersionValue());
             org.json.JSONArray perms = new org.json.JSONArray();
             java.util.Set<String> effective = pkg == null
                     ? new java.util.LinkedHashSet<>(java.util.Arrays
@@ -10043,7 +10595,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             pkg.declaredPermissions(), pkg.granted);
             for (String perm : effective) perms.put(perm);
             out.put("permissions", perms);
-            sdReply(callbackId, out.toString());
+            sdReply(caller, callbackId, out.toString());
             return;
         }
         if ("permissionState".equals(action)) {
@@ -10055,58 +10607,73 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         : pkg.hasPermission(perm)
                                 ? "granted" : "denied");
             }
-            sdReply(callbackId, out.toString());
+            sdReply(caller, callbackId, out.toString());
             return;
         }
         if ("authorize".equals(action)) {
-            sdAuthorize(payload.optString("perm"), callbackId);
+            sdAuthorize(caller, payload.optString("perm"),
+                    callbackId);
             return;
         }
-        String perm = sdActionPerm(action);
-        if (perm != null) {
-            if (!pkgAllows(perm)) {
-                if (pkg != null) {
-                    pkg.logAccess("deny", perm, null, "deny", null);
-                    profiles.save();
-                }
-                sdReply(callbackId, "false");
-                return;
-            }
-            if (pkg != null) {
-                pkg.logAccess("use", perm, null, "allow", null);
-                profiles.save();
-            }
+        String perm = BridgeGuard.sdActionPerm(action);
+        if (perm == null) {
+            sdDispatch(caller, action, payload, callbackId);
+            return;
         }
+        // Native tier gate: declared/granted plus once/session
+        // confirmation, enforced here whether or not the JS
+        // layer called authorize() first. Clipboard reads prompt
+        // per read inside the gate.
+        enforceTier(caller, perm,
+                "clipboardRead".equals(action),
+                () -> {
+                    try {
+                        sdDispatch(caller, action, payload,
+                                callbackId);
+                    } catch (Throwable e) {
+                        log("sdCall " + action + " failed "
+                                + e.getClass().getSimpleName());
+                        sdReply(caller, callbackId, "false");
+                    }
+                },
+                () -> sdReply(caller, callbackId, "false"));
+    }
+
+    private void sdDispatch(final BridgeGuard.Session caller,
+                            String action,
+                            org.json.JSONObject payload,
+                            final int callbackId) throws Exception {
+        if (!isLiveSession(caller)) return;
         switch (action) {
             case "notify": {
                 String title = payload.optString("title");
                 if (title.isEmpty() || !sdNotify(title,
                         payload.optString("body"))) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                 } else {
-                    sdReply(callbackId, "true");
+                    sdReply(caller, callbackId, "true");
                 }
                 break;
             }
             case "secureGet": {
                 String v = sdSecureGet(payload.optString("key"));
-                sdReply(callbackId, v == null ? "null"
+                sdReply(caller, callbackId, v == null ? "null"
                         : org.json.JSONObject.quote(v));
                 break;
             }
             case "secureSet":
-                sdReply(callbackId, sdSecureSet(
+                sdReply(caller, callbackId, sdSecureSet(
                         payload.optString("key"),
                         payload.optString("value")) ? "true" : "false");
                 break;
             case "secureRemove":
-                sdReply(callbackId, sdSecureRemove(
+                sdReply(caller, callbackId, sdSecureRemove(
                         payload.optString("key")) ? "true" : "false");
                 break;
             case "addShortcut": {
                 String title = payload.optString("title");
                 if (title.isEmpty() || current == null) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 Profiles.Profile p = current;
@@ -10117,14 +10684,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         ? title.substring(0, 60) : title;
                 requestProfileShortcut(p, null);
                 p.name = oldName;
-                sdReply(callbackId, "true");
+                sdReply(caller, callbackId, "true");
                 break;
             }
             case "discoverLAN": {
                 org.json.JSONObject out = new org.json.JSONObject();
-                out.put("state", new org.json.JSONObject(bridgeLanState()));
-                out.put("peers", new org.json.JSONArray(bridgeLanPeers()));
-                sdReply(callbackId, out.toString());
+                out.put("state", new org.json.JSONObject(
+                        bridgeLanState(caller)));
+                out.put("peers", new org.json.JSONArray(
+                        bridgeLanPeers(caller)));
+                sdReply(caller, callbackId, out.toString());
                 break;
             }
             case "updateWidget": {
@@ -10134,12 +10703,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 String title = payload.optString("title");
                 String text = payload.optString("text");
                 if (title.isEmpty() && text.isEmpty()) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 String url = payload.optString("url");
                 if (!url.isEmpty() && !ShellBridge.isHttpUrl(url)) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 StarDockWidgetProvider.push(this,
@@ -10160,9 +10729,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         }
                     } catch (Throwable ignored) {
                     }
-                    sdReply(callbackId, pinned ? "true" : "false");
+                    sdReply(caller, callbackId, pinned ? "true" : "false");
                 } else {
-                    sdReply(callbackId, "true");
+                    sdReply(caller, callbackId, "true");
                 }
                 break;
             }
@@ -10174,7 +10743,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 // SyncScheduler / docs/capability-api.md.
                 String tag = payload.optString("tag");
                 if (tag.isEmpty()) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 String url = payload.optString("url");
@@ -10190,7 +10759,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     } catch (Throwable ignored) {
                     }
                     if (host == null || !networkHostAllowed(host)) {
-                        sdReply(callbackId, "false");
+                        sdReply(caller, callbackId, "false");
                         break;
                     }
                 }
@@ -10205,13 +10774,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         payload.optBoolean("requiresNetwork", true);
                 reg.requiresCharging =
                         payload.optBoolean("requiresCharging", false);
-                sdReply(callbackId, SyncScheduler.register(this, reg)
+                sdReply(caller, callbackId, SyncScheduler.register(this, reg)
                         ? "true" : "false");
                 break;
             }
             case "backgroundSyncUnregister": {
                 String tag = payload.optString("tag");
-                sdReply(callbackId, !tag.isEmpty()
+                sdReply(caller, callbackId, !tag.isEmpty()
                         && SyncScheduler.unregister(this,
                                 current == null ? "?" : current.id, tag)
                         ? "true" : "false");
@@ -10224,48 +10793,51 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         : SyncScheduler.registrations(this)) {
                     if (pid.equals(r.profileId)) out.put(r.toJson());
                 }
-                sdReply(callbackId, out.toString());
+                sdReply(caller, callbackId, out.toString());
                 break;
             }
             case "backgroundSyncPending": {
-                sdReply(callbackId, SyncScheduler.drainPending(this,
+                sdReply(caller, callbackId, SyncScheduler.drainPending(this,
                         current == null ? "?" : current.id).toString());
                 break;
             }
             case "clipboardRead": {
-                ClipboardManager cm = (ClipboardManager)
-                        getSystemService(CLIPBOARD_SERVICE);
-                CharSequence text = cm != null && cm.hasPrimaryClip()
-                        && cm.getPrimaryClip().getItemCount() > 0
-                        ? cm.getPrimaryClip().getItemAt(0)
-                                .coerceToText(this) : "";
-                sdReply(callbackId, org.json.JSONObject.quote(
-                        text == null ? "" : text.toString()));
+                // The tier gate already confirmed this exact read
+                // with the user (or consumed a just-approved
+                // authorize()); there is no silent path here.
+                sdReply(caller, callbackId, org.json.JSONObject.quote(
+                        readClipboardText()));
                 break;
             }
             case "clipboardWrite": {
+                String text = payload.optString("text");
+                if (text.length() > 1024 * 1024) {
+                    sdReply(caller, callbackId, "false");
+                    break;
+                }
                 ClipboardManager cm = (ClipboardManager)
                         getSystemService(CLIPBOARD_SERVICE);
                 if (cm == null) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 cm.setPrimaryClip(ClipData.newPlainText("StarDock",
-                        payload.optString("text")));
-                sdReply(callbackId, "true");
+                        text));
+                sdReply(caller, callbackId, "true");
                 break;
             }
             case "getLocation":
-                sdGetLocation(callbackId);
+                sdGetLocation(caller, callbackId);
                 break;
             case "pickFile":
             case "pickMedia":
             case "takePhoto": {
                 if (sdPendingCallback >= 0) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 sdPendingCallback = callbackId;
+                sdPendingSession = caller;
                 Intent intent;
                 if ("takePhoto".equals(action)) {
                     intent = new Intent(
@@ -10296,22 +10868,24 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     startActivityForResult(intent, REQ_SD_PICK);
                 } catch (Exception e) {
                     sdPendingCallback = -1;
-                    sdReply(callbackId, "false");
+                    sdPendingSession = null;
+                    sdReply(caller, callbackId, "false");
                 }
                 break;
             }
             case "saveFile": {
                 if (sdPendingCallback >= 0) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 String dataUrl = payload.optString("dataUrl");
                 if (!dataUrl.startsWith("data:")
                         || dataUrl.length() > 70 * 1024 * 1024) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                     break;
                 }
                 sdPendingCallback = callbackId;
+                sdPendingSession = caller;
                 sdPendingSaveDataUrl = dataUrl;
                 Intent intent = new Intent(
                         Intent.ACTION_CREATE_DOCUMENT);
@@ -10324,76 +10898,67 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     startActivityForResult(intent, REQ_SD_SAVE);
                 } catch (Exception e) {
                     sdPendingCallback = -1;
+                    sdPendingSession = null;
                     sdPendingSaveDataUrl = null;
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                 }
                 break;
             }
             case "requestBluetooth":
-                sdBluetoothScan(callbackId);
+                sdBluetoothScan(caller, callbackId);
                 break;
             case "nfcRead":
-                sdNfcRead(callbackId);
+                sdNfcRead(caller, callbackId);
                 break;
             case "nfcWrite":
                 // Writing needs a tag in range; reuse reader mode
                 // and write on discovery (one-shot).
-                sdNfcWrite(payload, callbackId);
+                sdNfcWrite(caller, payload, callbackId);
                 break;
             default:
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
         }
     }
 
-    /** once/session host confirmation (permission-audit.md §2). */
-    private void sdAuthorize(String perm, int callbackId) {
+    /**
+     * JS-layer pre-ask (window.StarDock authorize()). This is a
+     * convenience, not the enforcement point: approval records a
+     * one-shot grant bound to this session that the native tier
+     * gate consumes for the action that follows, and a direct
+     * bridge call that skips authorize() prompts in the gate
+     * itself. An already-allowed tier records NO grant, so e.g.
+     * session-tier clipboard reads still confirm per read.
+     */
+    private void sdAuthorize(final BridgeGuard.Session caller,
+                             final String perm,
+                             final int callbackId) {
         PackageManifest pkg = current == null ? null : current.pkg;
-        if (pkg == null || !PermissionCore.isKnown(perm)) {
-            sdReply(callbackId, "false");
+        if (pkg == null || !PermissionCore.isKnown(perm)
+                || !isLiveSession(caller)) {
+            if (pkg == null && PermissionCore.isKnown(perm)
+                    && !PackageManifest.undeclaredAllows(perm)) {
+                denyPkgPermission(perm);
+            }
+            sdReply(caller, callbackId, "false");
             return;
         }
         String decision = PermissionCore.decide(
                 pkg.declaredPermissions(), pkg.granted, pkg.tiers,
                 perm, sdSessionApproved);
         if ("allow".equals(decision)) {
-            sdReply(callbackId, "true");
+            sdReply(caller, callbackId, "true");
             return;
         }
         if ("deny".equals(decision)) {
             pkg.logAccess("deny", perm, null, "deny", null);
             profiles.save();
-            sdReply(callbackId, "false");
+            sdReply(caller, callbackId, "false");
             return;
         }
-        String reason = pkg.permissionReasons.get(perm);
-        String[] choices = {"仅本次", "本次运行", "始终允许", "拒绝"};
-        builder()
-                .setTitle(displayName(current) + " 请求"
-                        + permLabel(perm) + "权限")
-                .setMessage(reason != null ? reason
-                        : "作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。")
-                .setItems(choices, (d, which) -> {
-                    if (which == 3) {
-                        pkg.logAccess("deny", perm, null, "deny", null);
-                        profiles.save();
-                        sdReply(callbackId, "false");
-                        return;
-                    }
-                    if (which == 1) sdSessionApproved.add(perm);
-                    if (which == 2) {
-                        if (pkg.tiers == null) {
-                            pkg.tiers = new java.util.LinkedHashMap<>();
-                        }
-                        pkg.tiers.put(perm, "always");
-                    }
-                    pkg.logAccess("grant", perm, null, "allow",
-                            new String[]{"once", "session",
-                                    "always"}[which]);
-                    profiles.save();
-                    sdReply(callbackId, "true");
-                })
-                .setOnCancelListener(d -> sdReply(callbackId, "false"))
-                .show();
+        promptTier(caller, perm, false, () -> {
+            recordAuthorizeGrant(caller, perm);
+            sdReply(caller, callbackId, "true");
+        }, () -> sdReply(caller, callbackId, "false"));
     }
 
     private boolean sdNotify(String title, String body) {
@@ -10521,7 +11086,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         return true;
     }
 
-    private void sdGetLocation(int callbackId) {
+    private void sdGetLocation(final BridgeGuard.Session caller,
+                               final int callbackId) {
         try {
             if (checkSelfPermission(
                     Manifest.permission.ACCESS_FINE_LOCATION)
@@ -10532,7 +11098,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 requestPermissions(new String[]{
                         Manifest.permission.ACCESS_FINE_LOCATION,
                         Manifest.permission.ACCESS_COARSE_LOCATION}, 1010);
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
                 return;
             }
             android.location.LocationManager lm =
@@ -10550,7 +11116,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
             }
             if (best == null) {
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
                 return;
             }
             org.json.JSONObject out = new org.json.JSONObject();
@@ -10559,13 +11125,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             out.put("accuracy", best.hasAccuracy()
                     ? best.getAccuracy() : org.json.JSONObject.NULL);
             out.put("timestamp", best.getTime());
-            sdReply(callbackId, out.toString());
+            sdReply(caller, callbackId, out.toString());
         } catch (Throwable e) {
-            sdReply(callbackId, "false");
+            sdReply(caller, callbackId, "false");
         }
     }
 
-    private void sdBluetoothScan(int callbackId) {
+    private void sdBluetoothScan(final BridgeGuard.Session caller,
+                                 final int callbackId) {
         try {
             android.bluetooth.BluetoothManager bm =
                     (android.bluetooth.BluetoothManager)
@@ -10573,7 +11140,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             android.bluetooth.BluetoothAdapter adapter =
                     bm == null ? null : bm.getAdapter();
             if (adapter == null || !adapter.isEnabled()) {
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
                 return;
             }
             if (Build.VERSION.SDK_INT >= 31
@@ -10583,13 +11150,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 requestPermissions(new String[]{
                         Manifest.permission.BLUETOOTH_SCAN,
                         Manifest.permission.BLUETOOTH_CONNECT}, 1011);
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
                 return;
             }
             android.bluetooth.le.BluetoothLeScanner scanner =
                     adapter.getBluetoothLeScanner();
             if (scanner == null) {
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
                 return;
             }
             final boolean[] done = {false};
@@ -10613,9 +11180,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                         .getAddress());
                                 out.put("name", name);
                                 out.put("rssi", result.getRssi());
-                                sdReply(callbackId, out.toString());
+                                sdReply(caller, callbackId, out.toString());
                             } catch (Exception e) {
-                                sdReply(callbackId, "false");
+                                sdReply(caller, callbackId, "false");
                             }
                         }
                     };
@@ -10627,30 +11194,33 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         scanner.stopScan(cb);
                     } catch (Throwable ignored) {
                     }
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                 }
             }, 8000);
         } catch (Throwable e) {
-            sdReply(callbackId, "false");
+            sdReply(caller, callbackId, "false");
         }
     }
 
-    private void sdNfcRead(int callbackId) {
-        sdNfcSession(callbackId, null);
+    private void sdNfcRead(BridgeGuard.Session caller,
+                           int callbackId) {
+        sdNfcSession(caller, callbackId, null);
     }
 
-    private void sdNfcWrite(org.json.JSONObject payload,
+    private void sdNfcWrite(BridgeGuard.Session caller,
+                            org.json.JSONObject payload,
                             int callbackId) {
-        sdNfcSession(callbackId, payload);
+        sdNfcSession(caller, callbackId, payload);
     }
 
-    private void sdNfcSession(int callbackId,
+    private void sdNfcSession(final BridgeGuard.Session caller,
+                              final int callbackId,
                               org.json.JSONObject writePayload) {
         try {
             android.nfc.NfcAdapter adapter =
                     android.nfc.NfcAdapter.getDefaultAdapter(this);
             if (adapter == null || !adapter.isEnabled()) {
-                sdReply(callbackId, "false");
+                sdReply(caller, callbackId, "false");
                 return;
             }
             final boolean[] done = {false};
@@ -10662,7 +11232,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 } catch (Throwable ignored) {
                 }
                 if (writePayload != null) {
-                    sdReply(callbackId, sdNfcWriteTag(tag,
+                    sdReply(caller, callbackId, sdNfcWriteTag(tag,
                             writePayload) ? "true" : "false");
                     return;
                 }
@@ -10700,9 +11270,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         ndef.close();
                     }
                     out.put("records", records);
-                    sdReply(callbackId, out.toString());
+                    sdReply(caller, callbackId, out.toString());
                 } catch (Throwable e) {
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                 }
             }, android.nfc.NfcAdapter.FLAG_READER_NFC_A
                     | android.nfc.NfcAdapter.FLAG_READER_NFC_B
@@ -10716,11 +11286,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         adapter.disableReaderMode(this);
                     } catch (Throwable ignored) {
                     }
-                    sdReply(callbackId, "false");
+                    sdReply(caller, callbackId, "false");
                 }
             }, 60000);
         } catch (Throwable e) {
-            sdReply(callbackId, "false");
+            sdReply(caller, callbackId, "false");
         }
     }
 
@@ -10949,56 +11519,42 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public boolean bridgeDownloadsAllowed() {
-        boolean allowed = pkgAllows(PackageManifest.PERM_DOWNLOADS);
-        if (!allowed) {
-            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
-        }
-        return allowed;
+    public boolean bridgeDownloadsAllowed(
+            BridgeGuard.Session caller) {
+        // Declared/granted plus the downloads tier, natively.
+        return enforceTierSync(caller,
+                PackageManifest.PERM_DOWNLOADS);
     }
 
     @Override
-    public void bridgeDownloadReady(final File tempFile,
-                                    final String name, final String mime) {
-        if (!pkgAllows(PackageManifest.PERM_DOWNLOADS)) {
-            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
+    public void bridgeDownloadReady(final BridgeGuard.Session caller,
+                                    final File tempFile,
+                                    final String name,
+                                    final String mime) {
+        // Caller is the local main-frame session by construction
+        // (token-checked in ShellBridge); if that navigation is
+        // gone, the file goes nowhere.
+        if (!isLiveSession(caller)
+                || !pkgAllows(PackageManifest.PERM_DOWNLOADS)) {
             //noinspection ResultOfMethodCallIgnored
             tempFile.delete();
             return;
         }
         runOnUiThread(() -> {
-            if (destroyed) {
+            if (destroyed || !isLiveSession(caller)) {
                 //noinspection ResultOfMethodCallIgnored
                 tempFile.delete();
                 return;
             }
-            if (isLocalTopPage()) {
-                saveToDownloads(tempFile, name, mime, true);
-            } else {
-                // Remote page: confirm before writing into Downloads.
-                builder()
-                        .setMessage(getString(
-                                R.string.download_confirm, name))
-                        .setPositiveButton(R.string.download_save,
-                                (d, i) -> saveToDownloads(
-                                        tempFile, name, mime, true))
-                        .setNegativeButton(R.string.cancel, (d, i) -> {
-                            //noinspection ResultOfMethodCallIgnored
-                            tempFile.delete();
-                        })
-                        .setOnCancelListener(d -> {
-                            //noinspection ResultOfMethodCallIgnored
-                            tempFile.delete();
-                        })
-                        .show();
-            }
+            saveToDownloads(tempFile, name, mime, true);
         });
     }
 
     @Override
-    public void bridgeDownloadLocal(String path, String name) {
-        if (!pkgAllows(PackageManifest.PERM_DOWNLOADS)) {
-            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
+    public void bridgeDownloadLocal(BridgeGuard.Session caller,
+                                    String path, String name) {
+        if (!enforceTierSync(caller,
+                PackageManifest.PERM_DOWNLOADS)) {
             return;
         }
         long now = System.currentTimeMillis();
@@ -11050,33 +11606,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     }
                 }
                 runOnUiThread(() -> {
-                    if (destroyed) {
+                    if (destroyed || !isLiveSession(caller)) {
                         //noinspection ResultOfMethodCallIgnored
                         tempFile.delete();
                         return;
                     }
-                    if (isLocalTopPage()) {
-                        saveToDownloads(tempFile, safeName,
-                                LocalSite.mimeOf(file.getName()), true);
-                    } else {
-                        builder()
-                                .setMessage(getString(
-                                        R.string.download_confirm, safeName))
-                                .setPositiveButton(R.string.download_save,
-                                        (d, i) -> saveToDownloads(tempFile,
-                                                safeName,
-                                                LocalSite.mimeOf(file.getName()),
-                                                true))
-                                .setNegativeButton(R.string.cancel, (d, i) -> {
-                                    //noinspection ResultOfMethodCallIgnored
-                                    tempFile.delete();
-                                })
-                                .setOnCancelListener(d -> {
-                                    //noinspection ResultOfMethodCallIgnored
-                                    tempFile.delete();
-                                })
-                                .show();
-                    }
+                    saveToDownloads(tempFile, safeName,
+                            LocalSite.mimeOf(file.getName()), true);
                 });
             } catch (Throwable e) {
                 if (temp != null) {
@@ -11095,7 +11631,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public void bridgeDownloadTooBig() {
+    public void bridgeDownloadTooBig(BridgeGuard.Session caller) {
+        if (!isLiveSession(caller)) return;
         long now = System.currentTimeMillis();
         synchronized (this) {
             if (now - lastDownloadLocalAt < 2000) return;
@@ -11985,6 +12522,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         suspendedStore.removeForProfile(current.id);
         suspendedSignature = "";
+        invalidateBridgeSession();
+        sdSessionApproved.clear();
         site = new LocalSite(profiles.wwwDir(current.id), current.entry);
         refreshGuide();
         if (silent) {
@@ -12632,17 +13171,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         lan.setBlockedDevices(prefStringSet("lan_blocked_devices"));
     }
 
-    // ShellBridge.Host LAN methods. Sending is local-site only:
-    // a remote page must not inject traffic into a room the user
-    // joined for their imported page. State/peers are read-only.
+    // ShellBridge.Host LAN methods. All of them need the local
+    // main-frame session: a remote page/iframe must not inject
+    // traffic into a room the user joined for their imported
+    // page, nor read room state/peers.
     @Override
-    public boolean bridgeLanSend(String dataJson, String toId) {
-        if (!pkgAllows(PackageManifest.PERM_LAN)) {
-            denyPkgPermission(PackageManifest.PERM_LAN);
+    public boolean bridgeLanSend(BridgeGuard.Session caller,
+                                 String dataJson, String toId) {
+        if (!enforceTierSync(caller, PackageManifest.PERM_LAN)) {
             lanBridgeSendError = "permission_denied";
             return false;
         }
-        if (!isLocalTopPage() || lan == null) {
+        if (lan == null) {
             lanBridgeSendError = "not_connected";
             return false;
         }
@@ -12656,12 +13196,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public String bridgeLanSendError() {
-        return lanBridgeSendError;
+    public String bridgeLanSendError(BridgeGuard.Session caller) {
+        return isLiveSession(caller) ? lanBridgeSendError
+                : "not_connected";
     }
 
     @Override
-    public String bridgeLanState() {
+    public String bridgeLanState(BridgeGuard.Session caller) {
+        if (!isLiveSession(caller)
+                || !pkgAllows(PackageManifest.PERM_LAN)) {
+            return "{\"connected\":false,\"role\":\"none\","
+                    + "\"room\":\"\",\"selfId\":\"\","
+                    + "\"peerCount\":0,\"state\":\"idle\","
+                    + "\"id\":\"\",\"peers\":0}";
+        }
         return lan == null
                 ? "{\"connected\":false,\"role\":\"none\","
                 + "\"room\":\"\",\"selfId\":\"\","
@@ -12671,8 +13219,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
-    public String bridgeLanPeers() {
-        if (!pkgAllows(PackageManifest.PERM_LAN)) return "[]";
+    public String bridgeLanPeers(BridgeGuard.Session caller) {
+        if (!isLiveSession(caller)
+                || !pkgAllows(PackageManifest.PERM_LAN)) return "[]";
         return lan == null ? "[]" : lan.peersJson();
     }
 
@@ -12681,6 +13230,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void dispatchLanToPage(org.json.JSONObject envelope) {
         if (!pkgAllows(PackageManifest.PERM_LAN)) return;
         if (web == null || destroyed || envelope == null) return;
+        // Room traffic lands only in the live local session,
+        // never in a remote page that replaced it meanwhile.
+        final BridgeGuard.Session session = bridgeSession;
+        if (!isLiveSession(session)) return;
         final String js;
         try {
             js = "window.__sdLanDispatch&&window.__sdLanDispatch("
@@ -12699,7 +13252,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // Bridge sends arrive on the JS thread; WebView calls
         // belong on the main thread.
         handler.post(() -> {
-            if (web == null || destroyed) return;
+            if (web == null || destroyed
+                    || !isLiveSession(session)) return;
             try {
                 web.evaluateJavascript(js, null);
             } catch (Throwable ignored) {
@@ -13568,7 +14122,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void injectShellScript(WebView view) {
         if (view == null) return;
+        BridgeGuard.Session session = bridgeSession;
+        boolean local = isLiveSession(session);
         try {
+            if (!local) {
+                // Remote top page: no StarDock API, no bridge
+                // polyfills, no token. Viewport/safe-area only;
+                // the page keeps its native web APIs.
+                view.evaluateJavascript(REMOTE_JS, null);
+                pushSafeAreaToPage(true);
+                return;
+            }
             if (starDockApiJs == null) {
                 try (java.io.InputStream in = getAssets()
                         .open("stardock-api.js")) {
@@ -13585,28 +14149,77 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             if (!starDockApiJs.isEmpty()) {
                 view.evaluateJavascript(starDockApiJs, null);
             }
-            view.evaluateJavascript(INJECTED_JS, null);
+            // The capability token exists only inside the
+            // injected closure of this main-frame document.
+            view.evaluateJavascript(INJECTED_JS.replace(
+                    "__SD_BRIDGE_TOKEN__",
+                    org.json.JSONObject.quote(
+                            session.injectionToken())), null);
             pushStarDockPermissions(view);
         } catch (Throwable ignored) {
         }
         // Page (re)loaded while in a LAN room: tell it right away.
-        if (lan != null && lan.isActive()) pushLanStateToPage();
+        if (local && lan != null && lan.isActive()) {
+            pushLanStateToPage();
+        }
         // Exact native safe-area vars on top of the env() fallback.
         pushSafeAreaToPage(true);
     }
+
+    /** Bridge-free script for remote top pages: viewport and
+     *  safe-area variables only, no shellBridge references. */
+    private static final String REMOTE_JS =
+            "(function(){"
+            + "if(location.origin==='https://app.htmlshell.local')return;"
+            + "if(window.__shellInjected)return;"
+            + "window.__shellInjected=true;"
+            + "function viewport(){try{var m=document.querySelector('meta[name=\"viewport\"]');"
+            + "if(!m&&document.head){m=document.createElement('meta');m.name='viewport';"
+            + "m.content='width=device-width, initial-scale=1, viewport-fit=cover';"
+            + "document.head.appendChild(m);}"
+            + "else if(m&&m.content.indexOf('viewport-fit')<0){"
+            + "m.content=m.content+', viewport-fit=cover';}}catch(e){}}"
+            + "viewport();"
+            + "try{document.addEventListener('DOMContentLoaded',viewport);}catch(e){}"
+            + "try{if(!document.getElementById('stardock-safe-vars')){"
+            + "var st=document.createElement('style');st.id='stardock-safe-vars';st.textContent="
+            + "':root{--shell-safe-top:env(safe-area-inset-top,0px);--shell-safe-bottom:env(safe-area-inset-bottom,0px);"
+            + "--shell-safe-left:env(safe-area-inset-left,0px);--shell-safe-right:env(safe-area-inset-right,0px);"
+            + "--stardock-safe-top:env(safe-area-inset-top,0px);--stardock-safe-bottom:env(safe-area-inset-bottom,0px);"
+            + "--stardock-safe-left:env(safe-area-inset-left,0px);--stardock-safe-right:env(safe-area-inset-right,0px);}';"
+            + "(document.head||document.documentElement).appendChild(st);}}catch(e){}"
+            + "})();";
 
     /**
      * Injected polyfills aligned with iOS injectedScript (viewport
      * fallback, safe-area vars, share/clipboard/print, theme-color,
      * blob/data/local download interception) plus the compatibility
      * feature guards (SW/Notification/vibrate silent degradation).
-     * Every block is try/caught; runs in the main frame only.
-     * Native side: ShellBridge ("shellBridge").
+     * Every block is try/caught; runs in the main frame of the
+     * local origin only, with the session capability token in
+     * this closure (never on window), so sub-frames and remote
+     * pages — which can see the shellBridge object but not this
+     * closure — cannot call it. Native side: ShellBridge.
      */
     private static final String INJECTED_JS =
             "(function(){"
-            + "if(window.__shellInjected)return;window.__shellInjected=true;"
+            + "if(location.origin!=='https://app.htmlshell.local')return;"
+            + "var __sdTok=__SD_BRIDGE_TOKEN__;"
+            + "if(window.__shellInjected){"
+            + "if(window.__sdTokSetter)window.__sdTokSetter(__sdTok);return;}"
+            + "window.__shellInjected=true;"
+            + "window.__sdTokSetter=function(t){__sdTok=t;};"
             + "function bridge(){return window.shellBridge;}"
+            + "var sdSeq=0;window.__sdCb={};"
+            + "function sdCall(action,payload){return new Promise(function(res){"
+            + "var id=++sdSeq;window.__sdCb[id]=res;"
+            + "try{bridge().sdCall(__sdTok,action,JSON.stringify(payload||{}),id);}"
+            + "catch(e){delete window.__sdCb[id];res(false);}"
+            + "setTimeout(function(){if(window.__sdCb[id]){delete window.__sdCb[id];res(false);}},300000);});}"
+            + "window.__sdReply=function(id,json){var cb=window.__sdCb[id];"
+            + "if(!cb)return;delete window.__sdCb[id];"
+            + "try{cb(JSON.parse(json));}catch(e){cb(false);}};"
+            + "function authorizePerm(perm){return sdCall('authorize',{perm:perm}).then(function(r){return !!r;});}"
             + "function viewport(){try{var m=document.querySelector('meta[name=\"viewport\"]');"
             + "if(!m&&document.head){m=document.createElement('meta');m.name='viewport';"
             + "m.content='width=device-width, initial-scale=1, viewport-fit=cover';"
@@ -13623,22 +14236,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "--stardock-safe-left:env(safe-area-inset-left,0px);--stardock-safe-right:env(safe-area-inset-right,0px);}';"
             + "(document.head||document.documentElement).appendChild(st);}}catch(e){}"
             + "try{if(!navigator.share){navigator.share=function(d){d=d||{};"
-            + "bridge().share(d.title||document.title||'',d.text||'',d.url||location.href);"
+            + "bridge().share(__sdTok,d.title||document.title||'',d.text||'',d.url||location.href);"
             + "return Promise.resolve();};}}catch(e){}"
             + "try{if(true){/* bridge clipboard always: native readText rejects in WebView */"
-            + "var clip={writeText:function(t){bridge().clipboardWrite(String(t));"
-            + "return Promise.resolve();},"
+            + "var clip={writeText:function(t){return authorizePerm('clipboard').then(function(ok){"
+            + "if(!ok)throw new Error('denied');bridge().clipboardWrite(__sdTok,String(t));});},"
             + "readText:function(){return new Promise(function(res,rej){"
             + "window.__shellClipResolve=res;window.__shellClipReject=rej;"
-            + "bridge().clipboardRead();"
+            + "bridge().clipboardRead(__sdTok);"
             + "setTimeout(function(){if(window.__shellClipReject){"
             + "window.__shellClipReject(new Error('clipboard timeout'));"
             + "window.__shellClipResolve=null;window.__shellClipReject=null;}},15000);});}};"
             + "try{Object.defineProperty(navigator,'clipboard',{value:clip,configurable:true});}"
             + "catch(e){navigator.clipboard=clip;}}}catch(e){}"
-            + "try{window.print=function(){bridge().printPage();};}catch(e){}"
+            + "try{window.print=function(){bridge().printPage(__sdTok);};}catch(e){}"
             + "function theme(){try{var meta=document.querySelector('meta[name=\"theme-color\"]');"
-            + "if(meta&&meta.content)bridge().themeColor(meta.content);}catch(e){}}"
+            + "if(meta&&meta.content)bridge().themeColor(__sdTok,meta.content);}catch(e){}}"
             + "try{if(document.readyState==='complete')theme();"
             + "else window.addEventListener('load',function(){theme();setTimeout(theme,800);});}catch(e){}"
             // blob:/data: download links -> chunked native save
@@ -13648,25 +14261,28 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "var href=a.href;"
             + "if(href.indexOf('blob:')===0||href.indexOf('data:')===0){"
             + "e.preventDefault();"
-            + "fetch(href).then(function(r){return r.blob();}).then(function(b){"
-            + "if(b.size>50*1024*1024){bridge().downloadTooBig();return;}"
+            + "authorizePerm('downloads').then(function(ok){if(!ok)return;"
+            + "return fetch(href).then(function(r){return r.blob();}).then(function(b){"
+            + "if(b.size>50*1024*1024){bridge().downloadTooBig(__sdTok);return;}"
             + "var name=a.download||'download';"
-            + "var token=bridge().downloadBegin(name,b.type||'application/octet-stream',b.size);"
-            + "if(!token)return;"
+            + "var dlToken=bridge().downloadBegin(__sdTok,name,b.type||'application/octet-stream',b.size);"
+            + "if(!dlToken)return;"
             + "return b.arrayBuffer().then(function(buf){"
             + "var bytes=new Uint8Array(buf);var CH=32766;"
             + "for(var i=0;i<bytes.length;i+=CH){"
             + "var slice=bytes.subarray(i,Math.min(i+CH,bytes.length));"
             + "var bin='';for(var j=0;j<slice.length;j++)bin+=String.fromCharCode(slice[j]);"
-            + "if(!bridge().downloadChunk(token,btoa(bin))){"
-            + "bridge().downloadCancel(token);return;}}"
-            + "bridge().downloadEnd(token);});"
-            + "}).catch(function(){});"
+            + "if(!bridge().downloadChunk(__sdTok,dlToken,btoa(bin))){"
+            + "bridge().downloadCancel(__sdTok,dlToken);return;}}"
+            + "bridge().downloadEnd(__sdTok,dlToken);});"
+            + "});}).catch(function(){});"
             + "}else{try{var u=new URL(href);"
             + "if(u.host==='app.htmlshell.local'){"
             + "e.preventDefault();"
-            + "bridge().downloadLocal(decodeURIComponent(u.pathname),"
-            + "a.download||u.pathname.split('/').pop()||'download');"
+            + "var dlName=a.download||u.pathname.split('/').pop()||'download';"
+            + "var dlPath=decodeURIComponent(u.pathname);"
+            + "authorizePerm('downloads').then(function(ok){if(ok)"
+            + "bridge().downloadLocal(__sdTok,dlPath,dlName);});"
             + "}}catch(err){}}"
             + "},true);}catch(e){}"
             // feature guards: silent degradation, never break the page
@@ -13686,16 +14302,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // haptics/vibrate/keepAwake/device/share/openExternal
             // keep their synchronous native paths.
             + "try{if(!window.StarDock&&window.StarDockAPI){"
-            + "var sdSeq=0;window.__sdCb={};"
-            + "function sdCall(action,payload){return new Promise(function(res){"
-            + "var id=++sdSeq;window.__sdCb[id]=res;"
-            + "try{bridge().sdCall(action,JSON.stringify(payload||{}),id);}"
-            + "catch(e){delete window.__sdCb[id];res(false);}"
-            + "setTimeout(function(){if(window.__sdCb[id]){delete window.__sdCb[id];res(false);}},300000);});}"
-            + "window.__sdReply=function(id,json){var cb=window.__sdCb[id];"
-            + "if(!cb)return;delete window.__sdCb[id];"
-            + "try{cb(JSON.parse(json));}catch(e){cb(false);}};"
-            + "var sdVersion='';try{sdVersion=String(bridge().appVersion()||'');}catch(e){}"
+            + "var sdVersion='';try{sdVersion=String(bridge().appVersion(__sdTok)||'');}catch(e){}"
             + "window.StarDock=window.StarDockAPI.createStarDock({"
             + "platform:'android',appVersion:sdVersion,env:window,"
             + "permissions:null,"
@@ -13704,18 +14311,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "files:true,photos:true,camera:true,location:true,clipboard:true,"
             + "bluetooth:true,nfc:true,lan:true,backgroundSync:true,widget:true,permissionState:true},"
             + "call:function(action,payload){"
-            + "if(action==='keepAwake'){try{return Promise.resolve(!!bridge().keepAwake(!!payload.on));}catch(e){return Promise.resolve(false);}}"
-            + "if(action==='share'){try{bridge().share(payload.title||'',payload.text||'',payload.url||'');return Promise.resolve(true);}catch(e){return Promise.resolve(false);}}"
-            + "if(action==='openExternal'){try{return Promise.resolve(!!bridge().openExternal(String(payload.url||'')));}catch(e){return Promise.resolve(false);}}"
+            + "if(action==='keepAwake'){try{return Promise.resolve(!!bridge().keepAwake(__sdTok,!!payload.on));}catch(e){return Promise.resolve(false);}}"
+            + "if(action==='share'){try{bridge().share(__sdTok,payload.title||'',payload.text||'',payload.url||'');return Promise.resolve(true);}catch(e){return Promise.resolve(false);}}"
+            + "if(action==='openExternal'){try{return Promise.resolve(!!bridge().openExternal(__sdTok,String(payload.url||'')));}catch(e){return Promise.resolve(false);}}"
             + "return sdCall(action,payload);},"
-            + "authorize:function(perm){return sdCall('authorize',{perm:perm}).then(function(r){return !!r;});},"
-            + "syncHaptics:function(style){try{return !!bridge().haptics(String(style||'light'));}catch(e){return false;}},"
+            + "authorize:function(perm){return authorizePerm(perm);},"
+            + "syncHaptics:function(style){try{return !!bridge().haptics(__sdTok,String(style||'light'));}catch(e){return false;}},"
             + "syncVibrate:function(p){try{var a=Array.isArray(p)?p:[p];"
             + "var csv=a.map(function(v){return Math.max(0,Math.round(Number(v)||0));}).join(',');"
-            + "return !!bridge().vibrate(csv);}catch(e){return false;}},"
-            + "deviceInfo:function(){try{return JSON.parse(bridge().deviceInfo());}catch(e){return null;}}"
+            + "return !!bridge().vibrate(__sdTok,csv);}catch(e){return false;}},"
+            + "deviceInfo:function(){try{return JSON.parse(bridge().deviceInfo(__sdTok));}catch(e){return null;}}"
             + "});"
-            + "window.addEventListener('pagehide',function(){try{bridge().keepAwake(false);}catch(e){}});"
+            + "window.addEventListener('pagehide',function(){try{bridge().keepAwake(__sdTok,false);}catch(e){}});"
             + "}}catch(e){}"
             + "try{if(!navigator.canShare){navigator.canShare=function(d){return !!(d&&(d.title||d.text||d.url));};}}catch(e){}"
             + "try{if(navigator.clipboard&&!navigator.clipboard.write){navigator.clipboard.write=function(items){try{var it=items&&items[0];if(it&&it.getType)return it.getType('text/plain').then(function(b){return b.text();}).then(function(t){return navigator.clipboard.writeText(t);});}catch(e){}return Promise.reject(new Error('unsupported'));};"
@@ -13725,11 +14332,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // window.open/_blank: no popup windows in shell; external
             // http(s) goes to system browser, local stays in-page.
             + "try{var __sdOpen=window.open;window.open=function(u){try{var url=u?new URL(u,location.href):null;"
-            + "if(url&&/^https?:$/.test(url.protocol)&&url.host!=='app.htmlshell.local'){bridge().openExternal(url.href);return null;}"
+            + "if(url&&/^https?:$/.test(url.protocol)&&url.host!=='app.htmlshell.local'){bridge().openExternal(__sdTok,url.href);return null;}"
             + "if(url){location.href=url.href;return window;}}catch(e){}return null;};"
             + "document.addEventListener('click',function(e){var a=e.target&&e.target.closest?e.target.closest('a[target=\"_blank\"]'):null;"
             + "if(!a||!a.href)return;try{var u=new URL(a.href);"
-            + "if(/^https?:$/.test(u.protocol)&&u.host!=='app.htmlshell.local'){e.preventDefault();bridge().openExternal(u.href);}}catch(err){}},true);}catch(e){}"
+            + "if(/^https?:$/.test(u.protocol)&&u.host!=='app.htmlshell.local'){e.preventDefault();bridge().openExternal(__sdTok,u.href);}}catch(err){}},true);}catch(e){}"
             // Experimental LAN multiplayer: window.StarDockLAN,
             // standard dialect (same shape on every platform):
             //   state() -> {connected, role:'host'|'peer'|'none',
@@ -13780,9 +14387,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "var bytes;try{bytes=new TextEncoder().encode(s).length;}"
             + "catch(e){bytes=unescape(encodeURIComponent(s)).length;}"
             + "if(bytes>2097152){lanErr('message_too_large');return false;}"
-            + "try{var ok=!!bridge().lanSend(s,to?String(to):'');"
+            + "try{var ok=!!bridge().lanSend(__sdTok,s,to?String(to):'');"
             + "if(!ok){var code='send_failed';"
-            + "try{code=bridge().lanSendError()||code;}catch(e){}"
+            + "try{code=bridge().lanSendError(__sdTok)||code;}catch(e){}"
             + "lanErr(code);}return ok;}"
             + "catch(e){lanErr('send_failed');return false;}},"
             + "broadcast:function(data){return window.StarDockLAN.send(data);},"
@@ -13794,8 +14401,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "return function(){};lanSyncCbs.push(cb);"
             + "return function(){var i=lanSyncCbs.indexOf(cb);"
             + "if(i>=0)lanSyncCbs.splice(i,1);};},"
-            + "peers:function(){try{return JSON.parse(bridge().lanPeers());}catch(e){return[];}},"
-            + "state:function(){try{return JSON.parse(bridge().lanState());}"
+            + "peers:function(){try{return JSON.parse(bridge().lanPeers(__sdTok));}catch(e){return[];}},"
+            + "state:function(){try{return JSON.parse(bridge().lanState(__sdTok));}"
             + "catch(e){return{connected:false,role:'none',room:'',"
             + "selfId:'',peerCount:0,state:'idle',id:'',peers:0};}}"
             + "};}}catch(e){}"

@@ -19,15 +19,19 @@ import java.util.UUID;
  * polyfills: navigator.share, navigator.clipboard (text), window.print,
  * theme-color reporting and blob:/data:/local-file downloads.
  *
- * The injected script (MainActivity.INJECTED_JS) only runs in the main
- * frame, but a JavascriptInterface object is technically reachable
- * from sub-frames that know its name, so the host re-checks context
- * for sensitive actions:
- *  - clipboard read always asks the user first;
- *  - blob/data downloads from a non-local top page ask before the
- *    file is moved into Downloads (bytes land in a private temp file
- *    first and are deleted on cancel);
- *  - share/print are throttled and end in system UI the user controls.
+ * A JavascriptInterface object is reachable from EVERY frame and
+ * the platform does not identify the caller, so checking the
+ * top-page URL is not an identity check (a remote iframe inside
+ * the local site used to inherit its bridge). Every method below
+ * therefore takes the per-navigation capability token first: the
+ * host mints it for the local origin's main frame only and hands
+ * it to the injected script's closure, never to window. Remote
+ * top pages are not injected at all and sub-frames cannot read
+ * the main frame's closure, so remote/sub-frame callers have no
+ * token and every call is refused. The token is bound to
+ * (profile, origin, navigation generation) — see BridgeGuard.
+ * The sole exception is backupResult, which carries its own
+ * one-time host-minted token for a host-initiated operation.
  *
  * Downloads are chunked base64 (512KB-ish slices) written straight to
  * a temp file, so a 50MB export never exists as one giant JS string +
@@ -44,67 +48,82 @@ final class ShellBridge {
     static final int MAX_MIME_CHARS = 128;
 
     interface Host {
-        /** True when the top page is the imported local site. */
-        boolean isLocalTopPage();
+        /** Resolve a presented capability token to its bound
+         *  session, or null when the caller is not the local
+         *  origin's main frame of the current navigation. */
+        BridgeGuard.Session bridgeSessionForToken(String token);
 
-        void bridgeShare(String title, String text, String url);
+        void bridgeShare(BridgeGuard.Session caller, String title,
+                         String text, String url);
 
-        void bridgePrint();
+        void bridgePrint(BridgeGuard.Session caller);
 
-        void bridgeClipboardWrite(String text);
+        void bridgeClipboardWrite(BridgeGuard.Session caller,
+                                  String text);
 
-        void bridgeClipboardRead();
+        void bridgeClipboardRead(BridgeGuard.Session caller);
 
-        void bridgeThemeColor(String color);
+        void bridgeThemeColor(BridgeGuard.Session caller,
+                              String color);
 
-        /** A finished blob/data download temp file is ready; the host
-         *  confirms (remote pages) and moves it into Downloads. */
-        void bridgeDownloadReady(File tempFile, String name, String mime);
+        /** A finished blob/data download temp file is ready; the
+         *  host moves it into Downloads (local session only). */
+        void bridgeDownloadReady(BridgeGuard.Session caller,
+                                 File tempFile, String name,
+                                 String mime);
 
         /** a[download] pointing at a file of the local site. */
-        void bridgeDownloadLocal(String path, String name);
+        void bridgeDownloadLocal(BridgeGuard.Session caller,
+                                 String path, String name);
 
-        void bridgeDownloadTooBig();
+        void bridgeDownloadTooBig(BridgeGuard.Session caller);
 
-        /** .stardock permission gate (1.6): false when the current
-         *  package did not declare "downloads" — downloadBegin then
-         *  refuses before any bytes land in a temp file. */
-        boolean bridgeDownloadsAllowed();
+        /** Permission + tier gate for downloads: false when the
+         *  package did not declare "downloads" or the tier needs
+         *  a confirmation that has not happened yet (the host
+         *  prompts; the page retries after approval). */
+        boolean bridgeDownloadsAllowed(BridgeGuard.Session caller);
 
         void bridgeLog(String message);
 
-        // 1.5 experimental LAN multiplayer (window.StarDockLAN).
-        // Host enforces local-top-page-only for sending.
-        boolean bridgeLanSend(String dataJson, String toId);
+        // Experimental LAN multiplayer (window.StarDockLAN).
+        boolean bridgeLanSend(BridgeGuard.Session caller,
+                              String dataJson, String toId);
 
         /** Error code for the last refused bridgeLanSend, so the
          *  injected JS can dispatch its kind:'error' event in the
          *  same turn send() returns false. */
-        String bridgeLanSendError();
+        String bridgeLanSendError(BridgeGuard.Session caller);
 
-        String bridgeLanState();
+        String bridgeLanState(BridgeGuard.Session caller);
 
-        String bridgeLanPeers();
+        String bridgeLanPeers(BridgeGuard.Session caller);
 
-        // Content capability API (window.StarDock). Host gates
-        // these to the imported local site and rate-limits them.
-        boolean bridgeHaptics(String style);
+        // Content capability API (window.StarDock).
+        boolean bridgeHaptics(BridgeGuard.Session caller,
+                              String style);
 
-        boolean bridgeVibrate(String patternCsv);
+        boolean bridgeVibrate(BridgeGuard.Session caller,
+                              String patternCsv);
 
-        boolean bridgeKeepAwake(boolean on);
+        boolean bridgeKeepAwake(BridgeGuard.Session caller,
+                                boolean on);
 
-        String bridgeDeviceInfo();
+        String bridgeDeviceInfo(BridgeGuard.Session caller);
 
-        String bridgeAppVersion();
+        String bridgeAppVersion(BridgeGuard.Session caller);
 
-        boolean bridgeOpenExternal(String url);
+        boolean bridgeOpenExternal(BridgeGuard.Session caller,
+                                   String url);
 
         /** StarDock API v2 generic host call: action + JSON payload,
-         *  host replies asynchronously via window.__sdCb[id](json). */
-        void bridgeSdCall(String action, String payloadJson, int callbackId);
+         *  host replies asynchronously via window.__sdCb[id](json),
+         *  only while the caller's session is still current. */
+        void bridgeSdCall(BridgeGuard.Session caller, String action,
+                          String payloadJson, int callbackId);
 
-        /** 完整备份采集/恢复结果回传（token 校验，见 MainActivity）。 */
+        /** 完整备份采集/恢复结果回传（一次性 token 校验，
+         *  见 MainActivity；token 由宿主发起时生成，页面无法猜测）。 */
         void bridgeBackupResult(String token, String json);
     }
 
@@ -120,6 +139,9 @@ final class ShellBridge {
     private String activeMime;
     private long activeBytes;
     private long declaredBytes;
+    /** Session that began the active download; chunks/end/cancel
+     *  from any other session (or after navigation) are refused. */
+    private BridgeGuard.Session activeCaller;
 
     ShellBridge(Context context, Host host) {
         this.appContext = context.getApplicationContext();
@@ -139,38 +161,58 @@ final class ShellBridge {
     }
 
     @JavascriptInterface
-    public void share(String title, String text, String url) {
-        host.bridgeShare(title, text, url);
+    public void share(String token, String title, String text,
+                      String url) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null) host.bridgeShare(caller, title, text, url);
     }
 
     @JavascriptInterface
-    public void printPage() {
-        host.bridgePrint();
+    public void printPage(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null) host.bridgePrint(caller);
     }
 
     @JavascriptInterface
-    public void clipboardWrite(String text) {
-        if (text != null) host.bridgeClipboardWrite(text);
+    public void clipboardWrite(String token, String text) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null && text != null) {
+            host.bridgeClipboardWrite(caller, text);
+        }
     }
 
     @JavascriptInterface
-    public void clipboardRead() {
-        host.bridgeClipboardRead();
+    public void clipboardRead(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null) host.bridgeClipboardRead(caller);
     }
 
     @JavascriptInterface
-    public void themeColor(String color) {
-        host.bridgeThemeColor(color);
+    public void themeColor(String token, String color) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null) host.bridgeThemeColor(caller, color);
     }
 
     @JavascriptInterface
-    public void downloadLocal(String path, String name) {
-        host.bridgeDownloadLocal(path, name);
+    public void downloadLocal(String token, String path,
+                              String name) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null) {
+            host.bridgeDownloadLocal(caller, path, name);
+        }
     }
 
     @JavascriptInterface
-    public void downloadTooBig() {
-        host.bridgeDownloadTooBig();
+    public void downloadTooBig(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null) host.bridgeDownloadTooBig(caller);
     }
 
     // --------------------------------- 1.5 LAN multiplayer bridge
@@ -178,46 +220,65 @@ final class ShellBridge {
     // ----------------------- content capability API (StarDock)
 
     @JavascriptInterface
-    public boolean haptics(String style) {
-        return host.bridgeHaptics(style);
+    public boolean haptics(String token, String style) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller != null && host.bridgeHaptics(caller, style);
     }
 
     /** patternCsv: comma-separated ms durations (JS-normalised). */
     @JavascriptInterface
-    public boolean vibrate(String patternCsv) {
-        return host.bridgeVibrate(patternCsv);
+    public boolean vibrate(String token, String patternCsv) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller != null
+                && host.bridgeVibrate(caller, patternCsv);
     }
 
     @JavascriptInterface
-    public boolean keepAwake(boolean on) {
-        return host.bridgeKeepAwake(on);
+    public boolean keepAwake(String token, boolean on) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller != null && host.bridgeKeepAwake(caller, on);
     }
 
     @JavascriptInterface
-    public String deviceInfo() {
-        String json = host.bridgeDeviceInfo();
+    public String deviceInfo(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller == null) return "{}";
+        String json = host.bridgeDeviceInfo(caller);
         return json == null ? "{}" : json;
     }
 
     @JavascriptInterface
-    public String appVersion() {
-        String v = host.bridgeAppVersion();
+    public String appVersion(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller == null) return "";
+        String v = host.bridgeAppVersion(caller);
         return v == null ? "" : v;
     }
 
     @JavascriptInterface
-    public boolean openExternal(String url) {
-        return host.bridgeOpenExternal(url);
+    public boolean openExternal(String token, String url) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller != null && host.bridgeOpenExternal(caller, url);
     }
 
     @JavascriptInterface
-    public void sdCall(String action, String payloadJson, int callbackId) {
+    public void sdCall(String token, String action,
+                       String payloadJson, int callbackId) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller == null) return;
         if (action == null || action.length() > 64) return;
         if (payloadJson != null && payloadJson.length() > 8 * 1024 * 1024) {
             return;
         }
-        host.bridgeSdCall(action, payloadJson == null ? "{}" : payloadJson,
-                callbackId);
+        host.bridgeSdCall(caller, action,
+                payloadJson == null ? "{}" : payloadJson, callbackId);
     }
 
     // Pure capability helpers (unit-tested on the desktop JVM).
@@ -320,43 +381,61 @@ final class ShellBridge {
      * StarDockLAN.send/broadcast: dataJson is the page's data
      * already JSON-stringified by the injected script; toId empty
      * means broadcast. Size cap and room routing live in
-     * LanManager; the host refuses non-local top pages.
+     * LanManager; the host requires the local main-frame session.
      */
     @JavascriptInterface
-    public boolean lanSend(String dataJson, String toId) {
-        return host.bridgeLanSend(dataJson, toId);
+    public boolean lanSend(String token, String dataJson,
+                           String toId) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller != null
+                && host.bridgeLanSend(caller, dataJson, toId);
     }
 
     @JavascriptInterface
-    public String lanSendError() {
-        return host.bridgeLanSendError();
+    public String lanSendError(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller == null ? "not_connected"
+                : host.bridgeLanSendError(caller);
     }
 
     @JavascriptInterface
-    public String lanState() {
-        return host.bridgeLanState();
+    public String lanState(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller == null
+                ? "{\"connected\":false,\"role\":\"none\"}"
+                : host.bridgeLanState(caller);
     }
 
     @JavascriptInterface
-    public String lanPeers() {
-        return host.bridgeLanPeers();
+    public String lanPeers(String token) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        return caller == null ? "[]"
+                : host.bridgeLanPeers(caller);
     }
 
     // ------------------------------------------- chunked blob download
 
     /** Returns a session token, or "" when refused (too big / IO). */
     @JavascriptInterface
-    public synchronized String downloadBegin(String name, String mime,
+    public synchronized String downloadBegin(String token,
+                                             String name, String mime,
                                              double size) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
         cancelActiveLocked();
-        if (!host.bridgeDownloadsAllowed()) return "";
+        if (caller == null
+                || !host.bridgeDownloadsAllowed(caller)) return "";
         if (Double.isNaN(size) || Double.isInfinite(size)
                 || size < 0) {
             return "";
         }
         long declared = (long) size;
         if (declared > MAX_DOWNLOAD_BYTES) {
-            host.bridgeDownloadTooBig();
+            host.bridgeDownloadTooBig(caller);
             return "";
         }
         try {
@@ -373,6 +452,7 @@ final class ShellBridge {
                     ? "application/octet-stream" : mime;
             activeBytes = 0;
             declaredBytes = declared;
+            activeCaller = caller;
             return activeToken;
         } catch (IOException e) {
             cancelActiveLocked();
@@ -382,14 +462,21 @@ final class ShellBridge {
     }
 
     @JavascriptInterface
-    public synchronized boolean downloadChunk(String token, String base64) {
-        if (token == null || !token.equals(activeToken)
+    public synchronized boolean downloadChunk(String token,
+                                              String downloadToken,
+                                              String base64) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller == null || activeCaller == null
+                || !caller.sameBinding(activeCaller)
+                || downloadToken == null
+                || !downloadToken.equals(activeToken)
                 || activeOut == null || base64 == null) {
             return false;
         }
         if (base64.length() > MAX_CHUNK_BASE64_CHARS) {
             cancelActiveLocked();
-            host.bridgeDownloadTooBig();
+            host.bridgeDownloadTooBig(caller);
             return false;
         }
         try {
@@ -399,7 +486,7 @@ final class ShellBridge {
                     || (declaredBytes > 0
                     && activeBytes > declaredBytes)) {
                 cancelActiveLocked();
-                host.bridgeDownloadTooBig();
+                host.bridgeDownloadTooBig(caller);
                 return false;
             }
             activeOut.write(bytes);
@@ -412,8 +499,14 @@ final class ShellBridge {
     }
 
     @JavascriptInterface
-    public synchronized void downloadEnd(String token) {
-        if (token == null || !token.equals(activeToken)) return;
+    public synchronized void downloadEnd(String token,
+                                         String downloadToken) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller == null || activeCaller == null
+                || !caller.sameBinding(activeCaller)
+                || downloadToken == null
+                || !downloadToken.equals(activeToken)) return;
         File temp = activeTemp;
         String name = activeName;
         String mime = activeMime;
@@ -421,6 +514,7 @@ final class ShellBridge {
         closeActiveLocked();
         activeToken = null;
         activeTemp = null;
+        activeCaller = null;
         if (temp == null || !temp.isFile() || bytes <= 0) {
             if (temp != null) {
                 //noinspection ResultOfMethodCallIgnored
@@ -429,12 +523,18 @@ final class ShellBridge {
             host.bridgeLog("bridge download empty");
             return;
         }
-        host.bridgeDownloadReady(temp, name, mime);
+        host.bridgeDownloadReady(caller, temp, name, mime);
     }
 
     @JavascriptInterface
-    public synchronized void downloadCancel(String token) {
-        if (token != null && token.equals(activeToken)) {
+    public synchronized void downloadCancel(String token,
+                                            String downloadToken) {
+        BridgeGuard.Session caller =
+                host.bridgeSessionForToken(token);
+        if (caller != null && activeCaller != null
+                && caller.sameBinding(activeCaller)
+                && downloadToken != null
+                && downloadToken.equals(activeToken)) {
             cancelActiveLocked();
         }
     }
@@ -463,6 +563,7 @@ final class ShellBridge {
         }
         activeToken = null;
         activeTemp = null;
+        activeCaller = null;
         activeBytes = 0;
         declaredBytes = 0;
     }
