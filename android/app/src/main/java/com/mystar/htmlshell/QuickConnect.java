@@ -134,13 +134,59 @@ final class QuickConnect {
         return METHOD_NSD;
     }
 
+    /**
+     * Strip trailing temp/duplicate suffixes senders (notably
+     * WeChat "open with other app") append: "site.zip.1",
+     * "page.html.tmp", "app.stardock.part". Only suffixes after a
+     * real extension are removed, repeatedly, so "archive.1"
+     * (no inner extension) is left alone.
+     */
+    static String stripTempSuffix(String lowerName) {
+        if (lowerName == null) return "";
+        String s = lowerName.trim();
+        while (true) {
+            int dot = s.lastIndexOf('.');
+            if (dot <= 0) return s;
+            String tail = s.substring(dot + 1);
+            boolean temp = tail.equals("tmp") || tail.equals("part")
+                    || tail.equals("download")
+                    || tail.equals("crdownload")
+                    || (tail.length() <= 3 && !tail.isEmpty()
+                            && tail.chars().allMatch(
+                                    c -> c >= '0' && c <= '9'));
+            if (!temp) return s;
+            String inner = s.substring(0, dot);
+            // Only strip when what remains still has an
+            // extension of its own ("site.zip.1" -> "site.zip",
+            // but "12345.1" stays "12345.1").
+            if (inner.lastIndexOf('.') <= 0) return s;
+            s = inner;
+        }
+    }
+
     /** True for names the existing import pipeline accepts. */
     static boolean isImportableFileName(String name) {
         if (name == null) return false;
-        String lower = name.toLowerCase(Locale.ROOT);
+        String lower = stripTempSuffix(
+                name.toLowerCase(Locale.ROOT));
         return lower.endsWith(".html") || lower.endsWith(".htm")
                 || lower.endsWith(".zip")
                 || lower.endsWith(".stardock");
+    }
+
+    /**
+     * True when the name says ".stardock" anywhere a sender may
+     * have mangled it ("app.stardock.1", "app.stardock.txt"):
+     * such a file must carry a manifest or be refused, never
+     * silently imported as a plain ZIP. Skill packages excluded.
+     */
+    static boolean isStardockFileName(String name) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.ROOT);
+        int at = lower.indexOf(".stardock");
+        if (at < 0) return false;
+        String rest = lower.substring(at + ".stardock".length());
+        return !rest.startsWith("-skill");
     }
 
     /**
@@ -152,8 +198,8 @@ final class QuickConnect {
      * actual import.
      */
     static int fileKind(String name, String mimeType) {
-        String lower = name == null ? ""
-                : name.toLowerCase(Locale.ROOT);
+        String lower = stripTempSuffix(name == null ? ""
+                : name.toLowerCase(Locale.ROOT));
         if (lower.endsWith(".html") || lower.endsWith(".htm")) {
             return FILE_HTML;
         }
@@ -167,11 +213,18 @@ final class QuickConnect {
         if (mime.equals("text/html")) return FILE_HTML;
         if (mime.equals("application/zip")
                 || mime.equals("application/x-zip-compressed")
-                || mime.equals("application/x-zip")) {
+                || mime.equals("application/x-zip")
+                || mime.equals("application/x-compressed")
+                || mime.equals("multipart/x-zip")) {
             return FILE_ARCHIVE;
         }
         if (mime.equals("application/octet-stream")
-                || mime.equals("*/*") || mime.isEmpty()) {
+                || mime.equals("*/*") || mime.isEmpty()
+                // WeChat and friends label an extensionless or
+                // renamed HTML/ZIP as text/plain; the staged
+                // bytes (sniffContentKind) decide, and anything
+                // that is neither ZIP nor HTML is refused there.
+                || mime.equals("text/plain")) {
             // …unless the name clearly says it is something else
             // (a photo mislabelled octet-stream stays refused).
             String[] refused = {".png", ".jpg", ".jpeg", ".gif",
@@ -184,6 +237,79 @@ final class QuickConnect {
             return FILE_SNIFF;
         }
         return FILE_UNKNOWN;
+    }
+
+    /**
+     * Content sniff for a staged file whose name/MIME could not
+     * be trusted (WeChat temp names, lost extensions,
+     * octet-stream): ZIP magic (local header, empty-archive and
+     * spanned variants) -> FILE_ARCHIVE, after which the caller
+     * peeks manifest.json and the package dialog gates the
+     * import; HTML-looking text (BOM/whitespace, then a tag, no
+     * NUL bytes) -> FILE_HTML; anything else FILE_UNKNOWN so the
+     * caller refuses instead of importing binary as a page.
+     * {@code head} is the first bytes of the file (8KB is plenty).
+     */
+    static int sniffContentKind(byte[] head, int length) {
+        if (head == null || length <= 0) return FILE_UNKNOWN;
+        int n = Math.min(length, head.length);
+        if (n >= 4 && head[0] == 'P' && head[1] == 'K'
+                && ((head[2] == 3 && head[3] == 4)
+                        || (head[2] == 5 && head[3] == 6)
+                        || (head[2] == 7 && head[3] == 8))) {
+            return FILE_ARCHIVE;
+        }
+        int i = 0;
+        // UTF-8 BOM.
+        if (n >= 3 && (head[0] & 0xFF) == 0xEF
+                && (head[1] & 0xFF) == 0xBB
+                && (head[2] & 0xFF) == 0xBF) {
+            i = 3;
+        }
+        while (i < n && (head[i] == ' ' || head[i] == '\t'
+                || head[i] == '\r' || head[i] == '\n'
+                || head[i] == '\f')) {
+            i++;
+        }
+        if (i >= n || head[i] != '<' || i + 1 >= n) {
+            return FILE_UNKNOWN;
+        }
+        byte next = head[i + 1];
+        boolean tagStart = next == '!' || next == '?'
+                || (next >= 'a' && next <= 'z')
+                || (next >= 'A' && next <= 'Z');
+        if (!tagStart) return FILE_UNKNOWN;
+        boolean closed = false;
+        for (int j = i; j < n; j++) {
+            if (head[j] == 0) return FILE_UNKNOWN;
+            if (head[j] == '>') closed = true;
+        }
+        return closed ? FILE_HTML : FILE_UNKNOWN;
+    }
+
+    /**
+     * Suggested new-profile name for an incoming file: display
+     * name minus temp suffixes and its final extension
+     * ("我的站点.zip.1" -> "我的站点"), path stripped, capped.
+     * Empty string when nothing usable remains.
+     */
+    static String suggestedProfileName(String fileName) {
+        if (fileName == null) return "";
+        String s = fileName.trim();
+        int slash = Math.max(s.lastIndexOf('/'),
+                s.lastIndexOf('\\'));
+        if (slash >= 0) s = s.substring(slash + 1);
+        // Strip temp suffixes case-insensitively by length.
+        String stripped = stripTempSuffix(
+                s.toLowerCase(Locale.ROOT));
+        if (stripped.length() < s.length()) {
+            s = s.substring(0, stripped.length());
+        }
+        int dot = s.lastIndexOf('.');
+        if (dot > 0) s = s.substring(0, dot);
+        s = s.trim();
+        if (s.length() > 60) s = s.substring(0, 60).trim();
+        return s;
     }
 
     /** First http(s) URL in shared text, or null. Trailing prose

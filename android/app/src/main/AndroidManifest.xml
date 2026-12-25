@@ -78,6 +78,7 @@
                 <data android:mimeType="text/html" />
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/x-zip" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/x-stardock" />
                 <data android:mimeType="application/vnd.stardock" />
@@ -127,6 +128,7 @@
                 <data android:mimeType="text/html" />
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/x-zip" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/x-stardock" />
                 <data android:mimeType="application/vnd.stardock" />
@@ -141,6 +143,7 @@
                 <data android:mimeType="text/html" />
                 <data android:mimeType="application/zip" />
                 <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/x-zip" />
                 <data android:mimeType="application/octet-stream" />
                 <data android:mimeType="application/x-stardock" />
                 <data android:mimeType="application/vnd.stardock" />

@@ -255,6 +255,92 @@ public class QuickConnectTest {
                 && !QuickConnect.isImportableFileName("a.png"),
                 "importable-name check");
 
+        // ---- WeChat share/open compatibility: temp names,
+        // lost extensions, octet-stream / text-plain labels.
+        check(QuickConnect.fileKind("site.zip.1",
+                "application/octet-stream")
+                == QuickConnect.FILE_ARCHIVE,
+                "wechat duplicate suffix site.zip.1 is archive");
+        check(QuickConnect.fileKind("page.html.tmp", null)
+                == QuickConnect.FILE_HTML,
+                "temp suffix page.html.tmp is html");
+        check(QuickConnect.fileKind("app.stardock.part",
+                "application/octet-stream")
+                == QuickConnect.FILE_ARCHIVE,
+                "partial-download suffix app.stardock.part");
+        check(QuickConnect.fileKind("mmexport1735689600000",
+                "application/octet-stream")
+                == QuickConnect.FILE_SNIFF,
+                "wechat opaque temp name is sniffed");
+        check(QuickConnect.fileKind("download",
+                "text/plain; charset=utf-8")
+                == QuickConnect.FILE_SNIFF,
+                "text/plain label is sniffed, not refused");
+        check(QuickConnect.fileKind("photo.png.1",
+                "application/octet-stream")
+                == QuickConnect.FILE_UNKNOWN,
+                "photo with temp suffix still refused");
+        check(QuickConnect.fileKind("site", "application/x-zip")
+                == QuickConnect.FILE_ARCHIVE,
+                "application/x-zip MIME is archive");
+        check(QuickConnect.isStardockFileName("app.stardock.1")
+                && QuickConnect.isStardockFileName("app.stardock")
+                && !QuickConnect.isStardockFileName(
+                        "x.stardock-skill")
+                && !QuickConnect.isStardockFileName("site.zip"),
+                "mangled .stardock name still a package");
+
+        // ---- content sniff (staged bytes decide)
+        byte[] zipHead = {'P', 'K', 3, 4, 20, 0, 0, 0};
+        check(QuickConnect.sniffContentKind(zipHead,
+                zipHead.length) == QuickConnect.FILE_ARCHIVE,
+                "sniff ZIP magic PK\\x03\\x04");
+        byte[] emptyZip = {'P', 'K', 5, 6, 0, 0};
+        check(QuickConnect.sniffContentKind(emptyZip,
+                emptyZip.length) == QuickConnect.FILE_ARCHIVE,
+                "sniff empty-zip magic PK\\x05\\x06");
+        byte[] htmlHead = ("\uFEFF  <!DOCTYPE html><html>"
+                + "<body>hi</body></html>")
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        check(QuickConnect.sniffContentKind(htmlHead,
+                htmlHead.length) == QuickConnect.FILE_HTML,
+                "sniff BOM + doctype html");
+        byte[] bareHtml = "<div>hi</div>".getBytes(
+                java.nio.charset.StandardCharsets.UTF_8);
+        check(QuickConnect.sniffContentKind(bareHtml,
+                bareHtml.length) == QuickConnect.FILE_HTML,
+                "sniff bare html fragment");
+        byte[] pngHead = {(byte) 0x89, 'P', 'N', 'G', 0, 0, 0, 0};
+        check(QuickConnect.sniffContentKind(pngHead,
+                pngHead.length) == QuickConnect.FILE_UNKNOWN,
+                "sniff refuses PNG binary");
+        byte[] textHead = "hello world".getBytes(
+                java.nio.charset.StandardCharsets.UTF_8);
+        check(QuickConnect.sniffContentKind(textHead,
+                textHead.length) == QuickConnect.FILE_UNKNOWN,
+                "sniff refuses plain text");
+        check(QuickConnect.sniffContentKind(new byte[0], 0)
+                == QuickConnect.FILE_UNKNOWN,
+                "sniff refuses empty file");
+
+        // ---- suggested new-profile name (filename sans ext)
+        check(QuickConnect.suggestedProfileName("我的站点.zip")
+                .equals("我的站点"),
+                "suggested name strips .zip");
+        check(QuickConnect.suggestedProfileName("我的站点.zip.1")
+                .equals("我的站点"),
+                "suggested name strips temp suffix + ext");
+        check(QuickConnect.suggestedProfileName("page.html")
+                .equals("page"),
+                "suggested name strips .html");
+        check(QuickConnect.suggestedProfileName(
+                "/tmp/mmexport123").equals("mmexport123"),
+                "suggested name strips path, keeps opaque name");
+        check(QuickConnect.suggestedProfileName(null).isEmpty()
+                && QuickConnect.suggestedProfileName("")
+                        .isEmpty(),
+                "suggested name empty for no name");
+
         System.out.println("QuickConnectTest: " + passed
                 + " checks passed");
     }

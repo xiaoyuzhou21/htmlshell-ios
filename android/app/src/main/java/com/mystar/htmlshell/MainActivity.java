@@ -347,6 +347,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      *  flag false, so profile switch/create/delete could race
      *  the swap). */
     private boolean importing = false;
+    /** Target of the in-flight manual import when it is NOT the
+     *  current profile: a shared/opened file defaults to a brand
+     *  new profile (created in confirmIncomingImport) so it can
+     *  never silently overwrite the current site. Null = current
+     *  profile (in-app import, or the user explicitly chose
+     *  "replace current"). UI-thread owned, cleared at every
+     *  terminal import outcome; a failed/cancelled import into a
+     *  new profile rolls that profile back (see
+     *  rollbackImportTarget). */
+    private Profiles.Profile importTargetProfile;
+    private boolean importTargetIsNew;
     private final AtomicInteger devPushImportsInFlight =
             new AtomicInteger();
     private TextView importProgressLabel;
@@ -487,6 +498,49 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      *  another import must all check this, not importing alone. */
     private boolean isImporting() {
         return importing || devPushImportsInFlight.get() > 0;
+    }
+
+    /** Profile the in-flight manual import lands in. */
+    private Profiles.Profile importTarget() {
+        Profiles.Profile target = importTargetProfile;
+        if (target != null && profiles.byId(target.id) == target) {
+            return target;
+        }
+        return current;
+    }
+
+    /** Forget the import target without touching any profile. */
+    private void clearImportTarget() {
+        importTargetProfile = null;
+        importTargetIsNew = false;
+    }
+
+    /**
+     * Terminal failure/cancel of an import that was aimed at a
+     * just-created profile: remove that empty profile again so a
+     * rejected package or a failed download never leaves an
+     * orphan behind (and never touches the current profile).
+     * No-op for imports into the current profile. UI thread.
+     */
+    private void rollbackImportTarget() {
+        Profiles.Profile target = importTargetProfile;
+        boolean wasNew = importTargetIsNew;
+        clearImportTarget();
+        if (!wasNew || target == null
+                || target.id.equals(current.id)
+                || profiles.byId(target.id) != target) {
+            return;
+        }
+        if (profiles.removeMetadataOnly(target)) {
+            final File doomed = profiles.profileDir(target.id);
+            Thread deleter = new Thread(() ->
+                    Profiles.deleteRecursive(doomed),
+                    "stardock-import-rollback");
+            deleter.setDaemon(true);
+            deleter.start();
+            log("import target profile rolled back " + target.id);
+        }
+        if (!destroyed) refreshGuide();
     }
 
     /** Set a dialog's dismiss listener without breaking the
@@ -3648,8 +3702,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // --------------------------------------------------------------- import
 
     private void showImportChooser() {
+        clearImportTarget();
         showSheet(getString(R.string.import_choose_title, displayName(current)),
-                null,
+                getString(R.string.import_wechat_guide),
                 new SheetItem("⬇", getString(R.string.import_from_file),
                         getString(R.string.import_desc_file), false,
                         this::pickImportFile),
@@ -3662,6 +3717,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void pickImportFile() {
+        clearImportTarget();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         // */* so HTML/ZIP/.stardock are always selectable in the
@@ -3690,6 +3746,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** Folder import via SAF document tree (design P0, iOS parity). */
     private void pickImportFolder() {
+        clearImportTarget();
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
@@ -3802,6 +3859,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** Clipboard import: URL -> link import, HTML -> paste import. */
     private void importFromClipboard() {
+        clearImportTarget();
         String text = null;
         try {
             ClipboardManager cm = (ClipboardManager)
@@ -3839,6 +3897,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void showPasteDialog(String prefill) {
+        clearImportTarget();
         if (prefill != null && prefill.length() > 256 * 1024) {
             Toast.makeText(this, R.string.import_too_large,
                     Toast.LENGTH_LONG).show();
@@ -3867,6 +3926,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void showUrlDialog() {
+        clearImportTarget();
         final EditText input = glassInput(getString(R.string.url_hint), false);
         input.setInputType(InputType.TYPE_TEXT_VARIATION_URI);
         builder()
@@ -3949,16 +4009,24 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     String type = conn.getContentType() == null
                             ? "" : conn.getContentType();
                     StagedImport staged = new StagedImport();
+                    staged.displayName = name;
                     staged.stardock =
-                            PackageManifest.isPackageFileName(name);
+                            QuickConnect.isStardockFileName(name);
                     try (InputStream in = conn.getInputStream()) {
                         staged.file = copyToImportTemp(in);
                     }
                     staged.archive = staged.stardock
                             || PackageManifest
                             .isArchiveFileName(name)
-                            || type.contains("zip")
-                            || hasZipMagic(staged.file);
+                            || type.contains("zip");
+                    // Name/MIME said nothing conclusive: let the
+                    // staged bytes decide (ZIP magic vs HTML
+                    // features), refusing anything else.
+                    staged.sniffArchive = !staged.archive;
+                    staged.sniffRefuseUnknown = staged.sniffArchive
+                            && !type.contains("html")
+                            && QuickConnect.fileKind(name, null)
+                                    != QuickConnect.FILE_HTML;
                     return staged;
                 }
                 throw new Exception("too many redirects");
@@ -3978,9 +4046,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         File file;
         boolean archive;
         boolean stardock;
-        /** Opaque name/MIME (share intents): decide archive vs
-         *  HTML from the staged bytes' ZIP magic. */
+        /** Sender's display name, for refusal messages. */
+        String displayName;
+        /** Opaque name/MIME (share intents, WeChat temp files):
+         *  decide archive vs HTML vs refuse from the staged
+         *  bytes (QuickConnect.sniffContentKind). */
         boolean sniffArchive;
+        /** Sniffed content that is neither ZIP nor HTML is
+         *  refused (opaque sender label) instead of imported
+         *  as a page. False when the name/MIME already said
+         *  HTML, so an odd-but-named .html still imports. */
+        boolean sniffRefuseUnknown;
     }
 
     private interface StageFetch {
@@ -3992,6 +4068,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void runImport(final String source, final ImportTask task) {
         if (isImporting()) {
+            rollbackImportTarget();
             Toast.makeText(this, R.string.importing,
                     Toast.LENGTH_SHORT).show();
             return;
@@ -4013,6 +4090,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void beginStagedImport(final String source,
                                    final StageFetch fetch) {
         if (isImporting()) {
+            rollbackImportTarget();
             Toast.makeText(this, R.string.importing,
                     Toast.LENGTH_SHORT).show();
             return;
@@ -4028,7 +4106,32 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
                 final StagedImport ready = staged;
                 if (ready.sniffArchive) {
-                    ready.archive = hasZipMagic(ready.file);
+                    // Content sniff (WeChat temp names / lost
+                    // extensions / octet-stream): ZIP magic ->
+                    // archive (manifest peek + package dialog
+                    // next), HTML features -> page, anything
+                    // else refused when the label was opaque.
+                    int sniffed = sniffStagedKind(ready.file);
+                    ready.archive = sniffed
+                            == QuickConnect.FILE_ARCHIVE;
+                    if (!ready.archive && ready.sniffRefuseUnknown
+                            && sniffed
+                                    != QuickConnect.FILE_HTML) {
+                        runOnUiThread(() -> {
+                            importing = false;
+                            deleteStaged(ready);
+                            rollbackImportTarget();
+                            if (destroyed) return;
+                            dialog.dismiss();
+                            log("sniff refused " + ready.displayName);
+                            Toast.makeText(this, getString(
+                                    R.string.unsupported_file,
+                                    String.valueOf(
+                                            ready.displayName)),
+                                    Toast.LENGTH_LONG).show();
+                        });
+                        return;
+                    }
                 }
                 if (!ready.archive) {
                     runOnUiThread(() -> {
@@ -4036,6 +4139,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         if (destroyed) {
                             importing = false;
                             deleteStaged(ready);
+                            rollbackImportTarget();
                             return;
                         }
                         executeImport(source, () -> {
@@ -4057,12 +4161,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     if (destroyed) {
                         importing = false;
                         deleteStaged(ready);
+                        rollbackImportTarget();
                         return;
                     }
                     if (peek.manifest == null) {
                         if (ready.stardock) {
                             importing = false;
                             deleteStaged(ready);
+                            rollbackImportTarget();
                             log("stardock without manifest refused");
                             Toast.makeText(this,
                                     R.string.pkg_no_manifest,
@@ -4079,6 +4185,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             currentVersionName())) {
                         importing = false;
                         deleteStaged(ready);
+                        rollbackImportTarget();
                         log("pkg minAppVersion refused "
                                 + peek.manifest.minAppVersion);
                         Toast.makeText(this, getString(
@@ -4096,6 +4203,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     importing = false;
                     activeImporter = null;
                     deleteStaged(failed);
+                    rollbackImportTarget();
                     if (destroyed) return;
                     dialog.dismiss();
                     log("import staging failed " + source + " "
@@ -4161,19 +4269,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         return temp;
     }
 
-    private static boolean hasZipMagic(File file) {
+    /** Sniff a staged file's first bytes: ZIP magic, HTML
+     *  features, or unknown (QuickConnect.sniffContentKind). */
+    private static int sniffStagedKind(File file) {
         try (InputStream in = new FileInputStream(file)) {
-            byte[] magic = new byte[4];
+            byte[] head = new byte[8192];
             int read = 0;
-            while (read < 4) {
-                int n = in.read(magic, read, 4 - read);
+            while (read < head.length) {
+                int n = in.read(head, read, head.length - read);
                 if (n < 0) break;
                 read += n;
             }
-            return read == 4 && magic[0] == 'P' && magic[1] == 'K'
-                    && magic[2] == 3 && magic[3] == 4;
+            return QuickConnect.sniffContentKind(head, read);
         } catch (Exception e) {
-            return false;
+            return QuickConnect.FILE_UNKNOWN;
         }
     }
 
@@ -4469,6 +4578,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             decided[0] = true;
             importing = false;
             deleteStaged(staged);
+            rollbackImportTarget();
             log("pkg import rejected " + manifest.name);
             Toast.makeText(this, R.string.import_cancelled,
                     Toast.LENGTH_SHORT).show();
@@ -4616,6 +4726,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (destroyed) {
                     importing = false;
                     deleteStaged(staged);
+                    rollbackImportTarget();
                     PackageCrypto.wipe(verifiedSecret);
                     if (verifiedKey != verifiedSecret) {
                         PackageCrypto.wipe(verifiedKey);
@@ -4692,6 +4803,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             decided[0] = true;
             importing = false;
             deleteStaged(staged);
+            rollbackImportTarget();
             log("pkg encrypted: key prompt cancelled");
             Toast.makeText(this, R.string.import_cancelled,
                     Toast.LENGTH_SHORT).show();
@@ -4723,6 +4835,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // clear the importing flag or the staged file.
             importing = false;
             deleteStaged(staged);
+            rollbackImportTarget();
         }
     }
 
@@ -4765,6 +4878,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (destroyed) {
             importing = false;
             deleteStaged(staged);
+            rollbackImportTarget();
             return;
         }
         if (uri == null) {
@@ -4798,6 +4912,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (destroyed) {
                     importing = false;
                     deleteStaged(staged);
+                    rollbackImportTarget();
                     return;
                 }
                 if (keyBytes == null || keyBytes.length == 0) {
@@ -4983,21 +5098,50 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         //noinspection ResultOfMethodCallIgnored
                         tempToDelete.delete();
                     }
+                    // Land in the import target: the current
+                    // profile, or the brand-new one a shared/
+                    // opened file defaulted to.
+                    final Profiles.Profile target = importTarget();
+                    final boolean intoOther = !target.id
+                            .equals(current.id);
+                    clearImportTarget();
                     if (destroyed) return;
                     dialog.dismiss();
-                    if (profiles.byId(current.id) == null) {
+                    if (profiles.byId(target.id) == null) {
                         log("import finished for removed profile");
                         return;
                     }
-                    profileIconCache.remove(current.id);
-                    current.entry = r.entry;
-                    current.pkg = r.manifest;
-                    if (r.manifest != null && current.name == null) {
-                        current.name = Profiles.normalizeName(
+                    profileIconCache.remove(target.id);
+                    target.entry = r.entry;
+                    target.pkg = r.manifest;
+                    if (r.manifest != null && target.name == null) {
+                        target.name = Profiles.normalizeName(
                                 r.manifest.name);
                     }
-                    current.updatedAt = System.currentTimeMillis();
+                    target.updatedAt = System.currentTimeMillis();
                     profiles.save();
+                    if (intoOther) {
+                        // New profile: its files are already in
+                        // its own directory; switching restarts
+                        // the process so WebView data (storage /
+                        // cookies / cache) is isolated too, and
+                        // lands straight on the imported site.
+                        suspendedStore.removeForProfile(target.id);
+                        suspendedSignature = "";
+                        refreshGuide();
+                        haptic(root, confirmHaptic());
+                        log("import ok " + source + " files="
+                                + r.fileCount + " entry=" + r.entry
+                                + " newProfile=" + target.id);
+                        Toast.makeText(this, getString(
+                                R.string.import_success,
+                                r.fileCount, r.entry),
+                                Toast.LENGTH_LONG).show();
+                        announce(getString(R.string.import_success,
+                                r.fileCount, r.entry));
+                        switchProfile(target);
+                        return;
+                    }
                     prefs.edit().remove(lastUrlKey())
                             .remove(suspendedKey()).commit();
                     // Importing over a profile invalidates its
@@ -5035,6 +5179,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         //noinspection ResultOfMethodCallIgnored
                         tempToDelete.delete();
                     }
+                    rollbackImportTarget();
                     if (destroyed) return;
                     dialog.dismiss();
                     log("import failed " + source + " " + e.getMessage());
@@ -5064,7 +5209,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private Importer newImporter() {
-        Importer importer = new Importer(profiles.profileDir(current.id));
+        Importer importer = new Importer(
+                profiles.profileDir(importTarget().id));
         activeImporter = importer;
         return importer;
     }
@@ -5100,7 +5246,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void importUri(final Uri uri) {
-        if (uri == null) return;
+        if (uri == null) {
+            rollbackImportTarget();
+            return;
+        }
+        if (isImporting()) {
+            rollbackImportTarget();
+            Toast.makeText(this, R.string.importing,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // Hold the importing flag across the async name/MIME
+        // query too: otherwise the user could switch/delete
+        // profiles (including the just-created import target)
+        // in the gap and the import would land elsewhere.
+        // Cleared on the UI thread right before the staged
+        // import re-acquires it synchronously.
+        importing = true;
         // ContentResolver queries are IPC to another app; a slow
         // or hostile provider must not ANR the main thread.
         Thread query = new Thread(() -> {
@@ -5113,8 +5275,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             final String fName = name;
             final String fMime = mime;
             runOnUiThread(() -> {
+                importing = false;
                 if (!destroyed) {
                     importUriResolved(uri, fName, fMime);
+                } else {
+                    rollbackImportTarget();
                 }
             });
         }, "stardock-import-query");
@@ -5125,39 +5290,36 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void importUriResolved(final Uri uri, String name,
                                    String mime) {
         if (SkillCenter.isSkillFileName(name)) {
+            rollbackImportTarget();
             handleSkillFileUri(uri);
             return;
         }
-        final String lower = name == null ? ""
-                : name.toLowerCase(Locale.ROOT);
-        int kind = QuickConnect.fileKind(lower, mime);
+        int kind = QuickConnect.fileKind(name, mime);
         if (kind == QuickConnect.FILE_UNKNOWN) {
+            rollbackImportTarget();
             log("unsupported file " + name);
             Toast.makeText(this, getString(R.string.unsupported_file, String.valueOf(name)),
                     Toast.LENGTH_LONG).show();
             return;
         }
-        if (kind == QuickConnect.FILE_HTML) {
-            runImport("file " + name, () -> {
-                try (InputStream in = getContentResolver().openInputStream(uri)) {
-                    if (in == null) throw new Exception("Cannot open file");
-                    return newImporter().importHtml(in);
-                }
-            });
-            return;
-        }
-        // ZIP / .stardock (or an opaque share label): stage to
-        // cache, peek manifest.json and confirm packages before
-        // importing (plain ZIP unchanged). Opaque files are
-        // sniffed by ZIP magic once staged, so a .stardock shared
-        // as octet-stream still gets its permission dialog.
-        final boolean sniff = kind == QuickConnect.FILE_SNIFF;
+        // Everything stages to cache first: ZIP / .stardock peek
+        // manifest.json and confirm packages before importing
+        // (plain ZIP unchanged), and anything whose label may
+        // lie (WeChat temp name, lost extension, octet-stream,
+        // even a .html that is really a package) is decided by
+        // content sniff once staged — ZIP magic + manifest peek
+        // for archives, HTML features for pages, refusal for
+        // the rest when the label was opaque.
+        final boolean archive = kind == QuickConnect.FILE_ARCHIVE;
         beginStagedImport("file " + name, () -> {
             StagedImport staged = new StagedImport();
-            staged.archive = !sniff;
-            staged.sniffArchive = sniff;
+            staged.displayName = name;
+            staged.archive = archive;
+            staged.sniffArchive = !archive;
+            staged.sniffRefuseUnknown =
+                    kind == QuickConnect.FILE_SNIFF;
             staged.stardock =
-                    PackageManifest.isPackageFileName(lower);
+                    QuickConnect.isStardockFileName(name);
             try (InputStream in =
                          getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new Exception("Cannot open file");
@@ -5350,14 +5512,97 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             handleSkillFileUri(uri);
             return;
         }
-        final Uri target = uri;
+        confirmIncomingImport(
+                getString(R.string.incoming_file_prompt,
+                        name, displayName(current)),
+                QuickConnect.suggestedProfileName(name),
+                () -> importUri(uri));
+    }
+
+    /**
+     * Confirmation for anything shared/opened into StarDock
+     * (file, link, HTML text, stardock:// import): the default
+     * (positive) action imports into a BRAND-NEW profile — name
+     * prefilled, editable — so an incoming file can never
+     * overwrite the current profile's site by accident.
+     * Replacing the current profile is the explicit secondary
+     * choice. The new profile is only created on tap, and a
+     * failed/cancelled import rolls it back
+     * (rollbackImportTarget); on success executeImport switches
+     * to it (process restart = isolated WebView data).
+     * .stardock packages still get their permission dialog
+     * inside the staged-import pipeline either way.
+     */
+    private void confirmIncomingImport(final String message,
+                                       String suggestedName,
+                                       final Runnable startImport) {
+        final EditText input = glassInput(
+                getString(R.string.profile_name_hint), false);
+        if (suggestedName != null && !suggestedName.isEmpty()) {
+            input.setText(suggestedName);
+            input.setSelection(suggestedName.length());
+        }
         builder()
-                .setMessage(getString(R.string.incoming_file_prompt,
-                        name, displayName(current)))
-                .setPositiveButton(R.string.import_action,
-                        (d, i) -> importUri(uri))
+                .setMessage(message)
+                .setView(padInput(input))
+                .setPositiveButton(
+                        R.string.incoming_new_profile_import,
+                        (d, i) -> {
+                            if (isImporting()) {
+                                Toast.makeText(this,
+                                        R.string.importing,
+                                        Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                            String name = input.getText() == null
+                                    ? "" : input.getText().toString();
+                            Profiles.Profile created =
+                                    profiles.create(name);
+                            if (created == null) {
+                                log("incoming new profile failed");
+                                Toast.makeText(this,
+                                        R.string.profile_create_failed,
+                                        Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                            importTargetProfile = created;
+                            importTargetIsNew = true;
+                            log("incoming import -> new profile "
+                                    + created.id);
+                            refreshGuide();
+                            startImport.run();
+                        })
+                .setNeutralButton(
+                        R.string.incoming_overwrite_current,
+                        (d, i) -> {
+                            if (isImporting()) {
+                                Toast.makeText(this,
+                                        R.string.importing,
+                                        Toast.LENGTH_LONG).show();
+                                return;
+                            }
+                            clearImportTarget();
+                            log("incoming import -> overwrite "
+                                    + "current profile");
+                            startImport.run();
+                        })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
+    }
+
+    /** Prefill name for a shared/deep-link URL import. */
+    private static String suggestedNameForUrl(String url) {
+        try {
+            Uri parsed = Uri.parse(url);
+            String segment = parsed.getLastPathSegment();
+            String name = QuickConnect.suggestedProfileName(
+                    segment == null ? "" : segment);
+            if (!name.isEmpty()) return name;
+            String host = parsed.getHost();
+            return host == null ? "" : host;
+        } catch (Throwable e) {
+            return "";
+        }
     }
 
     /** Shared text: deep link / URL / HTML code / plain text. */
@@ -5369,29 +5614,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             case QuickConnect.TEXT_URL: {
                 final String url = QuickConnect.firstHttpUrl(text);
                 log("incoming shared url");
-                builder()
-                        .setMessage(getString(
-                                R.string.incoming_text_url_prompt,
+                confirmIncomingImport(
+                        getString(R.string.incoming_text_url_prompt,
                                 truncateForDialog(url),
-                                displayName(current)))
-                        .setPositiveButton(R.string.import_action,
-                                (d, i) -> importFromUrl(url))
-                        .setNegativeButton(R.string.cancel, null)
-                        .show();
+                                displayName(current)),
+                        suggestedNameForUrl(url),
+                        () -> importFromUrl(url));
                 break;
             }
             case QuickConnect.TEXT_HTML: {
                 log("incoming shared html");
-                builder()
-                        .setMessage(getString(
-                                R.string.incoming_text_html_prompt,
-                                displayName(current)))
-                        .setPositiveButton(R.string.import_action,
-                                (d, i) -> runImport("share-text",
-                                        () -> newImporter()
-                                                .importPaste(text)))
-                        .setNegativeButton(R.string.cancel, null)
-                        .show();
+                confirmIncomingImport(
+                        getString(R.string.incoming_text_html_prompt,
+                                displayName(current)),
+                        getString(R.string.incoming_shared_html_name),
+                        () -> runImport("share-text",
+                                () -> newImporter()
+                                        .importPaste(text)));
                 break;
             }
             default:
@@ -5426,15 +5665,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 break;
             case "import": {
                 final String url = link.url;
-                builder()
-                        .setMessage(getString(
+                confirmIncomingImport(
+                        getString(
                                 R.string.incoming_deeplink_import_prompt,
                                 truncateForDialog(url),
-                                displayName(current)))
-                        .setPositiveButton(R.string.import_action,
-                                (d, i) -> importFromUrl(url))
-                        .setNegativeButton(R.string.cancel, null)
-                        .show();
+                                displayName(current)),
+                        suggestedNameForUrl(url),
+                        () -> importFromUrl(url));
                 break;
             }
             case "join":
