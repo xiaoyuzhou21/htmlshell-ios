@@ -2571,8 +2571,12 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
             [fm removeItemAtPath:full error:nil];
             continue;
         }
-        NSData *data = [NSData dataWithContentsOfFile:
-            [full stringByAppendingPathComponent:@"meta.json"]];
+        NSString *metaPath =
+            [full stringByAppendingPathComponent:@"meta.json"];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:metaPath
+                                                   error:nil];
+        NSData *data = attrs.fileSize <= 65536
+            ? [NSData dataWithContentsOfMappedFile:metaPath] : nil;
         NSDictionary *meta = data
             ? [NSJSONSerialization JSONObjectWithData:data
                                               options:0 error:nil]
@@ -8507,8 +8511,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         NSLocalizedString(@"⚠️ 较已导入版本新增权限：%@%@", nil),
                         [added componentsJoinedByString:@"、"],
                         addedSensitive
-                            ? NSLocalizedString(
-                                @"（含敏感权限，导入即授予，可在权限区随时撤销）", nil)
+                            ? NSLocalizedString(@"（含敏感权限，导入即授予，可在权限区随时撤销）", nil)
                             : @""]];
                 if (removed.count)
                     [lines addObject:[NSString stringWithFormat:
@@ -9563,7 +9566,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 @"siteTitle": HSSanitizedDisplayString(profile[@"siteTitle"], 120),
                 @"exportedAt": @(NSDate.date.timeIntervalSince1970),
                 @"storageExported": @NO,
-                @"storageNote": @"localStorage/IndexedDB/cookie 本体在 WKWebsiteDataStore 内，无可移植导出格式，未包含在本包",
+                @"storageNote": NSLocalizedString(@"localStorage/IndexedDB/cookie 本体在 WKWebsiteDataStore 内，无可移植导出格式，未包含在本包", nil),
                 @"format": @"htmlshell-backup-v1"};
             NSData *metaData = [NSJSONSerialization dataWithJSONObject:meta
                                                                options:0 error:nil];
@@ -12040,7 +12043,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                          message:reason.length ? reason
             : NSLocalizedString(@"作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。", nil)
                   preferredStyle:UIAlertControllerStyleAlert];
-    NSArray *choices = @[@"仅本次", @"本次运行", @"始终允许", @"拒绝"];
+    NSArray *choices = @[NSLocalizedString(@"仅本次", nil), NSLocalizedString(@"本次运行", nil), NSLocalizedString(@"始终允许", nil), NSLocalizedString(@"拒绝", nil)];
     for (NSInteger i = 0; i < choices.count; i++) {
         [alert addAction:[UIAlertAction
             actionWithTitle:NSLocalizedString(choices[i], nil)
@@ -12134,8 +12137,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [live[@"pkgNetworkAllowlist"] isKindOfClass:NSArray.class]
             ? live[@"pkgNetworkAllowlist"] : nil;
     [lines addObject:allowlist
-        ? [NSString stringWithFormat:NSLocalizedString(
-              @"联网范围：仅 %@", nil),
+        ? [NSString stringWithFormat:NSLocalizedString(@"联网范围：仅 %@", nil),
               [allowlist componentsJoinedByString:@"、"]]
         : NSLocalizedString(@"联网范围：任意服务器（未声明域名白名单）", nil)];
     UIAlertController *alert = [UIAlertController
@@ -12296,8 +12298,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                          message:live[@"pkgPermissionReasons"][perm]
                   preferredStyle:UIAlertControllerStyleActionSheet];
     NSArray *choices = on
-        ? @[@"撤销此权限", @"改为仅一次", @"改为本次运行", @"改为始终"]
-        : @[@"恢复此权限"];
+        ? @[NSLocalizedString(@"撤销此权限", nil), NSLocalizedString(@"改为仅一次", nil), NSLocalizedString(@"改为本次运行", nil), NSLocalizedString(@"改为始终", nil)]
+        : @[NSLocalizedString(@"恢复此权限", nil)];
     for (NSInteger i = 0; i < choices.count; i++) {
         [alert addAction:[UIAlertAction
             actionWithTitle:NSLocalizedString(choices[i], nil)

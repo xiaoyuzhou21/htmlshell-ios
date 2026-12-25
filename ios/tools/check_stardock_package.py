@@ -59,7 +59,7 @@ for needle, msg in (
     ('checkPackagePermission:@"microphone"', 'microphone gate'),
     ('checkPackagePermission:@"clipboard"', 'clipboard bridge gate'),
     ('checkPackagePermission:@"downloads"', 'downloads gate'),
-    ('checkPackagePermission:@"network"', 'network navigation gate'),
+    ('packageAllowsPermission:@"network"', 'network navigation gate'),
     ('checkPackagePermission:@"lan"', 'LAN bridge gate'),
     ('checkPackagePermissionWithAlert:@"lan"', 'LAN host/join UI gate'),
     ('Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock',
