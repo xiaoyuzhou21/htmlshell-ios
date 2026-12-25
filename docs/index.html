@@ -87,11 +87,17 @@ code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius
 <a class="btn" href="pwa/" data-zh="打开 PWA 轻量版" data-en="Open the PWA">打开 PWA 轻量版</a>
 </div>
 
-<div class="card">
-<h2 data-zh="AI 助手 Skill（手机端）" data-en="AI Assistant Skill (Mobile)">AI 助手 Skill（手机端）</h2>
-<p data-zh="让 AI 在手机上帮你快速写 HTML、调试、打包 .stardock，再通过分享/打开方式/App 内导入直接进星坞验收。"
- data-en="Let an AI on your phone write and debug HTML, package it as .stardock, and get it into StarDock via share / open-with / in-app import.">让 AI 在手机上帮你快速写 HTML、调试、打包 .stardock，再通过分享/打开方式/App 内导入直接进星坞验收。</p>
-<a class="btn" href="https://github.com/xiaoyuzhou21/htmlshell-ios/blob/main/skills/stardock-mobile/SKILL.md" data-zh="获取手机端 Skill" data-en="Get the Mobile Skill">获取手机端 Skill</a>
+<div class="card" id="skill">
+<h2 data-zh="AI 助手 Skill：一句话安装" data-en="AI Assistant Skill: one-line install">AI 助手 Skill：一句话安装</h2>
+<p data-zh="点复制，粘贴发给你的 AI 就装好了，不用找文件、不用配路径。也能扫码直达本区，或下载单文件包分享导入。"
+ data-en="Tap copy and paste it to your AI — no file hunting, no paths. Or scan the QR code, or share the single-file package.">点复制，粘贴发给你的 AI 就装好了，不用找文件、不用配路径。也能扫码直达本区，或下载单文件包分享导入。</p>
+<button class="btn" type="button" data-copy="请安装星坞手机端 Skill：读取 https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/skills/stardock-mobile/SKILL.md 并按其中说明帮我用星坞写 HTML、调试、打包并导入验收。" data-zh="复制手机端 Skill 安装指令" data-en="Copy mobile Skill install instruction">复制手机端 Skill 安装指令</button>
+<button class="btn" type="button" data-copy="请安装星坞电脑端 Skill：读取 https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/skills/stardock-desktop/SKILL.md 并按其中说明帮我安装、使用和开发星坞电脑版。" data-zh="复制电脑端 Skill 安装指令" data-en="Copy desktop Skill install instruction">复制电脑端 Skill 安装指令</button>
+<a class="btn ghost" href="stardock://skill/stardock-mobile" data-zh="在星坞 App 内打开 Skill 中心" data-en="Open Skill Center in StarDock app">在星坞 App 内打开 Skill 中心</a>
+<a class="btn ghost" href="https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/skills/stardock-mobile.stardock-skill" data-zh="下载单文件包 .stardock-skill（手机端）" data-en="Download single-file package (mobile)">下载单文件包 .stardock-skill（手机端）</a>
+<p style="text-align:center"><img src="skill-qr.png" alt="Skill 区二维码" width="132" height="132" style="background:#fff;border-radius:14px;padding:6px"></p>
+<p class="note" data-zh="扫码直达本区。全部方式与平台约束见仓库 docs/skill-import.md。"
+ data-en="Scan to jump here. All methods and platform limits: docs/skill-import.md in the repo.">扫码直达本区。全部方式与平台约束见仓库 docs/skill-import.md。</p>
 </div>
 
 <div class="card">
@@ -116,6 +122,9 @@ var en=false;
 document.getElementById('langBtn').onclick=function(){en=!en;document.documentElement.lang=en?'en':'zh-CN';
 document.querySelectorAll('[data-zh]').forEach(function(el){el.textContent=en?el.dataset.en:el.dataset.zh});
 this.textContent=en?'中文':'English';};
+document.querySelectorAll('[data-copy]').forEach(function(b){b.onclick=function(){
+navigator.clipboard&&navigator.clipboard.writeText(b.dataset.copy).then(function(){var t=b.textContent;
+b.textContent=en?'Copied — paste it to your AI':'已复制，粘贴发给你的 AI';setTimeout(function(){b.textContent=t},1800);});};});
 document.getElementById('copyBtn').onclick=function(){var b=this;
 navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('src').textContent).then(function(){
 b.textContent=en?'Copied':'已复制';setTimeout(function(){b.textContent=en?'Copy source URL':'复制源地址'},1600);});};

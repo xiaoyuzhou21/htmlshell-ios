@@ -132,7 +132,11 @@ assets/    README 头图、社交预览与真实运行渲染图
 - **电脑端**：安装放行、导入运行、手机界面模拟、局域网联机开发与排障。
   见 [skills/stardock-desktop/SKILL.md](skills/stardock-desktop/SKILL.md)。
 
-下载后放入你的 AI 助手技能目录即可调用。
+**最便捷：一句话安装**——安装页 https://xiaoyuzhou21.github.io/htmlshell-ios/#skill
+点「复制安装指令」，粘贴发给你的 AI 即装；也可扫码直达、下载单文件包
+[stardock-mobile.stardock-skill](skills/stardock-mobile.stardock-skill) /
+[stardock-desktop.stardock-skill](skills/stardock-desktop.stardock-skill) 分享导入，
+或在星坞 App 内 Skill 中心一键复制/分享。全部方式见 [docs/skill-import.md](docs/skill-import.md)。
 
 ## 快速导入与连接方式
 
