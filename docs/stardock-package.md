@@ -29,7 +29,7 @@ my-app.stardock (ZIP)
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `formatVersion` | 整数 | 是 | 格式版本，当前 `1` |
+| `formatVersion` | 整数 | 是 | 格式版本：普通包 `1`；加密包 `2`（仅官方精选，见 [package-encryption.md](package-encryption.md)） |
 | `id` | 字符串 | 否 | 反域名唯一标识，如 `com.example.myapp` |
 | `name` | 字符串 | 是 | 应用名称（≤ 60 字符） |
 | `version` | 字符串 | 否 | 应用版本，如 `1.0.0` |
@@ -46,6 +46,7 @@ my-app.stardock (ZIP)
 | `sha256` | 字符串 | 否 | 内容哈希（算法同 `provenance.packageSha256`，见下） |
 | `signature` | 字符串 | 否 | 作者签名（可选，防冒充；v1 仅预留字段） |
 | `provenance` | 对象 | 否（推荐） | 溯源信息：作者/来源/时间/内容哈希，见下节 |
+| `encryption` | 对象 | 否 | 加密字段，仅官方精选包启用、普通包不加密不设限，见 [package-encryption.md](package-encryption.md) |
 
 ### permissions 枚举
 
@@ -95,6 +96,7 @@ my-app.stardock (ZIP)
 | `sharedAt` | 字符串 | 最近一次分享时间，ISO 8601 带时区 |
 | `packageSha256` | 字符串 | 内容哈希，64 位小写十六进制，算法见下 |
 | `parentSha256` | 字符串 | 派生/上一版包的 `packageSha256`，可选，用于版本谱系 |
+| `distributionId` | 字符串 | 加密分发指纹，32 位小写十六进制，每份分发包唯一，由 `--encrypt` 生成，与 `encryption.watermark.distributionId` 必须一致 |
 
 `source` 枚举：`app`（星坞 App 内打包/分享导出，也可写更具体的
 `stardock-desktop` / `stardock-ios` / `stardock-android`）·

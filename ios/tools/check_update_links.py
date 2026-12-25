@@ -27,8 +27,8 @@ def check(cond, msg):
 
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
-check(info.get('CFBundleShortVersionString') == '3.10.0'
-      and info.get('CFBundleVersion') == '3100', 'version 3.10.0 (3100)')
+check(info.get('CFBundleShortVersionString') == '3.10.1'
+      and info.get('CFBundleVersion') == '3101', 'version 3.10.1 (3101)')
 
 URLS = [
     'https://github.com/xiaoyuzhou21/htmlshell-ios',
@@ -157,7 +157,7 @@ def ios_asset_version(assets):
 check(compare('3.6.1', '3.6.1') == 0, 'mirror: equal versions')
 check(compare('3.6', '3.6.0') == 0, 'mirror: missing segment = 0')
 check(compare('3.6.1', '3.6') > 0, 'mirror: 3.6.1 > 3.6')
-check(compare('3.10.0', '3.9.9') > 0, 'mirror: numeric, not lexical')
+check(compare('3.10.1', '3.9.9') > 0, 'mirror: numeric, not lexical')
 check(compare('v3.7.0', '3.6.1') > 0, 'mirror: tag v-prefix stripped')
 check(components('abc') is None and components('3..1') is None,
       'mirror: unparseable versions rejected')

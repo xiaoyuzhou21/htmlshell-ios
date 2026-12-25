@@ -13,7 +13,7 @@
   <!-- 左侧：配置列表 + 导入 -->
   <aside id="sidebar" class="glass-soft">
     <header class="brand">
-      <img class="brand-icon" src="../assets/icon.png" alt="">
+      <img class="brand-icon" src="../assets/icon.png" alt="" decoding="async">
       <div>
         <div class="eyebrow">STARDOCK</div>
         <h1 data-i18n="myDock">我的星坞</h1>
@@ -84,7 +84,7 @@
     <section id="stage-wrap">
       <div id="stage"></div>
       <div id="stage-empty" class="stage-empty">
-        <img src="../assets/icon.png" alt="" class="empty-star">
+        <img src="../assets/icon.png" alt="" class="empty-star" decoding="async">
         <h2 id="stage-empty-title"></h2>
         <p id="stage-empty-body"></p>
         <button id="btn-stage-empty" class="btn btn-primary"></button>
@@ -246,6 +246,13 @@
     </div>
     <div id="dp-phones" class="lan-rooms"></div>
     <label class="check"><input type="checkbox" id="dp-hot"><span data-i18n="devPushHot">热同步</span></label>
+    <div class="lan-manual-row">
+      <button id="btn-dp-export" class="btn btn-glass" data-i18n="devPushExport">导出 .stardock 包</button>
+    </div>
+    <label class="check field-check"><input type="checkbox" id="dp-encrypt">
+      <span><span data-i18n="devPushEncrypt">官方精选加密（AES-256-GCM，生成 .key 密钥文件）</span>
+      <small data-i18n="devPushEncryptHint">仅官方精选包需要；普通自用/分享不要勾选，不加密不设限。加密包导入时须提供 .key/密钥码。</small></span>
+    </label>
     <div class="lan-manual-row">
       <button id="btn-dp-qr" class="btn btn-glass" data-i18n="devPushQr">生成扫码导入二维码</button>
       <span id="dp-qr-exp" class="hint"></span>

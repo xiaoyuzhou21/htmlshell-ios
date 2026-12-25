@@ -443,4 +443,18 @@
     <string name="skill_import_failed">Cannot import this Skill package: %1$s</string>
     <string name="pkg_provenance">Source: %1$s · Shared by: %2$s · %3$s · Hash %4$s</string>
     <string name="pkg_provenance_unknown">Source: unknown (legacy package, no provenance)</string>
+    <string name="pkg_encrypted_title">Official encrypted package</string>
+    <string name="pkg_encrypted_desc">Contents are encrypted; importing needs the licence key (.key file or key code), stored bound to this device. Ordinary self-made/shared packages are not encrypted and are not restricted.</string>
+    <string name="pkg_key_title">Enter licence key</string>
+    <string name="pkg_key_body">“%1$s” is an official encrypted package and this device has no licence key for it yet. Paste the key code or choose the .key file. The key is stored only on this device (Android Keystore-bound) and will not work when copied elsewhere.</string>
+    <string name="pkg_key_hint">Paste key code</string>
+    <string name="pkg_key_pick_file">Choose .key file</string>
+    <string name="pkg_key_invalid">Wrong key, or this package is damaged / not licensed for this device. Your existing site is untouched; check the key and retry.</string>
+    <string name="pkg_key_invalidated">The licence stored on this device is no longer valid (keys are bound to their original device and do not survive copying). Please provide the .key file or key code again.</string>
+    <string name="pkg_key_required">This is an official encrypted package and this device has no licence key for it. Import it manually and provide the .key file or key code first.</string>
+    <string name="pkg_key_picker_failed">Could not open the file picker; paste the key code instead.</string>
+    <string name="pkg_encryption_unsupported">This package uses an unsupported encryption scheme. Please update StarDock and retry.</string>
+    <string name="pkg_encryption_invalid">This package\'s encryption metadata is invalid and it cannot be imported.</string>
+    <string name="pkg_device_mismatch">This licence was issued for a different device and does not work here. Ask the author to re-issue it for this device\'s fingerprint.</string>
+    <string name="pkg_device_fingerprint">This device fingerprint (give it to the author for licensing): %1$s</string>
 </resources>

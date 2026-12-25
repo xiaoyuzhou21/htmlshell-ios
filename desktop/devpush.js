@@ -17,6 +17,7 @@ const crypto = require('crypto');
 const zlib = require('zlib');
 const { crc32, listEntries, extractEntry } = require('./zip.js');
 const provenance = require('./provenance.js');
+const cryptoPkg = require('./crypto-package.js');
 
 const SERVICE = '_stardock-dev._tcp.local';
 const MAX_SIZE = 200 * 1024 * 1024;
@@ -66,8 +67,13 @@ function zipStore(entries) { // entries: [{name, data:Buffer}]
     if (e.data.length > 0xffffffff) throw new Error('单文件过大（>4GB）：' + e.name);
     const crc = crc32(e.data);
     let method = 8, body;
-    try { body = zlib.deflateRawSync(e.data, { level: 6 }); } catch (_) { method = 0; body = e.data; }
-    if (body.length >= e.data.length) { method = 0; body = e.data; }
+    // 密文/已压缩媒体 deflate 无收益纯耗 CPU，直接 store
+    if (e.store || /\.(enc|png|jpe?g|gif|webp|avif|mp4|mov|mp3|ogg|woff2?|zip|gz)$/i.test(e.name)) {
+      method = 0; body = e.data;
+    } else {
+      try { body = zlib.deflateRawSync(e.data, { level: 6 }); } catch (_) { method = 0; body = e.data; }
+      if (body.length >= e.data.length) { method = 0; body = e.data; }
+    }
     const head = Buffer.alloc(30);
     head.writeUInt32LE(0x04034b50, 0); head.writeUInt16LE(20, 4); head.writeUInt16LE(0x800, 6);
     head.writeUInt16LE(method, 8); head.writeUInt32LE(crc, 14);
@@ -135,6 +141,11 @@ function titleOf(html, fallback) {
  * 默认注入 manifest.provenance 溯源信息（见 provenance.js，
  * source 固定 "stardock-desktop"）；opts.provenance === false 时跳过
  * （仅供内部/测试造旧包）。opts: {author, sharedBy, sharedAt, projectId}
+ * 加密（仅官方精选包，默认关，普通自用/分享不加密不设限）：
+ * opts.encrypt=true 生成新密钥，或 {key:Buffer} 指定密钥；内容逐文件
+ * AES-256-GCM 加密为 .enc（见 crypto-package.js），结果附
+ * encryption:{keyId, keyCode, keyFile} 供导出 .key。源本身是加密包时
+ * 须 opts.decryptionKey 才能重打包，否则明确报错不透传密文。
  */
 function packProject(sourcePath, opts) {
   opts = opts || {};
@@ -159,11 +170,56 @@ function packProject(sourcePath, opts) {
     if (st.size > maxSize) throw new Error('HTML 超过 ' + Math.round(maxSize / 1048576) + 'MB 上限');
     entries = [{ name: 'index.html', data: fs.readFileSync(sourcePath) }];
   } else throw new Error('只支持 HTML / ZIP / 文件夹 / .stardock');
+  let existing = entries.find((e) => e.name.replace(/^\.\//, '') === 'manifest.json');
+  if (existing && existing.data.length <= 1024 * 1024) { try { manifest = JSON.parse(existing.data.toString('utf8')); } catch (_) {} }
+  let manifestDirty = false;
+  // 源是加密包：有密钥先解密回逻辑文件再打包；无密钥不透传/不转发密文。
+  // 双格式兼容：tools 分块（formatVersion=2）与 .enc 单文件（=1）。
+  if (manifest && typeof manifest === 'object' && !Array.isArray(manifest) &&
+      manifest.encryption != null) {
+    const enc = cryptoPkg.parseEncryption(manifest.encryption, manifest);
+    if (!opts.decryptionKey) {
+      throw cryptoPkg.keyRequiredError(cryptoPkg.vaultIdOf(enc));
+    }
+    cryptoPkg.assertKey(opts.decryptionKey);
+    if (enc.format === 'chunked') {
+      cryptoPkg.validateChunkedEntries(enc,
+        entries.map((e) => e.name.replace(/^\.\//, '')));
+      const cek = cryptoPkg.unwrapContentKey(enc, manifest.id || null,
+        opts.decryptionKey, opts.deviceFingerprint);
+      entries = entries.map((e) => {
+        const rel = e.name.replace(/^\.\//, '');
+        if (rel === 'manifest.json' || enc.plainFiles.includes(rel)) {
+          return { name: rel, data: e.data };
+        }
+        return { name: rel, data: cryptoPkg.decryptChunkedFile(
+          cek, enc, rel, enc.encryptedFiles.indexOf(rel), e.data) };
+      });
+      manifest.formatVersion = 1;
+      if (manifest.provenance && typeof manifest.provenance === 'object') {
+        delete manifest.provenance.distributionId;
+      }
+    } else {
+      if (enc.keyId && cryptoPkg.keyIdOf(opts.decryptionKey) !== enc.keyId) {
+        throw cryptoPkg.wrongKeyError();
+      }
+      cryptoPkg.validateEncryptedEntries(
+        entries.map((e) => ({ name: e.name.replace(/^\.\//, ''), size: e.data.length })));
+      entries = entries.map((e) => {
+        const rel = e.name.replace(/^\.\//, '');
+        return rel === 'manifest.json'
+          ? { name: rel, data: e.data }
+          : { name: cryptoPkg.logicalEntryName(rel),
+              data: cryptoPkg.decryptBuffer(opts.decryptionKey, e.data) };
+      });
+    }
+    delete manifest.encryption;
+    manifestDirty = true;
+    existing = entries.find((e) => e.name === 'manifest.json');
+  }
   const names = entries.map((e) => e.name);
   const entry = pickEntry(names);
   if (!entry) throw new Error('没有找到 HTML 入口文件');
-  const existing = entries.find((e) => e.name.replace(/^\.\//, '') === 'manifest.json');
-  if (existing && existing.data.length <= 1024 * 1024) { try { manifest = JSON.parse(existing.data.toString('utf8')); } catch (_) {} }
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
     const entryData = entries.find((e) => e.name === entry).data.toString('utf8');
     manifest = {
@@ -175,19 +231,74 @@ function packProject(sourcePath, opts) {
       lan: { supported: /StarDockLAN/.test(entryData), protocol: 1 }
     };
   }
-  if (opts.provenance === false) {
-    if (!existing) {
-      entries.unshift({ name: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2)) });
+  // 官方精选加密（默认关，普通自用/分享不加密）：默认产出 tools 分块
+  // 格式（docs/package-encryption.md，formatVersion=2，每份分发包随机
+  // CEK/secret/distributionId + 水印）；opts.encryptFormat='enc' 产出
+  // .enc 单文件格式。provenance 哈希覆盖密文条目，无密钥也可校验完整性。
+  let encInfo = null;
+  if (opts.encrypt) {
+    if (opts.encryptFormat === 'enc') {
+      const encKey = Buffer.isBuffer(opts.encrypt) ? opts.encrypt
+        : Buffer.isBuffer(opts.encrypt.key) ? opts.encrypt.key
+        : cryptoPkg.generateKey();
+      cryptoPkg.assertKey(encKey);
+      manifest.formatVersion = 1;
+      manifest.encryption = cryptoPkg.encryptionField(encKey);
+      entries = cryptoPkg.encryptEntries(entries, encKey)
+        .map((e) => (e.name === 'manifest.json' ? e : Object.assign({ store: true }, e)));
+      encInfo = {
+        format: 'enc', keyId: cryptoPkg.keyIdOf(encKey), distributionId: null,
+        keyCode: cryptoPkg.formatKeyCode(encKey),
+        keyFile: cryptoPkg.formatKeyFile(encKey, { name: manifest.name || baseName })
+      };
+    } else {
+      const bindingType = opts.bindDevice ? 'device' : 'key-file';
+      const sealed = cryptoPkg.encryptEntriesChunked(entries, {
+        packageId: manifest.id || null,
+        plainFiles: opts.plainFiles || [],
+        bindingType,
+        deviceFingerprint: opts.bindDevice || undefined
+      });
+      manifest.formatVersion = 2;
+      manifest.encryption = sealed.encryption;
+      entries = sealed.entries;
+      encInfo = {
+        format: 'chunked',
+        keyId: sealed.distributionId,
+        distributionId: sealed.distributionId,
+        keyCode: cryptoPkg.formatKeyCode(sealed.licenseSecret),
+        keyFile: cryptoPkg.formatToolsKeyFile(sealed.licenseSecret, {
+          packageId: manifest.id || null,
+          distributionId: sealed.distributionId,
+          bindingType,
+          fingerprintHash: bindingType === 'device'
+            ? cryptoPkg.deviceFingerprintHash(opts.bindDevice) : null
+        })
+      };
     }
+  } else if (manifest.encryption != null) {
+    delete manifest.encryption; // 明文打包不残留加密声明（源解密后已删，双保险）
+    if (manifest.formatVersion === 2) manifest.formatVersion = 1;
+  }
+  if (opts.provenance === false) {
+    const manData = Buffer.from(JSON.stringify(manifest, null, 2));
+    const idx = entries.findIndex((e) => e.name.replace(/^\.\//, '') === 'manifest.json');
+    if (idx >= 0 && (encInfo || manifestDirty)) {
+      entries[idx] = { name: 'manifest.json', data: manData };
+    } else if (idx < 0) entries.unshift({ name: 'manifest.json', data: manData });
   } else {
     const injected = provenance.injectProvenance(entries, manifest, {
       author: opts.author, sharedBy: opts.sharedBy,
-      sharedAt: opts.sharedAt, source: provenance.SOURCE_DESKTOP, entry
+      sharedAt: opts.sharedAt, source: provenance.SOURCE_DESKTOP, entry,
+      distributionId: encInfo ? encInfo.distributionId : undefined
     });
     entries = injected.entries;
     manifest = injected.manifest;
   }
-  return finish(zipStore(entries), manifest, manifest.name || baseName, sourcePath, opts, maxSize);
+  const result = finish(zipStore(entries), manifest,
+    manifest.name || baseName, sourcePath, opts, maxSize);
+  if (encInfo) result.encryption = encInfo;
+  return result;
 }
 function finish(buffer, manifest, name, sourcePath, opts, maxSize) {
   if (buffer.length > (maxSize || MAX_SIZE)) throw new Error('包超过 ' + Math.round((maxSize || MAX_SIZE) / 1048576) + 'MB 上限');

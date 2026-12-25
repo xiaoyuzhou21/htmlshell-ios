@@ -3,9 +3,11 @@
     <cloud-backup>
         <exclude domain="file" path="suspended/" />
         <exclude domain="file" path="suspended.json" />
+        <exclude domain="sharedpref" path="stardock_pkg_keys.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="suspended/" />
         <exclude domain="file" path="suspended.json" />
+        <exclude domain="sharedpref" path="stardock_pkg_keys.xml" />
     </device-transfer>
 </data-extraction-rules>

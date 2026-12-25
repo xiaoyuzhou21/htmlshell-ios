@@ -452,3 +452,35 @@ Self-check log screenshot / 自检日志截图:
 - [ ] (1.6 回归) 1.6 覆盖安装 1.5.1 数据保留；导入/多开/挂起/
       屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps
       data; no regressions
+
+## 1.8.2 官方精选加密包与性能 / Encrypted official packages & performance
+
+- [ ] (1.8.2 加密·.enc) 导入 .enc 格式官方包：先弹权限确认（含
+  「官方精选加密包」行），确认后弹密钥窗；粘贴 SDKEY1- 密钥码或
+  选择 .key 文件均可导入并打开；输错密钥明确报错且可重试（不用
+  重新选包），原站点完好 / .enc package: permission confirm with
+  encrypted row, then key prompt; SDKEY1 code and .key file both
+  import; wrong key errors and retries without re-picking
+- [ ] (1.8.2 加密·分块) 用 tools/pack-stardock --encrypt 打的包
+  （formatVersion 2）导入：.key 文件可解、内容完整、水印保留；
+  --plain 图标在确认窗可见 / Chunked tools package imports with
+  its .key, contents intact, plain icon previewed
+- [ ] (1.8.2 密钥绑定) 同机再次导入同一加密包免输密钥；把包复制
+  到另一台设备导入会提示本机无授权并要求提供密钥；清数据/卸载
+  后密钥失效需重输 / Same device re-import needs no key; another
+  device is told the licence is not there; clear-data/uninstall
+  invalidates the stored key
+- [ ] (1.8.2 设备绑定) --bind-device 按本机指纹（密钥窗内显示）
+  签发的包本机可解；绑定其他设备的包明确提示「发给另一台设备」
+  / Device-bound package opens only on its device, with a clear
+  mismatch message elsewhere
+- [ ] (1.8.2 普通包) 普通 ZIP/.stardock/HTML 导入与以前完全一致，
+  不弹密钥窗、不设限 / Plain packages import exactly as before,
+  no key prompt, no restrictions
+- [ ] (1.8.2 性能) 冷启动落主页流畅；坞展开玻璃观感不降级且无
+  明显掉帧；导入多文件 ZIP 进度正常；配置列表/挂起预览滚动
+  流畅 / Cold start, dock glass, many-file import and list
+  scrolling stay smooth
+- [ ] (1.8.2 回归) 1.8.2 覆盖安装 1.8.1 数据保留；导入/多开/
+  挂起/屏幕适配/局域网联机/悬浮坞无回归 / Overlay install keeps
+  data; no regressions

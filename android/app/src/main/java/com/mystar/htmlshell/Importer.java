@@ -16,7 +16,9 @@ import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.ArrayDeque;
 import java.util.Enumeration;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Locale;
 import java.util.Set;
 import java.util.zip.CRC32;
@@ -68,6 +70,12 @@ public class Importer {
     /** Free-space re-check cadence inside one big entry. */
     private static final long SPACE_CHECK_EVERY_BYTES =
             16L * 1024 * 1024;
+    /** 1.8.2 perf: getUsableSpace() is a syscall; checking it for
+     *  every one of up to 20000 entries measurably slowed many-
+     *  small-file imports. Entry-count cadence + the byte cadence
+     *  above still bounds how far past the reserve we can write
+     *  (64 entries, and the 16MB in-entry check, worst case). */
+    private static final int SPACE_CHECK_EVERY_ENTRIES = 64;
 
     private volatile boolean cancelled = false;
 
@@ -193,10 +201,73 @@ public class Importer {
             } catch (IllegalArgumentException e) {
                 throw new IOException(e.getMessage());
             }
-            if (peek.manifest.entry != null
+            if (peek.manifest.isChunkedEncrypted()) {
+                // Chunked tools format: every content file is
+                // classified encrypted/plain in the manifest, and
+                // every classified path exists. Unclassified files
+                // are refused (they would bypass the encryption
+                // the user was told about).
+                Set<String> classified = new HashSet<>();
+                classified.addAll(
+                        peek.manifest.encEncryptedFiles);
+                classified.addAll(peek.manifest.encPlainFiles);
+                for (String classifiedName : classified) {
+                    if (!names.contains(classifiedName)) {
+                        throw new IOException(
+                                PackageCrypto.ERR_ENC_INVALID);
+                    }
+                }
+                for (String name : names) {
+                    if (PackageManifest.MANIFEST_NAME.equals(name)
+                            || name.startsWith("__MACOSX/")
+                            || name.endsWith("/.DS_Store")
+                            || name.equals(".DS_Store")
+                            || name.endsWith("/")) {
+                        continue;
+                    }
+                    if (!classified.contains(name)) {
+                        throw new IOException(
+                                PackageCrypto.ERR_ENC_INVALID);
+                    }
+                }
+                if (peek.manifest.entry != null
+                        && !names.contains(peek.manifest.entry)) {
+                    throw new IOException("PKG_ENTRY_MISSING");
+                }
+            } else if (peek.manifest.isEncrypted()) {
+                // Official encrypted package: content lives under
+                // "<logical>.enc". The declared entry/icon are
+                // logical names, so validate against logical names
+                // (a plain preview icon is also fine). A logical
+                // collision (index.html AND index.html.enc) would
+                // make the installed file ambiguous: refuse.
+                Set<String> logicalKeys = new HashSet<>();
+                boolean anyEncrypted = false;
+                for (String name : names) {
+                    if (PackageCrypto.isEncryptedEntry(name)) {
+                        anyEncrypted = true;
+                    }
+                    String logical = PackageCrypto.logicalName(name);
+                    if (!logicalKeys.add(duplicateKey(logical))) {
+                        throw new IOException("PKG_DUPLICATE_ENTRY");
+                    }
+                }
+                if (!anyEncrypted) {
+                    throw new IOException(
+                            PackageCrypto.ERR_ENC_INVALID);
+                }
+                if (peek.manifest.entry != null
+                        && !names.contains(peek.manifest.entry)
+                        && !names.contains(peek.manifest.entry
+                                + PackageCrypto.ENC_SUFFIX)) {
+                    throw new IOException("PKG_ENTRY_MISSING");
+                }
+            } else if (peek.manifest.entry != null
                     && !names.contains(peek.manifest.entry)) {
                 throw new IOException("PKG_ENTRY_MISSING");
             }
+            // Plain icon only: an encrypted icon cannot be shown
+            // before the licence key is supplied (placeholder then).
             if (peek.manifest.icon != null
                     && names.contains(peek.manifest.icon)) {
                 ZipEntry iconEntry = zip.getEntry(
@@ -449,6 +520,75 @@ public class Importer {
     }
 
     /**
+     * Check a licence key against the smallest .enc entry without
+     * importing anything: stream-decrypt it into a null sink (tag
+     * verification is the check). Lets the UI reject a wrong key /
+     * a key bound to another device and re-prompt, instead of
+     * burning the whole import. Returns false on any mismatch;
+     * a package with no .enc entry is not verifiable (false).
+     */
+    public static boolean verifyPackageKey(File archive,
+                                           PackageManifest manifest,
+                                           byte[] key) {
+        if (manifest == null || !manifest.isEncrypted()
+                || key == null) {
+            return false;
+        }
+        try (ZipFile zip = new ZipFile(archive, zipCharset())) {
+            ZipEntry smallest = null;
+            Enumeration<? extends ZipEntry> entries = zip.entries();
+            int seen = 0;
+            while (entries.hasMoreElements()) {
+                ZipEntry e = entries.nextElement();
+                if (++seen > MAX_ZIP_ENTRIES) return false;
+                String name = e.getName().replace('\\', '/');
+                boolean candidate = manifest.isChunkedEncrypted()
+                        ? manifest.encEncryptedFiles.contains(name)
+                        : PackageCrypto.isEncryptedEntry(name);
+                if (e.isDirectory() || !candidate) {
+                    continue;
+                }
+                if (smallest == null
+                        || e.getSize() < smallest.getSize()) {
+                    smallest = e;
+                }
+            }
+            if (smallest == null) return false;
+            InputStream raw = zip.getInputStream(smallest);
+            if (raw == null) return false;
+            try (InputStream in = new BufferedInputStream(
+                    raw, BUFFER_BYTES)) {
+                if (manifest.isChunkedEncrypted()) {
+                    String name = smallest.getName()
+                            .replace('\\', '/');
+                    PackageCrypto.decryptChunkedStream(in,
+                            nullSink(), key, manifest, name,
+                            manifest.encEncryptedFiles.indexOf(name),
+                            null);
+                    return true;
+                }
+                PackageCrypto.decryptStream(in,
+                        nullSink(), key, manifest.encAad, null);
+            }
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    private static java.io.OutputStream nullSink() {
+        return new java.io.OutputStream() {
+            @Override
+            public void write(int b) {
+            }
+
+            @Override
+            public void write(byte[] b, int off, int len) {
+            }
+        };
+    }
+
+    /**
      * ZIP / .stardock import from a file, extracting via the
      * central directory — the same view peekPackage confirmed.
      * When a confirmed package manifest is given, the extracted
@@ -460,6 +600,26 @@ public class Importer {
     public Result importZipFile(File archive, Progress progress,
                                 PackageManifest manifest)
             throws IOException {
+        return importZipFile(archive, progress, manifest, null);
+    }
+
+    /**
+     * As above, with the licence key for an encrypted official
+     * package (null for plain packages, which are never gated).
+     * .enc entries are stream-decrypted into staging under their
+     * logical names; a wrong key fails the whole import and
+     * staging is discarded, previous site untouched.
+     */
+    public Result importZipFile(File archive, Progress progress,
+                                PackageManifest manifest,
+                                byte[] packageKey)
+            throws IOException {
+        boolean encrypted = manifest != null
+                && manifest.isEncrypted();
+        if (encrypted && (packageKey == null
+                || packageKey.length != PackageCrypto.KEY_BYTES)) {
+            throw new IOException(PackageCrypto.ERR_KEY_REQUIRED);
+        }
         File staging = freshStaging();
         String stagingCanon = staging.getCanonicalPath();
         int count = 0;
@@ -467,7 +627,15 @@ public class Importer {
         long compressedTotal = 0;
         int entriesSeen = 0;
         Set<String> seenKeys = new HashSet<>();
-        Set<String> madeDirs = new HashSet<>();
+        // 1.8.2 perf: canonical-path cache per directory. The old
+        // code called getCanonicalPath() (filesystem round-trip)
+        // for every entry; staging is fresh and we create every
+        // directory ourselves (zip symlinks are extracted as plain
+        // files, never as links), so verifying each directory once
+        // + the safe-relative-path check on the full logical name
+        // gives the same traversal guarantee.
+        Map<String, String> dirCanon = new HashMap<>();
+        int entriesSinceSpaceCheck = SPACE_CHECK_EVERY_ENTRIES;
         byte[] buf = new byte[BUFFER_BYTES];
         try (ZipFile zip = new ZipFile(archive, zipCharset())) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
@@ -483,39 +651,66 @@ public class Importer {
                         || name.equals(".DS_Store")) {
                     continue;
                 }
-                if (!isSafeRelativePath(name)) {
+                // Encrypted official package: "x.js.enc" installs
+                // as "x.js". Plain packages keep every name as-is
+                // (a stray .enc file in a plain ZIP is just a file).
+                boolean chunked = encrypted
+                        && manifest.isChunkedEncrypted();
+                boolean encEntry = encrypted && (chunked
+                        ? manifest.encEncryptedFiles.contains(name)
+                        : PackageCrypto.isEncryptedEntry(name));
+                if (chunked && !entry.isDirectory()
+                        && !PackageManifest.MANIFEST_NAME.equals(name)
+                        && !encEntry
+                        && !manifest.encPlainFiles.contains(name)) {
+                    throw new IOException(
+                            PackageCrypto.ERR_ENC_INVALID);
+                }
+                String logical = encEntry && !chunked
+                        ? PackageCrypto.logicalName(name) : name;
+                final int chunkedFileIndex = encEntry && chunked
+                        ? manifest.encEncryptedFiles.indexOf(name)
+                        : -1;
+                if (!isSafeRelativePath(logical)) {
                     throw new IOException(
                             "Blocked unsafe path in ZIP: " + name);
                 }
-                if (pathDepth(name) > MAX_PATH_DEPTH) {
+                if (pathDepth(logical) > MAX_PATH_DEPTH) {
                     throw new IOException("ZIP_TOO_DEEP");
                 }
                 if (!entry.isDirectory()
-                        && !seenKeys.add(duplicateKey(name))) {
+                        && !seenKeys.add(duplicateKey(logical))) {
                     throw new IOException("PKG_DUPLICATE_ENTRY");
                 }
-                File target = new File(staging, name);
-                String canon = target.getCanonicalPath();
-                if (!canon.equals(stagingCanon)
-                        && !canon.startsWith(
-                        stagingCanon + File.separator)) {
-                    throw new IOException(
-                            "Blocked unsafe path in ZIP: " + name);
-                }
+                File target = new File(staging, logical);
                 if (entry.isDirectory()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    target.mkdirs();
+                    ensureDir(target, stagingCanon, dirCanon);
                     continue;
                 }
                 File parent = target.getParentFile();
-                if (parent != null && madeDirs.add(parent.getPath())) {
-                    //noinspection ResultOfMethodCallIgnored
-                    parent.mkdirs();
+                if (parent != null) {
+                    ensureDir(parent, stagingCanon, dirCanon);
                 }
-                checkSpace();
+                if (++entriesSinceSpaceCheck
+                        >= SPACE_CHECK_EVERY_ENTRIES) {
+                    entriesSinceSpaceCheck = 0;
+                    checkSpace();
+                }
                 long declared = entry.getSize();
-                if (declared > 0
-                        && totalBytes + declared > MAX_TOTAL_BYTES) {
+                if (encEntry && !chunked && declared >= 0
+                        && declared < PackageCrypto.OVERHEAD_BYTES) {
+                    // Too short to hold nonce+tag: corrupt or not
+                    // really an encrypted entry.
+                    throw new IOException(
+                            PackageCrypto.ERR_KEY_INVALID);
+                }
+                long declaredPlain = encEntry && chunked ? -1
+                        : encEntry && declared >= 0
+                        ? declared - PackageCrypto.OVERHEAD_BYTES
+                        : declared;
+                if (declaredPlain > 0
+                        && totalBytes + declaredPlain
+                                > MAX_TOTAL_BYTES) {
                     throw new IOException("ZIP_TOO_LARGE");
                 }
                 long comp = entry.getCompressedSize();
@@ -527,7 +722,68 @@ public class Importer {
                 long entryBytes = 0;
                 long sinceSpaceCheck = 0;
                 CRC32 crc = new CRC32();
-                try (InputStream zin = new BufferedInputStream(
+                if (encEntry) {
+                    // Stream-decrypt into staging (never whole-file
+                    // in memory). CRC still covers the ciphertext
+                    // bytes as stored, exactly as the central
+                    // directory declares; caps/bomb/space checks run
+                    // on plaintext via the sink, before each write.
+                    final long[] plainSoFar = {0};
+                    final long[] spaceCadence = {0};
+                    final long totalBefore = totalBytes;
+                    final long compressedSoFar = compressedTotal;
+                    CrcInputStream cin = new CrcInputStream(
+                            new BufferedInputStream(
+                                    raw, BUFFER_BYTES), crc);
+                    try (InputStream zin = cin;
+                         BufferedOutputStream out =
+                                 new BufferedOutputStream(
+                                         new FileOutputStream(target),
+                                         BUFFER_BYTES)) {
+                        PackageCrypto.ChunkSink sink = chunk -> {
+                                    checkCancelled();
+                                    plainSoFar[0] += chunk;
+                                    if (totalBefore + plainSoFar[0]
+                                            > MAX_TOTAL_BYTES) {
+                                        throw new IOException(
+                                                "ZIP_TOO_LARGE");
+                                    }
+                                    if (declaredPlain >= 0
+                                            && plainSoFar[0]
+                                                    > declaredPlain) {
+                                        throw new IOException(
+                                                "PKG_NOT_ARCHIVE");
+                                    }
+                                    if (isZipBomb(
+                                            totalBefore
+                                                    + plainSoFar[0],
+                                            Math.max(1,
+                                                    compressedSoFar))) {
+                                        throw new IOException(
+                                                "ZIP_BOMB");
+                                    }
+                            spaceCadence[0] += chunk;
+                            if (spaceCadence[0]
+                                    >= SPACE_CHECK_EVERY_BYTES) {
+                                spaceCadence[0] = 0;
+                                checkSpace();
+                            }
+                        };
+                        entryBytes = chunked
+                                ? PackageCrypto
+                                        .decryptChunkedStream(zin, out,
+                                                packageKey, manifest,
+                                                name,
+                                                chunkedFileIndex, sink)
+                                : PackageCrypto.decryptStream(zin,
+                                        out, packageKey,
+                                        manifest.encAad, sink);
+                    }
+                    if (declared >= 0 && cin.count != declared) {
+                        throw new IOException("PKG_NOT_ARCHIVE");
+                    }
+                    totalBytes += entryBytes;
+                } else try (InputStream zin = new BufferedInputStream(
                         raw, BUFFER_BYTES);
                      BufferedOutputStream out =
                              new BufferedOutputStream(
@@ -566,7 +822,7 @@ public class Importer {
                 // below and the previous site stays untouched.
                 checkCrc(entry, crc);
                 count++;
-                if (progress != null) progress.onFile(name, count);
+                if (progress != null) progress.onFile(logical, count);
             }
         } catch (IOException | RuntimeException e) {
             Profiles.deleteRecursive(staging);
@@ -629,6 +885,59 @@ public class Importer {
         } catch (IOException | RuntimeException e) {
             Profiles.deleteRecursive(staging);
             throw e;
+        }
+    }
+
+    /** Create a staging directory once and verify its canonical
+     *  path stays inside staging (cached per directory, 1.8.2). */
+    private static void ensureDir(File dir, String stagingCanon,
+                                  Map<String, String> dirCanon)
+            throws IOException {
+        String key = dir.getPath();
+        if (dirCanon.containsKey(key)) return;
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        String canon = dir.getCanonicalPath();
+        if (!canon.equals(stagingCanon)
+                && !canon.startsWith(
+                stagingCanon + File.separator)) {
+            throw new IOException(
+                    "Blocked unsafe path in ZIP: " + dir.getName());
+        }
+        dirCanon.put(key, canon);
+    }
+
+    /** InputStream that CRC32s and counts everything read through
+     *  it (ciphertext CRC for .enc entries). */
+    private static final class CrcInputStream
+            extends java.io.FilterInputStream {
+        private final CRC32 crc;
+        long count;
+
+        CrcInputStream(InputStream in, CRC32 crc) {
+            super(in);
+            this.crc = crc;
+        }
+
+        @Override
+        public int read() throws IOException {
+            int b = super.read();
+            if (b >= 0) {
+                crc.update(b);
+                count++;
+            }
+            return b;
+        }
+
+        @Override
+        public int read(byte[] b, int off, int len)
+                throws IOException {
+            int n = super.read(b, off, len);
+            if (n > 0) {
+                crc.update(b, off, n);
+                count += n;
+            }
+            return n;
         }
     }
 

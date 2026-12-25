@@ -46,7 +46,37 @@ final class PerfPolicy {
      *  screen, since 1.3). Blur hides the downscale; smaller bitmap =
      *  less raster work, less memory, cheaper blur pass. */
     static float backdropCaptureScale(int tier) {
-        return tier >= 2 ? 0.30f : 0.22f;
+        // 1.8.2: 0.30/0.22 -> 0.22/0.16. The snapshot is blurred
+        // at 18-22dp and tinted, so the extra pixels were never
+        // visible; this cuts capture raster + blur input pixels
+        // by ~46% on both tiers (measured area ratio in tests).
+        return tier >= 2 ? 0.22f : 0.16f;
+    }
+
+    /** In-memory suspended-thumbnail cache cap (entries). The old
+     *  unbounded HashMap kept every decoded thumbnail for the
+     *  process lifetime; 12 suspended entries max exist, so this
+     *  only bites after churn, which is exactly when it matters. */
+    static int thumbCacheMaxEntries(int tier) {
+        return tier == 0 ? 8 : 16;
+    }
+
+    /** Profile package-icon cache cap (entries, ~44dp bitmaps). */
+    static int profileIconCacheMaxEntries(int tier) {
+        return tier == 0 ? 16 : 32;
+    }
+
+    /** Resolved-path cache cap for LocalSite (per site instance;
+     *  a re-import creates a fresh instance, so no staleness). */
+    static int localSitePathCacheMax() {
+        return 512;
+    }
+
+    /** Rows that get the staggered entrance animation in a sheet;
+     *  beyond this rows appear settled instead of spawning an
+     *  animator per row on long profile lists. */
+    static int sheetStaggerMaxRows() {
+        return 16;
     }
 
     /**

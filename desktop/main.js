@@ -11,43 +11,71 @@
  *   profiles/<id>/site/      该配置的站点文件（独立目录）
  *   会话存储：session partition `persist:stardock-<id>`（独立存储）
  */
-const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, globalShortcut, clipboard } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, session, nativeTheme, globalShortcut, clipboard, safeStorage } = require('electron');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const shared = require('./shared.js');
 const guards = require('./guards.js');
-/* 非核心模块损坏时降级而不是主进程起不来（UI 经 IPC 报错明示） */
-let updates;
-try { updates = require('./updates.js'); } catch (e) {
-  updates = {
-    LINKS: { repo: 'https://github.com/xiaoyuzhou21/htmlshell-ios',
-      releases: 'https://github.com/xiaoyuzhou21/htmlshell-ios/releases',
-      issues: 'https://github.com/xiaoyuzhou21/htmlshell-ios/issues',
-      source: 'https://github.com/xiaoyuzhou21/htmlshell-ios/archive/refs/heads/main.zip' },
-    checkForUpdate: async () => { throw new Error('更新模块不可用'); }
+const cryptoPkg = require('./crypto-package.js');
+/* 非核心模块懒加载：启动只解析 shared/guards/crypto-package，
+ * lan/devpush/skill/provenance/updates 首次用到才 require（冷启动
+ * 少解析约 4000 行）；损坏时降级而不是主进程起不来（UI 经 IPC 报错明示）。 */
+function lazyModule(loader, fallback) {
+  let loaded = null;
+  const ensure = () => {
+    if (!loaded) {
+      try { loaded = loader(); } catch (e) { loaded = fallback; }
+    }
+    return loaded;
   };
+  return new Proxy({}, {
+    get(_t, prop) { const m = ensure(); const v = m[prop]; return typeof v === 'function' ? v.bind(m) : v; },
+    has(_t, prop) { return prop in ensure(); }
+  });
 }
-let devpush;
-try { devpush = require('./devpush.js'); } catch (e) {
+const updates = lazyModule(() => require('./updates.js'), {
+  LINKS: { repo: 'https://github.com/xiaoyuzhou21/htmlshell-ios',
+    releases: 'https://github.com/xiaoyuzhou21/htmlshell-ios/releases',
+    issues: 'https://github.com/xiaoyuzhou21/htmlshell-ios/issues',
+    source: 'https://github.com/xiaoyuzhou21/htmlshell-ios/archive/refs/heads/main.zip' },
+  checkForUpdate: async () => { throw new Error('更新模块不可用'); }
+});
+const devpush = lazyModule(() => require('./devpush.js'), (() => {
   const unavailable = () => { throw new Error('DevPush 模块不可用'); };
-  devpush = { packProject: unavailable, discoverPhones: async () => [],
+  return { packProject: unavailable, discoverPhones: async () => [],
     pushToPhone: async () => unavailable(), serveOnce: async () => unavailable(),
     qrSvg: unavailable, createPairTokenStore: null };
-}
-const provenance = require('./provenance.js');
-const skillCenter = require('./skill.js');
+})());
+const provenance = lazyModule(() => require('./provenance.js'), {
+  SOURCE_DESKTOP: 'stardock-desktop',
+  inspectPackageFile: () => ({ manifest: null, provenance: null, hashOk: null, legacy: true, error: '溯源模块不可用' }),
+  formatProvenanceDetail: () => '来源：未知（溯源模块不可用）'
+});
+const skillCenter = lazyModule(() => require('./skill.js'), {
+  builtinById: () => null,
+  isSkillFileName: (f) => /\.stardock-skill$/i.test(String(f || '')),
+  parseSkillDeepLink: () => null,
+  parseSkillPackageBuffer: () => { throw new Error('Skill 模块不可用'); }
+});
 
-/* LAN 模块由另一条线实现；不存在时优雅降级（UI 明确提示，不静默失败） */
+/* LAN 模块懒加载；不存在/损坏时优雅降级（UI 明确提示，不静默失败） */
+let lanModuleLoaded = false;
 let createLan = null;
 let isPrivateLanAddress = null;
-try {
-  const lanMod = require('./lan.js');
-  createLan = typeof lanMod === 'function' ? lanMod : lanMod.createLan;
-  if (typeof createLan !== 'function') createLan = null;
-  if (typeof lanMod.isPrivateLanAddress === 'function') isPrivateLanAddress = lanMod.isPrivateLanAddress;
-} catch (e) {
-  createLan = null;
+function loadLanModule() {
+  if (lanModuleLoaded) return;
+  lanModuleLoaded = true;
+  try {
+    const lanMod = require('./lan.js');
+    createLan = typeof lanMod === 'function' ? lanMod : lanMod.createLan;
+    if (typeof createLan !== 'function') createLan = null;
+    if (typeof lanMod.isPrivateLanAddress === 'function') {
+      isPrivateLanAddress = lanMod.isPrivateLanAddress;
+    }
+  } catch (e) {
+    createLan = null;
+  }
 }
 
 const APP_NAME = '星坞 StarDock';
@@ -186,6 +214,7 @@ function findProfile(id) { return profiles.find((p) => p.id === id) || null; }
 function publicProfile(p) {
   return {
     id: p.id, name: p.name, entry: p.entry, source: p.source,
+    encrypted: p.encrypted === true, keyId: p.keyId || null,
     createdAt: p.createdAt, updatedAt: p.updatedAt,
     partition: 'persist:stardock-' + p.id,
     entryUrl: 'file://' + path.join(siteDir(p.id), ...p.entry.split('/')).split(path.sep).join('/')
@@ -196,7 +225,15 @@ function publicProfile(p) {
  * materializeSite（guards.js）：临时目录构建+校验入口→原子替换，
  * 失败保留旧站；文件夹/ZIP/HTML/code 均有总量/数量/深度上限。 */
 function materializeSite(id, source) {
-  return guards.materializeSite(siteDir(id), source);
+  return guards.materializeSite(siteDir(id),
+    Object.assign({ deviceFingerprint: deviceFingerprint() }, source));
+}
+/** 本机设备指纹（device 绑定签发用）：由 deviceId 派生的哈希，
+ * 原始标识不进包；用户把此指纹转交作者，作者 --bind-device 签发。 */
+function deviceFingerprint() {
+  return crypto.createHash('sha256')
+    .update('stardock-device-v1\0' + (settings.deviceId || ''), 'utf8')
+    .digest('hex');
 }
 
 function createProfile(name, source) {
@@ -210,9 +247,11 @@ function createProfile(name, source) {
     throw e;
   }
   const now = Date.now();
+  const enc = source.confirmedManifest && source.confirmedManifest.encryption;
   const profile = {
     id, name: String(name || shared.t('zh', 'newProfileName')).slice(0, 80),
-    entry, source: source.kind, createdAt: now, updatedAt: now
+    entry, source: source.kind, createdAt: now, updatedAt: now,
+    encrypted: !!enc, keyId: enc ? cryptoPkg.vaultIdOf(enc) : null
   };
   profiles.unshift(profile);
   try {
@@ -255,6 +294,14 @@ async function confirmPackageImport(filePath, peeked) {
       (manifest.unknownPermissionsOverflow
         ? ' 等另 ' + manifest.unknownPermissionsOverflow + ' 项' : ''));
   }
+  if (manifest.encryption) {
+    lines.push('🔒 官方精选加密包（AES-256-GCM），导入需授权密钥' +
+      (manifest.encryption.distributionId
+        ? '（分发指纹 ' + manifest.encryption.distributionId.slice(0, 12) + '…' +
+          (manifest.encryption.bindingType === 'device' ? '，绑定设备' : '') + '）'
+        : manifest.encryption.keyId ? '（指纹 ' + manifest.encryption.keyId + '）' : '') +
+      '；密钥经系统钥匙串加密存本机，拷到其它电脑无密钥无法导入。');
+  }
   if (manifest.lanRequired) lines.push('此应用必须局域网联机才能使用。');
   else if (manifest.lanSupported) lines.push('支持局域网联机。');
   if (manifest.minAppVersion) {
@@ -281,6 +328,139 @@ async function confirmPackageImport(filePath, peeked) {
     detail: lines.join('\n')
   });
   return r.response === 0 ? manifest : undefined;
+}
+
+/* ---------------- 官方精选加密包：授权密钥 ----------------
+ * 密钥经 Electron safeStorage（macOS Keychain / Windows DPAPI /
+ * Linux libsecret）包裹后存 userData/package-keys.json，与本机绑定：
+ * 拷包到另一台电脑没有密钥（包裹串也解不开）无法导入，须重新提供
+ * .key/密钥码。safeStorage 不可用（或 Linux basic_text 明文后端）时
+ * 绝不明文落盘，只在本次运行内存缓存。普通包不涉及密钥。 */
+let keyVault = null;
+const sessionKeys = new Map(); // keyId -> Buffer（本次运行）
+function packageKeyVault() {
+  if (!keyVault) {
+    keyVault = cryptoPkg.createKeyVault(path.join(dataDir(), 'package-keys.json'), {
+      isAvailable: () => {
+        try {
+          if (!safeStorage.isEncryptionAvailable()) return false;
+          // Linux basic_text 是明文混淆而非本机绑定，按不可用处理
+          if (typeof safeStorage.getSelectedStorageBackend === 'function' &&
+              safeStorage.getSelectedStorageBackend() === 'basic_text') return false;
+          return true;
+        } catch (e) { return false; }
+      },
+      encrypt: (text) => safeStorage.encryptString(text),
+      decrypt: (buf) => safeStorage.decryptString(buf)
+    });
+  }
+  return keyVault;
+}
+function rememberDecryptionKey(key, manifest) {
+  const vaultId = cryptoPkg.vaultIdOf(manifest && manifest.encryption) ||
+    cryptoPkg.keyIdOf(key);
+  sessionKeys.set(vaultId, key);
+  try { return packageKeyVault().set(key, vaultId); } catch (e) { return false; }
+}
+/**
+ * 取得加密包的解密密钥：本机密钥库/会话缓存命中直接用；否则弹窗让
+ * 用户选 .key 文件或从剪贴板读密钥码（同目录有同名 .key 时可一键用，
+ * 仍须用户点确认）。返回 {key, fromStore} / null（非加密包）/
+ * undefined（用户取消）。指纹不匹配的密钥不接受，提示后重试（上限 3 次）。
+ */
+async function obtainDecryptionKey(manifest, filePath) {
+  const enc = manifest && manifest.encryption;
+  if (!enc) return null;
+  // device 绑定先核对本机指纹：不符直接说明，不让用户白输密钥
+  if (enc.bindingType === 'device' &&
+      cryptoPkg.deviceFingerprintHash(deviceFingerprint()) !== enc.fingerprintHash) {
+    await showConfirm({
+      type: 'warning', buttons: ['知道了'], defaultId: 0,
+      message: '此授权是发给另一台设备的',
+      detail: '复制到本机无效，需作者按本机设备指纹重新签发。\n本机设备指纹：' +
+        deviceFingerprint()
+    });
+    return undefined;
+  }
+  const vaultId = cryptoPkg.vaultIdOf(enc);
+  if (vaultId) {
+    const cached = sessionKeys.get(vaultId) || packageKeyVault().get(vaultId);
+    if (cached) return { key: cached, fromStore: true };
+  }
+  const siblingKeys = [];
+  if (filePath && typeof filePath === 'string') {
+    for (const cand of [filePath.replace(/\.(stardock|zip)$/i, '.key'), filePath + '.key']) {
+      try { if (fs.lstatSync(cand).isFile()) siblingKeys.push(cand); } catch (e) {}
+    }
+  }
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const buttons = [];
+    if (siblingKeys.length) buttons.push('使用同目录密钥文件');
+    buttons.push('选择 .key 文件', '从剪贴板读取密钥码', '取消');
+    const cancelId = buttons.length - 1;
+    const r = await showConfirm({
+      type: 'question', buttons, defaultId: 0, cancelId,
+      message: '输入授权密钥导入「' + manifest.name + '」',
+      detail: '这是官方精选加密包（AES-256-GCM' +
+        (enc.distributionId ? '，分发指纹 ' + enc.distributionId.slice(0, 12) + '…'
+          : enc.keyId ? '，密钥指纹 ' + enc.keyId : '') + '）。' +
+        '请选择作者提供的 .key 文件，或先复制密钥码（SDKEY1-…）再点「从剪贴板读取密钥码」。' +
+        (siblingKeys.length ? '\n检测到同目录密钥文件：' + siblingKeys[0] : '') +
+        '\n密钥将经系统钥匙串加密保存在本机，下次导入同一包免再输入；' +
+        '把包拷到其它电脑时没有密钥将无法导入。'
+    });
+    if (r.response === cancelId) return undefined;
+    let parsed = null;
+    try {
+      const choice = buttons[r.response];
+      if (choice === '使用同目录密钥文件') {
+        parsed = cryptoPkg.readKeyFile(siblingKeys[0]);
+      } else if (choice === '选择 .key 文件') {
+        const res = await dialog.showOpenDialog(mainWindow, {
+          properties: ['openFile'],
+          filters: [{ name: '星坞密钥文件', extensions: ['key'] },
+            { name: '所有文件', extensions: ['*'] }]
+        });
+        if (res.canceled || !res.filePaths.length) continue;
+        parsed = cryptoPkg.readKeyFile(res.filePaths[0]);
+      } else {
+        parsed = cryptoPkg.parseKeyInput(clipboard.readText());
+      }
+    } catch (e) {
+      await showConfirm({
+        type: 'warning', buttons: ['重试', '取消'], defaultId: 0, cancelId: 1,
+        message: '密钥无法识别', detail: String(e.message || e)
+      }).then((rr) => { if (rr.response === 1) parsed = 'cancel'; });
+      if (parsed === 'cancel') return undefined;
+      continue;
+    }
+    const mismatch = (enc.format === 'enc' && enc.keyId && parsed.keyId !== enc.keyId) ||
+      (enc.distributionId && parsed.distributionId &&
+        parsed.distributionId !== enc.distributionId);
+    if (mismatch) {
+      const rr = await showConfirm({
+        type: 'warning', buttons: ['重试', '取消'], defaultId: 0, cancelId: 1,
+        message: '这把密钥不是这个包的',
+        detail: '密钥与包的分发指纹不一致，请确认 .key/密钥码与这一份包配套' +
+          '（每份分发包的钥匙不同）。'
+      });
+      if (rr.response === 1) return undefined;
+      continue;
+    }
+    return { key: parsed.key, fromStore: false };
+  }
+  return undefined;
+}
+/**
+ * 加密包导入包裹：先取得密钥再执行 fn(decryptionKey)，成功后才把
+ * 新密钥存入本机密钥库（错钥匙/失败导入不落盘）。用户取消返回 null。
+ */
+async function withDecryptionKey(manifest, filePath, fn) {
+  const got = await obtainDecryptionKey(manifest, filePath);
+  if (got === undefined) return null;
+  const result = await fn(got ? got.key : null);
+  if (got && !got.fromStore && result) rememberDecryptionKey(got.key, manifest);
+  return result;
 }
 
 /* ---------------- 文件变化监听（自动刷新） ---------------- */
@@ -311,8 +491,12 @@ function stopWatch(id) {
 }
 
 /* ---------------- LAN ---------------- */
-function lanAvailable() { return !!createLan; }
+function lanAvailable() {
+  if (lanModuleLoaded) return !!createLan;
+  try { return fs.existsSync(path.join(__dirname, 'lan.js')); } catch (e) { return false; }
+}
 function ensureLan() {
+  loadLanModule();
   if (!createLan) return null;
   if (lan) return lan;
   lan = createLan({ deviceName: settings.deviceName, deviceId: settings.deviceId, appVersion: app.getVersion(), platform: 'desktop' });
@@ -407,6 +591,7 @@ function attachRendererRecovery(win) {
 }
 function createWindow() {
   mainWindow = new BrowserWindow({
+    show: false, // ready-to-show 再显示，避免冷启动白闪/半成品帧
     width: 1440, height: 920, minWidth: 980, minHeight: 640,
     title: APP_NAME,
     backgroundColor: '#0A0F24',
@@ -420,6 +605,7 @@ function createWindow() {
     }
   });
   const win = mainWindow;
+  win.once('ready-to-show', () => { if (!win.isDestroyed()) win.show(); });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'))
     .catch((e) => logCrash('loadFile', e));
   win.on('closed', () => { if (mainWindow === win) mainWindow = null; });
@@ -554,6 +740,7 @@ const handlers = {
     systemLocale: app.getLocale(),
     systemDark: nativeTheme.shouldUseDarkColors,
     guestPreloadUrl: 'file://' + path.join(__dirname, 'guest-preload.js').split(path.sep).join('/'),
+    deviceFingerprint: deviceFingerprint(),
     lanAvailable: lanAvailable()
   }),
   'settings:get': () => Object.assign({}, settings),
@@ -598,8 +785,9 @@ const handlers = {
       const manifest = await confirmPackageImport(p,
         kind === 'folder' ? guards.peekFolderManifest(p) : undefined);
       if (manifest === undefined) return null; // 用户在权限确认取消
-      return createProfile(manifest ? manifest.name : guessNameFromPath(p),
-        { kind, path: p, confirmedManifest: manifest });
+      return withDecryptionKey(manifest, p, (decryptionKey) =>
+        createProfile(manifest ? manifest.name : guessNameFromPath(p),
+          { kind, path: p, confirmedManifest: manifest, decryptionKey }));
     }
     return createProfile(guessNameFromPath(p), { kind, path: p });
   },
@@ -614,8 +802,9 @@ const handlers = {
       // 拖放/深链的目录路径同样走根 manifest 校验+权限确认
       const manifest = await confirmPackageImport(filePath, guards.peekFolderManifest(filePath));
       if (manifest === undefined) return null; // 用户在权限确认取消
-      return createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
-        { kind: 'folder', path: filePath, confirmedManifest: manifest });
+      return withDecryptionKey(manifest, filePath, (decryptionKey) =>
+        createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
+          { kind: 'folder', path: filePath, confirmedManifest: manifest, decryptionKey }));
     }
     if (/\.(zip|stardock)$/i.test(filePath)) {
       // 带溯源信息的包先确认并显示来源；哈希不一致警告；旧包照常。
@@ -625,8 +814,9 @@ const handlers = {
       }
       const manifest = await confirmPackageImport(filePath);
       if (manifest === undefined) return null; // 用户在权限确认取消
-      return createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
-        { kind: 'zip', path: filePath, confirmedManifest: manifest });
+      return withDecryptionKey(manifest, filePath, (decryptionKey) =>
+        createProfile(manifest ? manifest.name : guessNameFromPath(filePath),
+          { kind: 'zip', path: filePath, confirmedManifest: manifest, decryptionKey }));
     }
     if (/\.html?$/i.test(filePath)) return createProfile(guessNameFromPath(filePath), { kind: 'html', path: filePath });
     throw new Error('只支持 HTML / ZIP / .stardock 文件或文件夹');
@@ -652,13 +842,22 @@ const handlers = {
       confirmedManifest = await confirmPackageImport(p);
       if (confirmedManifest === undefined) return null;
     }
+    // 加密包更新同样先取得授权密钥，用户取消不动旧站
+    const gotKey = await obtainDecryptionKey(confirmedManifest, p);
+    if (gotKey === undefined) return null;
     stopWatch(id);
     try {
       // 临时目录校验+原子替换：失败时旧站原样保留，profile 字段不动
-      const entry = materializeSite(id, { kind, path: p, confirmedManifest });
+      const entry = materializeSite(id, {
+        kind, path: p, confirmedManifest,
+        decryptionKey: gotKey ? gotKey.key : null
+      });
       profile.entry = entry;
       profile.source = kind;
+      profile.encrypted = !!(confirmedManifest && confirmedManifest.encryption);
+      profile.keyId = profile.encrypted ? cryptoPkg.vaultIdOf(confirmedManifest.encryption) : null;
       profile.updatedAt = Date.now();
+      if (gotKey && !gotKey.fromStore) rememberDecryptionKey(gotKey.key, confirmedManifest);
       try { saveProfiles(); } catch (e) {
         // 站点已换入新版，内存与磁盘站点一致；注册表落盘失败明确报错
         throw new Error('站点已更新，但注册表保存失败：' + String(e.message || e));
@@ -850,6 +1049,7 @@ const handlers = {
         target.port < 1 || target.port > 65535) {
       throw new Error('先搜索或手动输入手机 IP:端口');
     }
+    loadLanModule();
     if (isPrivateLanAddress && !isPrivateLanAddress(target.host)) {
       throw new Error('只能发送到局域网地址');
     }
@@ -869,7 +1069,50 @@ const handlers = {
       throw e;
     }
   },
-  'devpush:hot': (arg) => ({ hot: dpSetHot(asObj(arg).enabled) })
+  'devpush:hot': (arg) => ({ hot: dpSetHot(asObj(arg).enabled) }),
+  /* 导出 .stardock 包文件。加密为官方精选选项、默认关：勾选时生成
+   * AES-256-GCM 加密包 + 同名 .key 密钥文件（0600），两者都选好
+   * 保存位置才写盘，取消任一不留半成品。密钥码不回传渲染层。 */
+  'devpush:export': async (arg) => {
+    const encrypt = asObj(arg).encrypt === true;
+    if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
+    if (!dpProjectPath) throw new Error('先选择项目');
+    const pkg = devpush.packProject(dpProjectPath, {
+      author: settings.deviceName, sharedBy: settings.deviceName,
+      encrypt: encrypt ? true : false
+    });
+    const safeName = String(pkg.name || 'stardock')
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 80) || 'stardock';
+    const res = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: safeName + '.stardock',
+      filters: [{ name: 'StarDock 应用包', extensions: ['stardock'] }]
+    });
+    if (res.canceled || !res.filePath) return null;
+    let keyPath = null;
+    if (encrypt) {
+      const keyRes = await dialog.showSaveDialog(mainWindow, {
+        defaultPath: res.filePath.replace(/\.stardock$/i, '') + '.key',
+        filters: [{ name: '星坞密钥文件', extensions: ['key'] }]
+      });
+      if (keyRes.canceled || !keyRes.filePath) return null;
+      keyPath = keyRes.filePath;
+      // 先写密钥（0600）再写包：包写失败时删掉孤儿密钥，不留半成品
+      const fd = fs.openSync(keyPath, 'w', 0o600);
+      try { fs.writeFileSync(fd, pkg.encryption.keyFile); fs.fsyncSync(fd); }
+      finally { fs.closeSync(fd); }
+      try { fs.chmodSync(keyPath, 0o600); } catch (e) {}
+    }
+    try {
+      fs.writeFileSync(res.filePath, pkg.buffer);
+    } catch (e) {
+      if (keyPath) { try { fs.rmSync(keyPath, { force: true }); } catch (_) {} }
+      throw e;
+    }
+    return {
+      path: res.filePath, keyPath, encrypted: encrypt,
+      keyId: encrypt ? pkg.encryption.keyId : null, name: pkg.name
+    };
+  }
 };
 
 function registerIpc() {
@@ -915,8 +1158,8 @@ function handleSkillFile(filePath) {
  * 读不了/旧包都返回可展示的信息，照常走原导入流程。 */
 function inspectImportProvenance(filePath){
   try{
-    if(fs.statSync(filePath).size>256*1024*1024) return null;
-    return provenance.inspectPackageBuffer(fs.readFileSync(filePath));
+    // 按条目读取算哈希，大包不整包驻留内存；加密包对密文校验完整性
+    return provenance.inspectPackageFile(filePath);
   }catch(e){ return null; }
 }
 async function confirmProvenanceImport(filePath, info){
@@ -949,9 +1192,10 @@ async function confirmImportPath(filePath) {
       if (peeked) {
         const manifest = await confirmPackageImport(filePath, peeked);
         if (manifest === undefined) return;
-        const prof = createProfile(manifest.name,
-          { kind: 'folder', path: filePath, confirmedManifest: manifest });
-        sendToRenderer('quick-imported', prof);
+        const prof = await withDecryptionKey(manifest, filePath, (decryptionKey) =>
+          createProfile(manifest.name,
+            { kind: 'folder', path: filePath, confirmedManifest: manifest, decryptionKey }));
+        if (prof) sendToRenderer('quick-imported', prof);
         return;
       }
     } else if (/\.(zip|stardock)$/i.test(filePath) && st.isFile()) {
@@ -959,9 +1203,10 @@ async function confirmImportPath(filePath) {
       if (peeked) {
         const manifest = await confirmPackageImport(filePath, peeked);
         if (manifest === undefined) return;
-        const prof = createProfile(manifest.name,
-          { kind: 'zip', path: filePath, confirmedManifest: manifest });
-        sendToRenderer('quick-imported', prof);
+        const prof = await withDecryptionKey(manifest, filePath, (decryptionKey) =>
+          createProfile(manifest.name,
+            { kind: 'zip', path: filePath, confirmedManifest: manifest, decryptionKey }));
+        if (prof) sendToRenderer('quick-imported', prof);
         return;
       }
     }
@@ -1066,9 +1311,12 @@ if (!gotLock) {
     nativeTheme.on('updated', () => {
       sendToRenderer('evt:theme', { systemDark: nativeTheme.shouldUseDarkColors });
     });
-    for (const profile of profiles) {
-      try { startWatch(profile); } catch (e) { logCrash('startWatch', e); }
-    }
+    // 文件监听延后到首帧之后逐个建立，不堵冷启动（自动刷新晚几十毫秒无感）
+    setImmediate(() => {
+      for (const profile of profiles) {
+        try { startWatch(profile); } catch (e) { logCrash('startWatch', e); }
+      }
+    });
     try {
       globalShortcut.register('CommandOrControl+Shift+I', async () => {
         try {

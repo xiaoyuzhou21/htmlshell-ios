@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.10.0 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.10.1 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.10.0-unsigned.ipa}"
+OUT="${1:-StarDock-3.10.1-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -34,7 +34,11 @@ echo "==> compile $BUNDLE_ID ($DISPLAY_NAME)"
 "$CLANG" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -Os \
     -ffunction-sections -fdata-sections \
     -Wall -Wextra -Wno-unused-parameter \
-    -c HSSkillCenter.m -o "$BUILD/HSSkillCenter.o"
+    -c HSSkillCenter.m -o "$BUILD/HSSkillCenter.o" "$BUILD/HSPackageCrypto.o"
+"$CLANG" -target "$TARGET" -isysroot "$SDK" -fobjc-arc -Os \
+    -ffunction-sections -fdata-sections \
+    -Wall -Wextra -Wno-unused-parameter \
+    -c HSPackageCrypto.m -o "$BUILD/HSPackageCrypto.o"
 "$CLANG" -target "$TARGET" -isysroot "$SDK" -Os -Wall -Wextra \
     -ffunction-sections -fdata-sections \
     -c unzip_min.c -o "$BUILD/unzip_min.o"

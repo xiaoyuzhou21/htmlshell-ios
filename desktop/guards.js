@@ -9,7 +9,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { extractZip, listEntries, extractEntry } = require('./zip.js');
+const zip = require('./zip.js');
+const { extractZipFromFile, listEntriesFromFile, extractEntryFromFile } = zip;
+const cryptoPkg = require('./crypto-package.js');
 const shared = require('./shared.js');
 
 const IMPORT_LIMITS = {
@@ -43,6 +45,9 @@ function sanitizeProfiles(raw) {
       name: (typeof p.name === 'string' && p.name.trim() ? p.name.trim() : '新配置').slice(0, 80),
       entry,
       source: PROFILE_SOURCES.has(p.source) ? p.source : 'html',
+      // 官方精选加密包导入标记（密钥指纹只用于本机密钥库索引，非密钥本身）
+      encrypted: p.encrypted === true,
+      keyId: typeof p.keyId === 'string' && /^[0-9a-f]{16,32}$/.test(p.keyId) ? p.keyId : null,
       createdAt: ts(p.createdAt),
       updatedAt: ts(p.updatedAt)
     });
@@ -318,7 +323,7 @@ function statRegularFile(file, maxBytes, label) {
  * 并与用户确认过的那份比对（防确认期间文件被替换）；落盘有 manifest 而
  * confirmed 为 null/undefined（peek 时无 manifest、落盘前被换包，或根本
  * 未走确认）一律拒绝，须重新导入走权限确认，绝不静默放行。 */
-const SUPPORTED_FORMAT_VERSION = 1;
+const SUPPORTED_FORMAT_VERSION = 2; // 1=普通/.enc，2=tools 分块加密
 const MAX_MANIFEST_BYTES = 256 * 1024; // 与 Android peek 上限对齐
 const KNOWN_PERMISSIONS = [
   'network', 'lan', 'storage', 'camera', 'microphone',
@@ -399,11 +404,11 @@ function parsePackageManifest(text) {
   if (typeof fv !== 'number' || !Number.isInteger(fv)) {
     throw new Error('.stardock 包的 manifest 缺少合法 formatVersion，已拒绝导入');
   }
-  if (fv > SUPPORTED_FORMAT_VERSION) {
-    throw new Error('.stardock 包格式版本 ' + fv + ' 高于本机支持的 ' +
-      SUPPORTED_FORMAT_VERSION + '，请升级星坞后再导入');
+  // formatVersion=1 普通/.enc 加密包；=2 仅 tools 分块加密包
+  if (fv > 2) {
+    throw new Error('.stardock 包格式版本 ' + fv + ' 高于本机支持的 2，请升级星坞后再导入');
   }
-  if (fv < SUPPORTED_FORMAT_VERSION) {
+  if (fv < 1) {
     throw new Error('.stardock 包的 formatVersion 无效（' + fv + '），已拒绝导入');
   }
   const name = cleanManifestText(raw.name, 80);
@@ -412,6 +417,7 @@ function parsePackageManifest(text) {
   }
   const manifest = {
     formatVersion: fv,
+    id: cleanManifestText(raw.id, 128),
     name,
     version: cleanManifestText(raw.version, 40),
     author: cleanManifestText(raw.author, 80),
@@ -423,6 +429,7 @@ function parsePackageManifest(text) {
     unknownPermissionsOverflow: 0,
     lanSupported: false,
     lanRequired: false,
+    encryption: null,
     minAppVersion: cleanManifestText(raw.minAppVersion, 40)
   };
   if (raw.entry != null) {
@@ -459,6 +466,17 @@ function parsePackageManifest(text) {
     manifest.lanRequired = raw.lan.required === true;
     if (manifest.lanRequired) manifest.lanSupported = true;
   }
+  // 加密声明（仅官方精选包）：算法/版本非法整包拒绝，绝不降级明文导入
+  manifest.encryption = cryptoPkg.parseEncryption(raw.encryption, raw);
+  if (manifest.encryption && manifest.encryption.format === 'chunked' && fv !== 2) {
+    throw new Error('分块加密包的 formatVersion 必须为 2，已拒绝导入');
+  }
+  if (manifest.encryption && manifest.encryption.format === 'enc' && fv !== 1) {
+    throw new Error('.enc 加密包的 formatVersion 必须为 1，已拒绝导入');
+  }
+  if (!manifest.encryption && fv === 2) {
+    throw new Error('formatVersion=2 仅用于加密包，此包缺少 encryption 字段，已拒绝导入');
+  }
   // lan 块本身即联机声明，与 permissions 合并展示/确认
   if (manifest.lanSupported && !manifest.permissions.includes('lan')) {
     manifest.permissions = KNOWN_PERMISSIONS.filter(
@@ -475,8 +493,8 @@ function parsePackageManifest(text) {
 function peekStardockManifest(filePath, limitsOverride) {
   const limits = Object.assign({}, IMPORT_LIMITS, limitsOverride || {});
   statRegularFile(filePath, limits.maxZipBytes, 'ZIP 文件');
-  const buf = fs.readFileSync(filePath);
-  const entries = listEntries(buf);
+  // 只读中央目录 + manifest 条目本身，大包窥视不整包驻留内存
+  const { entries } = listEntriesFromFile(filePath);
   const names = new Set();
   const manifestEntries = [];
   for (const e of entries) {
@@ -493,7 +511,30 @@ function peekStardockManifest(filePath, limitsOverride) {
   if (manEntry.size > MAX_MANIFEST_BYTES) {
     throw new Error('.stardock 包的 manifest.json 过大，已拒绝导入');
   }
-  const manifest = parsePackageManifest(extractEntry(buf, manEntry).toString('utf8'));
+  const manifest = parsePackageManifest(
+    extractEntryFromFile(filePath, manEntry).toString('utf8'));
+  if (manifest.encryption) {
+    const checked = entries.filter((e) => !e.isDir).map((e) => {
+      const rel = shared.sanitizeEntryPath(e.name);
+      if (!rel) throw new Error('加密包含非法路径条目，已拒绝导入：' + e.name.slice(0, 80));
+      return { name: rel, size: e.size };
+    });
+    if (manifest.encryption.format === 'chunked') {
+      // tools 分块格式：路径不变，文件须全部分类（加密/明文清单）
+      cryptoPkg.validateChunkedEntries(manifest.encryption,
+        checked.map((c) => c.name));
+      if (manifest.entry && !names.has(manifest.entry)) {
+        throw new Error('.stardock 包的入口文件不存在：' + manifest.entry + '，已拒绝导入');
+      }
+      return manifest;
+    }
+    // .enc 格式：内容条目须全部 .enc，入口按逻辑路径判定存在
+    const logical = cryptoPkg.validateEncryptedEntries(checked);
+    if (manifest.entry && !logical.includes(manifest.entry)) {
+      throw new Error('.stardock 包的入口文件不存在：' + manifest.entry + '，已拒绝导入');
+    }
+    return manifest;
+  }
   if (manifest.entry && !names.has(manifest.entry)) {
     throw new Error('.stardock 包的入口文件不存在：' + manifest.entry + '，已拒绝导入');
   }
@@ -523,7 +564,10 @@ function peekFolderManifest(dirPath) {
   const manifest = parsePackageManifest(
     readFileCapped(manPath, MAX_MANIFEST_BYTES).toString('utf8'));
   if (manifest.entry) {
-    const entryAbs = path.join(dirPath, ...manifest.entry.split('/'));
+    // 加密包入口以 .enc 形态存在，逻辑路径判定
+    const entryRel = manifest.encryption && manifest.encryption.format === 'enc'
+      ? manifest.entry + cryptoPkg.ENC_SUFFIX : manifest.entry;
+    const entryAbs = path.join(dirPath, ...entryRel.split('/'));
     let entryOk = false;
     try { entryOk = fs.lstatSync(entryAbs).isFile(); } catch (e) { /* 缺失 */ }
     if (!entryOk) {
@@ -544,7 +588,10 @@ function manifestMatchesConfirmed(actual, confirmed) {
   const key = (m) => JSON.stringify([
     m.formatVersion, m.name, m.entry,
     m.permissions, m.unknownPermissions, m.unknownPermissionsOverflow,
-    m.lanSupported, m.lanRequired
+    m.lanSupported, m.lanRequired,
+    m.encryption ? [m.encryption.algorithm, m.encryption.version,
+      m.encryption.format, m.encryption.keyId, m.encryption.distributionId,
+      m.encryption.bindingType, m.encryption.fingerprintHash] : null
   ]);
   return key(actual) === key(confirmed);
 }
@@ -577,6 +624,230 @@ function checkLandedManifest(staging, files, confirmed) {
   return manifest;
 }
 
+/* ---------------- 加密包导入解密（仅官方精选包） ----------------
+ * 解密只写 staging：逐文件分块解密（store 条目直接从文件区间流式读，
+ * deflate 条目先解压该条目再分块解密），AES-GCM 验签在每文件末尾；
+ * 任一文件验签失败整包抛错，staging 被 materializeSite 清掉，旧站不动。
+ * 无密钥抛 STARDOCK_KEY_REQUIRED（带 keyId），上层据此索要 .key/密钥码。 */
+function requireDecryptionKey(manifest, source) {
+  const enc = manifest && manifest.encryption;
+  if (!enc) return null;
+  const key = source && source.decryptionKey;
+  if (!key) throw cryptoPkg.keyRequiredError(cryptoPkg.vaultIdOf(enc));
+  cryptoPkg.assertKey(key);
+  if (enc.format === 'enc' && enc.keyId && cryptoPkg.keyIdOf(key) !== enc.keyId) {
+    throw cryptoPkg.wrongKeyError();
+  }
+  return key;
+}
+
+function writeDecryptedChunks(key, chunks, target) {
+  const dec = cryptoPkg.createSyncDecryptor(key);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const outFd = fs.openSync(target, 'w');
+  let written = 0;
+  try {
+    for (const chunk of chunks) {
+      const out = dec.update(chunk);
+      if (out.length) { fs.writeSync(outFd, out); written += out.length; }
+    }
+    const tail = dec.final();
+    if (tail.length) { fs.writeSync(outFd, tail); written += tail.length; }
+  } finally { fs.closeSync(outFd); }
+  return written;
+}
+
+/** 分块记录流式解密：从 fd 的 [start,start+length) 逐记录读、验签、写盘。
+ * 返回 {written, crc}（crc 为密文字节 CRC，供 ZIP 条目校验）。 */
+function writeChunkedDecrypted(fd, start, length, cek, enc, rel, fileIndex, target) {
+  const baseNonce = Buffer.from(enc.baseNonce, 'base64');
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const outFd = fs.openSync(target, 'w');
+  let written = 0;
+  let crc = null;
+  try {
+    let pos = start;
+    const end = start + length;
+    let chunkIndex = 0;
+    let sawRecord = false;
+    while (pos < end) {
+      if (end - pos < 5) throw cryptoPkg.wrongKeyError();
+      const head = zip.readExactAt(fd, 5, pos);
+      crc = zip.crc32(head, crc);
+      const recLen = head.readUInt32BE(0);
+      const flags = head[4];
+      pos += 5;
+      if (recLen < cryptoPkg.TAG_BYTES ||
+          recLen > enc.chunkSize + cryptoPkg.TAG_BYTES || pos + recLen > end) {
+        throw cryptoPkg.wrongKeyError();
+      }
+      const blob = zip.readExactAt(fd, recLen, pos);
+      crc = zip.crc32(blob, crc);
+      pos += recLen;
+      const plain = cryptoPkg.decryptChunk(cek, baseNonce, enc, rel,
+        fileIndex, chunkIndex, flags, blob, pos === end);
+      if (plain.length) { fs.writeSync(outFd, plain); written += plain.length; }
+      chunkIndex++;
+      sawRecord = true;
+    }
+    if (!sawRecord) throw cryptoPkg.wrongKeyError();
+  } finally { fs.closeSync(outFd); }
+  return { written, crc };
+}
+
+function extractChunkedZip(filePath, staging, secret, manifest, source) {
+  const enc = manifest.encryption;
+  const { entries, fileSize } = listEntriesFromFile(filePath);
+  const { plan } = zip.planExtraction(entries);
+  cryptoPkg.validateChunkedEntries(enc, plan.map(({ rel }) => rel));
+  const cek = cryptoPkg.unwrapContentKey(enc, manifest.id, secret,
+    source && source.deviceFingerprint);
+  const files = [];
+  let plainTotal = 0;
+  for (const { entry, rel } of plan) {
+    const target = path.join(staging, ...rel.split('/'));
+    if (rel === 'manifest.json' || enc.plainFiles.includes(rel)) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, extractEntryFromFile(filePath, entry));
+      files.push(rel);
+      continue;
+    }
+    const fileIndex = enc.encryptedFiles.indexOf(rel);
+    let written;
+    if (entry.method === 0) {
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const start = zip.entryDataRangeFromFile(fd, entry, fileSize);
+        const res = writeChunkedDecrypted(fd, start, entry.compressedSize,
+          cek, enc, rel, fileIndex, target);
+        written = res.written;
+        if (res.crc !== entry.crc) throw new Error('ZIP CRC 校验失败：' + entry.name);
+      } finally { fs.closeSync(fd); }
+    } else {
+      const blob = extractEntryFromFile(filePath, entry);
+      const plain = cryptoPkg.decryptChunkedFile(cek, enc, rel, fileIndex, blob);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, plain);
+      written = plain.length;
+    }
+    plainTotal += written;
+    if (plainTotal > zip.LIMITS.maxTotalBytes) {
+      throw new Error('ZIP 解压总量过大（>' + (zip.LIMITS.maxTotalBytes / 1048576) + 'MB）');
+    }
+    files.push(rel);
+  }
+  return files;
+}
+
+function extractEncryptedZip(filePath, staging, key, manifest, source) {
+  if (manifest && manifest.encryption && manifest.encryption.format === 'chunked') {
+    return extractChunkedZip(filePath, staging, key, manifest, source);
+  }
+  const { entries, fileSize } = listEntriesFromFile(filePath);
+  const { plan } = zip.planExtraction(entries);
+  cryptoPkg.validateEncryptedEntries(
+    plan.map(({ entry, rel }) => ({ name: rel, size: entry.size })));
+  const files = [];
+  let plainTotal = 0;
+  for (const { entry, rel } of plan) {
+    if (rel === 'manifest.json') {
+      const target = path.join(staging, 'manifest.json');
+      fs.mkdirSync(staging, { recursive: true });
+      fs.writeFileSync(target, extractEntryFromFile(filePath, entry));
+      files.push(rel);
+      continue;
+    }
+    const logical = cryptoPkg.logicalEntryName(rel);
+    const target = path.join(staging, ...logical.split('/'));
+    let written;
+    if (entry.method === 0) {
+      // store：密文即文件区间，64KiB 分块流式读+解密+CRC 校验，内存恒定
+      const fd = fs.openSync(filePath, 'r');
+      try {
+        const start = zip.entryDataRangeFromFile(fd, entry, fileSize);
+        let crc = null;
+        const chunks = (function* () {
+          let pos = start;
+          let remain = entry.compressedSize;
+          const buf = Buffer.alloc(64 * 1024);
+          while (remain > 0) {
+            const n = fs.readSync(fd, buf, 0, Math.min(buf.length, remain), pos);
+            if (n === 0) throw new Error('ZIP 数据被截断：' + entry.name);
+            pos += n; remain -= n;
+            const slice = Buffer.from(buf.subarray(0, n));
+            crc = zip.crc32(slice, crc);
+            yield slice;
+          }
+        })();
+        written = writeDecryptedChunks(key, chunks, target);
+        if (crc !== entry.crc) throw new Error('ZIP CRC 校验失败：' + entry.name);
+      } finally { fs.closeSync(fd); }
+    } else {
+      // deflate：只驻留该条目密文，分块喂解密器
+      const sealed = extractEntryFromFile(filePath, entry);
+      const chunks = [];
+      for (let i = 0; i < sealed.length; i += 64 * 1024) {
+        chunks.push(sealed.subarray(i, i + 64 * 1024));
+      }
+      written = writeDecryptedChunks(key, chunks, target);
+    }
+    plainTotal += written;
+    if (plainTotal > zip.LIMITS.maxTotalBytes) {
+      throw new Error('ZIP 解压总量过大（>' + (zip.LIMITS.maxTotalBytes / 1048576) + 'MB）');
+    }
+    files.push(logical);
+  }
+  return files;
+}
+
+function copyEncryptedFolder(scanned, staging, key, limits, manifest, source) {
+  if (manifest && manifest.encryption && manifest.encryption.format === 'chunked') {
+    const enc = manifest.encryption;
+    cryptoPkg.validateChunkedEntries(enc, scanned.map((e) => e.rel));
+    const cek = cryptoPkg.unwrapContentKey(enc, manifest.id, key,
+      source && source.deviceFingerprint);
+    let plainTotal = 0;
+    for (const e of scanned) {
+      if (!fs.lstatSync(e.full).isFile()) continue;
+      const target = path.join(staging, ...e.rel.split('/'));
+      if (e.rel === 'manifest.json' || enc.plainFiles.includes(e.rel)) {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.copyFileSync(e.full, target);
+        continue;
+      }
+      const fd = fs.openSync(e.full, 'r');
+      try {
+        const size = fs.fstatSync(fd).size;
+        const res = writeChunkedDecrypted(fd, 0, size, cek, enc, e.rel,
+          enc.encryptedFiles.indexOf(e.rel), target);
+        plainTotal += res.written;
+      } finally { fs.closeSync(fd); }
+      if (plainTotal > limits.maxFolderBytes) {
+        throw new Error('文件夹总量过大（>' + Math.round(limits.maxFolderBytes / 1048576) + 'MB）');
+      }
+    }
+    return;
+  }
+  cryptoPkg.validateEncryptedEntries(
+    scanned.map((e) => ({ name: e.rel, size: e.size })));
+  let plainTotal = 0;
+  for (const e of scanned) {
+    // 拷贝前复查形态（与 copyScannedFolder 同口径，不跟随符号链接）
+    if (!fs.lstatSync(e.full).isFile()) continue;
+    if (e.rel === 'manifest.json') {
+      fs.mkdirSync(staging, { recursive: true });
+      fs.copyFileSync(e.full, path.join(staging, 'manifest.json'));
+      continue;
+    }
+    const logical = cryptoPkg.logicalEntryName(e.rel);
+    const target = path.join(staging, ...logical.split('/'));
+    plainTotal += cryptoPkg.decryptFileSync(key, e.full, target);
+    if (plainTotal > limits.maxFolderBytes) {
+      throw new Error('文件夹总量过大（>' + Math.round(limits.maxFolderBytes / 1048576) + 'MB）');
+    }
+  }
+}
+
 /** 在 staging 目录里把来源落盘并校验入口，返回入口相对路径。失败抛错（不动旧站）。 */
 function buildSiteIn(staging, source, limits) {
   fs.mkdirSync(staging, { recursive: true });
@@ -594,8 +865,20 @@ function buildSiteIn(staging, source, limits) {
     entry = 'index.html';
   } else if (source.kind === 'zip') {
     statRegularFile(source.path, limits.maxZipBytes, 'ZIP 文件');
-    const buf = fs.readFileSync(source.path);
-    const { files } = extractZip(buf, staging);
+    // 先窥视 manifest 判定加密（只读中央目录）；加密包须已确认权限+有密钥
+    // 才解密落盘，未确认/无密钥在写任何明文之前拒绝。
+    const peeked = peekStardockManifest(source.path, { maxZipBytes: limits.maxZipBytes });
+    let files;
+    if (peeked && peeked.encryption) {
+      if (!source.confirmedManifest) {
+        throw new Error('导入内容包含 manifest.json 声明权限，但未经权限确认，已取消导入；请重新导入并确认权限');
+      }
+      files = extractEncryptedZip(source.path, staging,
+        requireDecryptionKey(peeked, source), peeked, source);
+    } else {
+      // 按条目从文件读取解压，不整包驻留内存
+      files = extractZipFromFile(source.path, staging).files;
+    }
     // 根 manifest.json 存在即按 .stardock 包复验（peek 后换包、confirmed
     // 为 null 却落盘有 manifest、或绕过确认直达此处都拦得住）；
     // 声明入口优先于自动挑选。
@@ -615,7 +898,22 @@ function buildSiteIn(staging, source, limits) {
     if (manEntry && manEntry.size > MAX_MANIFEST_BYTES) {
       throw new Error('.stardock 包的 manifest.json 过大，已拒绝导入');
     }
-    copyScannedFolder(entries, staging);
+    // 根 manifest 声明加密时逐文件解密落盘（未确认/无密钥先拒绝）
+    let folderManifest = null;
+    if (manEntry) {
+      folderManifest = parsePackageManifest(
+        readFileCapped(manEntry.full, MAX_MANIFEST_BYTES).toString('utf8'));
+    }
+    if (folderManifest && folderManifest.encryption) {
+      if (!source.confirmedManifest) {
+        throw new Error('导入内容包含 manifest.json 声明权限，但未经权限确认，已取消导入；请重新导入并确认权限');
+      }
+      copyEncryptedFolder(entries, staging,
+        requireDecryptionKey(folderManifest, source), limits,
+        folderManifest, source);
+    } else {
+      copyScannedFolder(entries, staging);
+    }
     // 与 zip 同口径：以实际落盘文件为准复验根 manifest（拷贝期被换成
     // 符号链接而未落盘、或 peek 后新增/替换 manifest 都按落盘实况判定），
     // 未经权限确认（confirmed 为 null/undefined）一律拒绝。
@@ -736,7 +1034,7 @@ module.exports = {
   sanitizeProfiles, sanitizeSettings,
   writeJsonAtomic, readJsonWithBak, preserveCorruptFile, readFileCapped,
   parsePackageManifest, peekStardockManifest, peekFolderManifest,
-  manifestMatchesConfirmed, compareVersions,
+  manifestMatchesConfirmed, compareVersions, requireDecryptionKey,
   scanFolder, listSiteFiles, materializeSite, cleanupStaleStaging,
   isInsideOrEqual
 };

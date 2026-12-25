@@ -35,7 +35,7 @@
  */
 const crypto = require('crypto');
 const os = require('os');
-const { listEntries, extractEntry } = require('./zip.js');
+const { listEntries, extractEntry, listEntriesFromFile, extractEntryFromFile } = require('./zip.js');
 
 const SOURCE_DESKTOP = 'stardock-desktop';
 
@@ -97,18 +97,23 @@ function computePackageSha256(entries, manifest) {
       for (const [k, v] of Object.entries(manifest || {})) {
         if (k !== 'provenance' && k !== 'sha256' && k !== 'signature') m[k] = v;
       }
-      items.push([name, Buffer.from(canonicalJson(m), 'utf8')]);
-    } else items.push([name, e.data || Buffer.alloc(0)]);
+      items.push([name, () => Buffer.from(canonicalJson(m), 'utf8')]);
+    } else {
+      // data 可为 Buffer 或 getData() 惰性读取：大包哈希逐条目驻留，不全量入内存
+      items.push([name, () => (typeof e.getData === 'function'
+        ? e.getData() : e.data || Buffer.alloc(0))]);
+    }
   }
   if (!sawManifest) {
     const m = {};
     for (const [k, v] of Object.entries(manifest || {})) {
       if (k !== 'provenance' && k !== 'sha256' && k !== 'signature') m[k] = v;
     }
-    items.push(['manifest.json', Buffer.from(canonicalJson(m), 'utf8')]);
+    items.push(['manifest.json', () => Buffer.from(canonicalJson(m), 'utf8')]);
   }
   items.sort((a, b) => Buffer.compare(Buffer.from(a[0], 'utf8'), Buffer.from(b[0], 'utf8')));
-  for (const [name, data] of items) {
+  for (const [name, getData] of items) {
+    const data = getData();
     hash.update(Buffer.from(name, 'utf8')); hash.update(Buffer.from([0]));
     hash.update(Buffer.from(String(data.length), 'ascii')); hash.update(Buffer.from([0]));
     hash.update(data); hash.update(Buffer.from([0]));
@@ -150,6 +155,7 @@ function injectProvenance(entries, manifest, opts) {
     sharedAt: cleanField(opts.sharedAt || new Date().toISOString()),
     packageSha256: computePackageSha256(entries, next)
   };
+  if (opts.distributionId) next.provenance.distributionId = opts.distributionId;
   const manifestData = Buffer.from(JSON.stringify(next, null, 2), 'utf8');
   const out = [];
   let replaced = false;
@@ -173,20 +179,14 @@ function safeHostname() {
  *   hashOk: true 一致 / false 不一致（警告）/ null 无哈希可校验（旧包等）
  *   legacy: 无 manifest 或无 provenance（来源未知，照常导入）
  */
-function inspectPackageBuffer(buffer) {
+function inspectEntries(entries, readEntry) {
   const empty = { manifest: null, provenance: null, hashOk: null,
     computedSha256: null, legacy: true, error: null };
-  let entries;
-  try {
-    entries = listEntries(buffer).filter((e) => !e.isDir);
-  } catch (e) {
-    return Object.assign({}, empty, { error: String(e.message || e) });
-  }
   const manEntry = entries.find((e) => normalizeEntryName(e.name) === 'manifest.json');
   if (!manEntry) return empty;
   let manifest;
   try {
-    manifest = JSON.parse(extractEntry(buffer, manEntry).toString('utf8'));
+    manifest = JSON.parse(readEntry(manEntry).toString('utf8'));
     if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
       throw new Error('manifest 不是对象');
     }
@@ -202,7 +202,8 @@ function inspectPackageBuffer(buffer) {
   let computedSha256 = null, hashOk = null;
   if (typeof provenance.packageSha256 === 'string' && provenance.packageSha256) {
     try {
-      const all = entries.map((e) => ({ name: e.name, data: extractEntry(buffer, e) }));
+      // 逐条目惰性读取算哈希（加密包对密文条目算，无密钥也可校验完整性）
+      const all = entries.map((e) => ({ name: e.name, getData: () => readEntry(e) }));
       computedSha256 = computePackageSha256(all, manifest);
       hashOk = computedSha256 === provenance.packageSha256.trim().toLowerCase();
     } catch (e) {
@@ -211,6 +212,31 @@ function inspectPackageBuffer(buffer) {
     }
   }
   return { manifest, provenance, hashOk, computedSha256, legacy: false, error: null };
+}
+
+function inspectPackageBuffer(buffer) {
+  const empty = { manifest: null, provenance: null, hashOk: null,
+    computedSha256: null, legacy: true, error: null };
+  let entries;
+  try {
+    entries = listEntries(buffer).filter((e) => !e.isDir);
+  } catch (e) {
+    return Object.assign({}, empty, { error: String(e.message || e) });
+  }
+  return inspectEntries(entries, (e) => extractEntry(buffer, e));
+}
+
+/** 同 inspectPackageBuffer，但按文件逐条目读取，大包不整包驻留内存。 */
+function inspectPackageFile(filePath) {
+  const empty = { manifest: null, provenance: null, hashOk: null,
+    computedSha256: null, legacy: true, error: null };
+  let entries;
+  try {
+    entries = listEntriesFromFile(filePath).entries.filter((e) => !e.isDir);
+  } catch (e) {
+    return Object.assign({}, empty, { error: String(e.message || e) });
+  }
+  return inspectEntries(entries, (e) => extractEntryFromFile(filePath, e));
 }
 
 /** 导入确认弹窗用的溯源说明（中文，与主进程现有弹窗一致）。 */
@@ -246,5 +272,5 @@ function formatProvenanceDetail(info) {
 module.exports = {
   SOURCE_DESKTOP, canonicalJson, manifestWithoutProvenance,
   entryNameOf, iconNameOf, computePackageSha256,
-  injectProvenance, inspectPackageBuffer, formatProvenanceDetail
+  injectProvenance, inspectPackageBuffer, inspectPackageFile, formatProvenanceDetail
 };

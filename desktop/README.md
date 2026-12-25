@@ -25,7 +25,8 @@ HTML 空壳 App 的桌面版：导入 HTML / ZIP 整站 / 文件夹 / 粘贴代�
 | `preload.js` | 主窗口桥（contextIsolation，通道白名单） |
 | `guest-preload.js` | 注入每个 HTML 页面的 `window.StarDockLAN` |
 | `shared.js` | 纯函数层：i18n 字典、机型预设/几何、ZIP 路径校验（渲染层与自测共用） |
-| `zip.js` | 零依赖 ZIP 解压（Node zlib，store/deflate，防路径穿越/符号链接/CRC 校验） |
+| `zip.js` | 零依赖 ZIP 解压（Node zlib，store/deflate，防路径穿越/符号链接/CRC 校验；按文件描述符按条目读取，大包不整包驻留内存） |
+| `crypto-package.js` | 官方精选加密包（仅精选，普通包不加密不设限）：导入兼容 tools 分块格式（formatVersion=2，HKDF 包装 CEK + 逐块 AES-256-GCM + 水印，规范 `docs/package-encryption.md`）与 `.enc` 单文件格式（nonce12‖密文‖tag16）；打包加密为官方选项默认关，生成 `.key`；密钥经 safeStorage 包裹存本机（换机无密钥失效），解密逐块流式进 staging、验签失败旧站保留 |
 | `renderer/` | `index.html` / `app.js` / `styles.css`（vanilla JS，无构建步骤） |
 | `assets/icon.png` | 图标：复制自仓库 `assets/icon-1024.png`（1024×1024 母版），electron-builder 以此生成 icns/ico |
 | `test/selftest.js` | 无 GUI 自测：i18n / 机型 / ZIP（含穿越、符号链接、CRC 拒绝） |
@@ -35,7 +36,8 @@ HTML 空壳 App 的桌面版：导入 HTML / ZIP 整站 / 文件夹 / 粘贴代�
 ```bash
 npm install        # electron + electron-builder（devDependencies）
 npm start          # 开发运行
-npm test           # 纯函数自测
+npm test           # 纯函数自测（含加密包与 tools 互通）
+node test/perf-bench.js  # 性能实测（启动解析/peek/打包加密/解密吞吐/列表虚拟化）
 npm run dist:mac   # macOS DMG（未签名：identity=null，首次打开需右键→打开）
 npm run dist:win   # Windows NSIS 安装包 + portable 单文件（未签名）
 ```
@@ -46,3 +48,14 @@ npm run dist:win   # Windows NSIS 安装包 + portable 单文件（未签名）
   Windows 证书配置。
 - 数据位置：Electron `userData` 下 `profiles.json` / `settings.json` /
   `profiles/<id>/site/`，会话存储走 `persist:stardock-<id>` partition。
+
+## 性能（1.3.1）
+
+- 启动：lan/devpush/skill/provenance/updates 懒加载（首用才解析），
+  窗口 ready-to-show 再显示，文件监听延后到首帧后；渲染层四路 IPC
+  并行拉取、只渲染一遍。
+- 导入：peek/provenance 按条目读文件（只读中央目录+manifest），
+  ZIP 按条目解压落盘，不再整包驻留内存；加密包逐块解密。
+- 列表：配置 >36 时虚拟化渲染（只渲染视口附近卡片）+ 事件委托；
+  卡片/按钮去 backdrop-filter（父级大面保留玻璃），光晕改径向渐变，
+  挂起快照图 async 解码 + content-visibility。

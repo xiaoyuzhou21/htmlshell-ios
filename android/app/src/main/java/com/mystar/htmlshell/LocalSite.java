@@ -43,6 +43,16 @@ public class LocalSite {
     private final File wwwDir;
     private final String entry;
     private volatile String rootCanon;
+    /** 1.8.2: resolved path -> file cache. resolve() used to run
+     *  getCanonicalPath() (filesystem round-trip) on EVERY request,
+     *  including every image/script of a page load. A re-import or
+     *  profile switch builds a fresh LocalSite, so cached entries
+     *  cannot go stale across sites; existence is still rechecked
+     *  by the caller (isFile) on each serve. Bounded: cleared
+     *  wholesale at the cap instead of LRU bookkeeping on the
+     *  request path. */
+    private final java.util.concurrent.ConcurrentHashMap<String, File>
+            pathCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     public LocalSite(File wwwDir, String entry) {
         this.wwwDir = wwwDir;
@@ -106,6 +116,19 @@ public class LocalSite {
     }
 
     private File resolve(String path) throws IOException {
+        File cached = pathCache.get(path);
+        if (cached != null) return cached;
+        File resolved = resolveUncached(path);
+        if (resolved != null) {
+            if (pathCache.size() >= PerfPolicy.localSitePathCacheMax()) {
+                pathCache.clear();
+            }
+            pathCache.put(path, resolved);
+        }
+        return resolved;
+    }
+
+    private File resolveUncached(String path) throws IOException {
         String rel = path.startsWith("/") ? path.substring(1) : path;
         // Fast reject before touching the filesystem; canonical check
         // below remains the authority (symlinks inside www/).
@@ -248,11 +271,25 @@ public class LocalSite {
                 + Long.toHexString(modifiedMillis) + "\"";
     }
 
+    // 1.8.2: SimpleDateFormat construction per request was pure
+    // allocation on the page-load path; one per thread instead
+    // (format objects are not thread-safe, requests are not
+    // single-threaded).
+    private static final ThreadLocal<java.text.SimpleDateFormat>
+            HTTP_DATE = new ThreadLocal<java.text.SimpleDateFormat>() {
+        @Override
+        protected java.text.SimpleDateFormat initialValue() {
+            java.text.SimpleDateFormat fmt =
+                    new java.text.SimpleDateFormat(
+                            "EEE, dd MMM yyyy HH:mm:ss 'GMT'",
+                            Locale.US);
+            fmt.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+            return fmt;
+        }
+    };
+
     private static String httpDate(long millis) {
-        java.text.SimpleDateFormat fmt = new java.text.SimpleDateFormat(
-                "EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US);
-        fmt.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
-        return fmt.format(new java.util.Date(millis));
+        return HTTP_DATE.get().format(new java.util.Date(millis));
     }
 
     private static boolean isHtmlMime(String mime) {

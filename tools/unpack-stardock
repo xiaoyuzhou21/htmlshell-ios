@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+# Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+# PolyForm Noncommercial License 1.0.0 — personal use free,
+# commercial use requires the author's written permission.
+"""unpack-stardock — 解开 .stardock 包到文件夹（加密包需授权 .key）。
+
+用法:
+  unpack-stardock <包.stardock> [-o 输出文件夹] [--force]
+  unpack-stardock <加密包.stardock> --key 授权.key
+                  [--device-fingerprint 指纹] [-o 输出文件夹]
+
+普通包默认不加密（仅上架官方精选的包才启用加密，见
+docs/package-encryption.md）；普通包也可直接用本工具解开。
+加密包解开后 manifest 恢复 formatVersion=1 并移除 encryption，
+provenance 保留 distributionId、packageSha256 转入 parentSha256
+（明文重新打包时工具会重算）。HTML 内的分发水印注释保留不删——
+它是泄露溯源标记，删水印再分发即切断溯源链，请勿为之。
+"""
+import json
+import os
+import re
+import stat
+import sys
+import zipfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import stardock_pkg as sp  # noqa: E402
+
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_ENTRIES = 10000
+MAX_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_FILE_BYTES = 256 * 1024 * 1024
+
+
+def clean(text):
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\ufeff]",
+                  "?", str(text))
+
+
+def bad_path(name):
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return True
+    p = name.replace("\\", "/")
+    if p.startswith("/") or re.match(r"^[a-zA-Z]:", p):
+        return True
+    return ".." in p.split("/")
+
+
+def _reject_constant(value):
+    raise ValueError(f"JSON 含非法常量: {value}")
+
+
+def parse_json(raw, what):
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError(f"{what} 过大（>{MAX_MANIFEST_BYTES // 1024}KB）")
+    return json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_constant)
+
+
+def read_package(path):
+    """读包并做与 pack-stardock --check 同口径的安全限额校验。"""
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        if len(infos) > MAX_ENTRIES:
+            raise ValueError(f"条目过多（>{MAX_ENTRIES}）")
+        names, total = [], 0
+        for info in infos:
+            names.append(info.filename)
+            if bad_path(info.filename):
+                raise ValueError(f"非法路径: {clean(info.filename)}")
+            mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"含符号链接条目，已拒绝: {clean(info.filename)}")
+            if info.flag_bits & 0x1:
+                raise ValueError(f"含 ZIP 加密条目，已拒绝: {clean(info.filename)}")
+            if info.file_size > MAX_FILE_BYTES:
+                raise ValueError(f"单文件过大: {clean(info.filename)}")
+            total += info.file_size
+            if total > MAX_TOTAL_BYTES:
+                raise ValueError(f"解压总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
+        if len(names) != len(set(names)):
+            raise ValueError("包内有重复条目（重名）")
+        if "manifest.json" not in names:
+            raise ValueError("根目录缺少 manifest.json，不是 .stardock 包")
+        with z.open("manifest.json") as f:
+            manifest = parse_json(f.read(MAX_MANIFEST_BYTES + 1), "manifest.json")
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest.json 不是 JSON 对象")
+        files = {}
+        actual_total = 0
+        for info in infos:
+            if info.is_dir():
+                continue
+            data = z.read(info)  # 上限已兜底；CRC 由 zipfile 校验
+            actual_total += len(data)
+            if actual_total > MAX_TOTAL_BYTES:
+                raise ValueError("实际解压总量过大")
+            files[info.filename] = data
+    return manifest, names, files
+
+
+def unpack(path, out, key_path=None, device_fingerprint=None, force=False):
+    manifest, names, files = read_package(path)
+    if "encryption" in manifest:
+        errors, warnings, parsed = sp.validate_encryption(manifest, names)
+        for w in warnings:
+            print("⚠", w)
+        if errors:
+            for e in errors:
+                print("✗", e)
+            return 1
+        if not key_path:
+            print("✗ 加密包需要授权密钥：--key 授权.key"
+                  "（仅官方精选包加密；无钥匙无法解开，设计如此）")
+            return 1
+        with open(key_path, "rb") as f:
+            secret, meta = sp.parse_key_file(
+                parse_json(f.read(MAX_MANIFEST_BYTES + 1), ".key"))
+        if meta.get("distributionId") != parsed["distributionId"]:
+            print("✗ .key 的 distributionId 与包不一致"
+                  "（这把钥匙不是这一份分发包的）")
+            return 1
+        plain = sp.decrypt_package_files(manifest, parsed, files, secret,
+                                         device_fingerprint)
+        files = dict(plain)
+        # manifest 还原为普通包形态；溯源指纹保留，哈希转谱系
+        manifest = dict(manifest)
+        manifest.pop("encryption", None)
+        manifest["formatVersion"] = 1
+        prov = manifest.get("provenance")
+        if isinstance(prov, dict) and prov.get("packageSha256"):
+            prov = dict(prov)
+            prov["parentSha256"] = prov.pop("packageSha256")
+            manifest["provenance"] = prov
+        manifest.pop("sha256", None)
+        files["manifest.json"] = (
+            json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        print(f"✓ 已解密 {clean(manifest.get('name'))} "
+              f"distributionId={parsed['distributionId'][:12]}…"
+              "（HTML 水印注释保留，勿删）")
+    elif key_path:
+        print("✗ 此包未加密，--key 无意义（普通包默认不加密、不设限）")
+        return 1
+
+    out = out or os.path.splitext(os.path.basename(path))[0]
+    if os.path.exists(out) and os.listdir(out) and not force:
+        print(f"✗ 输出文件夹非空: {clean(out)}（确认覆盖加 --force）")
+        return 1
+    out_abs = os.path.abspath(out)
+    for name in sorted(files):
+        dest = os.path.abspath(os.path.join(out_abs, *name.split("/")))
+        if dest != out_abs and not dest.startswith(out_abs + os.sep):
+            print(f"✗ 路径逃逸输出目录，已拒绝: {clean(name)}")
+            return 1
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.islink(dest):
+            print(f"✗ 输出路径是符号链接，已拒绝写入: {clean(name)}")
+            return 1
+        with open(dest, "wb") as f:
+            f.write(files[name])
+    print(f"✓ 已解开到 {clean(out)}（{len(files)} 个文件）")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    path, out, key_path, device_fp, force = None, None, None, None, False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg in ("-o", "--key", "--device-fingerprint"):
+            if i + 1 >= len(argv):
+                print(f"✗ {arg} 需要取值")
+                return 1
+            if arg == "-o":
+                out = argv[i + 1]
+            elif arg == "--key":
+                key_path = argv[i + 1]
+            else:
+                device_fp = argv[i + 1]
+            i += 2
+        elif arg == "--force":
+            force = True
+            i += 1
+        elif arg.startswith("-"):
+            print(f"✗ 未知参数: {arg}（用法见 --help）")
+            return 1
+        elif path is None:
+            path = arg
+            i += 1
+        else:
+            print(f"✗ 多余参数: {arg}")
+            return 1
+    if path is None:
+        print(__doc__)
+        return 1
+    return unpack(path, out, key_path, device_fp, force)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, RuntimeError, RecursionError,
+            sp.PackageCryptoError,
+            zipfile.BadZipFile, zipfile.LargeZipFile) as e:
+        print(f"✗ {clean(type(e).__name__)}: {clean(e)}")
+        sys.exit(1)
+    except BrokenPipeError:
+        sys.exit(1)

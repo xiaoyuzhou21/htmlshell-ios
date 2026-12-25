@@ -64,6 +64,24 @@ public class PerfLogicTest {
                 "parse major");
         check(PerfPolicy.parseMajorVersion("x") == -1, "parse major bad");
         check(PerfPolicy.parseMajorVersion(null) == -1, "parse major null");
+        // 1.8.2 perf budgets.
+        check(PerfPolicy.backdropCaptureScale(2) == 0.22f,
+                "backdrop scale tier2 0.22");
+        check(PerfPolicy.backdropCaptureScale(1) == 0.16f,
+                "backdrop scale tier1 0.16");
+        double areaRatio = Math.pow(
+                PerfPolicy.backdropCaptureScale(1) / 0.22f, 2);
+        check(areaRatio < 0.55,
+                "backdrop pixels cut >45% vs 1.8.1");
+        check(PerfPolicy.thumbCacheMaxEntries(0)
+                < PerfPolicy.thumbCacheMaxEntries(1),
+                "thumb cache bounded by tier");
+        check(PerfPolicy.profileIconCacheMaxEntries(1) == 32,
+                "icon cache cap 32");
+        check(PerfPolicy.localSitePathCacheMax() == 512,
+                "localsite path cache cap");
+        check(PerfPolicy.sheetStaggerMaxRows() == 16,
+                "sheet stagger row cap");
 
         // Suspended store policy.
         check(SuspendedStore.evictionCount(15, 12) == 3, "evict 3 over cap");

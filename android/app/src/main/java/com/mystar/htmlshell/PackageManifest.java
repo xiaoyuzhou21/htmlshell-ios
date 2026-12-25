@@ -29,7 +29,9 @@ import java.util.Set;
  *   "lan": {"supported": true, "required": false,
  *           "protocol": "stardock-lan/1"},
  *   "minAppVersion": "1.6",
- *   "themeColor": "#1b2a4a"
+ *   "themeColor": "#1b2a4a",
+ *   "encryption": {"algorithm": "AES-256-GCM", "version": 1,
+ *                  "keyId": "..."}   // official curated only
  * }
  * </pre>
  *
@@ -94,8 +96,36 @@ final class PackageManifest {
     String minAppVersion;
     /** Normalized "#rrggbb", or null. */
     String themeColor;
+    /** Package id (reverse-domain), optional; bound into the
+     *  chunked format's key-wrap AAD. */
+    String pkgId;
+    // Official-curated encryption (1.8.2). Absent = plain package:
+    // ordinary self-made/shared packages are never encrypted or
+    // gated. Two wire formats are accepted (see PackageCrypto):
+    //  "enc"     content files are "<name>.enc"
+    //            (nonce12 || AES-256-GCM ciphertext+tag);
+    //  "chunked" tools/pack-stardock format (formatVersion 2):
+    //            per-file chunk records, CEK wrapped in manifest.
+    // manifest.json itself stays plaintext for the confirm dialog.
+    boolean encrypted;
+    String encFormat;
+    String encKeyId;
+    String encAad;
+    String encKdf;
+    String encSalt;
+    int encIterations;
+    // chunked-format fields
+    String encWrappedKey;
+    String encBaseNonce;
+    int encChunkSize;
+    String encBindingType;
+    String encFingerprintHash;
+    String encDistributionId;
+    final List<String> encEncryptedFiles = new ArrayList<>();
+    final List<String> encPlainFiles = new ArrayList<>();
     // provenance (share traceability, optional)
     String provAuthor, provSource, provSharedBy, provSharedAt, provSha256;
+    String provDistributionId;
 
     private PackageManifest() {
     }
@@ -172,13 +202,18 @@ final class PackageManifest {
                 throw new IllegalArgumentException(ERR_INVALID);
             }
             m.formatVersion = (int) fvValue;
-            if (m.formatVersion != SUPPORTED_FORMAT_VERSION) {
+            // 1 = plain / .enc packages, 2 = chunked encrypted
+            // packages (docs/package-encryption.md). Anything
+            // else is a future format: refuse, never guess.
+            if (m.formatVersion != SUPPORTED_FORMAT_VERSION
+                    && m.formatVersion != 2) {
                 throw new IllegalArgumentException(ERR_FORMAT);
             }
         } else {
             throw new IllegalArgumentException(ERR_INVALID);
         }
 
+        m.pkgId = cleanText(map.get("id"), 128);
         m.name = cleanText(map.get("name"), 80);
         if (m.name == null) {
             throw new IllegalArgumentException(ERR_INVALID);
@@ -239,6 +274,10 @@ final class PackageManifest {
             m.lanProtocol = cleanText(lanMap.get("protocol"), 80);
             if (m.lanRequired) m.lanSupported = true;
         }
+        Object encryption = map.get("encryption");
+        if (encryption != null) {
+            parseEncryption(m, encryption);
+        }
         Object prov = map.get("provenance");
         if (prov instanceof java.util.Map) {
             java.util.Map<?,?> pm=(java.util.Map<?,?>)prov;
@@ -247,8 +286,237 @@ final class PackageManifest {
             m.provSharedBy=cleanText(pm.get("sharedBy"),80);
             m.provSharedAt=cleanText(pm.get("sharedAt"),40);
             m.provSha256=cleanText(pm.get("packageSha256"),64);
+            m.provDistributionId=cleanText(
+                    pm.get("distributionId"),32);
+        }
+        // formatVersion discipline (docs/package-encryption.md):
+        // 2 is exactly the chunked encrypted format, so a plain
+        // or .enc package claiming 2 (or a chunked package
+        // claiming 1) is a format this host does not understand.
+        if ((m.formatVersion == 2) != m.isChunkedEncrypted()) {
+            throw new IllegalArgumentException(ERR_FORMAT);
+        }
+        if (m.isChunkedEncrypted()
+                && m.provDistributionId != null
+                && !m.provDistributionId.equals(
+                        m.encDistributionId)) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
         }
         return m;
+    }
+
+    boolean isEncrypted() {
+        return encrypted;
+    }
+
+    /**
+     * Validate the encryption block. Anything present but not
+     * exactly the supported scheme is refused (never guessed at,
+     * never silently treated as a plain package — that would
+     * install .enc ciphertext as site files).
+     */
+    private static void parseEncryption(PackageManifest m,
+                                        Object value) {
+        if (!(value instanceof java.util.Map)) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> enc =
+                (java.util.Map<String, Object>) value;
+        Object algorithm = enc.get("algorithm");
+        if (!(algorithm instanceof String)
+                || !PackageCrypto.ALGORITHM.equalsIgnoreCase(
+                        ((String) algorithm).trim())) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_UNSUPPORTED);
+        }
+        Object version = enc.get("version");
+        if (!(version instanceof Number)
+                || ((Number) version).doubleValue()
+                        != PackageCrypto.ENCRYPTION_VERSION) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_UNSUPPORTED);
+        }
+        m.encrypted = true;
+        boolean chunked = enc.get("wrappedKey") != null
+                || enc.get("encryptedFiles") != null
+                || enc.get("kdf") instanceof java.util.Map;
+        if (!chunked) {
+            m.encFormat = "enc";
+            Object nonceBytes = enc.get("nonceBytes");
+            if (nonceBytes instanceof Number
+                    && ((Number) nonceBytes).intValue()
+                            != PackageCrypto.NONCE_BYTES) {
+                throw new IllegalArgumentException(
+                        PackageCrypto.ERR_ENC_INVALID);
+            }
+            Object tagBytes = enc.get("tagBytes");
+            if (tagBytes instanceof Number
+                    && ((Number) tagBytes).intValue()
+                            != PackageCrypto.TAG_BYTES) {
+                throw new IllegalArgumentException(
+                        PackageCrypto.ERR_ENC_INVALID);
+            }
+            m.encKeyId = cleanText(enc.get("keyId"), 128);
+            m.encAad = cleanText(enc.get("aad"), 256);
+            m.encKdf = cleanText(enc.get("kdf"), 64);
+            m.encSalt = cleanText(enc.get("salt"), 256);
+            Object iterations = enc.get("iterations");
+            if (iterations instanceof Number) {
+                double v = ((Number) iterations).doubleValue();
+                if (v != Math.floor(v) || v < 1
+                        || v > 2_000_000) {
+                    throw new IllegalArgumentException(
+                            PackageCrypto.ERR_ENC_INVALID);
+                }
+                m.encIterations = (int) v;
+            }
+            if (m.encKdf != null) {
+                if (!"PBKDF2-HMAC-SHA256".equalsIgnoreCase(m.encKdf)
+                        && !"PBKDF2WithHmacSHA256"
+                                .equalsIgnoreCase(m.encKdf)) {
+                    throw new IllegalArgumentException(
+                            PackageCrypto.ERR_ENC_UNSUPPORTED);
+                }
+                byte[] salt = PackageCrypto.decodeSalt(m.encSalt);
+                if (salt == null || salt.length < 8) {
+                    throw new IllegalArgumentException(
+                            PackageCrypto.ERR_ENC_INVALID);
+                }
+            }
+            return;
+        }
+        // Chunked tools format (docs/package-encryption.md).
+        m.encFormat = "chunked";
+        Object kdfObj = enc.get("kdf");
+        if (!(kdfObj instanceof java.util.Map)) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> kdf =
+                (java.util.Map<String, Object>) kdfObj;
+        if (!"HKDF-SHA256".equals(cleanText(kdf.get("name"), 64))) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_UNSUPPORTED);
+        }
+        m.encKdf = "HKDF-SHA256";
+        m.encSalt = b64Field(kdf.get("salt"), 16);
+        m.encWrappedKey = b64Field(enc.get("wrappedKey"),
+                PackageCrypto.NONCE_BYTES + PackageCrypto.KEY_BYTES
+                        + PackageCrypto.TAG_BYTES);
+        m.encBaseNonce = b64Field(enc.get("baseNonce"),
+                PackageCrypto.NONCE_BYTES);
+        Object chunkSize = enc.get("chunkSize");
+        m.encChunkSize = chunkSize instanceof Number
+                ? ((Number) chunkSize).intValue() : 256 * 1024;
+        if (m.encChunkSize < 16 * 1024
+                || m.encChunkSize > 4 * 1024 * 1024) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        m.encBindingType = "key-file";
+        Object bindingObj = enc.get("binding");
+        if (bindingObj instanceof java.util.Map) {
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> binding =
+                    (java.util.Map<String, Object>) bindingObj;
+            String type = cleanText(binding.get("type"), 32);
+            if (type != null) m.encBindingType = type;
+            m.encFingerprintHash = cleanText(
+                    binding.get("fingerprintHash"), 64);
+        }
+        if (!"key-file".equals(m.encBindingType)
+                && !"device".equals(m.encBindingType)) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        if ("device".equals(m.encBindingType)
+                && !isHexOfLength(m.encFingerprintHash, 64)) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        Object watermarkObj = enc.get("watermark");
+        if (watermarkObj instanceof java.util.Map) {
+            @SuppressWarnings("unchecked")
+            java.util.Map<String, Object> watermark =
+                    (java.util.Map<String, Object>) watermarkObj;
+            m.encDistributionId = cleanText(
+                    watermark.get("distributionId"), 32);
+        }
+        if (!isHexOfLength(m.encDistributionId, 32)) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        parseFileList(enc.get("encryptedFiles"), true,
+                m.encEncryptedFiles);
+        parseFileList(enc.get("plainFiles"), false,
+                m.encPlainFiles);
+        for (String f : m.encEncryptedFiles) {
+            if (m.encPlainFiles.contains(f)) {
+                throw new IllegalArgumentException(
+                        PackageCrypto.ERR_ENC_INVALID);
+            }
+        }
+    }
+
+    private static boolean isHexOfLength(String s, int length) {
+        if (s == null || s.length() != length) return false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Strict base64 field of an exact decoded length. */
+    private static String b64Field(Object value, int expectedLen) {
+        String s = cleanText(value, 512);
+        byte[] decoded = s == null ? null
+                : PackageCrypto.tryBase64(s);
+        if (decoded == null || decoded.length != expectedLen) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        return s;
+    }
+
+    /** Sorted, duplicate-free, safe relative paths (fileIndex in
+     *  the chunk nonce/AAD is the position in encryptedFiles, so
+     *  order is part of the format, not a nicety). */
+    private static void parseFileList(Object value, boolean required,
+                                      List<String> out) {
+        if (value == null && !required) return;
+        if (!(value instanceof List)
+                || ((List<?>) value).size() > 10000) {
+            throw new IllegalArgumentException(
+                    PackageCrypto.ERR_ENC_INVALID);
+        }
+        String previous = null;
+        for (Object item : (List<?>) value) {
+            if (!(item instanceof String)) {
+                throw new IllegalArgumentException(
+                        PackageCrypto.ERR_ENC_INVALID);
+            }
+            String path = (String) item;
+            if (!path.equals(cleanPath(path))
+                    || MANIFEST_NAME.equals(path)
+                    || (previous != null
+                            && path.compareTo(previous) <= 0)) {
+                throw new IllegalArgumentException(
+                        PackageCrypto.ERR_ENC_INVALID);
+            }
+            out.add(path);
+            previous = path;
+        }
+    }
+
+    boolean isChunkedEncrypted() {
+        return encrypted && "chunked".equals(encFormat);
     }
 
     /** Normalized JSON for profiles.json storage; parse(toJson())
@@ -257,6 +525,7 @@ final class PackageManifest {
         StringBuilder sb = new StringBuilder();
         sb.append('{');
         sb.append("\"formatVersion\":").append(formatVersion);
+        appendField(sb, "id", pkgId);
         appendField(sb, "name", name);
         appendField(sb, "version", version);
         appendField(sb, "author", author);
@@ -285,8 +554,56 @@ final class PackageManifest {
         sb.append('}');
         appendField(sb, "minAppVersion", minAppVersion);
         appendField(sb, "themeColor", themeColor);
+        if (encrypted && isChunkedEncrypted()) {
+            sb.append(",\"encryption\":{\"algorithm\":")
+                    .append(quote(PackageCrypto.ALGORITHM))
+                    .append(",\"version\":")
+                    .append(PackageCrypto.ENCRYPTION_VERSION)
+                    .append(",\"kdf\":{\"name\":\"HKDF-SHA256\"");
+            appendField(sb, "salt", encSalt);
+            sb.append('}');
+            appendField(sb, "wrappedKey", encWrappedKey);
+            appendField(sb, "baseNonce", encBaseNonce);
+            sb.append(",\"chunkSize\":").append(encChunkSize);
+            sb.append(",\"binding\":{\"type\":")
+                    .append(quote(encBindingType));
+            appendField(sb, "fingerprintHash", encFingerprintHash);
+            sb.append('}');
+            sb.append(",\"watermark\":{\"distributionId\":")
+                    .append(quote(encDistributionId)).append('}');
+            appendFileList(sb, "encryptedFiles", encEncryptedFiles);
+            appendFileList(sb, "plainFiles", encPlainFiles);
+            sb.append('}');
+        } else if (encrypted) {
+            // The key itself is never stored here (KeyVault holds
+            // it device-bound); this block only records that the
+            // installed package was an encrypted official one, so
+            // the confirm-vs-content binding covers it too.
+            sb.append(",\"encryption\":{\"algorithm\":")
+                    .append(quote(PackageCrypto.ALGORITHM))
+                    .append(",\"version\":")
+                    .append(PackageCrypto.ENCRYPTION_VERSION);
+            appendField(sb, "keyId", encKeyId);
+            appendField(sb, "aad", encAad);
+            appendField(sb, "kdf", encKdf);
+            appendField(sb, "salt", encSalt);
+            if (encIterations > 0) {
+                sb.append(",\"iterations\":").append(encIterations);
+            }
+            sb.append('}');
+        }
         sb.append('}');
         return sb.toString();
+    }
+
+    private static void appendFileList(StringBuilder sb, String key,
+                                       List<String> files) {
+        sb.append(',').append(quote(key)).append(":[");
+        for (int i = 0; i < files.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(quote(files.get(i)));
+        }
+        sb.append(']');
     }
 
     private static void appendField(StringBuilder sb, String key,

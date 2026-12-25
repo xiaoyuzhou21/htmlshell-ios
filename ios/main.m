@@ -117,6 +117,7 @@
 #import "HSLAN.h"
 #import "HSDevPush.h"
 #import "HSSkillCenter.h"
+#import "HSPackageCrypto.h"
 #import "zip_min.h"
 #import <ImageIO/ImageIO.h>
 
@@ -718,6 +719,7 @@ static NSCache<NSString *, UIImage *> *HSSymbolCache(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         cache = [[NSCache alloc] init];
+        cache.countLimit = 128; // perf: bounded symbol cache
         cache.countLimit = 96; // dock/settings symbols only, tiny
     });
     return cache;
@@ -2680,6 +2682,18 @@ static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
         if (required && errorOut) *errorOut = ShellError(
             NSLocalizedString(@"这个 .stardock 包的 manifest.json 缺少 formatVersion，已取消导入，原内容未动。", nil));
         return nil;
+    }
+    // Encrypted curated package (formatVersion=2): decrypt in
+    // staging with the Keychain-held license secret, then re-read
+    // as a plain v1 package. Plain packages never enter here.
+    if ([raw[@"encryption"] isKindOfClass:NSDictionary.class]) {
+        NSError *decError = nil;
+        if (![HSPackageCrypto decryptStagingIfNeeded:staging
+                                               error:&decError]) {
+            if (errorOut) *errorOut = decError;
+            return nil;
+        }
+        return HSPackageManifestAtStaging(staging, required, errorOut);
     }
     // Strict: the integer 1 only. "1abc", 1.9 and true were all
     // previously accepted as version 1.
@@ -5272,6 +5286,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     _suspendedSignature = [sig copy];
     if (!_suspendedThumbCache) {
         _suspendedThumbCache = [[NSCache alloc] init];
+        _suspendedThumbCache.countLimit = 60;
+        _suspendedThumbCache.totalCostLimit = 24 * 1024 * 1024;
         _suspendedThumbCache.countLimit = 12;
     }
     for (UIView *sub in [self.suspendedScroll.subviews copy])
@@ -10174,6 +10190,18 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     [self presentSheet:importVC];
 }
 - (void)presentImportSheetWithExternalURL:(NSURL *)url {
+    if ([HSPackageCrypto isKeyFileURL:url]) {
+        NSError *keyError = nil;
+        NSString *distId = [HSPackageCrypto importKeyFileAtURL:url
+                                                          error:&keyError];
+        [self showAlertWithTitle:distId
+            ? NSLocalizedString(@"授权钥匙已导入", nil)
+            : NSLocalizedString(@"授权钥匙导入失败", nil)
+            message:distId
+            ? NSLocalizedString(@"钥匙已存入本机钥匙串。现在导入对应的官方精选加密包即可打开；复制到其他设备无授权无法打开。", nil)
+            : (keyError.localizedDescription ?: @"")];
+        return;
+    }
     if ([HSSkillCenter isSkillPackageURL:url]) {
         [HSSkillCenter presentSkillPackageAtURL:url
                            fromViewController:self];

@@ -457,9 +457,12 @@ async function main() {
     assert.deepStrictEqual(m.unknownPermissions, ['teleport']);
     assert.strictEqual(m.lanSupported, true);
   });
-  await test('manifest: formatVersion=2/name 数字/权限非数组/entry 穿越拒绝', () => {
+  await test('manifest: formatVersion=2明文/3未来版/name 数字/权限非数组/entry 穿越拒绝', () => {
+    // formatVersion=2 仅用于 tools 分块加密包，明文 fv2 拒绝
     assert.throws(() => guards.parsePackageManifest(JSON.stringify(
-      { formatVersion: 2, name: 't', permissions: ['camera'] })), /升级星坞/);
+      { formatVersion: 2, name: 't', permissions: ['camera'] })), /仅用于加密包/);
+    assert.throws(() => guards.parsePackageManifest(JSON.stringify(
+      { formatVersion: 3, name: 't', permissions: ['camera'] })), /升级星坞/);
     assert.throws(() => guards.parsePackageManifest(JSON.stringify(
       { formatVersion: 1, name: 123 })), /name/);
     assert.throws(() => guards.parsePackageManifest(JSON.stringify(
@@ -486,7 +489,7 @@ async function main() {
     const good = mkPkg('good.stardock',
       { formatVersion: 1, name: '好包', entry: 'index.html', permissions: ['storage'] });
     assert.strictEqual(guards.peekStardockManifest(good).name, '好包');
-    const bad = mkPkg('bad.stardock', { formatVersion: 2, name: 't', permissions: ['camera'] });
+    const bad = mkPkg('bad.stardock', { formatVersion: 3, name: 't', permissions: ['camera'] });
     assert.throws(() => guards.peekStardockManifest(bad), /升级星坞/);
     const noEntry = mkPkg('noentry.stardock',
       { formatVersion: 1, name: 't', entry: 'main.html' });
@@ -510,7 +513,7 @@ async function main() {
       'app/main.html');
     assert.strictEqual(fs.readFileSync(path.join(dest, 'app/main.html'), 'utf8'), '<h1>sub</h1>');
     // 未经确认直达：坏 manifest 仍拒绝且旧站保留
-    const bad = mkPkg('bad2.stardock', { formatVersion: 2, name: 't', permissions: ['camera'] });
+    const bad = mkPkg('bad2.stardock', { formatVersion: 3, name: 't', permissions: ['camera'] });
     assert.throws(() => guards.materializeSite(dest, { kind: 'zip', path: bad }), /升级星坞/);
     assert.strictEqual(fs.readFileSync(path.join(dest, 'app/main.html'), 'utf8'), '<h1>sub</h1>');
     // 确认的是无权限包、实际换成 camera 包：拒绝
@@ -563,7 +566,7 @@ async function main() {
     // 坏 manifest（审计实测向量）：peek 与落盘都拒绝，旧站保留
     const bad = path.join(tmp, 'r3-bad-folder');
     write(path.join(bad, 'manifest.json'),
-      JSON.stringify({ formatVersion: 2, name: 123, permissions: ['camera'] }));
+      JSON.stringify({ formatVersion: 3, name: 123, permissions: ['camera'] }));
     write(path.join(bad, 'index.html'), '<h1>bad</h1>');
     assert.throws(() => guards.peekFolderManifest(bad), /升级星坞/);
     assert.throws(() => guards.materializeSite(dest,

@@ -53,6 +53,19 @@
   下载等运行时拦截），无 manifest 的普通 ZIP 照常导入。配置列表
   显示包图标与联机标记。
 
+- **官方精选加密包（1.8.2）** — 只有官方精选包加密，普通自用/分享包
+  不加密、不设限，导入行为与以前完全一致。加密包导入时先弹权限确认，
+  再提供授权密钥（`.key` 文件或 `SDKEY1-` 密钥码）；密钥经 Android
+  Keystore 绑定本机保存（不进备份），同机再次导入免输，复制到另一台
+  设备无密钥会明确提示失效并要求重新提供。兼容两种格式：`.enc`
+  单文件格式（nonce 前置 AES-256-GCM）与 tools 分块格式
+  （formatVersion 2，HKDF 解包 CEK、逐块 zlib+AES-GCM、可设备绑定）。
+  解密流式写入配置目录，不整包驻留内存；错钥/篡改整包拒绝、原站点
+  不受影响。
+- **性能（1.8.2）** — 导入多小文件减少系统调用（目录 canonical
+  缓存、空间检查节流）、玻璃背景捕获像素约减半、玻璃路径段数减少、
+  图片/缩略图缓存有界 LRU、本地站点路径解析缓存、启动检查与
+  WebView 预热等空闲再跑、长列表错峰动画封顶。
 - **快捷导入与多种连接方式（1.6.1）** — 从其他 App 分享/打开
   `.stardock`/`.html`/`.zip` 文件或文本（链接、HTML 代码、
   `stardock://` 配对链接）一键进星坞，先弹确认再导入，.stardock
@@ -423,6 +436,20 @@ English, any other system language falls back to Chinese (default
   without a manifest import as before. The profile list shows the
   package icon and LAN badge.
 
+- **Encrypted official packages (1.8.2)** — only official curated
+  packages are encrypted; ordinary self-made/shared packages are
+  unencrypted and unrestricted, importing exactly as before. An
+  encrypted package asks for permission confirmation, then the
+  licence key (.key file or SDKEY1- key code); the key is stored
+  bound to this device via Android Keystore (excluded from
+  backup), reused on this device, and a copy on another device
+  is told the licence is not there and asked to provide it again.
+  Both wire formats work: the .enc per-file format (nonce-prefixed
+  AES-256-GCM) and the tools chunked format (formatVersion 2,
+  HKDF-unwrapped CEK, per-chunk zlib+AES-GCM, optional device
+  binding). Decryption streams into the profile directory; a
+  wrong key or tampering rejects the whole package and leaves
+  the existing site untouched.
 - **Quick import & multiple connection methods (1.6.1)** — share or
   open a `.stardock` / `.html` / `.zip` file, or text (a link, HTML
   code, a `stardock://` pairing link) from another app straight into

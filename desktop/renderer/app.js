@@ -38,6 +38,7 @@
     document.documentElement.lang = state.lang === 'en' ? 'en' : 'zh-CN';
     document.querySelectorAll('[data-i18n]').forEach((el) => { el.textContent = t(el.dataset.i18n); });
     document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.title = t(el.dataset.i18nTitle); el.setAttribute('aria-label', t(el.dataset.i18nTitle)); });
+    cardHeights.clear(); // 语言切换后卡片高度变化，虚拟列表重新实测
     $('paste-code').placeholder = t('pastePlaceholder');
     $('btn-dock-toggle').textContent = state.dockCollapsed ? t('expand') : t('collapse');
     renderProfiles(); renderSuspended(); renderLan(); updateToolbar();
@@ -85,54 +86,109 @@
       ' · ' + d.width + '×' + d.height + '</option>').join('');
   }
 
-  /* ---------------- 配置列表 ---------------- */
+  /* ---------------- 配置列表（虚拟化 + 事件委托） ----------------
+   * 配置少时全量渲染；超过阈值只渲染视口附近卡片（绝对定位 + 占位
+   * 高度），滚动时 rAF 节流换窗。卡片高度实测缓存，估算值仅冷启动用。
+   * 点击/键盘走列表级委托，不再每卡绑监听（千级配置也不卡）。 */
+  const VIRTUAL_THRESHOLD = 36;
+  const CARD_GAP = 10;
+  const cardHeights = new Map(); // id -> 实测高度
+  let virtualOffsets = null;
+  let virtualWindow = { start: -1, end: -1 };
+  let scrollRaf = 0;
+
+  function profileCardHtml(p) {
+    const st = statusOf(p.id);
+    const actions = [];
+    if (st === 'docked') actions.push('<button class="btn btn-glass btn-sm" data-act="open">' + t('open') + '</button>');
+    if (st === 'running') {
+      actions.push('<button class="btn btn-glass btn-sm" data-act="open">' + t('open') + '</button>');
+      actions.push('<button class="btn btn-glass btn-sm" data-act="suspend">' + t('suspend') + '</button>');
+      actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
+    }
+    if (st === 'suspended') {
+      actions.push('<button class="btn btn-glass btn-sm" data-act="resume">' + t('resume') + '</button>');
+      actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
+    }
+    actions.push('<button class="btn btn-glass btn-sm" data-act="rename">' + t('rename') + '</button>');
+    actions.push('<button class="btn btn-glass btn-sm" data-act="update">' + t('updateSite') + '</button>');
+    actions.push('<button class="btn btn-glass btn-sm" data-act="folder">' + t('openFolder') + '</button>');
+    actions.push('<button class="btn btn-glass btn-sm" data-act="clear">' + t('clearData') + '</button>');
+    actions.push('<button class="btn btn-danger btn-sm" data-act="delete">' + t('delete') + '</button>');
+    return '<article class="profile-card glass-soft' + (p.id === state.activeId ? ' active' : '') + '" data-id="' + p.id + '"' +
+      (st === 'running' ? ' tabindex="0"' : '') + ' aria-label="' + esc(p.name) + ' · ' + t(st) + '">' +
+      '<div class="p-name">' + esc(p.name) +
+      '<span class="status-pill ' + st + '">' + t(st) + '</span>' +
+      (p.encrypted ? '<span class="status-pill encrypted">' + t('encryptedBadge') + '</span>' : '') +
+      '</div>' +
+      '<div class="p-meta">' + t('entryFile') + '：' + esc(p.entry) + '<br>' +
+      t('updatedAt') + ' ' + esc(S.formatTime(p.updatedAt, state.lang)) + '</div>' +
+      '<div class="p-actions">' + actions.join('') + '</div></article>';
+  }
+
   function renderProfiles() {
     const list = $('profile-list');
     $('profile-count').textContent = state.profiles.length;
     $('empty-state').hidden = state.profiles.length > 0;
-    list.innerHTML = state.profiles.map((p) => {
-      const st = statusOf(p.id);
-      const actions = [];
-      if (st === 'docked') actions.push('<button class="btn btn-glass btn-sm" data-act="open">' + t('open') + '</button>');
-      if (st === 'running') {
-        actions.push('<button class="btn btn-glass btn-sm" data-act="open">' + t('open') + '</button>');
-        actions.push('<button class="btn btn-glass btn-sm" data-act="suspend">' + t('suspend') + '</button>');
-        actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
-      }
-      if (st === 'suspended') {
-        actions.push('<button class="btn btn-glass btn-sm" data-act="resume">' + t('resume') + '</button>');
-        actions.push('<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button>');
-      }
-      actions.push('<button class="btn btn-glass btn-sm" data-act="rename">' + t('rename') + '</button>');
-      actions.push('<button class="btn btn-glass btn-sm" data-act="update">' + t('updateSite') + '</button>');
-      actions.push('<button class="btn btn-glass btn-sm" data-act="folder">' + t('openFolder') + '</button>');
-      actions.push('<button class="btn btn-glass btn-sm" data-act="clear">' + t('clearData') + '</button>');
-      actions.push('<button class="btn btn-danger btn-sm" data-act="delete">' + t('delete') + '</button>');
-      return '<article class="profile-card glass-soft' + (p.id === state.activeId ? ' active' : '') + '" data-id="' + p.id + '"' +
-        (st === 'running' ? ' tabindex="0"' : '') + ' aria-label="' + esc(p.name) + ' · ' + t(st) + '">' +
-        '<div class="p-name">' + esc(p.name) +
-        '<span class="status-pill ' + st + '">' + t(st) + '</span></div>' +
-        '<div class="p-meta">' + t('entryFile') + '：' + esc(p.entry) + '<br>' +
-        t('updatedAt') + ' ' + esc(S.formatTime(p.updatedAt, state.lang)) + '</div>' +
-        '<div class="p-actions">' + actions.join('') + '</div></article>';
-    }).join('');
-    updateStageEmpty();
+    const virtual = state.profiles.length > VIRTUAL_THRESHOLD;
+    list.classList.toggle('virtual', virtual);
+    if (!virtual) {
+      virtualOffsets = null;
+      virtualWindow = { start: -1, end: -1 };
+      list.innerHTML = state.profiles.map(profileCardHtml).join('');
+      updateStageEmpty();
+      return;
+    }
+    // 偏移表：实测高度优先，未测用估算（状态按钮行数不同取中位）
+    virtualOffsets = [0];
+    for (const p of state.profiles) {
+      const h = cardHeights.get(p.id) || 186;
+      virtualOffsets.push(virtualOffsets[virtualOffsets.length - 1] + h + CARD_GAP);
+    }
+    const range = S.virtualRange(virtualOffsets, list.scrollTop,
+      list.clientHeight || 600, 400);
+    virtualWindow = range;
+    const slice = state.profiles.slice(range.start, range.end);
+    list.innerHTML = '<div class="profile-list-spacer" style="height:' +
+      range.totalHeight + 'px"></div>' + slice.map((p, i) =>
+        profileCardHtml(p).replace('<article ',
+          '<article style="top:' + virtualOffsets[range.start + i] + 'px" ')).join('');
+    // 实测本窗卡片高度回填，下次偏移更准（不触发重渲染防抖动）
     list.querySelectorAll('.profile-card').forEach((card) => {
+      if (card.offsetHeight > 0) cardHeights.set(card.dataset.id, card.offsetHeight);
+    });
+    updateStageEmpty();
+  }
+
+  function bindProfileList() {
+    const list = $('profile-list');
+    list.addEventListener('click', (e) => {
+      const card = e.target.closest ? e.target.closest('.profile-card') : null;
+      if (!card) return;
       const id = card.dataset.id;
-      card.addEventListener('click', (e) => {
-        if (e.target.closest('button')) return;
-        if (statusOf(id) === 'running') activate(id);
-      });
-      card.addEventListener('keydown', (e) => {
-        if (e.target !== card) return;
-        if ((e.key === 'Enter' || e.key === ' ') && statusOf(id) === 'running') {
-          e.preventDefault(); activate(id);
+      const btn = e.target.closest ? e.target.closest('button[data-act]') : null;
+      if (btn) { profileAction(id, btn.dataset.act, card); return; }
+      if (statusOf(id) === 'running') activate(id);
+    });
+    list.addEventListener('keydown', (e) => {
+      const card = e.target.closest ? e.target.closest('.profile-card') : null;
+      if (!card || e.target !== card) return;
+      if ((e.key === 'Enter' || e.key === ' ') && statusOf(card.dataset.id) === 'running') {
+        e.preventDefault(); activate(card.dataset.id);
+      }
+    });
+    list.addEventListener('scroll', () => {
+      if (!virtualOffsets || scrollRaf) return;
+      scrollRaf = requestAnimationFrame(() => {
+        scrollRaf = 0;
+        if (!virtualOffsets) return;
+        const range = S.virtualRange(virtualOffsets, list.scrollTop,
+          list.clientHeight || 600, 400);
+        if (range.start !== virtualWindow.start || range.end !== virtualWindow.end) {
+          renderProfiles();
         }
       });
-      card.querySelectorAll('button[data-act]').forEach((btn) => {
-        btn.addEventListener('click', () => profileAction(id, btn.dataset.act, card));
-      });
-    });
+    }, { passive: true });
   }
 
   async function profileAction(id, act, card) {
@@ -303,7 +359,7 @@
       const p = profileById(id);
       const snap = state.suspended.get(id).snapshot;
       return '<div class="suspended-card glass-soft" data-id="' + id + '">' +
-        (snap ? '<img src="' + snap + '" alt="">' : '<img alt="">') +
+        (snap ? '<img src="' + snap + '" alt="" decoding="async" loading="lazy">' : '<img alt="" decoding="async">') +
         '<div class="s-name">' + esc(p.name) + '</div>' +
         '<div class="p-actions"><button class="btn btn-glass btn-sm" data-act="resume">' + t('resume') + '</button>' +
         '<button class="btn btn-glass btn-sm" data-act="close">' + t('close') + '</button></div></div>';
@@ -748,6 +804,7 @@
   /* ---------------- 事件绑定 ---------------- */
   function bind() {
     bindModalKeys();
+    bindProfileList();
     $('btn-stage-empty').addEventListener('click', () => {
       if (!state.profiles.length) { importViaDialog('html'); return; }
       const recent = state.profiles.slice()
@@ -822,7 +879,8 @@
       $('set-device-name').value = state.settings.deviceName;
       $('set-autoreload').checked = !!state.settings.autoReload;
       $('set-update-check').checked = state.settings.updateCheck !== false;
-      $('about-line').textContent = t('about') + ' · ' + t('version') + ' ' + state.info.version;
+      $('about-line').textContent = t('about') + ' · ' + t('version') + ' ' + state.info.version +
+        (state.info.deviceFingerprint ? ' · ' + t('deviceFingerprint') + '：' + state.info.deviceFingerprint : '');
       openModal('settings-modal');
     });
     const saveSettings = async () => {
@@ -1035,6 +1093,17 @@
       const m = /^(.+):(\d+)$/.exec($('dp-manual').value.trim());
       if (m) sendTo({ host: m[1], port: Number(m[2]) }); else status(t('lanManualHint'));
     });
+    $('btn-dp-export').addEventListener('click', async () => {
+      try {
+        const r = await api.invoke('devpush:export', {
+          encrypt: $('dp-encrypt').checked
+        });
+        if (!r) return; // 用户取消保存
+        status(t('devPushExported') + '：' + r.path +
+          (r.encrypted ? ' · 🔒 ' + r.keyId + ' · ' + r.keyPath : ''));
+        toast(t('devPushExported') + '：' + r.name);
+      } catch (e) { status(t('devPushFailed') + ': ' + e.message); }
+    });
     $('dp-hot').addEventListener('change', async (e) => {
       try { await api.invoke('devpush:hot', { enabled: e.target.checked }); } catch (err) { status(err.message); }
     });
@@ -1166,17 +1235,24 @@
 
   /* ---------------- 冷启动：默认主界面，不自动打开配置 ---------------- */
   async function init() {
-    state.info = await api.invoke('app:info');
-    state.settings = await api.invoke('settings:get');
+    // 四路 IPC 并行拉取（互不依赖），只渲染一遍，不再串行等待+重复渲染
+    const [info, settings, lan, profiles] = await Promise.all([
+      api.invoke('app:info'),
+      api.invoke('settings:get'),
+      api.invoke('lan:snapshot').catch(() => state.lan),
+      api.invoke('profiles:list')
+    ]);
+    state.info = info;
+    state.settings = settings;
+    state.lan = lan;
+    state.profiles = profiles;
     state.lang = S.resolveLang(state.settings.language, state.info.systemLocale);
     fillDeviceSelect($('device-select'), state.settings.defaultDevice);
     applyTheme();
     bind();
     bindDevPush();
     bindSkillCenter();
-    state.lan = await api.invoke('lan:snapshot');
-    await refreshProfiles();
-    applyI18n();
+    applyI18n(); // 内含 renderProfiles/renderSuspended/renderLan/updateToolbar 各一遍
     syncStageEmpty();
     try {
       const pending = await api.invoke('skill:pending');

@@ -108,12 +108,13 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -145,6 +146,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private static final int REQ_WRITE_DOWNLOADS = 1006;
     private static final int REQ_IMPORT_TREE = 1007;
     private static final int REQ_QR_SCAN = 1008;
+    /** .key licence file picker for encrypted official packages. */
+    private static final int REQ_PKG_KEY = 1009;
     // 1.6.1 app-shortcut actions (res/xml/shortcuts.xml).
     private static final String ACTION_SHORTCUT_IMPORT =
             "com.mystar.htmlshell.action.IMPORT_FILE";
@@ -246,7 +249,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private TextView suspendedToggleLabel;
     private TextView suspendedArrow;
     private ValueAnimator suspendedAnim;
-    private final Map<String, Bitmap> thumbCache = new HashMap<>();
+    /** 1.8.2: bounded LRU (was unbounded). Access-ordered so the
+     *  visible cards' thumbnails survive churn; evicted bitmaps are
+     *  not recycled (one may still be on screen). */
+    private final Map<String, Bitmap> thumbCache =
+            lruBitmapCache(PerfPolicy.thumbCacheMaxEntries(1));
     private final ExecutorService bgExecutor =
             Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "stardock-bg");
@@ -327,6 +334,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private final AtomicInteger devPushImportsInFlight =
             new AtomicInteger();
     private TextView importProgressLabel;
+    // 1.8.2 encrypted official packages: device-bound licence
+    // keys + the staged import waiting on a .key file pick.
+    private KeyVault keyVault;
+    private String pendingKeySource;
+    private StagedImport pendingKeyStaged;
+    private Importer.Peek pendingKeyPeek;
     private long lastImportProgressAt = 0;
     private ObjectAnimator dockAnimator;
     private ValueAnimator sweepAnimator;
@@ -354,13 +367,30 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private final java.util.Set<AlertDialog> openDialogs =
             new HashSet<>();
     /** Written by the profile-icon loader thread, read/cleared
-     *  on the UI thread: must be concurrent (round-2 audit R2;
-     *  a plain HashMap can corrupt under concurrent put/get).
-     *  Keys are profile ids (never null: load() skips empty ids,
-     *  create() uses UUIDs) and values are only put when non-null,
-     *  so ConcurrentHashMap's no-null rule cannot trip. */
+     *  on the UI thread: synchronized LRU (round-2 audit R2: a
+     *  plain HashMap can corrupt under concurrent put/get;
+     *  1.8.2: bounded instead of growing forever). Keys are
+     *  profile ids (never null) and values are only put when
+     *  non-null. */
     private final Map<String, Bitmap> profileIconCache =
-            new ConcurrentHashMap<>();
+            lruBitmapCache(
+                    PerfPolicy.profileIconCacheMaxEntries(1));
+
+    /** Synchronized access-order LRU map capped at maxEntries.
+     *  Synchronized (not concurrent) because LinkedHashMap access
+     *  order mutates on get; contention is negligible (icon loads
+     *  on one loader thread, reads on UI). */
+    private static Map<String, Bitmap> lruBitmapCache(
+            final int maxEntries) {
+        return Collections.synchronizedMap(
+                new LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(
+                            Map.Entry<String, Bitmap> eldest) {
+                        return size() > maxEntries;
+                    }
+                });
+    }
     private volatile java.net.HttpURLConnection activeImportConn;
     private long lastClipboardReadAt = 0;
     private boolean clipboardReadPending = false;
@@ -642,20 +672,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             log("launch cold -> home (last page kept for continue)");
         }
         refreshGuide();
-        checkWebViewKernel();
-        // Idle pre-warm: after the home page has had time to draw and
-        // be read, create (but do not load) the WebView so the first
-        // "open site" tap is instant. Skipped on constrained devices
-        // and when there is no site to open.
-        if (web == null && current.entry != null && perfTier > 0
-                && !profileSwitch) {
-            handler.postDelayed(() -> {
-                if (!destroyed && web == null && isHomeVisible()) {
-                    ensureWebView();
-                    log("webview idle pre-warm");
-                }
-            }, 1600);
-        }
+        // 1.8.2 startup: kernel check (PackageManager IPC) and
+        // WebView pre-warm both wait for a genuinely idle main
+        // queue instead of competing with first-frame draw /
+        // home scrolling at a fixed 1.6s mark. Pre-warm still
+        // skipped on constrained devices / no site to open.
+        final boolean prewarm = web == null
+                && current.entry != null && perfTier > 0
+                && !profileSwitch;
+        Looper.myQueue().addIdleHandler(() -> {
+            if (destroyed) return false;
+            checkWebViewKernel();
+            if (prewarm && web == null && isHomeVisible()) {
+                ensureWebView();
+                log("webview idle pre-warm");
+            }
+            return false;
+        });
         log("launch profile=" + current.id + " entry=" + current.entry);
         if (CrashLog.consumeCrashMarker(getFilesDir())) {
             Toast.makeText(this, R.string.crash_detected,
@@ -3065,11 +3098,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // wider sampling step than 1.2 (blur hides detail anyway).
             float luminance = 0.5f;
             try {
+                // 1.8.2: one bulk getPixels instead of a JNI
+                // getPixel per sample on the expand path.
+                int w = crop.getWidth(), h = crop.getHeight();
+                int[] pixels = new int[w * h];
+                crop.getPixels(pixels, 0, w, 0, 0, w, h);
                 long sum = 0;
                 int count = 0;
-                for (int yy = 0; yy < crop.getHeight(); yy += 8) {
-                    for (int xx = 0; xx < crop.getWidth(); xx += 8) {
-                        int px = crop.getPixel(xx, yy);
+                for (int yy = 0; yy < h; yy += 8) {
+                    int row = yy * w;
+                    for (int xx = 0; xx < w; xx += 8) {
+                        int px = pixels[row + xx];
                         sum += (int) (0.299f * Color.red(px)
                                 + 0.587f * Color.green(px)
                                 + 0.114f * Color.blue(px));
@@ -4129,6 +4168,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (!animationsEnabled()) return;
         int index = 0;
         for (View view : views) {
+            // 1.8.2: cap animated rows; a long profile list used
+            // to spawn an animator per row. Rows past the cap are
+            // simply settled (they are below the fold anyway).
+            if (index >= PerfPolicy.sheetStaggerMaxRows()) break;
             view.setAlpha(0.35f); // visible while tappable, no blind taps
             view.setTranslationY(dp(14));
             view.animate().alpha(1f).translationY(0f)
@@ -4312,6 +4355,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             col.addView(row, matchWrap(0, 0, 0, dp(8)));
             animated.add(row);
         }
+        if (manifest.isEncrypted()) {
+            // Official curated package: say so up front, and that
+            // a licence key bound to this device is needed. Plain
+            // packages never see this row (never gated).
+            LinearLayout row = permissionRow("🔒",
+                    getString(R.string.pkg_encrypted_title),
+                    getString(R.string.pkg_encrypted_desc),
+                    amberText());
+            col.addView(row, matchWrap(0, 0, 0, dp(8)));
+            animated.add(row);
+        }
         String provLine = manifest.provSource != null
             ? getString(R.string.pkg_provenance, manifest.provSource,
                 manifest.provSharedBy == null ? "-" : manifest.provSharedBy,
@@ -4346,10 +4400,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .setPositiveButton(R.string.import_action, (d, i) -> {
                     if (decided[0]) return;
                     decided[0] = true;
-                    executeImport(source, () -> newImporter()
-                            .importZipFile(staged.file,
-                                    importProgress(), manifest),
-                            staged.file);
+                    beginPackageImport(source, staged, peek);
                 })
                 .setNegativeButton(R.string.cancel,
                         (d, i) -> reject.run())
@@ -4368,6 +4419,319 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     .start();
         }
         staggerIn(animated);
+    }
+
+
+    private KeyVault vault() {
+        if (keyVault == null) keyVault = new KeyVault(this);
+        return keyVault;
+    }
+
+    /**
+     * Confirmed package import. Plain packages import directly
+     * (never gated). Encrypted official packages: reuse the
+     * device-bound licence key when this device already has one;
+     * otherwise ask for the .key file / key code, explaining that
+     * a licence from another device does not work here.
+     * importing stays true across the whole flow.
+     */
+    private void beginPackageImport(final String source,
+                                    final StagedImport staged,
+                                    final Importer.Peek peek) {
+        PackageManifest manifest = peek.manifest;
+        if (manifest == null || !manifest.isEncrypted()) {
+            executeImport(source, () -> newImporter()
+                    .importZipFile(staged.file,
+                            importProgress(), manifest),
+                    staged.file);
+            return;
+        }
+        KeyVault.Result stored = vault().get(
+                PackageCrypto.storageId(manifest));
+        if (stored.state == KeyVault.State.FOUND) {
+            log("pkg encrypted: using device-bound key fp="
+                    + PackageCrypto.fingerprint(stored.key));
+            attemptEncryptedImport(source, staged, peek,
+                    null, null, stored.key);
+        } else if (stored.state == KeyVault.State.INVALIDATED) {
+            log("pkg encrypted: stored key invalidated on this "
+                    + "device (bound elsewhere)");
+            showPackageKeyDialog(source, staged, peek,
+                    getString(R.string.pkg_key_invalidated));
+        } else {
+            showPackageKeyDialog(source, staged, peek, null);
+        }
+    }
+
+    /** Stable per-device fingerprint string for device-bound
+     *  official packages. ANDROID_ID is scoped to this app's
+     *  signing key + user, survives reinstall with same signature,
+     *  and is not a hardware serial. The user shares it with the
+     *  author, who binds the package to its SHA-256. */
+    private String deviceFingerprint() {
+        try {
+            String id = android.provider.Settings.Secure.getString(
+                    getContentResolver(),
+                    android.provider.Settings.Secure.ANDROID_ID);
+            return id == null || id.isEmpty() ? null
+                    : "android:" + id;
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /**
+     * Licence secret -> content key. .enc format: the secret IS
+     * the content key. Chunked format: HKDF + unwrap the CEK from
+     * the manifest (device-bound packages check this device's
+     * fingerprint first). Null = wrong secret; device mismatch
+     * throws IOException(ERR_DEVICE_MISMATCH).
+     */
+    private byte[] contentKeyFor(byte[] secret,
+                                 PackageManifest manifest)
+            throws java.io.IOException {
+        if (secret == null) return null;
+        if (!manifest.isChunkedEncrypted()) return secret;
+        return PackageCrypto.unwrapContentKey(secret, manifest,
+                deviceFingerprint());
+    }
+
+    /**
+     * Resolve (when material is given) + verify a licence key off
+     * the UI thread, then import. A wrong key re-opens the key
+     * dialog with the staged package kept, so the user can retry
+     * without picking the package again. Verified keys are stored
+     * device-bound (KeyVault) for the next import on this device.
+     */
+    private void attemptEncryptedImport(final String source,
+                                        final StagedImport staged,
+                                        final Importer.Peek peek,
+                                        final String code,
+                                        final byte[] fileBytes,
+                                        final byte[] directKey) {
+        final PackageManifest manifest = peek.manifest;
+        new Thread(() -> {
+            byte[] secret = directKey != null ? directKey
+                    : PackageCrypto.resolveKey(code, fileBytes,
+                            manifest);
+            byte[] contentKey = null;
+            boolean deviceMismatch = false;
+            try {
+                contentKey = contentKeyFor(secret, manifest);
+            } catch (java.io.IOException e) {
+                deviceMismatch = PackageCrypto.ERR_DEVICE_MISMATCH
+                        .equals(e.getMessage());
+            }
+            boolean ok = contentKey != null
+                    && Importer.verifyPackageKey(
+                            staged.file, manifest, contentKey);
+            final byte[] verifiedSecret = ok ? secret : null;
+            final byte[] verifiedKey = ok ? contentKey : null;
+            final boolean mismatch = deviceMismatch;
+            final String fp = PackageCrypto.fingerprint(secret);
+            if (!ok) {
+                PackageCrypto.wipe(secret);
+                if (contentKey != secret) {
+                    PackageCrypto.wipe(contentKey);
+                }
+            }
+            runOnUiThread(() -> {
+                if (destroyed) {
+                    importing = false;
+                    deleteStaged(staged);
+                    PackageCrypto.wipe(verifiedSecret);
+                    if (verifiedKey != verifiedSecret) {
+                        PackageCrypto.wipe(verifiedKey);
+                    }
+                    return;
+                }
+                if (!ok) {
+                    log("pkg encrypted: key rejected fp=" + fp
+                            + (mismatch ? " device-mismatch" : ""));
+                    showPackageKeyDialog(source, staged, peek,
+                            getString(mismatch
+                                    ? R.string.pkg_device_mismatch
+                                    : R.string.pkg_key_invalid));
+                    return;
+                }
+                // Store the licence secret (device-bound in the
+                // vault); the CEK is re-derived on each import.
+                vault().put(PackageCrypto.storageId(manifest),
+                        verifiedSecret);
+                if (verifiedKey != verifiedSecret) {
+                    PackageCrypto.wipe(verifiedSecret);
+                }
+                log("pkg encrypted: key verified fp="
+                        + PackageCrypto.fingerprint(verifiedKey));
+                executeImport(source, () -> {
+                    try {
+                        return newImporter().importZipFile(
+                                staged.file, importProgress(),
+                                manifest, verifiedKey);
+                    } finally {
+                        PackageCrypto.wipe(verifiedKey);
+                    }
+                }, staged.file);
+            });
+        }, "stardock-pkg-key").start();
+    }
+
+    /**
+     * Licence prompt for an encrypted official package: paste a
+     * key code, or pick the .key file. Cancelling deletes the
+     * staged package and imports nothing (previous site intact).
+     */
+    private void showPackageKeyDialog(final String source,
+                                      final StagedImport staged,
+                                      final Importer.Peek peek,
+                                      String message) {
+        LinearLayout col = sheetColumn();
+        TextView title = text(
+                getString(R.string.pkg_key_title), 18, ink());
+        title.setTypeface(Typeface.create(
+                "sans-serif", Typeface.BOLD));
+        col.addView(title, matchWrap(0, 0, 0, dp(8)));
+        String bodyText = message != null ? message
+                : getString(R.string.pkg_key_body,
+                        peek.manifest.name);
+        if (peek.manifest.isChunkedEncrypted()
+                && "device".equals(
+                        peek.manifest.encBindingType)) {
+            bodyText += "\n" + getString(
+                    R.string.pkg_device_fingerprint,
+                    String.valueOf(deviceFingerprint()));
+        }
+        TextView body = text(bodyText, 14, ink2());
+        body.setLineSpacing(0, 1.3f);
+        col.addView(body, matchWrap(0, 0, 0, dp(12)));
+        final EditText input = glassInput(
+                getString(R.string.pkg_key_hint), false);
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        col.addView(input, matchWrap(0, 0, 0, dp(4)));
+        final boolean[] decided = {false};
+        Runnable reject = () -> {
+            if (decided[0]) return;
+            decided[0] = true;
+            importing = false;
+            deleteStaged(staged);
+            log("pkg encrypted: key prompt cancelled");
+            Toast.makeText(this, R.string.import_cancelled,
+                    Toast.LENGTH_SHORT).show();
+        };
+        AlertDialog dialog = builder().setView(col)
+                .setPositiveButton(R.string.import_action, (d, i) -> {
+                    if (decided[0]) return;
+                    decided[0] = true;
+                    String code = input.getText() == null ? ""
+                            : input.getText().toString();
+                    attemptEncryptedImport(source, staged, peek,
+                            code, null, null);
+                })
+                .setNeutralButton(R.string.pkg_key_pick_file,
+                        (d, i) -> {
+                            if (decided[0]) return;
+                            decided[0] = true;
+                            pendingKeySource = source;
+                            pendingKeyStaged = staged;
+                            pendingKeyPeek = peek;
+                            pickKeyFile(source, staged, peek);
+                        })
+                .setNegativeButton(R.string.cancel,
+                        (d, i) -> reject.run())
+                .setOnCancelListener(d -> reject.run())
+                .create();
+        if (!showDialogSafely(dialog)) {
+            // Suppressed (finishing/destroyed): nothing will ever
+            // clear the importing flag or the staged file.
+            importing = false;
+            deleteStaged(staged);
+        }
+    }
+
+    private void pickKeyFile(final String source,
+                             final StagedImport staged,
+                             final Importer.Peek peek) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQ_PKG_KEY);
+        } catch (Exception e) {
+            try {
+                Intent fallback = new Intent(
+                        Intent.ACTION_GET_CONTENT);
+                fallback.addCategory(Intent.CATEGORY_OPENABLE);
+                fallback.setType("*/*");
+                startActivityForResult(fallback, REQ_PKG_KEY);
+            } catch (Exception e2) {
+                pendingKeySource = null;
+                pendingKeyStaged = null;
+                pendingKeyPeek = null;
+                log("key picker failed " + e2.getMessage());
+                showPackageKeyDialog(source, staged, peek,
+                        getString(R.string.pkg_key_picker_failed));
+            }
+        }
+    }
+
+    /** .key file picked (or picker cancelled -> back to prompt). */
+    private void onKeyFilePicked(Uri uri) {
+        final String source = pendingKeySource;
+        final StagedImport staged = pendingKeyStaged;
+        final Importer.Peek peek = pendingKeyPeek;
+        pendingKeySource = null;
+        pendingKeyStaged = null;
+        pendingKeyPeek = null;
+        if (staged == null || peek == null) return;
+        if (destroyed) {
+            importing = false;
+            deleteStaged(staged);
+            return;
+        }
+        if (uri == null) {
+            showPackageKeyDialog(source, staged, peek, null);
+            return;
+        }
+        new Thread(() -> {
+            byte[] bytes = null;
+            try (InputStream in = getContentResolver()
+                    .openInputStream(uri)) {
+                if (in != null) {
+                    java.io.ByteArrayOutputStream out =
+                            new java.io.ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        if (out.size() + n
+                                > PackageCrypto.MAX_KEY_FILE_BYTES) {
+                            out = null;
+                            break;
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    if (out != null) bytes = out.toByteArray();
+                }
+            } catch (Throwable e) {
+                bytes = null;
+            }
+            final byte[] keyBytes = bytes;
+            runOnUiThread(() -> {
+                if (destroyed) {
+                    importing = false;
+                    deleteStaged(staged);
+                    return;
+                }
+                if (keyBytes == null || keyBytes.length == 0) {
+                    showPackageKeyDialog(source, staged, peek,
+                            getString(R.string.pkg_key_invalid));
+                    return;
+                }
+                attemptEncryptedImport(source, staged, peek,
+                        null, keyBytes, null);
+            });
+        }, "stardock-pkg-key-file").start();
     }
 
     /** One glass permission row: glyph disc + label + explanation. */
@@ -4435,6 +4799,29 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
     }
 
+    /** File variant of decodeIcon: same sampling, no byte[] copy. */
+    private static Bitmap decodeIconFile(File file) {
+        try {
+            BitmapFactory.Options bounds =
+                    new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = 1;
+            while (bounds.outWidth / opts.inSampleSize > 192
+                    || bounds.outHeight / opts.inSampleSize > 192) {
+                opts.inSampleSize *= 2;
+            }
+            return BitmapFactory.decodeFile(
+                    file.getAbsolutePath(), opts);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
     /** Localized import failure for an error code / exception. */
     private String importErrorMessage(Throwable e) {
         String code = e == null ? null : e.getMessage();
@@ -4467,6 +4854,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         if ("PKG_NOT_ARCHIVE".equals(code)) {
             return getString(R.string.pkg_not_archive);
+        }
+        if (PackageCrypto.ERR_KEY_REQUIRED.equals(code)) {
+            return getString(R.string.pkg_key_required);
+        }
+        if (PackageCrypto.ERR_KEY_INVALID.equals(code)) {
+            return getString(R.string.pkg_key_invalid);
+        }
+        if (PackageCrypto.ERR_DEVICE_MISMATCH.equals(code)) {
+            return getString(R.string.pkg_device_mismatch);
+        }
+        if (PackageCrypto.ERR_ENC_UNSUPPORTED.equals(code)) {
+            return getString(R.string.pkg_encryption_unsupported);
+        }
+        if (PackageCrypto.ERR_ENC_INVALID.equals(code)) {
+            return getString(R.string.pkg_encryption_invalid);
         }
         if ("PKG_DUPLICATE_ENTRY".equals(code)) {
             return getString(R.string.import_duplicate_entry);
@@ -5089,18 +5491,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     || iconFile.length() > 4L * 1024 * 1024) {
                 return null;
             }
-            byte[] bytes = new byte[(int) iconFile.length()];
-            try (InputStream in = new FileInputStream(iconFile)) {
-                int read = 0;
-                while (read < bytes.length) {
-                    int n = in.read(bytes, read,
-                            bytes.length - read);
-                    if (n < 0) break;
-                    read += n;
-                }
-                if (read != bytes.length) return null;
-            }
-            return decodeIcon(bytes);
+            // 1.8.2: decode straight from the file (bounds pass +
+            // sampled decode); the old path copied up to 4MB into
+            // a byte[] first for no reason.
+            return decodeIconFile(iconFile);
         } catch (Throwable e) {
             return null;
         }
@@ -6718,6 +7112,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             } else {
                 log("import picker cancelled");
             }
+        } else if (requestCode == REQ_PKG_KEY) {
+            onKeyFilePicked(resultCode == RESULT_OK && data != null
+                    ? data.getData() : null);
         } else if (requestCode == REQ_IMPORT_TREE) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 importTree(data.getData());
@@ -8659,6 +9056,57 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
     }
 
+    /** Licence-code prompt from a DevPush/QR background thread;
+     *  blocks up to 120s for the UI answer, null = rejected. */
+    private String promptPackageKeyBlocking(
+            PackageManifest manifest, boolean invalidated) {
+        if (destroyed) return null;
+        java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        String[] answer = {null};
+        runOnUiThread(() -> {
+            if (destroyed || isFinishing()) {
+                latch.countDown();
+                return;
+            }
+            final EditText input = glassInput(
+                    getString(R.string.pkg_key_hint), false);
+            input.setInputType(InputType.TYPE_CLASS_TEXT
+                    | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            LinearLayout col = sheetColumn();
+            TextView body = text(invalidated
+                    ? getString(R.string.pkg_key_invalidated)
+                    : getString(R.string.pkg_key_body,
+                            manifest.name), 14, ink2());
+            body.setLineSpacing(0, 1.3f);
+            col.addView(body, matchWrap(0, 0, 0, dp(12)));
+            col.addView(input, matchWrap(0, 0, 0, dp(4)));
+            AlertDialog dialog = builder()
+                    .setTitle(R.string.pkg_key_title)
+                    .setView(col)
+                    .setPositiveButton(R.string.import_action,
+                            (d, i) -> {
+                                answer[0] = input.getText() == null
+                                        ? "" : input.getText()
+                                                .toString();
+                                latch.countDown();
+                            })
+                    .setNegativeButton(R.string.cancel,
+                            (d, i) -> latch.countDown())
+                    .setOnCancelListener(d -> latch.countDown())
+                    .create();
+            if (!showDialogSafely(dialog)) latch.countDown();
+        });
+        try {
+            return latch.await(120,
+                    java.util.concurrent.TimeUnit.SECONDS)
+                    ? answer[0] : null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
+        }
+    }
+
     private String importDevPushPackage(File file,
                                         DevPush.Header header,
                                         boolean silent) {
@@ -8686,6 +9134,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // header copy (audit 5.5 / fuzz F1).
             boolean isZip = false;
             PackageManifest actual = null;
+            byte[] importKey = null;
             try (InputStream probe = new FileInputStream(file)) {
                 int b1 = probe.read();
                 int b2 = probe.read();
@@ -8704,6 +9153,82 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (actual != null && actual.requiresNewerApp(
                         currentVersionName())) {
                     return "PKG_REQUIRES_NEWER";
+                }
+                // Encrypted official package via push/QR: reuse
+                // this device's bound key; prompt for a code when
+                // the user is present; silent hot-sync never
+                // prompts and is refused without a stored key.
+                if (actual != null && actual.isEncrypted()) {
+                    KeyVault.Result stored = vault().get(
+                            PackageCrypto.storageId(actual));
+                    byte[] storedContentKey = null;
+                    try {
+                        storedContentKey = stored.state
+                                == KeyVault.State.FOUND
+                                ? contentKeyFor(stored.key, actual)
+                                : null;
+                    } catch (java.io.IOException e) {
+                        storedContentKey = null;
+                    }
+                    if (storedContentKey != null
+                            && Importer.verifyPackageKey(file,
+                                    actual, storedContentKey)) {
+                        importKey = storedContentKey;
+                        if (storedContentKey != stored.key) {
+                            PackageCrypto.wipe(stored.key);
+                        }
+                    } else {
+                        if (storedContentKey != null
+                                && storedContentKey != stored.key) {
+                            PackageCrypto.wipe(storedContentKey);
+                        }
+                        PackageCrypto.wipe(stored.key);
+                        if (silent) {
+                            log("devpush encrypted: no device key, "
+                                    + "silent push refused");
+                            return PackageCrypto.ERR_KEY_REQUIRED;
+                        }
+                        String code = promptPackageKeyBlocking(
+                                actual,
+                                stored.state
+                                        == KeyVault.State.INVALIDATED);
+                        if (code == null) return "rejected";
+                        byte[] secret = PackageCrypto.resolveKey(
+                                code, null, actual);
+                        try {
+                            importKey = contentKeyFor(secret, actual);
+                        } catch (java.io.IOException e) {
+                            PackageCrypto.wipe(secret);
+                            runOnUiThread(() -> {
+                                if (!destroyed) {
+                                    Toast.makeText(this,
+                                            R.string
+                                                    .pkg_device_mismatch,
+                                            Toast.LENGTH_LONG).show();
+                                }
+                            });
+                            return PackageCrypto.ERR_DEVICE_MISMATCH;
+                        }
+                        if (importKey == null
+                                || !Importer.verifyPackageKey(file,
+                                        actual, importKey)) {
+                            PackageCrypto.wipe(secret);
+                            PackageCrypto.wipe(importKey);
+                            runOnUiThread(() -> {
+                                if (!destroyed) {
+                                    Toast.makeText(this,
+                                            R.string.pkg_key_invalid,
+                                            Toast.LENGTH_LONG).show();
+                                }
+                            });
+                            return PackageCrypto.ERR_KEY_INVALID;
+                        }
+                        vault().put(PackageCrypto.storageId(actual),
+                                secret);
+                        if (importKey != secret) {
+                            PackageCrypto.wipe(secret);
+                        }
+                    }
                 }
                 java.util.Set<String> claimed =
                         new java.util.HashSet<>();
@@ -8730,10 +9255,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     if (silent) {
                         log("devpush silent manifest mismatch "
                                 + extra);
+                        PackageCrypto.wipe(importKey);
                         return "manifest_mismatch";
                     }
                     if (!confirmActualPermissions(header.name,
                             extra)) {
+                        PackageCrypto.wipe(importKey);
                         return "rejected";
                     }
                 }
@@ -8759,10 +9286,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
                 targetBox[0] = target;
             })) {
+                PackageCrypto.wipe(importKey);
                 return "ui_unavailable";
             }
             Profiles.Profile target = targetBox[0];
-            if (target == null) return "profile_create_failed";
+            if (target == null) {
+                PackageCrypto.wipe(importKey);
+                return "profile_create_failed";
+            }
             String oldEntry = target.entry;
 
             Importer importer = new Importer(
@@ -8774,7 +9305,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 // a bare HTML push is a single page.
                 if (isZip) {
                     result = importer.importZipFile(file, null,
-                            actual);
+                            actual, importKey);
                 } else {
                     try (InputStream in =
                                  new java.io.BufferedInputStream(
@@ -8784,6 +9315,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     }
                 }
             } catch (Throwable e) {
+                PackageCrypto.wipe(importKey);
                 if (createdBox[0]) {
                     runOnUiAndWait(() ->
                             profiles.removeMetadataOnly(target));
@@ -8795,6 +9327,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 return msg == null ? "import_failed" : msg;
             }
 
+            PackageCrypto.wipe(importKey);
             final Importer.Result r = result;
             runOnUiAndWait(() -> {
                 target.entry = r.entry;
@@ -9124,8 +9657,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             runOnUiThread(() -> {
                 importing = false;
                 if (result != null && !destroyed) {
-                    Toast.makeText(this, getString(
-                            R.string.import_failed, result),
+                    Toast.makeText(this, importErrorMessage(
+                            new Exception(result)),
                             Toast.LENGTH_LONG).show();
                 }
             });

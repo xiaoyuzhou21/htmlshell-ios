@@ -6,7 +6,13 @@
 
 用法:
   pack-stardock <文件夹> [-o 输出.stardock] [--provenance [字段]]
-  pack-stardock --check <包.stardock>
+  pack-stardock <文件夹> --encrypt [--key-out 授权.key]   # 仅官方精选/付费
+  pack-stardock --check <包.stardock> [--key 授权.key]
+
+默认不加密：普通自用/分享包不加密、不设限，裸 HTML/普通 ZIP 照常导入。
+--encrypt 仅用于上架官方精选（及作者自愿的付费分发）场景：内容
+AES-256-GCM 加密、每份分发包唯一指纹水印，授权密钥写入单独的 .key
+文件交付（切勿与包同渠道同发）。规范 docs/package-encryption.md。
 
 --provenance 写入 manifest.provenance 溯源信息（规范 docs/stardock-package.md）:
   --provenance                                自动填 source=cli、createdAt=当前 UTC
@@ -14,15 +20,25 @@
   --provenance author=小明,source=manual       逗号分隔（值含逗号时改用 JSON）
   --provenance '{"author":"小明","source":"ai-skill","sharedBy":"阿星"}'
   可写字段: author / source / createdAt / sharedBy / sharedAt / parentSha256
-  packageSha256 由工具按规范自动计算写入，手填会被忽略并提示。
+  packageSha256 由工具按规范自动计算写入，手填会被忽略并提示；
+  distributionId（加密分发指纹）同理由 --encrypt 随机生成。
+--encrypt 选项（仅官方精选/付费，见 docs/package-encryption.md）:
+  --key-out <授权.key>      授权密钥文件路径（默认与包同名 .key，拒绝覆盖）
+  --bind-device <设备指纹>  绑定设备：换设备即使有 .key 也解不开
+  --plain <包内路径>        该文件明文存放（如预览图标），可重复，有代价提示
+--check 加密包: 无 --key 验结构/framing/溯源哈希；带 --key <授权.key>
+  [--device-fingerprint <指纹>] 全量解密验签。解包见 tools/unpack-stardock。
   文件夹 manifest 已有 provenance 时保留其字段并刷新 packageSha256；
   未加 --provenance 且 manifest 无 provenance 时不新增（旧行为不变）。
 --check 会校验 provenance 结构并重算 packageSha256，不一致即报错退出 1。
 
 规范: docs/stardock-package.md
 """
-import hashlib, json, os, re, stat, sys, zipfile
+import hashlib, json, os, re, stat, sys, time, zipfile
 from datetime import datetime, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import stardock_pkg as sp  # noqa: E402  加密共享实现，与本工具同目录
 
 PERMISSIONS = {"network", "lan", "storage", "camera", "microphone",
                "location", "clipboard", "downloads", "notifications"}
@@ -30,7 +46,7 @@ PROVENANCE_SOURCES = {"app", "stardock-desktop", "stardock-ios",
                       "stardock-android", "ai-skill", "website", "cli",
                       "manual", "unknown"}
 PROVENANCE_FIELDS = {"author", "source", "createdAt", "sharedBy", "sharedAt",
-                     "packageSha256", "parentSha256"}
+                     "packageSha256", "parentSha256", "distributionId"}
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -77,6 +93,11 @@ def validate_provenance(prov):
                 errors.append(f"provenance.{k} 必须是 64 位十六进制 SHA-256")
             elif v != v.lower():
                 warnings.append(f"provenance.{k} 应为小写十六进制")
+    dist = prov.get("distributionId")
+    if dist is not None and (not isinstance(dist, str)
+                             or not re.match(r"^[0-9a-f]{32}$", dist)):
+        errors.append("provenance.distributionId 必须是 32 位小写十六进制"
+                      "（加密分发指纹，由 --encrypt 自动生成）")
     return errors, warnings
 
 
@@ -139,8 +160,19 @@ def validate(manifest, names):
     if not isinstance(manifest, dict):
         return ["manifest.json 不是 JSON 对象"], []
     fv = manifest.get("formatVersion")
-    if isinstance(fv, bool) or not isinstance(fv, int) or fv != 1:
-        errors.append(f"formatVersion 必须为整数 1，实际 {clean(repr(fv))}")
+    if isinstance(fv, bool) or not isinstance(fv, int) or fv not in (1, 2):
+        errors.append(f"formatVersion 必须为整数 1（普通包）或 2（加密包），"
+                      f"实际 {clean(repr(fv))}")
+    # 加密包必须 formatVersion=2：旧宿主按规范拒绝并提示升级，
+    # 而不是把密文当 HTML 跑出乱码。普通包恒为 1、默认不加密。
+    if "encryption" in manifest and fv != 2:
+        errors.append("带 encryption 的包 formatVersion 必须为 2")
+    if fv == 2 and "encryption" not in manifest:
+        errors.append("formatVersion=2 仅用于加密包，必须带 encryption 字段")
+    if "encryption" in manifest:
+        e, w, _ = sp.validate_encryption(manifest, names)
+        errors += e
+        warnings += w
     name = manifest.get("name")
     if not isinstance(name, str) or not name.strip():
         errors.append("name 必填且为非空字符串")
@@ -212,7 +244,16 @@ def parse_manifest(raw):
     return json.loads(raw.decode("utf-8-sig"), parse_constant=_reject_constant)
 
 
-def check_package(path):
+def load_key_file(key_path):
+    """读 .key 授权文件，返回 (license_secret, meta)。"""
+    with open(key_path, "rb") as f:
+        raw = f.read(64 * 1024 + 1)
+    if len(raw) > 64 * 1024:
+        raise ValueError(".key 文件过大，不像授权密钥文件")
+    return sp.parse_key_file(parse_manifest(raw))
+
+
+def check_package(path, key_path=None, device_fingerprint=None):
     with zipfile.ZipFile(path) as z:
         infos = z.infolist()
         if len(infos) > MAX_ENTRIES:
@@ -263,6 +304,38 @@ def check_package(path):
         # 总量已由上限兜底，读入内容做溯源哈希校验
         files = {info.filename: z.read(info) for info in infos if not info.is_dir()}
     errors, warnings = validate(manifest, names)
+    # 加密包：framing 结构校验；带 --key 时全量解密验签 + 水印核对。
+    # 无密钥只能验结构与溯源哈希（哈希 over 密文），不能证明可解开。
+    enc_parsed, decrypted = None, None
+    if isinstance(manifest, dict) and "encryption" in manifest:
+        _, _, enc_parsed = sp.validate_encryption(manifest, names)
+        if enc_parsed and enc_parsed.get("distributionId"):
+            for p in enc_parsed["encryptedFiles"]:
+                try:
+                    sp.parse_chunk_records(files[p], enc_parsed["chunkSize"], p)
+                except sp.PackageCryptoError as e:
+                    errors.append(str(e))
+            if key_path and not errors:
+                try:
+                    secret, meta = load_key_file(key_path)
+                    if meta.get("distributionId") != enc_parsed["distributionId"]:
+                        errors.append(".key 的 distributionId 与包不一致"
+                                      "（这把钥匙不是这一份分发包的）")
+                    else:
+                        decrypted = sp.decrypt_package_files(
+                            manifest, enc_parsed, files, secret,
+                            device_fingerprint)
+                        for p, content in decrypted.items():
+                            if (p.lower().endswith((".html", ".htm"))
+                                    and not sp.has_watermark(
+                                        content, enc_parsed["distributionId"])):
+                                warnings.append(
+                                    f"{clean(p)} 解密后无分发水印"
+                                    "（非本工具打包或水印被去除）")
+                except (OSError, ValueError, sp.PackageCryptoError) as e:
+                    errors.append(f"解密校验失败: {clean(e)}")
+    elif key_path:
+        errors.append("此包未加密，--key 无意义（普通包默认不加密、不设限）")
     # 溯源哈希校验：声明了就必须与规范化内容哈希一致
     actual = content_sha256(manifest, files)
     prov = manifest.get("provenance") if isinstance(manifest, dict) else None
@@ -295,6 +368,13 @@ def check_package(path):
         print("  provenance: " + " ".join(bits))
     else:
         print("  provenance: 无（来源未知，建议打包时加 --provenance）")
+    if enc_parsed:
+        state = ("已用 .key 全量解密验签通过" if decrypted is not None
+                 else "未解密（结构校验；--key 授权.key 可全量验签）")
+        print(f"  encryption: {sp.ALGORITHM} 绑定={enc_parsed['bindingType']} "
+              f"distributionId={enc_parsed['distributionId'][:12]}… "
+              f"加密文件={len(enc_parsed['encryptedFiles'])} "
+              f"明文文件={len(enc_parsed['plainFiles'])} {state}")
     return 0
 
 
@@ -327,6 +407,9 @@ def parse_provenance_args(values):
             if k == "packageSha256":
                 notes.append("packageSha256 由工具自动计算，手填值已忽略")
                 continue
+            if k == "distributionId":
+                notes.append("distributionId 由 --encrypt 随机生成，手填值已忽略")
+                continue
             if k not in PROVENANCE_FIELDS:
                 return None, [f"--provenance 未知字段: {k}（可写: "
                               "author/source/createdAt/sharedBy/sharedAt/parentSha256）"]
@@ -334,7 +417,8 @@ def parse_provenance_args(values):
     return fields, notes
 
 
-def pack(folder, out, provenance_values=None):
+def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
+         bind_device=None, plain_paths=()):
     manifest_path = os.path.join(folder, "manifest.json")
     if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
         print("✗ 文件夹根目录缺少 manifest.json，见 docs/stardock-package.md")
@@ -395,6 +479,36 @@ def pack(folder, out, provenance_values=None):
         with open(os.path.join(folder, *n.split("/")), "rb") as f:
             files[n] = f.read()
 
+    if "encryption" in manifest:
+        print("✗ 源 manifest 带 encryption 字段：这是加密包的 manifest，"
+              "请先用 tools/unpack-stardock 解开再打包，不要二次加密")
+        return 1
+    if manifest.get("formatVersion") == 2:
+        print("✗ 源 manifest formatVersion=2 仅用于加密包，源文件夹应为 1")
+        return 1
+    if not encrypt and (key_out or bind_device or plain_paths):
+        print("✗ --key-out/--bind-device/--plain 仅与 --encrypt 一起用"
+              "（默认不加密：普通自用/分享包不设限）")
+        return 1
+    plain_files = sorted(set(plain_paths))
+    for p in plain_files:
+        if p == "manifest.json" or p not in names:
+            print(f"✗ --plain 路径不在包内或为 manifest.json: {clean(p)}")
+            return 1
+    if encrypt:
+        if not key_out:
+            key_out = (out[:-len(".stardock")] + ".key"
+                       if out.endswith(".stardock") else out + ".key")
+        if os.path.abspath(key_out) == out_abs:
+            print("✗ --key-out 不能与输出包同路径")
+            return 1
+        if os.path.exists(key_out):
+            print(f"✗ 授权密钥文件已存在，拒绝覆盖（覆盖即丢失旧钥匙）: "
+                  f"{clean(key_out)}，请换 --key-out 路径")
+            return 1
+        print("⚠ --encrypt 仅用于上架官方精选/付费分发；普通自用/分享"
+              "请勿加密。授权 .key 须与包分开交付，丢失无法恢复。")
+
     existing = manifest.get("provenance")
     existing = existing if isinstance(existing, dict) else {}
     prov = None
@@ -412,7 +526,55 @@ def pack(folder, out, provenance_values=None):
             prov["sharedAt"] = _now_iso()
     elif existing:
         prov = dict(existing)
+    if encrypt and prov is None:
+        # 加密包强制溯源：分发指纹必须有处可查
+        prov = {"source": "cli", "createdAt": _now_iso()}
+
+    key_material = None
+    if encrypt:
+        # 每份分发包唯一：随机 distributionId + 随机 CEK/secret/nonce，
+        # 破解/泄露一份不波及其他份，水印指纹可溯源到这一份。
+        distribution_id = os.urandom(sp.DISTRIBUTION_ID_BYTES).hex()
+        cek = os.urandom(sp.CEK_BYTES)
+        license_secret = os.urandom(sp.SECRET_BYTES)
+        salt = os.urandom(sp.SALT_BYTES)
+        base_nonce = os.urandom(sp.NONCE_BYTES)
+        binding_type = "device" if bind_device else "key-file"
+        fingerprint_hash = (sp.device_fingerprint_hash(bind_device)
+                            if bind_device else None)
+        for n in names:
+            if n != "manifest.json":
+                files[n] = sp.inject_watermark(n, files[n], distribution_id)
+        encrypted_files = sorted(n for n in names
+                                 if n != "manifest.json"
+                                 and n not in plain_files)
+        plaintext_bytes = sum(len(files[n]) for n in encrypted_files)
+        ciphertext_bytes = 0
+        for index, n in enumerate(encrypted_files):
+            files[n] = sp.encrypt_file(cek, base_nonce, distribution_id, n,
+                                       index, files[n])
+            ciphertext_bytes += len(files[n])
+        ak = sp.derive_authorization_key(license_secret, salt, binding_type,
+                                         bind_device)
+        wrapped = sp.wrap_content_key(ak, cek, distribution_id,
+                                      manifest.get("id"), binding_type,
+                                      fingerprint_hash)
+        manifest["formatVersion"] = 2
+        manifest["encryption"] = sp.build_encryption_field(
+            salt=salt, wrapped_key=wrapped, base_nonce=base_nonce,
+            chunk_size=sp.DEFAULT_CHUNK_SIZE, binding_type=binding_type,
+            fingerprint_hash=fingerprint_hash,
+            distribution_id=distribution_id,
+            encrypted_files=encrypted_files, plain_files=plain_files,
+            plaintext_bytes=plaintext_bytes,
+            ciphertext_bytes=ciphertext_bytes)
+        prov["distributionId"] = distribution_id
+        key_material = (license_secret, distribution_id, binding_type,
+                        fingerprint_hash)
+
     if prov is not None:
+        # 加密包的哈希 over 密文 + 含 encryption 的规范化 manifest，
+        # 标识这一份分发包；明文包行为不变。
         digest = content_sha256(manifest, files)
         if prov.get("packageSha256") and prov["packageSha256"].lower() != digest:
             print("⚠ 已刷新 provenance.packageSha256 为当前内容哈希")
@@ -431,10 +593,37 @@ def pack(folder, out, provenance_values=None):
         for e in errors:
             print("✗", e)
         return 1
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+    encrypted_set = set(manifest.get("encryption", {}).get("encryptedFiles", []))
+    with zipfile.ZipFile(out, "w") as z:
         for n in sorted(names):
-            z.writestr(n, files[n])
+            info = zipfile.ZipInfo(n, time.localtime()[:6])
+            # 密文已逐块压缩过，ZIP 层存原文，避免对密文白做 deflate
+            info.compress_type = (zipfile.ZIP_STORED if n in encrypted_set
+                                  else zipfile.ZIP_DEFLATED)
+            info.external_attr = 0o644 << 16
+            z.writestr(info, files[n])
     print(f"✓ 已打包 {clean(out)}（{os.path.getsize(out)} 字节，{len(names)} 个文件）")
+    if encrypt:
+        license_secret, distribution_id, binding_type, fingerprint_hash = \
+            key_material
+        key_obj = sp.build_key_file(
+            license_secret=license_secret, distribution_id=distribution_id,
+            package_id=manifest.get("id"), binding_type=binding_type,
+            fingerprint_hash=fingerprint_hash, created_at=_now_iso())
+        try:
+            fd = os.open(key_out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(key_obj, f, ensure_ascii=False, indent=2)
+                f.write("\n")
+        except OSError as e:
+            os.unlink(out)
+            print(f"✗ 授权密钥写入失败，已删除无钥匙的加密包: {clean(e)}")
+            return 1
+        print(f"✓ 授权密钥 {clean(key_out)}（0600，单独交付，勿与包同发、"
+              f"勿进仓库）distributionId={distribution_id[:12]}… "
+              f"绑定={binding_type} 后端={sp.backend()[0]}")
+        # 打包后带钥匙全量自检，解不开绝不交付
+        return check_package(out, key_out, bind_device)
     return check_package(out)
 
 
@@ -446,8 +635,20 @@ def main(argv):
         if len(argv) < 2:
             print("✗ --check 需要包路径")
             return 1
-        return check_package(argv[1])
+        key_path, device_fp, i = None, None, 2
+        while i < len(argv):
+            if argv[i] in ("--key", "--device-fingerprint") and i + 1 < len(argv):
+                if argv[i] == "--key":
+                    key_path = argv[i + 1]
+                else:
+                    device_fp = argv[i + 1]
+                i += 2
+            else:
+                print(f"✗ --check 未知参数: {argv[i]}（用法见 --help）")
+                return 1
+        return check_package(argv[1], key_path, device_fp)
     out, folder, provenance_values = None, None, None
+    encrypt, key_out, bind_device, plain_paths = False, None, None, []
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -456,6 +657,20 @@ def main(argv):
                 print("✗ -o 需要输出路径")
                 return 1
             out = argv[i + 1]
+            i += 2
+        elif arg == "--encrypt":
+            encrypt = True
+            i += 1
+        elif arg in ("--key-out", "--bind-device", "--plain"):
+            if i + 1 >= len(argv):
+                print(f"✗ {arg} 需要取值")
+                return 1
+            if arg == "--key-out":
+                key_out = argv[i + 1]
+            elif arg == "--bind-device":
+                bind_device = argv[i + 1]
+            else:
+                plain_paths.append(argv[i + 1])
             i += 2
         elif arg == "--provenance":
             if provenance_values is None:
@@ -479,13 +694,15 @@ def main(argv):
     if folder is None:
         print(__doc__)
         return 1
-    return pack(folder, out, provenance_values)
+    return pack(folder, out, provenance_values, encrypt, key_out,
+                bind_device, plain_paths)
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main(sys.argv[1:]))
     except (OSError, ValueError, RuntimeError, RecursionError,
+            sp.PackageCryptoError,
             zipfile.BadZipFile, zipfile.LargeZipFile) as e:
         # 畸形输入给一行人话错误，不满屏堆栈
         print(f"✗ {clean(type(e).__name__)}: {clean(e)}")

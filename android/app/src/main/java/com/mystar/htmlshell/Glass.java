@@ -405,7 +405,9 @@ final class Glass {
             //    46% (spec 3.4). glossShift sweeps it during the dock
             //    expand/collapse so light flows over the surface.
             if (spec.glossAlpha > 0) {
-                float quantized = Math.round(glossShift * 24f) / 24f;
+                // 1.8.2: quantize 24 -> 12 steps; the sweep
+                // rebuilds half as many gradient shaders.
+                float quantized = Math.round(glossShift * 12f) / 12f;
                 if (glossShader == null || quantized != glossShaderShift) {
                     float[] ge = gradientEnds(r, 115f);
                     float shift = quantized * r.width() * 0.35f;
@@ -431,7 +433,12 @@ final class Glass {
             // Derived from the (density-converted) rim width, so the
             // inner highlight/shadow band scales with density too.
             float innerInset = spec.strokePx * 1.6f;
-            if (cachedInnerPath != null) {
+            // 1.8.2: skip the two inner gradient strokes on small
+            // surfaces (pills/discs, < ~24dp tall): the band is a
+            // couple of pixels there and invisible under the rim,
+            // but each stroke is a full gradient path draw.
+            if (cachedInnerPath != null
+                    && r.height() > spec.strokePx * 24f) {
                 paint.setStyle(Paint.Style.STROKE);
                 paint.setStrokeWidth(innerInset * 2f);
                 if (spec.innerShadowAlpha > 0) {
