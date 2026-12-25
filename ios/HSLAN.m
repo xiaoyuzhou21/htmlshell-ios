@@ -206,6 +206,16 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 @end
 
 @implementation HSLANConnection {
+    int _fd;
+    BOOL _closed;
+    NSString *_remoteAddress;
+    NSString *_peerID;
+    NSString *_peerName;
+    BOOL _authed;
+    NSTimeInterval _lastSeen;
+    NSUInteger _joinGeneration;
+    void (^_onBackpressure)(HSLANConnection *conn);
+    void (^_onWriteError)(HSLANConnection *conn);
     dispatch_queue_t _writeQueue;
     NSLock *_lock;
     NSUInteger _queuedBytes;
@@ -213,6 +223,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     double _msgTokens;
     NSTimeInterval _msgLastRefill;
 }
+@synthesize fd = _fd, closed = _closed, remoteAddress = _remoteAddress, peerID = _peerID, peerName = _peerName, authed = _authed, lastSeen = _lastSeen, joinGeneration = _joinGeneration, onBackpressure = _onBackpressure, onWriteError = _onWriteError;
 - (instancetype)initWithFD:(int)fd remoteAddress:(NSString *)remoteAddress {
     if ((self = [super init])) {
         _fd = fd;
@@ -375,6 +386,19 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
 @end
 
 @implementation HSLANManager {
+    NSString *_state;
+    BOOL _isHost;
+    NSString *_pairingCode;
+    NSString *_roomName;
+    NSString *_selfID;
+    NSString *_selfName;
+    NSString *_lastError;
+    NSArray<NSDictionary *> *_peers;
+    NSArray<NSDictionary *> *_discoveredRooms;
+    BOOL _browsing;
+    void (^_onMessage)(NSDictionary *detail);
+    void (^_onState)(NSDictionary *state);
+    void (^_onEvent)(NSDictionary *event);
     int _listenFD;
     NSInteger _listenPort;
     NSNetService *_publishedService;
@@ -403,6 +427,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     NSUInteger _reconnectGeneration;
 }
 
+@synthesize state = _state, isHost = _isHost, pairingCode = _pairingCode, roomName = _roomName, selfID = _selfID, selfName = _selfName, lastError = _lastError, peers = _peers, discoveredRooms = _discoveredRooms, browsing = _browsing, onMessage = _onMessage, onState = _onState, onEvent = _onEvent;
 + (instancetype)sharedManager {
     static HSLANManager *manager;
     static dispatch_once_t once;
