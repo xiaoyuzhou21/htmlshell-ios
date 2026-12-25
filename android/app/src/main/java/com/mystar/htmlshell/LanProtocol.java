@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
 package com.mystar.htmlshell;
 
 import java.io.ByteArrayOutputStream;

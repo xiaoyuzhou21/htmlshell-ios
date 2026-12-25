@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
 package com.mystar.htmlshell;
 
 import android.content.Context;
@@ -55,6 +59,11 @@ final class ShellBridge {
         void bridgeDownloadLocal(String path, String name);
 
         void bridgeDownloadTooBig();
+
+        /** .stardock permission gate (1.6): false when the current
+         *  package did not declare "downloads" — downloadBegin then
+         *  refuses before any bytes land in a temp file. */
+        boolean bridgeDownloadsAllowed();
 
         void bridgeLog(String message);
 
@@ -152,6 +161,7 @@ final class ShellBridge {
     public synchronized String downloadBegin(String name, String mime,
                                              double size) {
         cancelActiveLocked();
+        if (!host.bridgeDownloadsAllowed()) return "";
         long declared = (long) size;
         if (declared > MAX_DOWNLOAD_BYTES) {
             host.bridgeDownloadTooBig();

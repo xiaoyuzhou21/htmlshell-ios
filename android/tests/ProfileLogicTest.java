@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
 import com.mystar.htmlshell.CrashLog;
 import com.mystar.htmlshell.Profiles;
 
@@ -14,6 +18,8 @@ import java.nio.file.Files;
  *
  * Run: javac -encoding UTF-8 -cp <android.jar> -d /tmp/t \
  *        app/src/main/java/com/mystar/htmlshell/Profiles.java \
+ *        app/src/main/java/com/mystar/htmlshell/PackageManifest.java \
+ *        app/src/main/java/com/mystar/htmlshell/UpdateCheck.java \
  *        app/src/main/java/com/mystar/htmlshell/CrashLog.java \
  *        tests/ProfileLogicTest.java
  *      java -cp /tmp/t:<android.jar> ProfileLogicTest

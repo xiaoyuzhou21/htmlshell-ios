@@ -35,6 +35,13 @@
         android:hardwareAccelerated="true"
         android:supportsRtl="true"
         android:enableOnBackInvokedCallback="true">
+        <!-- Copyright / license metadata (1.6): PolyForm
+             Noncommercial — free for personal use, commercial use
+             requires the author's written permission. -->
+        <meta-data android:name="copyright"
+            android:value="Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock" />
+        <meta-data android:name="license"
+            android:value="PolyForm Noncommercial License 1.0.0" />
 
         <activity
             android:name=".MainActivity"

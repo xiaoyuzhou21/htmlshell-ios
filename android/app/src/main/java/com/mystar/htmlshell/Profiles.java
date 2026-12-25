@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
 package com.mystar.htmlshell;
 
 import android.content.Context;
@@ -46,6 +50,11 @@ public class Profiles {
         public String name;   // null => use localized default name
         public String entry;  // entry html path relative to www/, null => empty
         public long updatedAt;
+        /** .stardock package manifest when the imported site came
+         *  from a package (1.6); null for plain HTML/ZIP imports,
+         *  which keep the legacy unrestricted behaviour. Stored as
+         *  normalized manifest JSON in profiles.json ("package"). */
+        public PackageManifest pkg;
 
         public Profile(String id, String name, String entry, long updatedAt) {
             this.id = id;
@@ -177,6 +186,7 @@ public class Profiles {
                 o.put("id", p.id);
                 if (p.name != null) o.put("name", p.name);
                 if (p.entry != null) o.put("entry", p.entry);
+                if (p.pkg != null) o.put("package", p.pkg.toJson());
                 o.put("updatedAt", p.updatedAt);
                 arr.put(o);
             }
@@ -268,13 +278,25 @@ public class Profiles {
                     JSONObject o = arr.getJSONObject(i);
                     String id = o.optString("id", "");
                     if (id.isEmpty() || !seen.add(id)) continue; // skip broken/dup
-                    out.add(new Profile(
+                    Profile profile = new Profile(
                             id,
                             o.has("name") && !o.isNull("name")
                                     ? o.optString("name", null) : null,
                             o.has("entry") && !o.isNull("entry")
                                     ? o.optString("entry", null) : null,
-                            o.optLong("updatedAt", 0)));
+                            o.optLong("updatedAt", 0));
+                    // A broken stored manifest must not lose the
+                    // profile: fall back to a plain (unrestricted)
+                    // profile rather than dropping the entry.
+                    if (o.has("package") && !o.isNull("package")) {
+                        try {
+                            profile.pkg = PackageManifest.parse(
+                                    o.optString("package", ""));
+                        } catch (Exception ignored) {
+                            profile.pkg = null;
+                        }
+                    }
+                    out.add(profile);
                 } catch (Exception ignored) {
                     // One broken entry must not drop every other profile.
                 }

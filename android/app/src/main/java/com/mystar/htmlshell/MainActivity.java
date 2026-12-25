@@ -1,3 +1,7 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
 package com.mystar.htmlshell;
 
 import android.Manifest;
@@ -260,6 +264,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private boolean updateCheckManualPending = false;
     private boolean updateDialogShowing = false;
     private GeolocationPermissions.Callback pendingGeoCallback;
+    // 1.6 .stardock permission gates: last denial toast time, so a
+    // page hammering a denied API cannot spam toasts.
+    private long lastPkgDenyToastAt = 0;
+    private volatile long lastNetworkDenyLogAt = 0;
     private String pendingGeoOrigin;
     private boolean importing = false;
     private TextView importProgressLabel;
@@ -916,8 +924,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         WebView w = new WebView(this);
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setDatabaseEnabled(true);
+        // 1.6: a .stardock package that did not declare "storage"
+        // gets no DOM storage / Web SQL; plain imports keep the
+        // legacy always-on behaviour.
+        boolean storageAllowed = pkgAllows(
+                PackageManifest.PERM_STORAGE);
+        s.setDomStorageEnabled(storageAllowed);
+        s.setDatabaseEnabled(storageAllowed);
         s.setAllowFileAccess(false);
         s.setAllowContentAccess(true);
         s.setMediaPlaybackRequiresUserGesture(false);
@@ -954,8 +967,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             } catch (Throwable ignored) {
             }
         }
-        CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(w, true);
+        CookieManager.getInstance().setAcceptCookie(storageAllowed);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(w,
+                storageAllowed);
         // 1.3 page bridge (share/clipboard/print/theme/downloads),
         // aligning Android with the iOS shellBridge polyfills.
         bridge = new ShellBridge(this, this);
@@ -966,6 +980,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             public WebResourceResponse shouldInterceptRequest(WebView view,
                                                               WebResourceRequest req) {
                 if (site.isLocal(req.getUrl())) return site.serve(req);
+                // 1.6: package without "network" may not load remote
+                // subresources (fetch/XHR/img/script/...). WebSocket
+                // is not interceptable here — see TESTING.md notes.
+                String scheme = req.getUrl().getScheme();
+                if (("http".equals(scheme) || "https".equals(scheme))
+                        && !pkgAllows(PackageManifest.PERM_NETWORK)) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastNetworkDenyLogAt > 5000) {
+                        lastNetworkDenyLogAt = now;
+                        log("pkg denied network " + req.getUrl());
+                    }
+                    return new WebResourceResponse("text/plain",
+                            "UTF-8", 403, "Forbidden", null,
+                            new java.io.ByteArrayInputStream(
+                                    new byte[0]));
+                }
                 return null;
             }
 
@@ -973,6 +1003,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
                 Uri uri = req.getUrl();
                 String scheme = uri.getScheme();
+                if (("http".equals(scheme) || "https".equals(scheme))
+                        && !site.isLocal(uri)
+                        && !pkgAllows(PackageManifest.PERM_NETWORK)) {
+                    denyPkgPermission(PackageManifest.PERM_NETWORK);
+                    return true;
+                }
                 if (site.isLocal(uri) || "http".equals(scheme) || "https".equals(scheme)
                         || "about".equals(scheme) || "data".equals(scheme)
                         || "blob".equals(scheme)) {
@@ -1087,6 +1123,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 String[] accepts = params != null
                         ? params.getAcceptTypes() : null;
                 boolean capture = params != null && params.isCaptureEnabled();
+                if (capture && !pkgAllows(
+                        PackageManifest.PERM_CAMERA)) {
+                    // Package did not declare camera: no direct
+                    // capture, the plain file picker still works.
+                    denyPkgPermission(PackageManifest.PERM_CAMERA);
+                    capture = false;
+                }
                 if (capture && startCapture(accepts)) {
                     return true;
                 }
@@ -1135,6 +1178,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             public void onGeolocationPermissionsShowPrompt(
                     final String origin,
                     final GeolocationPermissions.Callback callback) {
+                if (!pkgAllows(PackageManifest.PERM_LOCATION)) {
+                    denyPkgPermission(PackageManifest.PERM_LOCATION);
+                    callback.invoke(origin, false, false);
+                    return;
+                }
                 // 1.3 timing fix: the old code invoked the callback
                 // BEFORE the runtime permission was granted (and the
                 // result shared the media request code, so nobody
@@ -1176,6 +1224,28 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
+                // 1.6: undeclared camera/microphone is denied before
+                // any system permission prompt.
+                for (String res : request.getResources()) {
+                    if (PermissionRequest.RESOURCE_VIDEO_CAPTURE
+                                    .equals(res)
+                            && !pkgAllows(
+                                    PackageManifest.PERM_CAMERA)) {
+                        denyPkgPermission(
+                                PackageManifest.PERM_CAMERA);
+                        request.deny();
+                        return;
+                    }
+                    if (PermissionRequest.RESOURCE_AUDIO_CAPTURE
+                                    .equals(res)
+                            && !pkgAllows(
+                                    PackageManifest.PERM_MICROPHONE)) {
+                        denyPkgPermission(
+                                PackageManifest.PERM_MICROPHONE);
+                        request.deny();
+                        return;
+                    }
+                }
                 List<String> need = new ArrayList<>();
                 for (String res : request.getResources()) {
                     if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
@@ -1247,6 +1317,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void startDownload(String url, String disposition, String mime) {
+        if (!pkgAllows(PackageManifest.PERM_DOWNLOADS)) {
+            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
+            return;
+        }
         try {
             Uri uri = Uri.parse(url);
             if (site.isLocal(uri)) {
@@ -2994,8 +3068,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void pickImportFile() {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
-        // */* so HTML/ZIP are always selectable in the system picker;
-        // the extension is validated after picking.
+        // */* so HTML/ZIP/.stardock are always selectable in the
+        // system picker; the extension is validated after picking.
         intent.setType("*/*");
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
@@ -3179,8 +3253,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .show();
     }
 
+    /**
+     * URL import (1.6): download to a temp file first so a ZIP /
+     * .stardock can be peeked for manifest.json and confirmed by
+     * the user before anything is imported. Plain HTML downloads
+     * take the same staged path and import as before.
+     */
     private void importFromUrl(final String url) {
-        runImport("url " + url, () -> {
+        beginStagedImport("url " + url, () -> {
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
             conn.setConnectTimeout(20000);
             conn.setReadTimeout(60000);
@@ -3190,20 +3270,33 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             if (code < 200 || code >= 300) throw new Exception("HTTP " + code);
             String name = Uri.parse(url).getLastPathSegment();
             if (name == null) name = "";
-            String lower = name.toLowerCase(Locale.ROOT);
             String type = conn.getContentType() == null ? "" : conn.getContentType();
-            Importer importer = newImporter();
+            StagedImport staged = new StagedImport();
+            staged.stardock = PackageManifest.isPackageFileName(name);
             try (InputStream in = conn.getInputStream()) {
-                if (lower.endsWith(".zip") || type.contains("zip")) {
-                    return importer.importZip(in, importProgress());
-                }
-                return importer.importHtml(in);
+                staged.file = copyToImportTemp(in);
             }
+            staged.archive = staged.stardock
+                    || PackageManifest.isArchiveFileName(name)
+                    || type.contains("zip")
+                    || hasZipMagic(staged.file);
+            return staged;
         });
     }
 
     private interface ImportTask {
         Importer.Result run() throws Exception;
+    }
+
+    /** A downloaded / picked file staged in cache, pre-import. */
+    private static class StagedImport {
+        File file;
+        boolean archive;
+        boolean stardock;
+    }
+
+    private interface StageFetch {
+        StagedImport fetch() throws Exception;
     }
 
     private Importer activeImporter;
@@ -3216,6 +3309,574 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             return;
         }
         importing = true;
+        executeImport(source, task, null);
+    }
+
+    /**
+     * Stage-then-confirm import for archives (1.6): fetch the file
+     * to cache, peek for a root manifest.json, and only import
+     * after the user confirms the package dialog. A plain ZIP (no
+     * manifest) imports exactly as before; a .stardock without a
+     * manifest, an invalid manifest, or a minAppVersion newer than
+     * this app is refused and the staged file deleted. Rejecting
+     * the dialog likewise deletes the staged file and imports
+     * nothing.
+     */
+    private void beginStagedImport(final String source,
+                                   final StageFetch fetch) {
+        if (importing) {
+            Toast.makeText(this, R.string.importing,
+                    Toast.LENGTH_SHORT).show();
+            return;
+        }
+        importing = true;
+        final AlertDialog dialog = showProgress();
+        importThread = new Thread(() -> {
+            StagedImport staged = null;
+            try {
+                staged = fetch.fetch();
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new Exception("IMPORT_CANCELLED");
+                }
+                final StagedImport ready = staged;
+                if (!ready.archive) {
+                    runOnUiThread(() -> {
+                        dialog.dismiss();
+                        if (destroyed) {
+                            importing = false;
+                            deleteStaged(ready);
+                            return;
+                        }
+                        executeImport(source, () -> {
+                            try (InputStream in = new FileInputStream(
+                                    ready.file)) {
+                                return newImporter().importHtml(in);
+                            }
+                        }, ready.file);
+                    });
+                    return;
+                }
+                final Importer.Peek peek =
+                        Importer.peekPackage(ready.file);
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new Exception("IMPORT_CANCELLED");
+                }
+                runOnUiThread(() -> {
+                    dialog.dismiss();
+                    if (destroyed) {
+                        importing = false;
+                        deleteStaged(ready);
+                        return;
+                    }
+                    if (peek.manifest == null) {
+                        if (ready.stardock) {
+                            importing = false;
+                            deleteStaged(ready);
+                            log("stardock without manifest refused");
+                            Toast.makeText(this,
+                                    R.string.pkg_no_manifest,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        executeImport(source, () -> {
+                            try (InputStream in = new FileInputStream(
+                                    ready.file)) {
+                                return newImporter().importZip(in,
+                                        importProgress());
+                            }
+                        }, ready.file);
+                        return;
+                    }
+                    if (peek.manifest.requiresNewerApp(
+                            currentVersionName())) {
+                        importing = false;
+                        deleteStaged(ready);
+                        log("pkg minAppVersion refused "
+                                + peek.manifest.minAppVersion);
+                        Toast.makeText(this, getString(
+                                R.string.pkg_min_app,
+                                peek.manifest.minAppVersion,
+                                currentVersionName()),
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    showPackageConfirm(source, ready, peek);
+                });
+            } catch (final Exception e) {
+                final StagedImport failed = staged;
+                runOnUiThread(() -> {
+                    importing = false;
+                    activeImporter = null;
+                    deleteStaged(failed);
+                    if (destroyed) return;
+                    dialog.dismiss();
+                    log("import staging failed " + source + " "
+                            + e.getMessage());
+                    haptic(root, rejectHaptic());
+                    Toast.makeText(this, importErrorMessage(e),
+                            Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "stardock-import-stage");
+        importThread.start();
+    }
+
+    private static void deleteStaged(StagedImport staged) {
+        if (staged != null && staged.file != null) {
+            //noinspection ResultOfMethodCallIgnored
+            staged.file.delete();
+        }
+    }
+
+    /** Copy a stream into the import staging cache file (capped). */
+    private File copyToImportTemp(InputStream in) throws Exception {
+        File dir = new File(getCacheDir(), "import-staging");
+        //noinspection ResultOfMethodCallIgnored
+        dir.mkdirs();
+        File temp = new File(dir,
+                "pkg-" + System.currentTimeMillis() + ".tmp");
+        long total = 0;
+        byte[] buf = new byte[128 * 1024];
+        try (OutputStream out = new java.io.BufferedOutputStream(
+                new FileOutputStream(temp), 128 * 1024)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (Thread.currentThread().isInterrupted()) {
+                    throw new Exception("IMPORT_CANCELLED");
+                }
+                total += n;
+                if (total > Importer.MAX_TOTAL_BYTES) {
+                    throw new Exception("ZIP_TOO_LARGE");
+                }
+                out.write(buf, 0, n);
+            }
+        } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
+            temp.delete();
+            throw e;
+        }
+        return temp;
+    }
+
+    private static boolean hasZipMagic(File file) {
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] magic = new byte[4];
+            int read = 0;
+            while (read < 4) {
+                int n = in.read(magic, read, 4 - read);
+                if (n < 0) break;
+                read += n;
+            }
+            return read == 4 && magic[0] == 'P' && magic[1] == 'K'
+                    && magic[2] == 3 && magic[3] == 4;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Glyph shown in the permission row's glass disc. */
+    private static String permGlyph(String perm) {
+        if (perm == null) return "?";
+        switch (perm) {
+            case PackageManifest.PERM_NETWORK: return "↗";
+            case PackageManifest.PERM_LAN: return "◎";
+            case PackageManifest.PERM_STORAGE: return "▣";
+            case PackageManifest.PERM_CAMERA: return "◉";
+            case PackageManifest.PERM_MICROPHONE: return "♪";
+            case PackageManifest.PERM_LOCATION: return "●";
+            case PackageManifest.PERM_CLIPBOARD: return "⎘";
+            case PackageManifest.PERM_DOWNLOADS: return "⬇";
+            case PackageManifest.PERM_NOTIFICATIONS: return "◐";
+            default: return "?";
+        }
+    }
+
+    /** One-line permission explanation for the confirm dialog. */
+    private String permDesc(String perm) {
+        if (perm == null) return "";
+        switch (perm) {
+            case PackageManifest.PERM_NETWORK:
+                return getString(R.string.pkg_perm_network_desc);
+            case PackageManifest.PERM_LAN:
+                return getString(R.string.pkg_perm_lan_desc);
+            case PackageManifest.PERM_STORAGE:
+                return getString(R.string.pkg_perm_storage_desc);
+            case PackageManifest.PERM_CAMERA:
+                return getString(R.string.pkg_perm_camera_desc);
+            case PackageManifest.PERM_MICROPHONE:
+                return getString(R.string.pkg_perm_microphone_desc);
+            case PackageManifest.PERM_LOCATION:
+                return getString(R.string.pkg_perm_location_desc);
+            case PackageManifest.PERM_CLIPBOARD:
+                return getString(R.string.pkg_perm_clipboard_desc);
+            case PackageManifest.PERM_DOWNLOADS:
+                return getString(R.string.pkg_perm_downloads_desc);
+            case PackageManifest.PERM_NOTIFICATIONS:
+                return getString(
+                        R.string.pkg_perm_notifications_desc);
+            default:
+                return "";
+        }
+    }
+
+    /** Rounded-corner clip + glass backing for package icons. */
+    private void applyRoundedIcon(ImageView icon, int radiusDp) {
+        final int radius = dp(radiusDp);
+        icon.setBackground(Glass.surface(glassSpec(radiusDp, true)));
+        icon.setClipToOutline(true);
+        icon.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(),
+                        view.getHeight(), radius);
+            }
+        });
+        icon.setElevation(dp(4));
+    }
+
+    /**
+     * Gentle staggered entrance (fade + rise) for dialog/sheet
+     * rows; a no-op when the system animator scale is off.
+     */
+    private void staggerIn(List<View> views) {
+        if (!animationsEnabled()) return;
+        int index = 0;
+        for (View view : views) {
+            view.setAlpha(0f);
+            view.setTranslationY(dp(14));
+            view.animate().alpha(1f).translationY(0f)
+                    .setStartDelay(Math.min(index, 10) * 45L)
+                    .setDuration(320)
+                    .setInterpolator(new DecelerateInterpolator())
+                    .start();
+            index++;
+        }
+    }
+
+    /** Glass pill label (version / author / LAN badge). */
+    private TextView glassPill(String label, int color) {
+        TextView pill = text(label, 12, color);
+        pill.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        pill.setBackground(Glass.surface(glassSpec(999, true)));
+        pill.setPadding(dp(12), dp(5), dp(12), dp(5));
+        pill.setMinHeight(dp(28));
+        pill.setGravity(Gravity.CENTER);
+        return pill;
+    }
+
+    /**
+     * Package confirmation dialog (1.6): rounded glass icon, name,
+     * version/author pills, description, LAN badge and the full
+     * declared permission list as glass rows (glyph disc + label +
+     * explanation, >=56dp). Confirm imports; cancel deletes the
+     * staged file and imports nothing. Colours come from the
+     * theme-aware ink/accent/amber helpers, so both dark and light
+     * modes keep AA contrast on the glass dialog surface.
+     */
+    private void showPackageConfirm(final String source,
+                                    final StagedImport staged,
+                                    final Importer.Peek peek) {
+        final PackageManifest manifest = peek.manifest;
+        final List<View> animated = new ArrayList<>();
+        LinearLayout col = sheetColumn();
+
+        ImageView icon = new ImageView(this);
+        Bitmap iconBitmap = decodeIcon(peek.iconBytes);
+        if (iconBitmap != null) {
+            icon.setImageBitmap(iconBitmap);
+            icon.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        } else {
+            icon.setImageResource(R.drawable.ic_launcher_foreground);
+            icon.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            icon.setPadding(dp(10), dp(10), dp(10), dp(10));
+        }
+        icon.setContentDescription(manifest.name);
+        applyRoundedIcon(icon, 22);
+        LinearLayout.LayoutParams iconLp =
+                new LinearLayout.LayoutParams(dp(84), dp(84));
+        iconLp.gravity = Gravity.CENTER_HORIZONTAL;
+        iconLp.bottomMargin = dp(10);
+        col.addView(icon, iconLp);
+        animated.add(icon);
+
+        TextView title = text(getString(R.string.pkg_import_title),
+                13, accentText());
+        title.setGravity(Gravity.CENTER);
+        title.setLetterSpacing(0.08f);
+        col.addView(title, matchWrap(0, 0, 0, dp(2)));
+        animated.add(title);
+        TextView name = text(manifest.name, 22, ink());
+        name.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        name.setGravity(Gravity.CENTER);
+        col.addView(name, matchWrap(0, 0, 0, dp(8)));
+        animated.add(name);
+
+        // Version / author / LAN pills, centred as one row.
+        LinearLayout pills = new LinearLayout(this);
+        pills.setOrientation(LinearLayout.HORIZONTAL);
+        pills.setGravity(Gravity.CENTER);
+        if (manifest.version != null) {
+            pills.addView(glassPill(getString(R.string.pkg_version,
+                    manifest.version), ink()));
+        }
+        if (manifest.author != null) {
+            TextView authorPill = glassPill(getString(
+                    R.string.pkg_author, manifest.author), ink2());
+            LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(8);
+            pills.addView(authorPill, lp);
+        }
+        if (manifest.isLan()) {
+            TextView lanPill = glassPill("◎ " + getString(
+                    R.string.pkg_lan_badge) + " · " + getString(
+                    manifest.lanRequired
+                            ? R.string.pkg_lan_required
+                            : R.string.pkg_lan_supported),
+                    amberText());
+            LinearLayout.LayoutParams lp =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.leftMargin = dp(8);
+            pills.addView(lanPill, lp);
+        }
+        if (pills.getChildCount() > 0) {
+            col.addView(pills, matchWrap(0, 0, 0, dp(10)));
+            animated.add(pills);
+        }
+        if (manifest.isLan() && manifest.lanProtocol != null) {
+            TextView protocol = text(getString(
+                    R.string.pkg_lan_protocol, manifest.lanProtocol),
+                    12, ink2());
+            protocol.setGravity(Gravity.CENTER);
+            col.addView(protocol, matchWrap(0, 0, 0, dp(8)));
+            animated.add(protocol);
+        }
+        if (manifest.description != null) {
+            TextView desc = text(manifest.description, 14, ink2());
+            desc.setLineSpacing(0, 1.35f);
+            col.addView(desc, matchWrap(0, 0, 0, dp(10)));
+            animated.add(desc);
+        }
+        if (manifest.themeColor != null) {
+            LinearLayout themeRow = new LinearLayout(this);
+            themeRow.setOrientation(LinearLayout.HORIZONTAL);
+            themeRow.setGravity(Gravity.CENTER_VERTICAL);
+            View dot = new View(this);
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
+            try {
+                dotBg.setColor(Color.parseColor(manifest.themeColor));
+            } catch (Exception ignored) {
+            }
+            dotBg.setStroke(dp(1), ink2());
+            dot.setBackground(dotBg);
+            LinearLayout.LayoutParams dotLp =
+                    new LinearLayout.LayoutParams(dp(18), dp(18));
+            dotLp.rightMargin = dp(8);
+            themeRow.addView(dot, dotLp);
+            themeRow.addView(text(getString(
+                    R.string.pkg_theme_color, manifest.themeColor),
+                    13, ink2()));
+            col.addView(themeRow, matchWrap(0, 0, 0, dp(10)));
+            animated.add(themeRow);
+        }
+
+        TextView permsTitle = text(
+                getString(R.string.pkg_permissions_title), 13, ink());
+        permsTitle.setTypeface(Typeface.create(
+                "sans-serif", Typeface.BOLD));
+        col.addView(permsTitle, matchWrap(dp(4), dp(2), 0, dp(8)));
+        animated.add(permsTitle);
+        boolean anyPerm = false;
+        for (String perm : PackageManifest.ALL_PERMISSIONS) {
+            if (!manifest.hasPermission(perm)) continue;
+            anyPerm = true;
+            LinearLayout row = permissionRow(permGlyph(perm),
+                    permLabel(perm), permDesc(perm), accentText());
+            col.addView(row, matchWrap(0, 0, 0, dp(8)));
+            animated.add(row);
+        }
+        for (String perm : manifest.unknownPermissions) {
+            anyPerm = true;
+            LinearLayout row = permissionRow("?",
+                    getString(R.string.pkg_unknown_permission, perm),
+                    "", dangerText());
+            col.addView(row, matchWrap(0, 0, 0, dp(8)));
+            animated.add(row);
+        }
+        if (!anyPerm) {
+            LinearLayout row = permissionRow("✓",
+                    getString(R.string.pkg_permissions_none), "",
+                    accentText());
+            col.addView(row, matchWrap(0, 0, 0, dp(8)));
+            animated.add(row);
+        }
+        TextView note = text(getString(
+                R.string.pkg_permissions_note), 12, ink2());
+        note.setLineSpacing(0, 1.3f);
+        col.addView(note, matchWrap(dp(4), dp(2), 0, dp(4)));
+        animated.add(note);
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        final boolean[] decided = {false};
+        Runnable reject = () -> {
+            if (decided[0]) return;
+            decided[0] = true;
+            importing = false;
+            deleteStaged(staged);
+            log("pkg import rejected " + manifest.name);
+            Toast.makeText(this, R.string.import_cancelled,
+                    Toast.LENGTH_SHORT).show();
+        };
+        AlertDialog dialog = builder().setView(scroll)
+                .setPositiveButton(R.string.import_action, (d, i) -> {
+                    if (decided[0]) return;
+                    decided[0] = true;
+                    executeImport(source, () -> {
+                        try (InputStream in = new FileInputStream(
+                                staged.file)) {
+                            return newImporter().importZip(in,
+                                    importProgress(), manifest);
+                        }
+                    }, staged.file);
+                })
+                .setNegativeButton(R.string.cancel,
+                        (d, i) -> reject.run())
+                .setOnCancelListener(d -> reject.run())
+                .create();
+        dialog.show();
+        // Icon pops in, rows cascade; dialog window animation
+        // (StarDockDialogAnim) handles the surface itself.
+        if (animationsEnabled()) {
+            icon.setScaleX(0.82f);
+            icon.setScaleY(0.82f);
+            icon.animate().scaleX(1f).scaleY(1f)
+                    .setDuration(380)
+                    .setInterpolator(
+                            new DecelerateInterpolator())
+                    .start();
+        }
+        staggerIn(animated);
+    }
+
+    /** One glass permission row: glyph disc + label + explanation. */
+    private LinearLayout permissionRow(String glyph, String label,
+                                       String desc, int glyphColor) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(Glass.surface(glassSpec(18, false)));
+        row.setElevation(dp(2));
+        row.setPadding(dp(12), dp(10), dp(14), dp(10));
+        row.setMinimumHeight(dp(56));
+        row.setContentDescription(desc == null || desc.isEmpty()
+                ? label : label + "，" + desc);
+
+        TextView disc = text(glyph, 17, glyphColor);
+        disc.setGravity(Gravity.CENTER);
+        disc.setBackground(Glass.surface(glassSpec(999, true)));
+        disc.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams discLp =
+                new LinearLayout.LayoutParams(dp(38), dp(38));
+        discLp.rightMargin = dp(12);
+        row.addView(disc, discLp);
+
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView labelView = text(label, 15, ink());
+        labelView.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        texts.addView(labelView, matchWrap(0, 0, 0,
+                desc == null || desc.isEmpty() ? 0 : dp(2)));
+        if (desc != null && !desc.isEmpty()) {
+            TextView descView = text(desc, 13, ink2());
+            descView.setLineSpacing(0, 1.25f);
+            texts.addView(descView, matchWrap(0, 0, 0, 0));
+        }
+        row.addView(texts, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        return row;
+    }
+
+    /** Decode a package icon, sampled down for dialog/list use. */
+    private static Bitmap decodeIcon(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) return null;
+        try {
+            BitmapFactory.Options bounds =
+                    new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length,
+                    bounds);
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return null;
+            }
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = 1;
+            while (bounds.outWidth / opts.inSampleSize > 192
+                    || bounds.outHeight / opts.inSampleSize > 192) {
+                opts.inSampleSize *= 2;
+            }
+            return BitmapFactory.decodeByteArray(bytes, 0,
+                    bytes.length, opts);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /** Localized import failure for an error code / exception. */
+    private String importErrorMessage(Exception e) {
+        String code = e == null ? null : e.getMessage();
+        if ("IMPORT_CANCELLED".equals(code)) {
+            return getString(R.string.import_cancelled);
+        }
+        if ("NO_HTML".equals(code)) {
+            return getString(R.string.no_html_in_zip);
+        }
+        if ("ZIP_TOO_MANY_FILES".equals(code)) {
+            return getString(R.string.import_too_many);
+        }
+        if ("ZIP_TOO_LARGE".equals(code)) {
+            return getString(R.string.import_too_large);
+        }
+        if ("ZIP_BOMB".equals(code)) {
+            return getString(R.string.import_zip_bomb);
+        }
+        if ("ZIP_NO_SPACE".equals(code)) {
+            return getString(R.string.import_no_space);
+        }
+        if (PackageManifest.ERR_INVALID.equals(code)) {
+            return getString(R.string.pkg_manifest_invalid);
+        }
+        if (PackageManifest.ERR_FORMAT.equals(code)) {
+            return getString(R.string.pkg_format_unsupported);
+        }
+        if ("PKG_ENTRY_MISSING".equals(code)) {
+            return getString(R.string.pkg_entry_missing);
+        }
+        if ("PKG_NOT_ARCHIVE".equals(code)) {
+            return getString(R.string.pkg_not_archive);
+        }
+        return getString(R.string.import_failed,
+                String.valueOf(code));
+    }
+
+    /**
+     * Run an import task with progress; importing must already be
+     * true. tempToDelete (staged archive) is removed afterwards.
+     * On success the profile records the package manifest (null
+     * for plain imports, clearing any previous package) and the
+     * storage gate is re-applied before the site loads.
+     */
+    private void executeImport(final String source,
+                               final ImportTask task,
+                               final File tempToDelete) {
         final AlertDialog dialog = showProgress();
         importThread = new Thread(() -> {
             try {
@@ -3223,9 +3884,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 runOnUiThread(() -> {
                     importing = false;
                     activeImporter = null;
+                    if (tempToDelete != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tempToDelete.delete();
+                    }
                     if (destroyed) return;
                     dialog.dismiss();
                     current.entry = r.entry;
+                    current.pkg = r.manifest;
+                    if (r.manifest != null && current.name == null) {
+                        current.name = Profiles.normalizeName(
+                                r.manifest.name);
+                    }
                     current.updatedAt = System.currentTimeMillis();
                     profiles.save();
                     prefs.edit().remove(lastUrlKey())
@@ -3239,11 +3909,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     site = new LocalSite(profiles.wwwDir(current.id), current.entry);
                     refreshGuide();
                     if (ensureWebView()) {
+                        applyPackageStorageSettings();
+                        if (r.manifest != null
+                                && r.manifest.themeColor != null) {
+                            applyThemeColor(r.manifest.themeColor);
+                        }
                         web.loadUrl(site.entryUrl());
                     }
                     animatePageReveal();
                     haptic(root, confirmHaptic());
-                    log("import ok " + source + " files=" + r.fileCount + " entry=" + r.entry);
+                    log("import ok " + source + " files=" + r.fileCount + " entry=" + r.entry
+                            + (r.manifest != null
+                                    ? " pkg=" + r.manifest.name : ""));
                     Toast.makeText(this,
                             getString(R.string.import_success, r.fileCount, r.entry),
                             Toast.LENGTH_LONG).show();
@@ -3254,26 +3931,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 runOnUiThread(() -> {
                     importing = false;
                     activeImporter = null;
+                    if (tempToDelete != null) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tempToDelete.delete();
+                    }
                     if (destroyed) return;
                     dialog.dismiss();
-                    boolean cancelled = "IMPORT_CANCELLED".equals(e.getMessage());
-                    String msg = cancelled
-                            ? getString(R.string.import_cancelled)
-                            : "NO_HTML".equals(e.getMessage())
-                            ? getString(R.string.no_html_in_zip)
-                            : "ZIP_TOO_MANY_FILES".equals(e.getMessage())
-                            ? getString(R.string.import_too_many)
-                            : "ZIP_TOO_LARGE".equals(e.getMessage())
-                            ? getString(R.string.import_too_large)
-                            : "ZIP_BOMB".equals(e.getMessage())
-                            ? getString(R.string.import_zip_bomb)
-                            : "ZIP_NO_SPACE".equals(e.getMessage())
-                            ? getString(R.string.import_no_space)
-                            : getString(R.string.import_failed,
-                                    String.valueOf(e.getMessage()));
                     log("import failed " + source + " " + e.getMessage());
                     haptic(root, rejectHaptic());
-                    Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, importErrorMessage(e),
+                            Toast.LENGTH_LONG).show();
                 });
             }
         }, "stardock-import");
@@ -3332,20 +3999,35 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void importUri(final Uri uri) {
         String name = queryDisplayName(uri);
         final String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
-        if (!lower.endsWith(".html") && !lower.endsWith(".htm") && !lower.endsWith(".zip")) {
+        if (!lower.endsWith(".html") && !lower.endsWith(".htm")
+                && !PackageManifest.isArchiveFileName(lower)) {
             log("unsupported file " + name);
             Toast.makeText(this, getString(R.string.unsupported_file, String.valueOf(name)),
                     Toast.LENGTH_LONG).show();
             return;
         }
-        runImport("file " + name, () -> {
-            try (InputStream in = getContentResolver().openInputStream(uri)) {
+        if (!PackageManifest.isArchiveFileName(lower)) {
+            runImport("file " + name, () -> {
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    if (in == null) throw new Exception("Cannot open file");
+                    return newImporter().importHtml(in);
+                }
+            });
+            return;
+        }
+        // ZIP / .stardock: stage to cache, peek manifest.json and
+        // confirm packages before importing (plain ZIP unchanged).
+        beginStagedImport("file " + name, () -> {
+            StagedImport staged = new StagedImport();
+            staged.archive = true;
+            staged.stardock =
+                    PackageManifest.isPackageFileName(lower);
+            try (InputStream in =
+                         getContentResolver().openInputStream(uri)) {
                 if (in == null) throw new Exception("Cannot open file");
-                Importer importer = newImporter();
-                return lower.endsWith(".zip")
-                        ? importer.importZip(in, importProgress())
-                        : importer.importHtml(in);
+                staged.file = copyToImportTemp(in);
             }
+            return staged;
         });
     }
 
@@ -3392,13 +4074,37 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             List<SheetItem> rows = new ArrayList<>();
             for (Profiles.Profile p : items) {
                 boolean isCurrent = p.id != null && p.id.equals(current.id);
-                rows.add(new SheetItem(isCurrent ? "★" : "○",
+                String subtitle;
+                if (p.pkg != null) {
+                    // Package profile: name/version + entry.
+                    StringBuilder sb = new StringBuilder(p.pkg.name);
+                    if (p.pkg.version != null) {
+                        sb.append(" · ").append(getString(
+                                R.string.pkg_version, p.pkg.version));
+                    }
+                    if (p.entry != null) {
+                        sb.append(" · ").append(p.entry);
+                    }
+                    subtitle = sb.toString();
+                } else {
+                    subtitle = p.entry == null
+                            ? getString(R.string.profile_empty_site)
+                            : p.entry;
+                }
+                SheetItem row = new SheetItem(isCurrent ? "★" : "○",
                         displayName(p) + (isCurrent
                                 ? "  ·  " + getString(R.string.profile_current_badge)
                                 : ""),
-                        p.entry == null
-                                ? getString(R.string.profile_empty_site) : p.entry,
-                        false, () -> profileOptions(p)));
+                        subtitle,
+                        false, () -> profileOptions(p));
+                if (p.pkg != null) {
+                    row.icon = profilePackageIcon(p);
+                    if (p.pkg.isLan()) {
+                        row.badge = "◎ " + getString(
+                                R.string.pkg_lan_badge);
+                    }
+                }
+                rows.add(row);
             }
             rows.add(new SheetItem("+", getString(R.string.profile_new),
                     getString(R.string.profile_new_desc), false,
@@ -3411,6 +4117,35 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     + " " + CrashLog.scrub(e.getMessage()));
             Toast.makeText(this, R.string.profile_switch_failed,
                     Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Package icon bitmap from the profile's www/, or null. */
+    private Bitmap profilePackageIcon(Profiles.Profile p) {
+        if (p == null || p.pkg == null || p.pkg.icon == null) {
+            return null;
+        }
+        try {
+            File iconFile = new File(profiles.wwwDir(p.id),
+                    p.pkg.icon);
+            if (!iconFile.isFile()
+                    || iconFile.length() > 4L * 1024 * 1024) {
+                return null;
+            }
+            byte[] bytes = new byte[(int) iconFile.length()];
+            try (InputStream in = new FileInputStream(iconFile)) {
+                int read = 0;
+                while (read < bytes.length) {
+                    int n = in.read(bytes, read,
+                            bytes.length - read);
+                    if (n < 0) break;
+                    read += n;
+                }
+                if (read != bytes.length) return null;
+            }
+            return decodeIcon(bytes);
+        } catch (Exception e) {
+            return null;
         }
     }
 
@@ -4342,7 +5077,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         col.addView(aboutLinkRow("↗", R.string.link_install_page,
                 R.string.link_install_page_desc,
                 () -> openExternalUrl(UpdateCheck.INSTALL_PAGE_URL)),
-                matchWrap(0, 0, 0, 0));
+                matchWrap(0, 0, 0, dp(16)));
+        // Copyright + license (1.6): always shown on the About
+        // page, never behind a toggle.
+        TextView copyright = text(
+                getString(R.string.about_copyright), 13, ink());
+        copyright.setGravity(Gravity.CENTER);
+        copyright.setTextIsSelectable(true);
+        col.addView(copyright, matchWrap(0, 0, 0, dp(4)));
+        TextView license = text(
+                getString(R.string.about_license), 12, ink2());
+        license.setGravity(Gravity.CENTER);
+        license.setLineSpacing(0, 1.3f);
+        license.setTextIsSelectable(true);
+        col.addView(license, matchWrap(0, 0, 0, 0));
         ScrollView scroll = new ScrollView(this);
         scroll.addView(col);
         builder().setView(scroll)
@@ -5511,6 +6259,68 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         });
     }
 
+    // ------------------------------------- 1.6 .stardock permissions
+
+    /**
+     * Default-deny gate: a profile imported from a .stardock package
+     * may only use declared permissions. Plain HTML/ZIP profiles
+     * (pkg == null) keep the legacy unrestricted behaviour.
+     */
+    private boolean pkgAllows(String perm) {
+        return current == null || current.pkg == null
+                || current.pkg.hasPermission(perm);
+    }
+
+    /** Localized permission name for dialogs and denial toasts. */
+    private String permLabel(String perm) {
+        if (perm == null) return "";
+        switch (perm) {
+            case PackageManifest.PERM_NETWORK:
+                return getString(R.string.pkg_perm_network);
+            case PackageManifest.PERM_LAN:
+                return getString(R.string.pkg_perm_lan);
+            case PackageManifest.PERM_STORAGE:
+                return getString(R.string.pkg_perm_storage);
+            case PackageManifest.PERM_CAMERA:
+                return getString(R.string.pkg_perm_camera);
+            case PackageManifest.PERM_MICROPHONE:
+                return getString(R.string.pkg_perm_microphone);
+            case PackageManifest.PERM_LOCATION:
+                return getString(R.string.pkg_perm_location);
+            case PackageManifest.PERM_CLIPBOARD:
+                return getString(R.string.pkg_perm_clipboard);
+            case PackageManifest.PERM_DOWNLOADS:
+                return getString(R.string.pkg_perm_downloads);
+            case PackageManifest.PERM_NOTIFICATIONS:
+                return getString(R.string.pkg_perm_notifications);
+            default:
+                return perm;
+        }
+    }
+
+    /** Tell the user a package permission was denied (throttled). */
+    private void denyPkgPermission(final String perm) {
+        log("pkg denied " + perm);
+        runOnUiThread(() -> {
+            long now = System.currentTimeMillis();
+            if (destroyed || now - lastPkgDenyToastAt < 3000) return;
+            lastPkgDenyToastAt = now;
+            Toast.makeText(this, getString(R.string.pkg_perm_denied,
+                    permLabel(perm)), Toast.LENGTH_LONG).show();
+        });
+    }
+
+    /** Re-apply the storage gate to a live WebView after import. */
+    private void applyPackageStorageSettings() {
+        if (web == null) return;
+        boolean allowed = pkgAllows(PackageManifest.PERM_STORAGE);
+        web.getSettings().setDomStorageEnabled(allowed);
+        web.getSettings().setDatabaseEnabled(allowed);
+        CookieManager.getInstance().setAcceptCookie(allowed);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(
+                web, allowed);
+    }
+
     // ------------------------------------------------ shell bridge host
 
     @Override
@@ -5574,6 +6384,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     @Override
     public void bridgeClipboardWrite(String text) {
+        if (!pkgAllows(PackageManifest.PERM_CLIPBOARD)) {
+            denyPkgPermission(PackageManifest.PERM_CLIPBOARD);
+            return;
+        }
         // The polyfill bypasses Chromium's gesture gate, so only the
         // imported local site may write silently; remote pages keep
         // their native (gesture-gated) clipboard path.
@@ -5593,6 +6407,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     @Override
     public void bridgeClipboardRead() {
+        if (!pkgAllows(PackageManifest.PERM_CLIPBOARD)) {
+            denyPkgPermission(PackageManifest.PERM_CLIPBOARD);
+            runOnUiThread(this::rejectClipboardRead);
+            return;
+        }
         runOnUiThread(() -> {
             if (destroyed) return;
             String host = "";
@@ -5708,8 +6527,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     @Override
+    public boolean bridgeDownloadsAllowed() {
+        boolean allowed = pkgAllows(PackageManifest.PERM_DOWNLOADS);
+        if (!allowed) {
+            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
+        }
+        return allowed;
+    }
+
+    @Override
     public void bridgeDownloadReady(final File tempFile,
                                     final String name, final String mime) {
+        if (!pkgAllows(PackageManifest.PERM_DOWNLOADS)) {
+            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
+            //noinspection ResultOfMethodCallIgnored
+            tempFile.delete();
+            return;
+        }
         runOnUiThread(() -> {
             if (destroyed) {
                 //noinspection ResultOfMethodCallIgnored
@@ -5741,6 +6575,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     @Override
     public void bridgeDownloadLocal(String path, String name) {
+        if (!pkgAllows(PackageManifest.PERM_DOWNLOADS)) {
+            denyPkgPermission(PackageManifest.PERM_DOWNLOADS);
+            return;
+        }
         final File file = path == null ? null : site.resolveSitePath(path);
         if (file == null || !file.isFile()) {
             Toast.makeText(this, R.string.download_unsupported,
@@ -6099,6 +6937,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // joined for their imported page. State/peers are read-only.
     @Override
     public boolean bridgeLanSend(String dataJson, String toId) {
+        if (!pkgAllows(PackageManifest.PERM_LAN)) {
+            denyPkgPermission(PackageManifest.PERM_LAN);
+            return false;
+        }
         if (!isLocalTopPage() || lan == null) return false;
         return lan.sendData(dataJson, toId);
     }
@@ -6110,11 +6952,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     @Override
     public String bridgeLanPeers() {
+        if (!pkgAllows(PackageManifest.PERM_LAN)) return "[]";
         return lan == null ? "[]" : lan.peersJson();
     }
 
     /** Forward one envelope to the page (onMessage + CustomEvent). */
     private void dispatchLanToPage(org.json.JSONObject envelope) {
+        if (!pkgAllows(PackageManifest.PERM_LAN)) return;
         if (web == null || destroyed || envelope == null) return;
         try {
             web.evaluateJavascript(
@@ -6146,6 +6990,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void showLanPanel() {
+        if (!pkgAllows(PackageManifest.PERM_LAN)) {
+            denyPkgPermission(PackageManifest.PERM_LAN);
+            return;
+        }
         if (lan == null) return;
         if (lanDialog != null && lanDialog.isShowing()) return;
         LinearLayout col = sheetColumn();
@@ -6749,6 +7597,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         final String subtitle;
         final boolean danger;
         final Runnable action;
+        /** Package icon (1.6); replaces the glyph when set. */
+        Bitmap icon;
+        /** Small trailing badge, e.g. the LAN 联机 mark (1.6). */
+        String badge;
 
         SheetItem(String glyph, String title, String subtitle,
                   boolean danger, Runnable action) {
@@ -6791,6 +7643,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             col.addView(sub, matchWrap(0, 0, 0, dp(16)));
         }
         final AlertDialog[] holder = new AlertDialog[1];
+        final List<View> animatedRows = new ArrayList<>();
         for (final SheetItem item : items) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
@@ -6803,17 +7656,36 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             row.setMinimumHeight(dp(56));
             row.setClickable(true);
             row.setFocusable(true);
-            row.setContentDescription(item.subtitle == null
-                    ? item.title : item.title + "，" + item.subtitle);
+            row.setContentDescription(item.title
+                    + (item.badge == null ? "" : "，" + item.badge)
+                    + (item.subtitle == null
+                            ? "" : "，" + item.subtitle));
 
-            TextView glyph = text(item.glyph, 18,
-                    item.danger ? dangerText() : accentText());
-            glyph.setGravity(Gravity.CENTER);
-            glyph.setImportantForAccessibility(
-                    View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            LinearLayout.LayoutParams glyphLp = new LinearLayout.LayoutParams(
-                    dp(32), ViewGroup.LayoutParams.WRAP_CONTENT);
-            row.addView(glyph, glyphLp);
+            if (item.icon != null) {
+                ImageView iconView = new ImageView(this);
+                iconView.setImageBitmap(item.icon);
+                iconView.setScaleType(
+                        ImageView.ScaleType.CENTER_CROP);
+                iconView.setContentDescription(null);
+                iconView.setImportantForAccessibility(
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                applyRoundedIcon(iconView, 13);
+                LinearLayout.LayoutParams iconLp =
+                        new LinearLayout.LayoutParams(dp(44), dp(44));
+                iconLp.rightMargin = dp(10);
+                row.addView(iconView, iconLp);
+            } else {
+                TextView glyph = text(item.glyph, 18,
+                        item.danger ? dangerText() : accentText());
+                glyph.setGravity(Gravity.CENTER);
+                glyph.setImportantForAccessibility(
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                LinearLayout.LayoutParams glyphLp =
+                        new LinearLayout.LayoutParams(
+                                dp(32),
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                row.addView(glyph, glyphLp);
+            }
 
             LinearLayout texts = new LinearLayout(this);
             texts.setOrientation(LinearLayout.VERTICAL);
@@ -6830,6 +7702,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
             row.addView(texts, new LinearLayout.LayoutParams(0,
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            if (item.badge != null) {
+                TextView badge = text(item.badge, 12, amberText());
+                badge.setTypeface(Typeface.create(
+                        "sans-serif-medium", Typeface.NORMAL));
+                badge.setBackground(Glass.surface(
+                        glassSpec(999, true)));
+                badge.setPadding(dp(10), dp(4), dp(10), dp(4));
+                LinearLayout.LayoutParams badgeLp =
+                        new LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT);
+                badgeLp.leftMargin = dp(8);
+                row.addView(badge, badgeLp);
+            }
 
             row.setOnClickListener(v -> {
                 if (holder[0] != null) holder[0].dismiss();
@@ -6837,6 +7723,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             });
             installPressScale(row);
             col.addView(row, matchWrap(0, 0, 0, dp(8)));
+            animatedRows.add(row);
         }
         ScrollView scroll = new ScrollView(this);
         scroll.addView(col);
@@ -6847,6 +7734,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             holder[0].setOnDismissListener(d -> onDismiss.run());
         }
         holder[0].show();
+        staggerIn(animatedRows);
     }
 
     private EditText glassInput(String hint, boolean multiline) {

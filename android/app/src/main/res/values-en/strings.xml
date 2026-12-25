@@ -4,7 +4,7 @@
     <string name="experimental_banner">EXPERIMENTAL — The Android version has only been lightly verified on an emulator and may contain potential issues. Community testing on real devices is welcome.</string>
     <string name="guide_title">Run your HTML on this phone</string>
     <string name="guide_subtitle">StarDock （星坞） — HTML runner shell. The shell starts empty. Import an HTML file or a ZIP site bundle right inside the app — no computer, no repackaging.</string>
-    <string name="import_file">Import HTML / ZIP</string>
+    <string name="import_file">Import HTML / ZIP / .stardock</string>
     <string name="import_paste">Paste HTML code</string>
     <string name="import_url">Import from URL</string>
     <string name="profiles">Profiles (multi-open)</string>
@@ -19,7 +19,7 @@
     <string name="dock_profiles">Profiles</string>
     <string name="dock_settings">Settings</string>
     <string name="import_choose_title">Import into profile “%1$s”</string>
-    <string name="import_from_file">Choose file (HTML / ZIP)</string>
+    <string name="import_from_file">Choose file (HTML / ZIP / .stardock)</string>
     <string name="import_from_paste">Paste HTML code</string>
     <string name="import_from_url">Download from URL</string>
     <string name="paste_title">Paste HTML code</string>
@@ -31,7 +31,7 @@
     <string name="importing">Importing…</string>
     <string name="import_success">Imported: %1$d files, entry %2$s</string>
     <string name="import_failed">Import failed: %1$s</string>
-    <string name="unsupported_file">Only .html / .htm / .zip files are supported (got: %1$s)</string>
+    <string name="unsupported_file">Only .html / .htm / .zip / .stardock files are supported (got: %1$s)</string>
     <string name="no_html_in_zip">No HTML file found in this ZIP.</string>
     <string name="empty_paste">Nothing pasted yet.</string>
     <string name="profiles_title">Profiles — each with separate storage</string>
@@ -55,7 +55,7 @@
     <string name="settings_clear_data">Clear all web data for this profile</string>
     <string name="cleared">Cleared.</string>
     <string name="about_title">About StarDock （星坞） (Android)</string>
-    <string name="about_body">StarDock （星坞） — HTML runner shell.\n\nEXPERIMENTAL BUILD — The Android version has only been lightly verified on an emulator and may contain potential issues. Community testing on real devices is welcome.\n\nPlease report issues (device model / Android version / what happened) on GitHub via \"Report an issue\" below.\n\nOpen source under the MIT License. Interface language follows your system language (Chinese system -> Chinese, English system -> English; other languages fall back to Chinese, the default language).</string>
+    <string name="about_body">StarDock （星坞） — HTML runner shell.\n\nEXPERIMENTAL BUILD — The Android version has only been lightly verified on an emulator and may contain potential issues. Community testing on real devices is welcome.\n\nPlease report issues (device model / Android version / what happened) on GitHub via \"Report an issue\" below.\n\nLicensed under PolyForm Noncommercial: free for personal use; commercial use requires written permission from the author, xiaoyuzhou21. Interface language follows your system language (Chinese system -> Chinese, English system -> English; other languages fall back to Chinese, the default language).</string>
     <string name="log_title">Self-check log (recent actions)</string>
     <string name="log_empty">No actions recorded yet.</string>
     <string name="download_started">Download started: %1$s</string>
@@ -83,7 +83,7 @@
     <string name="guide_section_actions">Get started</string>
     <string name="guide_empty_hint">No site yet — import an HTML file or ZIP and it will dock here.</string>
     <string name="guide_site_ready">Site ready: %1$s</string>
-    <string name="import_desc_file">Pick an .html / .htm file or a .zip site bundle</string>
+    <string name="import_desc_file">Pick an .html / .htm file, a .zip site bundle or a .stardock package</string>
     <string name="import_desc_paste">Paste full HTML code and run it right away</string>
     <string name="import_desc_url">Download the linked HTML or ZIP, then import it</string>
     <string name="profiles_subtitle">Each profile has separate storage; sites and web data never mix.</string>
@@ -255,4 +255,45 @@
     <string name="update_ignore_version">Ignore this version</string>
     <string name="update_unknown">Could not confirm the latest Android version number — please check the release page.</string>
     <string name="update_view_release">View release page</string>
+
+    <!-- 1.6 .stardock package format + copyright -->
+    <string name="pkg_import_title">Import StarDock package</string>
+    <string name="pkg_version">Version %1$s</string>
+    <string name="pkg_author">by %1$s</string>
+    <string name="pkg_permissions_title">Requested permissions</string>
+    <string name="pkg_permissions_none">No permissions declared — everything is denied by default</string>
+    <string name="pkg_permissions_note">Undeclared permissions are denied by default.</string>
+    <string name="pkg_unknown_permission">%1$s (unknown permission, will not be granted)</string>
+    <string name="pkg_lan_badge">LAN</string>
+    <string name="pkg_lan_supported">Supports LAN multiplayer</string>
+    <string name="pkg_lan_required">Requires LAN multiplayer</string>
+    <string name="pkg_lan_protocol">LAN protocol: %1$s</string>
+    <string name="pkg_theme_color">Theme color %1$s</string>
+    <string name="pkg_min_app">This package needs StarDock %1$s or newer (current %2$s) and cannot be imported.</string>
+    <string name="pkg_no_manifest">This .stardock package has no manifest.json at its root and cannot be imported.</string>
+    <string name="pkg_manifest_invalid">manifest.json is invalid; this package cannot be imported.</string>
+    <string name="pkg_format_unsupported">This package uses an unsupported formatVersion. Please update StarDock and try again.</string>
+    <string name="pkg_entry_missing">The entry file declared by this package is missing; it cannot be imported.</string>
+    <string name="pkg_not_archive">This file is not a valid ZIP / .stardock package.</string>
+    <string name="pkg_perm_denied">This package did not declare the “%1$s” permission; denied.</string>
+    <string name="pkg_perm_network">Network access</string>
+    <string name="pkg_perm_lan">LAN multiplayer</string>
+    <string name="pkg_perm_storage">Local storage</string>
+    <string name="pkg_perm_camera">Camera</string>
+    <string name="pkg_perm_microphone">Microphone</string>
+    <string name="pkg_perm_location">Location</string>
+    <string name="pkg_perm_clipboard">Clipboard</string>
+    <string name="pkg_perm_downloads">Downloads</string>
+    <string name="pkg_perm_notifications">Notifications</string>
+    <string name="pkg_perm_network_desc">Access the internet and load remote resources</string>
+    <string name="pkg_perm_lan_desc">Play with peers on the same local network</string>
+    <string name="pkg_perm_storage_desc">Store data on this device (localStorage / cookies)</string>
+    <string name="pkg_perm_camera_desc">Use the camera for photos or video</string>
+    <string name="pkg_perm_microphone_desc">Use the microphone to record audio</string>
+    <string name="pkg_perm_location_desc">Access your geographic location</string>
+    <string name="pkg_perm_clipboard_desc">Read and write the clipboard</string>
+    <string name="pkg_perm_downloads_desc">Save files to the Downloads folder</string>
+    <string name="pkg_perm_notifications_desc">Send notification alerts</string>
+    <string name="about_copyright">Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock</string>
+    <string name="about_license">PolyForm Noncommercial License — free for personal use; commercial use requires the author’s written permission (contact xiaoyuzhou21).</string>
 </resources>
