@@ -3,6 +3,18 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [v3.4.1] - 2026-12-25
+
+Suspended-section expand/collapse. iOS app version 3.4.1, Android 1.3.1.
+
+- Home suspended-preview section can be expanded/collapsed from its
+  title row (liquid-glass pill + chevron, spring animation); collapsed
+  shows only the title row with count, no placeholder space.
+- Expand/collapse state is remembered across cold starts (default
+  expanded); no suspended pages = section fully hidden as before.
+- Bilingual labels (Chinese default), accessibility labels synced.
+  主界面挂起预览区可展开/收起，收起只显示标题行+数量，状态记住。
+
 ## [v3.4.0] - 2026-12-25
 
 Performance + compatibility release. iOS app version 3.4, Android app version 1.3.

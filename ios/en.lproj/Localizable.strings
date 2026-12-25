@@ -416,6 +416,10 @@
 "挂起（推荐）：保留当前页面状态，回主界面看预览卡片一键恢复。\n直接退出：关闭当前页面，数据落盘保留，下次从配置重新打开。" = "Suspend (recommended): keep the current page state and resume in one tap from the preview card on Home.\nExit directly: close the current page; data is saved and kept, reopen from the profile next time.";
 "放弃挂起" = "Discard";
 "放弃这个挂起页面（站点与数据保留）" = "Discard this suspended page (site and data kept)";
+"展开" = "Expand";
+"收起" = "Collapse";
+"展开挂起的页面（%lu）" = "Expand suspended pages (%lu)";
+"收起挂起的页面（%lu）" = "Collapse suspended pages (%lu)";
 "清除搜索" = "Clear search";
 "玻璃效果" = "Glass effect";
 "玻璃效果已更新" = "Glass effect updated";

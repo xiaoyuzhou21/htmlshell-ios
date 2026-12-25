@@ -34,7 +34,7 @@
 
 ## 安装
 
-`StarDock-android-1.3-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.3.1-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -49,7 +49,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.3-debug.apk
+./build.sh                              # -> build/StarDock-android-1.3.1-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -199,6 +199,17 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   debug 签名不变，可覆盖安装保留数据。Android 版仅经模拟器轻度
   验证，可能存在潜在问题，邀请社区真机测试反馈。
 
+## 挂起预览区展开/收起（1.3.1）
+
+- **主页挂起区可收起**：标题行整行可点（≥48dp），右侧液态玻璃
+  胶囊显示「展开/收起」+ 旋转箭头，标题旁有数量徽标；收起后只剩
+  标题行+数量，预览卡片列表隐藏不占位，展开时弹性高度动画恢复。
+  无挂起页面时整区仍不占位。展开/收起状态持久化，冷启动恢复
+  （默认展开）。中英双语与无障碍描述同步。
+- 1.3.1（versionCode 10）包名 `com.mystar.htmlshell`、minSdk 28 与
+  debug 签名不变，可覆盖安装保留数据。Android 版仅经模拟器轻度
+  验证，可能存在潜在问题，邀请社区真机测试反馈。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
@@ -263,7 +274,7 @@ English, any other system language falls back to Chinese (default
 
 ## Install
 
-`StarDock-android-1.3-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.3.1-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -280,7 +291,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.3-debug.apk
+./build.sh                              # -> build/StarDock-android-1.3.1-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -482,6 +493,24 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   keep data. The Android version has only been lightly verified on
   an emulator and may contain potential issues; community testing on
   real devices is welcome.
+
+## Suspended-section expand/collapse (1.3.1)
+
+- **The home suspended section collapses**: the whole header row is
+  tappable (>=48dp) with a liquid-glass capsule on the right
+  (Expand/Collapse label + rotating chevron) and a count badge next
+  to the title. Collapsed, only the header row + count remain and
+  the preview card list is hidden taking no space; expanding
+  restores it with an elastic height animation. With no suspended
+  pages the section still takes no space. The expanded/collapsed
+  state is persisted and restored on cold start (expanded by
+  default). Bilingual strings and accessibility descriptions are
+  in sync.
+- 1.3.1 (versionCode 10) keeps package `com.mystar.htmlshell`,
+  minSdk 28 and the same debug signature; install over the previous
+  version to keep data. The Android version has only been lightly
+  verified on an emulator and may contain potential issues;
+  community testing on real devices is welcome.
 
 ## Known limitations
 

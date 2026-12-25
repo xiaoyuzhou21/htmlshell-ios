@@ -117,6 +117,13 @@
     <string name="suspended_untitled">Untitled page</string>
     <string name="suspended_meta">%1$s · suspended %2$s</string>
     <string name="suspended_closed">Suspended preview closed</string>
+    <string name="suspended_count">%1$d</string>
+    <string name="suspended_expand">Expand</string>
+    <string name="suspended_collapse">Collapse</string>
+    <string name="suspended_expand_desc">Expand suspended pages, %1$d in total</string>
+    <string name="suspended_collapse_desc">Collapse suspended pages, %1$d in total</string>
+    <string name="suspended_state_expanded">Expanded</string>
+    <string name="suspended_state_collapsed">Collapsed</string>
     <string name="webview_old">Your WebView kernel is old (%1$s); some pages may render incorrectly. Update Android System WebView in your app store.</string>
     <string name="importing_files">Importing… %1$d files processed</string>
     <string name="import_cancel">Cancel import</string>

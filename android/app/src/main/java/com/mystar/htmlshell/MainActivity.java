@@ -13,6 +13,8 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
 import android.animation.Keyframe;
 import android.animation.ObjectAnimator;
 import android.animation.PropertyValuesHolder;
@@ -182,6 +184,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private SuspendedStore suspendedStore;
     private LinearLayout guideSuspendedSection;
     private String suspendedSignature = "";
+    // 1.3.1 suspended-section expand/collapse: persisted, default
+    // expanded, restored on cold start. The header row stays visible
+    // (title + count) while collapsed; the card body is GONE so it
+    // takes no space. Views are rebuilt by refreshSuspendedSection(),
+    // so these references always point at the current generation.
+    private static final String KEY_SUSPENDED_EXPANDED =
+            "suspended_section_expanded";
+    private boolean suspendedExpanded = true;
+    private int suspendedCount = 0;
+    private LinearLayout suspendedHeaderRow;
+    private LinearLayout suspendedBody;
+    private TextView suspendedToggleLabel;
+    private TextView suspendedArrow;
+    private ValueAnimator suspendedAnim;
     private final Map<String, Bitmap> thumbCache = new HashMap<>();
     private final ExecutorService bgExecutor =
             Executors.newSingleThreadExecutor(r -> {
@@ -218,6 +234,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_YES;
         prefs = getSharedPreferences(ShellApp.PREFS, MODE_PRIVATE);
+        suspendedExpanded = prefs.getBoolean(KEY_SUSPENDED_EXPANDED, true);
         profiles = new Profiles(this);
         String curId = prefs.getString(ShellApp.KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
         current = profiles.byId(curId);
@@ -737,6 +754,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // Flush only — destroying the view must not clear any data.
         flushWebData("destroy");
         handler.removeCallbacksAndMessages(null);
+        if (suspendedAnim != null) suspendedAnim.cancel();
         if (dockAnimator != null) dockAnimator.cancel();
         if (sweepAnimator != null) sweepAnimator.cancel();
         if (guideStar != null) guideStar.animate().cancel();
@@ -1309,7 +1327,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         banner.setLineSpacing(0, 1.15f);
         col.addView(banner, matchWrap(0, 0, 0, dp(20)));
 
-        // Suspended-page previews (1.3).
+        // Suspended-page previews (1.3; expand/collapse header 1.3.1).
         guideSuspendedSection = new LinearLayout(this);
         guideSuspendedSection.setOrientation(LinearLayout.VERTICAL);
         col.addView(guideSuspendedSection, matchWrap(0, 0, 0, 0));
@@ -3328,27 +3346,256 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         String sig = suspendedSignatureOf(list);
         if (sig.equals(suspendedSignature)) return;
         suspendedSignature = sig;
+        cancelSuspendedAnim();
         guideSuspendedSection.removeAllViews();
+        suspendedHeaderRow = null;
+        suspendedBody = null;
+        suspendedToggleLabel = null;
+        suspendedArrow = null;
+        suspendedCount = list.size();
         if (list.isEmpty()) {
+            // No suspended pages: the whole section takes no space.
             guideSuspendedSection.setVisibility(View.GONE);
             return;
         }
         guideSuspendedSection.setVisibility(View.VISIBLE);
-        TextView header = text(getString(R.string.suspended_section),
-                13, ink2());
-        header.setTypeface(Typeface.create("sans-serif-medium",
+
+        // Header row (1.3.1): whole row is the expand/collapse
+        // toggle (>=48dp touch target), liquid-glass bar with the
+        // title + count on the left and a glass capsule
+        // (label + rotating chevron) on the right.
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setMinimumHeight(dp(48));
+        header.setBackground(Glass.button(glassSpec(18, false),
+                darkMode ? Color.argb(80, 255, 255, 255)
+                        : Color.argb(60, 60, 90, 180)));
+        header.setElevation(dp(4));
+        header.setPadding(dp(16), dp(6), dp(8), dp(6));
+        header.setClickable(true);
+        header.setFocusable(true);
+        header.setOnClickListener(v -> toggleSuspendedSection());
+        installPressScale(header);
+        suspendedHeaderRow = header;
+
+        TextView title = text(getString(R.string.suspended_section),
+                14, ink());
+        title.setTypeface(Typeface.create("sans-serif-medium",
                 Typeface.NORMAL));
-        header.setLetterSpacing(0.08f);
+        title.setLetterSpacing(0.06f);
+        title.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        header.addView(title, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView count = text(getString(R.string.suspended_count,
+                suspendedCount), 12, accentText());
+        count.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        count.setBackground(Glass.surface(new Glass.Spec(dp(999), dp(1),
+                darkMode ? Color.argb(41, 127, 231, 196)
+                        : Color.argb(120, 255, 255, 255),
+                darkMode ? Color.argb(20, 127, 231, 196)
+                        : Color.argb(56, 127, 231, 196),
+                darkMode).gloss(darkMode ? 46 : 80, 18)));
+        count.setPadding(dp(8), dp(2), dp(8), dp(2));
+        count.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        LinearLayout.LayoutParams countLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        countLp.leftMargin = dp(8);
+        header.addView(count, countLp);
+
+        View spacer = new View(this);
+        spacer.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        header.addView(spacer, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        // Right glass capsule: Expand/Collapse label + chevron that
+        // rotates (down = expanded, right = collapsed). The capsule
+        // is decorative; the whole row handles the tap and carries
+        // the accessibility description.
+        LinearLayout capsule = new LinearLayout(this);
+        capsule.setOrientation(LinearLayout.HORIZONTAL);
+        capsule.setGravity(Gravity.CENTER);
+        capsule.setMinimumHeight(dp(36));
+        capsule.setBackground(Glass.surface(new Glass.Spec(dp(999), dp(1),
+                darkMode ? Color.argb(41, 127, 231, 196)
+                        : Color.argb(120, 255, 255, 255),
+                darkMode ? Color.argb(20, 127, 231, 196)
+                        : Color.argb(56, 127, 231, 196),
+                darkMode).gloss(darkMode ? 46 : 80, 18)));
+        capsule.setPadding(dp(12), dp(6), dp(12), dp(6));
+        capsule.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        suspendedToggleLabel = text("", 13, accentText());
+        suspendedToggleLabel.setTypeface(Typeface.create(
+                "sans-serif-medium", Typeface.NORMAL));
+        capsule.addView(suspendedToggleLabel,
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+        suspendedArrow = text("\u25be", 14, accentText());
+        LinearLayout.LayoutParams arrowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        arrowLp.leftMargin = dp(4);
+        capsule.addView(suspendedArrow, arrowLp);
+        header.addView(capsule, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         guideSuspendedSection.addView(header,
-                matchWrap(dp(4), 0, 0, dp(4)));
+                matchWrap(0, 0, 0, dp(12)));
+
+        // Body: privacy note + preview cards. GONE while collapsed
+        // so it occupies no space; only the header row remains.
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        suspendedBody = body;
         TextView privacy = text(getString(R.string.suspended_privacy),
                 13, ink2());
-        guideSuspendedSection.addView(privacy,
-                matchWrap(dp(4), 0, 0, dp(12)));
+        body.addView(privacy, matchWrap(dp(4), 0, 0, dp(12)));
         for (SuspendedStore.Entry entry : list) {
-            guideSuspendedSection.addView(buildSuspendedCard(entry),
+            body.addView(buildSuspendedCard(entry),
                     matchWrap(0, 0, 0, dp(12)));
         }
+        body.setVisibility(suspendedExpanded
+                ? View.VISIBLE : View.GONE);
+        guideSuspendedSection.addView(body, matchWrap(0, 0, 0, 0));
+        updateSuspendedToggleUi(false);
+    }
+
+    /** Sync capsule label, chevron rotation and accessibility text
+     *  with the current expanded state. */
+    private void updateSuspendedToggleUi(boolean animateArrow) {
+        if (suspendedToggleLabel != null) {
+            suspendedToggleLabel.setText(suspendedExpanded
+                    ? R.string.suspended_collapse
+                    : R.string.suspended_expand);
+        }
+        if (suspendedArrow != null) {
+            float target = suspendedExpanded ? 0f : -90f;
+            suspendedArrow.animate().cancel();
+            if (animateArrow && animationsEnabled()) {
+                suspendedArrow.animate().rotation(target)
+                        .setDuration(300)
+                        .setInterpolator(new OvershootInterpolator(1.6f))
+                        .start();
+            } else {
+                suspendedArrow.setRotation(target);
+            }
+        }
+        if (suspendedHeaderRow != null) {
+            suspendedHeaderRow.setContentDescription(getString(
+                    suspendedExpanded
+                            ? R.string.suspended_collapse_desc
+                            : R.string.suspended_expand_desc,
+                    suspendedCount));
+            if (Build.VERSION.SDK_INT >= 30) {
+                suspendedHeaderRow.setStateDescription(getString(
+                        suspendedExpanded
+                                ? R.string.suspended_state_expanded
+                                : R.string.suspended_state_collapsed));
+            }
+        }
+    }
+
+    private void toggleSuspendedSection() {
+        suspendedExpanded = !suspendedExpanded;
+        // commit (not apply): the choice must survive a process kill
+        // right after the tap, same as the suspended marker.
+        prefs.edit().putBoolean(KEY_SUSPENDED_EXPANDED,
+                suspendedExpanded).commit();
+        haptic(root, HapticFeedbackConstants.CLOCK_TICK);
+        updateSuspendedToggleUi(true);
+        animateSuspendedBody();
+        log("suspended section " + (suspendedExpanded
+                ? "expanded" : "collapsed"));
+    }
+
+    private void cancelSuspendedAnim() {
+        if (suspendedAnim != null) {
+            // Drop listeners first: a cancelled animator still fires
+            // onAnimationEnd, which must not snap the rebuilt body.
+            suspendedAnim.removeAllListeners();
+            suspendedAnim.removeAllUpdateListeners();
+            suspendedAnim.cancel();
+            suspendedAnim = null;
+        }
+    }
+
+    /** Elastic height animation for the card body: expand overshoots
+     *  slightly and settles, collapse eases shut, then the body goes
+     *  GONE (no placeholder space). Respects the system animation
+     *  setting; toggling mid-animation reverses from the current
+     *  height instead of jumping. */
+    private void animateSuspendedBody() {
+        final LinearLayout body = suspendedBody;
+        if (body == null || guideSuspendedSection == null) return;
+        cancelSuspendedAnim();
+        final boolean expand = suspendedExpanded;
+        int width = guideSuspendedSection.getWidth();
+        if (!animationsEnabled() || width <= 0) {
+            LinearLayout.LayoutParams lp =
+                    (LinearLayout.LayoutParams) body.getLayoutParams();
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            body.setLayoutParams(lp);
+            body.setAlpha(1f);
+            body.setVisibility(expand ? View.VISIBLE : View.GONE);
+            return;
+        }
+        body.measure(View.MeasureSpec.makeMeasureSpec(width,
+                        View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0,
+                        View.MeasureSpec.UNSPECIFIED));
+        final int full = body.getMeasuredHeight();
+        final int start = body.getVisibility() == View.VISIBLE
+                ? body.getHeight() : 0;
+        final int end = expand ? full : 0;
+        if (expand && body.getVisibility() != View.VISIBLE) {
+            // Start from zero height so the first frame never flashes
+            // the full card list before the animation takes over.
+            LinearLayout.LayoutParams lp =
+                    (LinearLayout.LayoutParams) body.getLayoutParams();
+            lp.height = 0;
+            body.setLayoutParams(lp);
+            body.setAlpha(0.35f);
+            body.setVisibility(View.VISIBLE);
+        }
+        ValueAnimator anim = ValueAnimator.ofInt(start, end);
+        anim.setDuration(expand ? 380 : 300);
+        anim.setInterpolator(expand
+                ? new OvershootInterpolator(0.7f)
+                : new DecelerateInterpolator(1.2f));
+        anim.addUpdateListener(a -> {
+            int h = Math.max(0, (Integer) a.getAnimatedValue());
+            LinearLayout.LayoutParams lp =
+                    (LinearLayout.LayoutParams) body.getLayoutParams();
+            lp.height = h;
+            body.setLayoutParams(lp);
+            float f = a.getAnimatedFraction();
+            body.setAlpha(expand
+                    ? Math.min(1f, 0.35f + 0.65f * f)
+                    : Math.max(0.3f, 1f - 0.7f * f));
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (suspendedAnim == anim) suspendedAnim = null;
+                LinearLayout.LayoutParams lp =
+                        (LinearLayout.LayoutParams) body.getLayoutParams();
+                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+                body.setLayoutParams(lp);
+                body.setAlpha(1f);
+                body.setVisibility(expand ? View.VISIBLE : View.GONE);
+            }
+        });
+        suspendedAnim = anim;
+        anim.start();
     }
 
     private View buildSuspendedCard(final SuspendedStore.Entry entry) {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v3.4 static checks: perf tiers, suspended preview, compat fixes."""
+"""v3.4.1 static checks: perf tiers, suspended preview + expand/collapse, compat fixes."""
 import plistlib, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,7 +12,7 @@ fails=[]
 def check(cond,msg):
     print(('OK   ' if cond else 'FAIL ')+msg)
     if not cond: fails.append(msg)
-check(info['CFBundleShortVersionString']=='3.4' and info['CFBundleVersion']=='340','version 3.4 (340)')
+check(info['CFBundleShortVersionString']=='3.4.1' and info['CFBundleVersion']=='341','version 3.4.1 (341)')
 check(info['CFBundleIdentifier']=='com.mystar.htmlshell','Bundle ID unchanged')
 for token,msg in [
  ('takeSnapshotWithConfiguration','suspended snapshot via takeSnapshot'),
@@ -31,6 +31,14 @@ for token,msg in [
  ('__shellWatches','watchPosition placeholder ids'),
  ('__shellClipDone','clipboard receipt callback'),
  ('dataDetectorTypes','data detectors tiered'),
+ ('ui.suspendedExpanded','suspended expand/collapse persisted key'),
+ ('kSuspendedExpanded: @YES','suspended section expanded by default'),
+ ('suspendedHeaderButton','whole header row is the toggle button'),
+ ('kSuspendedHeaderHeight = 44','header touch row >= 44pt'),
+ ('suspendedHeaderTapped:','header tap toggles expand/collapse'),
+ ('CGAffineTransformMakeRotation(M_PI)','chevron rotates on toggle'),
+ ('展开挂起的页面（%lu）','expand a11y label with count'),
+ ('收起挂起的页面（%lu）','collapse a11y label with count'),
 ]:
     check(token in main,msg)
 check('nonPersistent' not in main,'no non-persistent data store')

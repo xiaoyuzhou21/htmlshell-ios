@@ -117,6 +117,13 @@
     <string name="suspended_untitled">未命名页面</string>
     <string name="suspended_meta">%1$s · %2$s 挂起</string>
     <string name="suspended_closed">已关闭挂起预览</string>
+    <string name="suspended_count">%1$d 个</string>
+    <string name="suspended_expand">展开</string>
+    <string name="suspended_collapse">收起</string>
+    <string name="suspended_expand_desc">展开挂起的页面，共 %1$d 个</string>
+    <string name="suspended_collapse_desc">收起挂起的页面，共 %1$d 个</string>
+    <string name="suspended_state_expanded">已展开</string>
+    <string name="suspended_state_collapsed">已收起</string>
     <string name="webview_old">当前 WebView 内核较旧（%1$s），部分网页可能显示异常；可在应用商店更新 Android System WebView。</string>
     <string name="importing_files">正在导入…已处理 %1$d 个文件</string>
     <string name="import_cancel">取消导入</string>

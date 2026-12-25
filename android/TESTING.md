@@ -220,12 +220,27 @@ Please tick off what you tried / 请逐项试并反馈结果：
       Chinese-default bilingual
 
 
+- [ ] (1.3.1 挂起区收起) 有挂起页面时主页标题行显示数量徽标与
+      「收起」胶囊；点标题行任意处收起，只剩标题行+数量、卡片不
+      占位、箭头旋转、「开始使用」上移；再点展开弹性恢复卡片；
+      收起后杀进程冷启动仍收起，展开后冷启动仍展开；无挂起时整区
+      不显示；中英文案与读屏描述正确 / Suspended header shows count
+      + Collapse capsule; tapping the row collapses to header+count
+      only (cards take no space, chevron rotates); tapping again
+      expands with elastic animation; state survives process kill /
+      cold start; no suspended pages = no section; bilingual +
+      screen-reader labels correct
+- [ ] (1.3.1 回归) 1.3.1 覆盖安装 1.3 数据保留（配置/站点/挂起
+      预览都在）；挂起/恢复/关闭、返回/主页语义不变 / Overlay
+      install over 1.3 keeps data incl. suspended previews;
+      suspend/resume/close and back/home semantics unchanged
+
 ## Reporting / 反馈格式
 
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.3 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.3.1 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:

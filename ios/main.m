@@ -1,4 +1,5 @@
-// 星坞 StarDock v3.4 — HTML runner shell
+// 星坞 StarDock v3.4.1 — HTML runner shell
+// v3.4.1 小版：主界面挂起预览区可展开/收起（状态持久化，默认展开）
 // v3.4 性能+兼容+交互精修：玻璃按设备/发热/低电量/降低透明度自动分档
 // （设置可手动覆盖）、阴影路径与图层瘦身、符号/颜色缓存、共享
 // WKProcessPool、冷启动延后非必需初始化、ZIP 中央目录流式解析；
@@ -1917,6 +1918,13 @@ typedef NS_ENUM(NSInteger, DockState) {
 @property (nonatomic, strong) UIView *suspendedBar;
 @property (nonatomic, strong) UIScrollView *suspendedScroll;
 @property (nonatomic, strong) UILabel *suspendedTitleLabel;
+// v3.4.1 expand/collapse: whole 44pt header row is the button; the
+// glass capsule on the right is its visual affordance only.
+@property (nonatomic, strong) UIButton *suspendedHeaderButton;
+@property (nonatomic, strong) UIView *suspendedToggleCapsule;
+@property (nonatomic, strong) UILabel *suspendedToggleLabel;
+@property (nonatomic, strong) UIImageView *suspendedToggleChevron;
+@property (nonatomic, assign) BOOL suspendedExpanded;
 
 // Profiles / import API used by child VCs
 - (NSDictionary *)currentProfile;
@@ -1936,6 +1944,10 @@ typedef NS_ENUM(NSInteger, DockState) {
 - (void)resumeCurrentSite;
 // v3.4 suspended-page previews (snapshot cards on Home)
 - (void)refreshSuspendedPreviews;
+// v3.4.1 suspended section expand/collapse (persisted, default on)
+- (void)layoutSuspendedBar;
+- (void)updateSuspendedHeaderAnimated:(BOOL)animated;
+- (void)suspendedHeaderTapped:(UIButton *)sender;
 - (void)clearSuspendedStateForProfileID:(NSString *)pid;
 - (NSString *)suspendedPreviewPathForProfileID:(NSString *)pid;
 - (void)flushPageDataWithReason:(NSString *)reason
@@ -1998,6 +2010,10 @@ static NSString * const kAllowHTTP = @"ui.allowHTTP";
 static NSString * const kSPAFallback = @"ui.spaFallback";
 static NSString * const kCrossOriginIsolation = @"ui.crossOriginIsolation";
 static NSString * const kPermissionMemory = @"perm.memory";
+static NSString * const kSuspendedExpanded = @"ui.suspendedExpanded";
+// v3.4.1 suspended-section geometry (see installSuspendedBar).
+static const CGFloat kSuspendedHeaderHeight = 44; // >=44pt touch row
+static const CGFloat kSuspendedCardsHeight = 142; // 136pt card + margins
 
 static void HSRegisterDefaults(void) {
     [NSUserDefaults.standardUserDefaults registerDefaults:@{
@@ -2019,6 +2035,7 @@ static void HSRegisterDefaults(void) {
         kSPAFallback: @YES,
         kCrossOriginIsolation: @NO,
         kGlassQuality: @0, // auto
+        kSuspendedExpanded: @YES, // v3.4.1: previews expanded by default
     }];
 }
 
@@ -2053,6 +2070,9 @@ static void HSRegisterDefaults(void) {
     NSTimeInterval _lastBackgroundFlushTime;
     NSString *_suspendedSignature;
     NSCache<NSString *, UIImage *> *_suspendedThumbCache;
+    NSUInteger _suspendedCount; // for header title / a11y label
+    BOOL _suspendedToggleAnimating; // refresh must not snap mid-spring
+    NSInteger _suspendedToggleGeneration; // stale spring completions
 }
 
 #pragma mark Status bar / orientation
@@ -3558,31 +3578,216 @@ static void HSRegisterDefaults(void) {
         });
     }];
 }
+// v3.4.1: the suspended section can collapse to just its header
+// row (title + count + expand capsule) so Home stays uncluttered;
+// the choice persists in NSUserDefaults and cold start restores it
+// (default expanded). Collapsed height is the 44pt header only, so
+// it takes no card space; with nothing suspended the whole bar
+// stays hidden exactly as before.
 - (void)installSuspendedBar {
     self.suspendedBar = [[UIView alloc] init];
     self.suspendedBar.hidden = YES;
+    // Restore last expand/collapse state; absent key = first run =
+    // expanded (also registered in HSRegisterDefaults).
+    NSNumber *savedExpanded = [NSUserDefaults.standardUserDefaults
+        objectForKey:kSuspendedExpanded];
+    self.suspendedExpanded = savedExpanded ? savedExpanded.boolValue : YES;
+    // Whole header row is one button (44pt tall); title + glass
+    // capsule are non-interactive subviews inside it.
+    self.suspendedHeaderButton =
+        [UIButton buttonWithType:UIButtonTypeCustom];
+    self.suspendedHeaderButton.accessibilityTraits =
+        UIAccessibilityTraitButton;
+    [self.suspendedHeaderButton addTarget:self
+        action:@selector(suspendedHeaderTapped:)
+        forControlEvents:UIControlEventTouchUpInside];
+    [self.suspendedHeaderButton addTarget:self
+        action:@selector(suspendedHeaderPressDown:)
+        forControlEvents:UIControlEventTouchDown];
+    [self.suspendedHeaderButton addTarget:self
+        action:@selector(suspendedHeaderPressUp:)
+        forControlEvents:UIControlEventTouchUpInside |
+                         UIControlEventTouchUpOutside |
+                         UIControlEventTouchCancel];
+    [self.suspendedBar addSubview:self.suspendedHeaderButton];
     self.suspendedTitleLabel = HSLabel(
         NSLocalizedString(@"挂起的页面", nil), 13, UIFontWeightSemibold,
         HSTextPrimary());
-    [self.suspendedBar addSubview:self.suspendedTitleLabel];
+    self.suspendedTitleLabel.numberOfLines = 1;
+    self.suspendedTitleLabel.userInteractionEnabled = NO;
+    self.suspendedTitleLabel.isAccessibilityElement = NO;
+    [self.suspendedHeaderButton addSubview:self.suspendedTitleLabel];
+    self.suspendedToggleCapsule = [[UIView alloc] init];
+    self.suspendedToggleCapsule.userInteractionEnabled = NO;
+    self.suspendedToggleCapsule.isAccessibilityElement = NO;
+    HSInstallGlassBackground(self.suspendedToggleCapsule, 16,
+                             UIBlurEffectStyleSystemThinMaterial);
+    // Softer shadow than a full card: this is a small pill.
+    self.suspendedToggleCapsule.layer.shadowRadius = 12;
+    self.suspendedToggleCapsule.layer.shadowOffset = CGSizeMake(0, 4);
+    [self.suspendedHeaderButton addSubview:self.suspendedToggleCapsule];
+    self.suspendedToggleLabel = HSLabel(@"", 13, UIFontWeightSemibold,
+                                        HSTextPrimary());
+    self.suspendedToggleLabel.numberOfLines = 1;
+    self.suspendedToggleLabel.userInteractionEnabled = NO;
+    self.suspendedToggleLabel.isAccessibilityElement = NO;
+    [self.suspendedToggleCapsule addSubview:self.suspendedToggleLabel];
+    // One chevron.up, rotated: pointing up = tap to expand (the
+    // section grows upward from the bottom edge), rotated to point
+    // down when expanded = tap to collapse back down.
+    self.suspendedToggleChevron = [[UIImageView alloc] initWithImage:
+        HSSymbol(@"chevron.up", 13, HSTextPrimary())];
+    self.suspendedToggleChevron.contentMode = UIViewContentModeCenter;
+    self.suspendedToggleChevron.userInteractionEnabled = NO;
+    self.suspendedToggleChevron.isAccessibilityElement = NO;
+    [self.suspendedToggleCapsule addSubview:self.suspendedToggleChevron];
     self.suspendedScroll = [[UIScrollView alloc] init];
     self.suspendedScroll.showsHorizontalScrollIndicator = NO;
     self.suspendedScroll.alwaysBounceHorizontal = YES;
+    self.suspendedScroll.hidden = !self.suspendedExpanded;
     [self.suspendedBar addSubview:self.suspendedScroll];
     [self.view addSubview:self.suspendedBar];
+    [self updateSuspendedHeaderAnimated:NO];
 }
 - (void)layoutSuspendedBar {
     if (!self.suspendedBar || self.suspendedBar.hidden) return;
     CGRect safe = [self dockSafeRect];
-    CGFloat height = 166;
+    CGFloat height = kSuspendedHeaderHeight +
+        (self.suspendedExpanded ? kSuspendedCardsHeight : 0);
     CGFloat leftInset = [self dockOnLeft] ? 76 : 16;
     CGFloat rightInset = [self dockOnLeft] ? 16 : 76;
     CGFloat width = MAX(0, self.view.bounds.size.width - leftInset - rightInset);
     self.suspendedBar.frame = CGRectMake(
         leftInset, safe.origin.y + safe.size.height - height - 8,
         width, height);
-    self.suspendedTitleLabel.frame = CGRectMake(4, 0, width - 8, 20);
-    self.suspendedScroll.frame = CGRectMake(0, 24, width, height - 24);
+    self.suspendedHeaderButton.frame =
+        CGRectMake(0, 0, width, kSuspendedHeaderHeight);
+    // Capsule hugs its label (展开/收起, Expand/Collapse) + chevron.
+    CGFloat labelW = ceil([self.suspendedToggleLabel
+        sizeThatFits:CGSizeMake(CGFLOAT_MAX, 20)].width);
+    CGFloat capsuleW = MAX(72, labelW + 46);
+    CGFloat capsuleH = 32;
+    self.suspendedToggleCapsule.frame = CGRectMake(
+        width - capsuleW, (kSuspendedHeaderHeight - capsuleH) / 2,
+        capsuleW, capsuleH);
+    self.suspendedToggleLabel.frame =
+        CGRectMake(12, 0, labelW, capsuleH);
+    self.suspendedToggleChevron.frame =
+        CGRectMake(capsuleW - 28, 0, 16, capsuleH);
+    self.suspendedTitleLabel.frame = CGRectMake(
+        4, 0, MAX(0, width - capsuleW - 12), kSuspendedHeaderHeight);
+    // Collapsed: zero-height scroll (cards clipped away, and hidden
+    // once the spring settles) so the bar occupies header height
+    // only. Frames only here; hidden/alpha are owned by refresh and
+    // the toggle animation so layout passes never snap a spring.
+    self.suspendedScroll.frame = CGRectMake(
+        0, kSuspendedHeaderHeight, width,
+        self.suspendedExpanded ? kSuspendedCardsHeight : 0);
+}
+// Header text + capsule + chevron + a11y for the current state.
+// Title always carries the count, collapsed or expanded.
+- (void)updateSuspendedHeaderAnimated:(BOOL)animated {
+    self.suspendedTitleLabel.text = [NSString stringWithFormat:
+        NSLocalizedString(@"挂起的页面（%lu）", nil),
+        (unsigned long)_suspendedCount];
+    self.suspendedToggleLabel.text = self.suspendedExpanded
+        ? NSLocalizedString(@"收起", nil)
+        : NSLocalizedString(@"展开", nil);
+    self.suspendedHeaderButton.accessibilityLabel =
+        [NSString stringWithFormat:self.suspendedExpanded
+            ? NSLocalizedString(@"收起挂起的页面（%lu）", nil)
+            : NSLocalizedString(@"展开挂起的页面（%lu）", nil),
+            (unsigned long)_suspendedCount];
+    self.suspendedToggleChevron.image =
+        HSSymbol(@"chevron.up", 13, HSTextPrimary());
+    CGAffineTransform chevron = self.suspendedExpanded
+        ? CGAffineTransformMakeRotation(M_PI) : CGAffineTransformIdentity;
+    if (!animated) {
+        if (!_suspendedToggleAnimating)
+            self.suspendedToggleChevron.transform = chevron;
+        [self layoutSuspendedBar];
+    }
+    // Animated: the toggle spring sets the chevron transform inside
+    // its animation block (rotation must ride the same spring).
+}
+- (void)suspendedHeaderPressDown:(UIButton *)sender {
+    (void)sender;
+    HSGlassSetPressed(self.suspendedToggleCapsule, YES);
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.12 animations:^{
+            self.suspendedToggleCapsule.transform =
+                CGAffineTransformMakeScale(0.94, 0.94);
+        }];
+    }
+}
+- (void)suspendedHeaderPressUp:(UIButton *)sender {
+    (void)sender;
+    HSGlassSetPressed(self.suspendedToggleCapsule, NO);
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.36 delay:0
+             usingSpringWithDamping:0.82 initialSpringVelocity:0.6
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.suspendedToggleCapsule.transform =
+                CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        self.suspendedToggleCapsule.transform = CGAffineTransformIdentity;
+    }
+}
+- (void)suspendedHeaderTapped:(UIButton *)sender {
+    (void)sender;
+    if (!self.suspendedBar || self.suspendedBar.hidden) return;
+    HSFeedbackSelection();
+    self.suspendedExpanded = !self.suspendedExpanded;
+    [NSUserDefaults.standardUserDefaults
+        setBool:self.suspendedExpanded forKey:kSuspendedExpanded];
+    [self updateSuspendedHeaderAnimated:YES];
+    BOOL expanding = self.suspendedExpanded;
+    if (expanding) {
+        self.suspendedScroll.hidden = NO;
+        self.suspendedScroll.alpha = 0;
+        self.suspendedScroll.transform =
+            CGAffineTransformMakeTranslation(0, -8);
+    }
+    CGAffineTransform chevron = expanding
+        ? CGAffineTransformMakeRotation(M_PI) : CGAffineTransformIdentity;
+    if (UIAccessibilityIsReduceMotionEnabled()) {
+        _suspendedToggleGeneration++;
+        _suspendedToggleAnimating = NO;
+        self.suspendedToggleChevron.transform = chevron;
+        self.suspendedScroll.alpha = expanding ? 1 : 0;
+        self.suspendedScroll.transform = CGAffineTransformIdentity;
+        self.suspendedScroll.hidden = !expanding;
+        [self layoutSuspendedBar];
+        [self layoutToast];
+        return;
+    }
+    _suspendedToggleAnimating = YES;
+    NSInteger generation = ++_suspendedToggleGeneration;
+    [UIView animateWithDuration:0.45 delay:0
+         usingSpringWithDamping:0.84 initialSpringVelocity:0.55
+                        options:UIViewAnimationOptionBeginFromCurrentState |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        self.suspendedToggleChevron.transform = chevron;
+        self.suspendedScroll.alpha = expanding ? 1 : 0;
+        self.suspendedScroll.transform = expanding
+            ? CGAffineTransformIdentity
+            : CGAffineTransformMakeTranslation(0, -8);
+        [self layoutSuspendedBar];
+        [self layoutToast]; // toast rides the bar's top edge
+    } completion:^(BOOL finished) {
+        (void)finished;
+        if (generation != _suspendedToggleGeneration) return; // superseded
+        _suspendedToggleAnimating = NO;
+        // Settle hidden/alpha for whichever state won (rapid taps).
+        self.suspendedScroll.hidden = !self.suspendedExpanded;
+        if (self.suspendedExpanded) {
+            self.suspendedScroll.alpha = 1;
+            self.suspendedScroll.transform = CGAffineTransformIdentity;
+        }
+    }];
 }
 - (NSArray<NSDictionary *> *)suspendedProfiles {
     NSMutableArray<NSDictionary *> *list = [NSMutableArray array];
@@ -3604,8 +3809,10 @@ static void HSRegisterDefaults(void) {
     if (list.count == 0) {
         self.suspendedBar.hidden = YES;
         _suspendedSignature = nil;
+        _suspendedCount = 0;
         return;
     }
+    _suspendedCount = list.count;
     NSMutableString *sig = [NSMutableString string];
     for (NSDictionary *p in list) {
         NSString *path = [self suspendedPreviewPathForProfileID:p[@"id"]];
@@ -3619,6 +3826,12 @@ static void HSRegisterDefaults(void) {
     BOOL wasHidden = self.suspendedBar.hidden;
     self.suspendedBar.hidden = NO;
     if ([sig isEqualToString:_suspendedSignature]) {
+        [self updateSuspendedHeaderAnimated:NO];
+        if (!_suspendedToggleAnimating) {
+            self.suspendedScroll.hidden = !self.suspendedExpanded;
+            self.suspendedScroll.alpha = 1;
+            self.suspendedScroll.transform = CGAffineTransformIdentity;
+        }
         [self layoutSuspendedBar];
         return;
     }
@@ -3629,9 +3842,14 @@ static void HSRegisterDefaults(void) {
     }
     for (UIView *sub in [self.suspendedScroll.subviews copy])
         [sub removeFromSuperview];
-    self.suspendedTitleLabel.text = [NSString stringWithFormat:
-        NSLocalizedString(@"挂起的页面（%lu）", nil),
-        (unsigned long)list.count];
+    // Title (with count) + capsule + a11y; cards rebuild even while
+    // collapsed so expanding shows them immediately.
+    [self updateSuspendedHeaderAnimated:NO];
+    if (!_suspendedToggleAnimating) {
+        self.suspendedScroll.hidden = !self.suspendedExpanded;
+        self.suspendedScroll.alpha = 1;
+        self.suspendedScroll.transform = CGAffineTransformIdentity;
+    }
     // v3.4 card hierarchy (design panel + user snapshot request):
     // thumbnail left; right column = 已挂起·相对时间 micro label,
     // title, config, 继续 primary + 放弃 text button. Whole card tap
