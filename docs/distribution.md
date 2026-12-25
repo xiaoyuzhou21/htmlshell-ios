@@ -14,6 +14,10 @@
   GitHub 不稳时备选 Cloudflare Pages（免费）：连接本仓库，输出目录填 `docs`。
 - **PWA 轻量版**：https://xiaoyuzhou21.github.io/htmlshell-ios/pwa/
   导入 HTML、粘贴代码、本地保存、离线可用；ZIP 整站与联机需原生版。
+- **国内镜像（jsDelivr）**：源 `https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json`、
+  精选目录 `https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json`，
+  精选包亦可走 `https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/<包名>.stardock`。
+  GitHub 在国内可能不稳定；镜像内容与仓库一致，国内实际速度未经实测。详见 [china-access.md](china-access.md)。
 - **Obtainium**：Android 用户可用 Obtainium 直接跟踪本仓库 Release 更新：
   添加应用 → 来源选 GitHub → 填 `xiaoyuzhou21/htmlshell-ios`，APK 资产自动识别。
 

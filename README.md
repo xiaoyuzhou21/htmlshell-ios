@@ -67,6 +67,8 @@ https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json
 ```
 
 国内镜像备用：`https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json`；
+精选目录镜像：`https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json`。
+GitHub 在国内可能不稳定，镜像与下载加速说明见 [docs/china-access.md](docs/china-access.md)（国内实际速度未经实测，不保证）；
 不想自签可用 [PWA 轻量版](https://xiaoyuzhou21.github.io/htmlshell-ios/pwa/)。
 分发渠道与 Android 正式签名注意事项见 [docs/distribution.md](docs/distribution.md)。
 

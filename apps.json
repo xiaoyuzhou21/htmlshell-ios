@@ -32,6 +32,14 @@
           "minOSVersion": "15.0"
         },
         {
+          "version": "3.9.3",
+          "date": "2026-12-25T06:57:23Z",
+          "localizedDescription": "第四版：试验性局域网组网联机（同一 Wi-Fi 建房/加入，4 位配对码）。",
+          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.9.3/StarDock-3.9.3-unsigned.ipa",
+          "size": 766769,
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "3.9.2",
           "date": "2026-12-25T06:36:08Z",
           "localizedDescription": "第四版：试验性局域网组网联机（同一 Wi-Fi 建房/加入，4 位配对码）。",
@@ -72,19 +80,19 @@
           "minOSVersion": "15.0"
         },
         {
-          "version": "3.6",
-          "date": "2026-12-25T05:19:24Z",
-          "localizedDescription": "第四版：试验性局域网组网联机（同一 Wi-Fi 建房/加入，4 位配对码）。",
-          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.7.0/StarDock-3.6-unsigned.ipa",
-          "size": 598569,
-          "minOSVersion": "15.0"
-        },
-        {
           "version": "3.6.1",
           "date": "2026-12-25T05:16:51Z",
           "localizedDescription": "第四版：试验性局域网组网联机（同一 Wi-Fi 建房/加入，4 位配对码）。",
           "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.6.1/StarDock-3.6.1-unsigned.ipa",
           "size": 606039,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "3.6",
+          "date": "2026-12-25T05:19:24Z",
+          "localizedDescription": "第四版：试验性局域网组网联机（同一 Wi-Fi 建房/加入，4 位配对码）。",
+          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.7.0/StarDock-3.6-unsigned.ipa",
+          "size": 598569,
           "minOSVersion": "15.0"
         }
       ]
