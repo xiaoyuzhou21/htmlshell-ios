@@ -34,12 +34,25 @@ downloads or the Files app → Share, or long-press → "Open in
 StarDock". StarDock imports and opens it; `.stardock` packages first
 show icon/name/version/permissions for confirmation.
 
+- **New profile by default (iOS 3.14.1 / Android 1.12.1+)**: files
+  arriving from outside — share sheet, open-with, deep links — import
+  into a **new profile** with the name prefilled and never overwrite
+  the current profile unless you switch the target in the import
+  confirmation. In-app import (next method) goes into the current
+  profile.
+- **WeChat import**: in WeChat, open the file → top-right `…` (or
+  long-press) → "Open with another app" → StarDock. WeChat forwards
+  often drop the extension or add temp suffixes (`file.html.1`,
+  `mmexport` timestamp names, no extension); StarDock sniffs the
+  content to recognise HTML / ZIP / `.stardock`, no manual renaming
+  needed. Unrecognisable files fail with a clear error and leave the
+  existing site untouched — check the original is a single `.html`
+  page or re-send it as `.zip` / `.stardock`.
 - **iOS**: document types registered for `.html`, `.zip`, folders and
   `.stardock`, so StarDock appears in share/open-with menus.
-- **Android**: VIEW/SEND intents registered for `.html` / `.zip`.
-  `.stardock` has no dedicated MIME type yet, so the share sheet may
-  not offer StarDock — on Android, import `.stardock` via in-app
-  file picking (next method).
+- **Android**: VIEW/SEND intents registered for `.html` / `.zip` /
+  `.stardock`, including WeChat's `text/plain` and
+  `application/x-zip` labels as fallbacks.
 
 ### 2. In-app import ✅
 
