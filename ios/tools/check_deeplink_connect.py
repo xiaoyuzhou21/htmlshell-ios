@@ -28,8 +28,8 @@ lan = (ROOT / 'HSLAN.m').read_text(encoding='utf-8')
 build = (ROOT / 'build.sh').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.12.0'
-      and info['CFBundleVersion'] == '3120', 'version 3.12.0 (3120)')
+check(info['CFBundleShortVersionString'] == '3.13.0'
+      and info['CFBundleVersion'] == '3130', 'version 3.13.0 (3130)')
 
 url_types = info.get('CFBundleURLTypes', [])
 schemes = [s for t in url_types for s in t.get('CFBundleURLSchemes', [])]
@@ -67,6 +67,9 @@ for needle, msg in [
     ('askPackageImportConfirmation',
      '.stardock permission dialog stays in pipeline'),
     ('joinParametersFromURLString', 'join deep-link parsing'),
+    ('handleOpenProfileDeepLinkURL', 'open?profile= home-screen direct link'),
+    ('presentHomeScreenShortcutGuideForProfile', 'add-to-home-screen guide'),
+    ('homeScreenShortcutURLStringForProfileID', 'shortcut link builder'),
 ]:
     check(needle in main, f'main.m: {msg}')
 
