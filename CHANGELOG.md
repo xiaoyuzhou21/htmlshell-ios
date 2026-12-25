@@ -3,6 +3,34 @@
 All notable changes to this project are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/).
 
+## [v3.5.0] - 2026-12-25
+
+Screen adaptation release. iOS app version 3.5, Android app version 1.4.
+
+- Dynamic Island / notch / punch-hole safe-area handling on both
+  platforms; dock avoids cutouts, corners and home indicator;
+  rotation relayouts live without reloading the page.
+- Three display modes, user-selectable and remembered per profile:
+  safe-area (default) / fullscreen immersive (three exit paths,
+  dock fades to 18%) / fullscreen + status bar (auto contrast).
+- Fine tuning: four-edge margins with sliders, steppers, live
+  preview, snap, double-tap reset, 5s undo; negative (into safe
+  area) values behind an advanced toggle with warnings; settings
+  stored per profile x orientation; new profiles never inherit
+  immersive mode.
+- Pages receive viewport-fit=cover plus --stardock-* CSS variables
+  and screen events describing mode and insets.
+- Foldable / tablet / split-screen breakpoints with max content
+  width; hinge-zone avoidance on Android (sensor-based, to verify
+  on real hardware).
+- Expert panel spec and report in docs/screen-fit/.
+  第三版屏幕适配：灵动岛/刘海/挖孔避让、三显示模式自由选择、
+  四边微调实时预览、按配置独立保存、折叠屏/平板初步适配。
+- Android build remains only lightly verified on an emulator;
+  potential issues may exist — community real-device testing
+  invited / Android 版仅经模拟器轻度验证，可能存在潜在问题，
+  邀请社区真机测试反馈。
+
 ## [v3.4.1] - 2026-12-25
 
 Suspended-section expand/collapse. iOS app version 3.4.1, Android 1.3.1.

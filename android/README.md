@@ -34,7 +34,7 @@
 
 ## 安装
 
-`StarDock-android-1.3.1-debug.apk` 为 **debug 签名**，可直接安装测试
+`StarDock-android-1.4-debug.apk` 为 **debug 签名**，可直接安装测试
 （需允许来源 App「安装未知应用」），不是商店发布签名。需要
 **Android 9（API 28）及以上**。
 
@@ -49,7 +49,7 @@
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) 构建：
 export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
-./build.sh                              # -> build/StarDock-android-1.3.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.4-debug.apk
 ```
 
 仓库内含 GitHub Actions 工作流（`.github/workflows/build-android.yml`），
@@ -210,6 +210,40 @@ export ANDROID_HOME=$HOME/Android/Sdk   # 你的 SDK 路径
   debug 签名不变，可覆盖安装保留数据。Android 版仅经模拟器轻度
   验证，可能存在潜在问题，邀请社区真机测试反馈。
 
+## 屏幕适配（1.4）
+
+- **三种显示模式**（设置 → 显示适配，默认安全区）：安全区（状态栏+
+  导航栏常显，内容避开刘海/挖孔/手势条）/ 全屏 + 状态栏（内容全屏，
+  状态栏保留且有顶部暗罩保可读，推荐）/ 全屏沉浸（双栏隐藏，边缘
+  滑动临时唤出；首次进入有遮挡与退出提示）。沉浸退出三路可达：边缘
+  滑动、系统手势、悬浮坞内「退出沉浸」按钮；沉浸时悬浮坞 3 秒无操作
+  淡至 18% 不消失（可关），键盘弹起时状态栏临时恢复。
+- **WindowInsets 全面处理**：statusBars / navigationBars /
+  displayCutout / systemGestures / IME 分开读取（API 30+；28–29 回退
+  system-window + 挖孔安全区），圆角半径（API 31+）参与悬浮坞避让；
+  横竖屏、挖孔转侧边均实时重算，不重载页面。
+- **四边微调**：上/下 −32…+96dp、左/右 −24…+64dp，滑杆+步进器+
+  数值、磁吸常用值、双击归零、实时预览（只改容器边距不重载）；
+  负值（侵入安全区）须先开「侵入安全区（高级）」，负值时滑杆警示色
+  +「内容可能被灵动岛/挖孔遮挡」文案，关开关负值钳回 0。悬浮坞边距
+  4…64dp 可调。内容矩形下限 240×320dp 防调没。恢复默认带 5 秒撤销。
+- **按配置独立**：模式/高级开关按配置存，四边微调与坞边距/坞位按
+  配置 × 竖/横方向分开存；新配置走默认（安全区+微调 0），不继承
+  其他配置的沉浸；删配置同步删其适配参数。设置页标题明示
+  「配置名 · 竖屏/横屏」。
+- **页面感知**：注入 `viewport-fit=cover`（已有 meta 只补该项），
+  并以 CSS 变量 `--shell-safe-*` / `--stardock-safe-*` 传递扣除
+  原生边距后剩余安全区（与 `env(safe-area-inset-*)` 不双重避让），
+  附 `data-stardock-display-mode` 属性与 `stardock-safe-area` 事件。
+- **折叠屏/平板/分屏**：宽度断点 <600 紧凑、600–839 与 ≥840 单栏
+  限宽 720dp 居中（双栏为 P1）；铰链角度传感器识别折叠设备后，
+  中央铰链禁区（±12dp）内不放悬浮坞/坞面板/主页关键控件/适配
+  设置页（公开 framework SDK 无铰链 bounds API，此为传感器+
+  中央带近似，真机待验）；分屏/旋转实时重排不重载不丢页面。
+- 1.4（versionCode 11）包名 `com.mystar.htmlshell`、minSdk 28 与
+  debug 签名不变，可覆盖安装保留数据。Android 版仅经模拟器轻度
+  验证，可能存在潜在问题，邀请社区真机测试反馈。
+
 ## 已知限制
 
 - Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。社区测试清单见 `TESTING.md`。
@@ -274,7 +308,7 @@ English, any other system language falls back to Chinese (default
 
 ## Install
 
-`StarDock-android-1.3.1-debug.apk` is signed with a **debug key** so
+`StarDock-android-1.4-debug.apk` is signed with a **debug key** so
 it can be installed directly for testing (allow "install unknown
 apps" for your file manager / browser). It is not a store release
 signature. Requires **Android 9 (API 28) or newer**.
@@ -291,7 +325,7 @@ third-party dependencies, built with
 sdkmanager "platforms;android-34" "build-tools;34.0.0"
 # 3) Build:
 export ANDROID_HOME=$HOME/Android/Sdk   # your SDK path
-./build.sh                              # -> build/StarDock-android-1.3.1-debug.apk
+./build.sh                              # -> build/StarDock-android-1.4-debug.apk
 ```
 
 A GitHub Actions workflow (`.github/workflows/build-android.yml`)
@@ -511,6 +545,57 @@ builds the debug APK in the cloud. Pure-logic unit tests live in
   version to keep data. The Android version has only been lightly
   verified on an emulator and may contain potential issues;
   community testing on real devices is welcome.
+
+## Screen fit / Display Fit (1.4)
+
+- **Three display modes** (Settings -> Display Fit, Safe Area by
+  default): Safe Area (both bars visible, content avoids
+  notch/cutout/gesture bar) / Full Screen + Status Bar (full-bleed
+  content, status bar kept readable with a top scrim, recommended)
+  / Immersive (both bars hidden, edge swipe reveals them briefly;
+  first entry shows an occlusion/exit hint). Immersive exit is
+  reachable three ways: edge swipe, system gesture, and the dock's
+  Exit Immersive button; the dock fades to 18% after 3s idle in
+  immersive (never disappears, can be turned off), and the status
+  bar returns while the keyboard is up.
+- **Full WindowInsets handling**: statusBars / navigationBars /
+  displayCutout / systemGestures / IME read separately (API 30+;
+  28-29 fall back to system-window + cutout safe insets), rounded
+  corner radius (API 31+) feeds dock avoidance; rotation and
+  side cutouts recompute live without reloading the page.
+- **Four-side tuning**: top/bottom -32..+96dp, left/right
+  -24..+64dp, sliders + steppers + values, magnetic snap,
+  double-tap to zero, live preview (container margins only, no
+  reload). Negative values (extending into the safe area) require
+  the advanced switch, show a warning colour plus "Content may be
+  hidden behind the Dynamic Island / camera cutout", and clamp
+  back to 0 when the switch is turned off. Dock offset 4..64dp.
+  Content floor 240x320dp. Reset to defaults has a 5s undo.
+- **Per profile**: mode and advanced switches are per profile;
+  tuning, dock offset and dock position are per profile x
+  portrait/landscape. New profiles start from defaults (Safe Area,
+  zero tuning) and never inherit another profile's immersive mode;
+  deleting a profile deletes its fit parameters. The settings
+  title names profile and orientation.
+- **Page awareness**: `viewport-fit=cover` is ensured (existing
+  meta only gains that token) and the remaining safe area after
+  native padding is passed as CSS variables `--shell-safe-*` /
+  `--stardock-safe-*` (no double padding with
+  `env(safe-area-inset-*)`), plus a `data-stardock-display-mode`
+  attribute and a `stardock-safe-area` event.
+- **Foldables / tablets / split-screen**: width breakpoints
+  <600 compact, 600-839 and >=840 single column capped at 720dp
+  centred (dual pane is P1); when a hinge-angle sensor proves a
+  folding device, a centred hinge keep-out band (+/-12dp) holds
+  no dock, dock panel, home key controls or Display Fit sheet
+  (the public framework SDK exposes no hinge bounds, so this is a
+  sensor + centre-band approximation awaiting real-device
+  checks); split-screen and rotation reflow live with no reload.
+- 1.4 (versionCode 11) keeps package `com.mystar.htmlshell`,
+  minSdk 28 and the same debug signature; install over the
+  previous version to keep data. The Android version has only
+  been lightly verified on an emulator and may contain potential
+  issues; community testing on real devices is welcome.
 
 ## Known limitations
 

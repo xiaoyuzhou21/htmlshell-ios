@@ -55,6 +55,7 @@ import android.view.PixelCopy;
 import android.view.ViewConfiguration;
 import android.view.MotionEvent;
 import android.view.ViewOutlineProvider;
+import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
@@ -85,6 +86,8 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
+import android.widget.CheckBox;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -149,6 +152,32 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private ImageView guideStar;
     private LinearLayout guideCol;
     private int insetTop = 0, insetBottom = 0, insetLeft = 0, insetRight = 0;
+    // ---- 1.4 screen-fit （屏幕适配） state ----
+    // Raw platform insets (px) from the last WindowInsets dispatch,
+    // split by type so each display mode can decide what to pad,
+    // what to hide and what to report to the page as CSS variables.
+    private ScreenFit.Insets rawStatus = ScreenFit.Insets.ZERO;
+    private ScreenFit.Insets rawNav = ScreenFit.Insets.ZERO;
+    private ScreenFit.Insets rawCutout = ScreenFit.Insets.ZERO;
+    private ScreenFit.Insets rawGesture = ScreenFit.Insets.ZERO;
+    private int rawImeBottom = 0;
+    private int cornerRadiusPx = 0;
+    private ScreenFit.Settings screenFit = new ScreenFit.Settings();
+    private ScreenFit.Result screenResult = null;
+    private boolean screenLandscape = false;
+    private boolean hingeSensorPresent = false;
+    private int[] hingeBand = null;
+    private View statusScrim;
+    private Button exitImmersiveBtn;
+    private AlertDialog screenDialog;
+    private Runnable screenDialogRefresh;
+    private boolean screenRefreshLight = false;
+    private boolean lastImeVisible = false;
+    private LinearLayout undoBar;
+    private Runnable undoDismiss;
+    private String lastCssPushKey = "";
+    private Integer lastThemeColor = null;
+    private int lastRootW = 0, lastRootH = 0;
     private Button guideImportBtn;
     private TextView guideStatus;
     private boolean darkMode = true;
@@ -247,6 +276,19 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             current = profiles.list.get(0);
             prefs.edit().putString(ShellApp.KEY_CURRENT_PROFILE, current.id).commit();
         }
+        loadScreenFit();
+        try {
+            android.hardware.SensorManager sm =
+                    (android.hardware.SensorManager) getSystemService(
+                            SENSOR_SERVICE);
+            // TYPE_HINGE_ANGLE (API 30+): presence proves a folding
+            // device; bounds are not in the public framework SDK.
+            hingeSensorPresent = sm != null
+                    && Build.VERSION.SDK_INT >= 30
+                    && sm.getDefaultSensor(36) != null;
+        } catch (Throwable ignored) {
+            hingeSensorPresent = false;
+        }
         site = new LocalSite(profiles.wwwDir(current.id), current.entry);
         initPerfTier();
         suspendedStore = new SuspendedStore(this);
@@ -279,14 +321,34 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         root.addView(guide, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        // Top gradient scrim for fullscreen+status-bar mode: keeps
+        // status icons readable over light pages (contrast guard),
+        // never intercepts touches.
+        statusScrim = new View(this);
+        statusScrim.setBackground(new android.graphics.drawable
+                .GradientDrawable(
+                android.graphics.drawable.GradientDrawable
+                        .Orientation.TOP_BOTTOM,
+                new int[]{Color.argb(140, 5, 8, 24),
+                        Color.TRANSPARENT}));
+        statusScrim.setClickable(false);
+        statusScrim.setFocusable(false);
+        statusScrim.setImportantForAccessibility(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        statusScrim.setVisibility(View.GONE);
+        FrameLayout.LayoutParams scrimLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(72));
+        scrimLp.gravity = Gravity.TOP;
+        root.addView(statusScrim, scrimLp);
+
         buildDock();
-        if (Build.VERSION.SDK_INT >= 30) {
-            // Edge-to-edge: guide/dock padding is driven by real
-            // WindowInsets (installWindowInsets), not a fixed guess.
-            getWindow().setDecorFitsSystemWindows(false);
-        }
+        // 1.4: always edge-to-edge (API 30+ decorFits=false, API
+        // 28-29 layout flags in applyDisplayMode); guide/dock/WebView
+        // padding is driven by real WindowInsets per display mode.
+        applyDisplayMode();
         setContentView(root);
         installWindowInsets();
+        installRootLayoutWatch();
         registerPredictiveBack();
         // 1.2.2 cold start: after the process was killed (swiped away /
         // system reclaim) or launched from the launcher, land on the
@@ -811,6 +873,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         root.addView(web, 0, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
+        applyScreenFitLayout();
         return true;
     }
 
@@ -1113,6 +1176,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         ViewGroup.LayoutParams.MATCH_PARENT));
                 dockHandle.setVisibility(View.GONE);
                 if (dockPanel != null) dockPanel.setVisibility(View.GONE);
+                // Fullscreen video: hide both bars whatever the
+                // display mode; hideCustomView restores the mode.
+                applyDisplayMode();
             }
 
             @Override
@@ -1142,6 +1208,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             customCallback = null;
         }
         applyDockMode();
+        applyDisplayMode();
     }
 
     private void startDownload(String url, String disposition, String mime) {
@@ -1408,45 +1475,530 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         return lp;
     }
 
-    /** WindowInsets (design P0): guide padding and dock clamping use
-     *  real status-bar / cutout / navigation-bar insets instead of a
-     *  fixed 48dp guess. */
+    // ------------------------------------------------- 1.4 screen-fit
+
+    /**
+     * Storage model (spec section 4): mode + allowIntrusion +
+     * dockAutoFade per profile; four-side tuning + dock offset per
+     * profile x orientation. A new profile has no keys, so it starts
+     * from the global defaults (safe mode, zero tuning) and never
+     * inherits another profile's immersive mode.
+     */
+    private String screenProfilePrefix() {
+        return "screen_profile_" + Profiles.sanitize(current.id) + "_";
+    }
+
+    private String screenOrientPrefix() {
+        return screenProfilePrefix()
+                + (screenLandscape ? "land_" : "port_");
+    }
+
+    private boolean isLandscapeConfig() {
+        return getResources().getConfiguration().orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+    }
+
+    /** Load persisted screen-fit settings for profile+orientation. */
+    private void loadScreenFit() {
+        loadScreenFit(getResources().getConfiguration());
+    }
+
+    private void loadScreenFit(Configuration config) {
+        screenLandscape = config.orientation
+                == Configuration.ORIENTATION_LANDSCAPE;
+        String pp = screenProfilePrefix();
+        String op = screenOrientPrefix();
+        ScreenFit.Settings cfg = new ScreenFit.Settings();
+        cfg.mode = prefs.getInt(pp + "mode", ScreenFit.MODE_SAFE);
+        cfg.allowIntrusion = prefs.getBoolean(pp + "allow_intrusion",
+                false);
+        cfg.dockAutoFade = prefs.getBoolean(pp + "dock_auto_fade", true);
+        cfg.padLeftDp = prefs.getInt(op + "pad_left", 0);
+        cfg.padTopDp = prefs.getInt(op + "pad_top", 0);
+        cfg.padRightDp = prefs.getInt(op + "pad_right", 0);
+        cfg.padBottomDp = prefs.getInt(op + "pad_bottom", 0);
+        cfg.dockEdgeDp = prefs.getInt(op + "dock_edge",
+                ScreenFit.DEFAULT_DOCK_EDGE_DP);
+        screenFit = cfg.sanitized();
+    }
+
+    private void saveScreenFit() {
+        String pp = screenProfilePrefix();
+        String op = screenOrientPrefix();
+        prefs.edit()
+                .putInt(pp + "mode", screenFit.mode)
+                .putBoolean(pp + "allow_intrusion",
+                        screenFit.allowIntrusion)
+                .putBoolean(pp + "dock_auto_fade",
+                        screenFit.dockAutoFade)
+                .putInt(op + "pad_left", screenFit.padLeftDp)
+                .putInt(op + "pad_top", screenFit.padTopDp)
+                .putInt(op + "pad_right", screenFit.padRightDp)
+                .putInt(op + "pad_bottom", screenFit.padBottomDp)
+                .putInt(op + "dock_edge", screenFit.dockEdgeDp)
+                .apply();
+    }
+
+    /** Dock side/height memory, also per profile x orientation
+     *  (falls back to the pre-1.4 global keys once). */
+    private boolean dockLeftPref() {
+        String key = screenOrientPrefix() + "dock_left";
+        if (prefs.contains(key)) return prefs.getBoolean(key, false);
+        return prefs.getBoolean("dockLeft", false);
+    }
+
+    private float dockYPref() {
+        String key = screenOrientPrefix() + "dock_y";
+        if (prefs.contains(key)) return prefs.getFloat(key, 0.68f);
+        return prefs.getFloat("dockY", 0.68f);
+    }
+
+    /** Delete every screen-fit key of a profile (spec section 4.3). */
+    private void deleteScreenFitForProfile(String profileId) {
+        String prefix = "screen_profile_"
+                + Profiles.sanitize(profileId) + "_";
+        SharedPreferences.Editor editor = prefs.edit();
+        for (String key : prefs.getAll().keySet()) {
+            if (key.startsWith(prefix)) editor.remove(key);
+        }
+        editor.apply();
+    }
+
+    /**
+     * Apply the display mode to the system bars （刘海/挖孔/手势条）:
+     * safe = both bars, immersive = hide both (edge swipe reveals
+     * transiently), full-status = status only. Content may draw into
+     * the cutout area in every mode (padding/CSS vars keep real
+     * content out of it where the mode requires).
+     */
+    private void applyDisplayMode() {
+        try {
+            android.view.Window window = getWindow();
+            if (window == null) return;
+            WindowManager.LayoutParams attrs = window.getAttributes();
+            if (Build.VERSION.SDK_INT >= 30) {
+                attrs.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams
+                                .LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            } else {
+                attrs.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams
+                                .LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            }
+            window.setAttributes(attrs);
+            window.setStatusBarColor(Color.TRANSPARENT);
+            window.setNavigationBarColor(Color.TRANSPARENT);
+            if (Build.VERSION.SDK_INT >= 29) {
+                window.setStatusBarContrastEnforced(false);
+                window.setNavigationBarContrastEnforced(false);
+            }
+            boolean immersiveMode = customView != null
+                    || screenFit.mode == ScreenFit.MODE_IMMERSIVE;
+            // Keyboard up in immersive: status bar returns briefly
+            // so the user is not lost; it hides again with the IME.
+            boolean immersive = immersiveMode && rawImeBottom == 0;
+            boolean hideNav = immersiveMode
+                    || screenFit.mode == ScreenFit.MODE_FULL_STATUS;
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.setDecorFitsSystemWindows(false);
+                android.view.WindowInsetsController c =
+                        window.getInsetsController();
+                if (c != null) {
+                    c.setSystemBarsBehavior(android.view
+                            .WindowInsetsController
+                            .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    if (immersive) {
+                        c.hide(android.view.WindowInsets.Type.statusBars());
+                    } else {
+                        c.show(android.view.WindowInsets.Type.statusBars());
+                    }
+                    if (hideNav) {
+                        c.hide(android.view.WindowInsets.Type
+                                .navigationBars());
+                    } else {
+                        c.show(android.view.WindowInsets.Type
+                                .navigationBars());
+                    }
+                }
+            } else {
+                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                        | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                if (immersive) flags |= View.SYSTEM_UI_FLAG_FULLSCREEN;
+                if (hideNav) {
+                    flags |= View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+                }
+                if (!darkMode) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                            | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+                window.getDecorView().setSystemUiVisibility(flags);
+            }
+            applyBarAppearance();
+        } catch (Throwable e) {
+            log("applyDisplayMode failed " + e.getClass().getSimpleName());
+        }
+        if (root != null) root.requestApplyInsets();
+    }
+
+    /** Status/nav icon contrast: page theme-color wins while a page
+     *  is showing, otherwise the shell light/dark mode decides. */
+    private void applyBarAppearance() {
+        try {
+            if (Build.VERSION.SDK_INT < 30 || getWindow() == null) return;
+            android.view.WindowInsetsController c =
+                    getWindow().getInsetsController();
+            if (c == null) return;
+            boolean lightBars;
+            if (!isHomeVisible() && lastThemeColor != null) {
+                lightBars = luminance(lastThemeColor) > 0.6f;
+            } else if (!isHomeVisible() && screenFit.mode
+                    == ScreenFit.MODE_FULL_STATUS) {
+                // Dark scrim behind the status bar: white icons.
+                lightBars = false;
+            } else {
+                lightBars = !darkMode;
+            }
+            int mask = android.view.WindowInsetsController
+                    .APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController
+                    .APPEARANCE_LIGHT_NAVIGATION_BARS;
+            c.setSystemBarsAppearance(lightBars ? mask : 0, mask);
+            if (!isHomeVisible() && lastThemeColor != null
+                    && screenFit.mode != ScreenFit.MODE_IMMERSIVE) {
+                getWindow().setStatusBarColor(lastThemeColor);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        // Sticky immersive (API 28-29) and transient bar reveals need
+        // the mode re-asserted when focus returns (dialogs, pickers).
+        if (hasFocus) applyDisplayMode();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        // Rotation / fold-unfold / split-screen / density change:
+        // configChanges keeps the activity (and page) alive; reflow
+        // everything from fresh insets instead of recreating.
+        log("config changed " + newConfig.screenWidthDp + "x"
+                + newConfig.screenHeightDp + "dp widthClass="
+                + ScreenFit.widthClass(newConfig.screenWidthDp));
+        boolean wasLandscape = screenLandscape;
+        loadScreenFit(newConfig);
+        if (wasLandscape != screenLandscape) {
+            log("screen-fit orientation -> "
+                    + (screenLandscape ? "landscape" : "portrait"));
+        }
+        if (screenDialog != null && screenDialog.isShowing()
+                && screenDialogRefresh != null) {
+            screenDialogRefresh.run();
+        }
+        applyDisplayMode();
+        if (root != null) {
+            root.requestApplyInsets();
+            root.post(() -> {
+                applyScreenFitLayout();
+                positionDock();
+            });
+        }
+    }
+
+    /** Split-screen / multi-window resizes do not always arrive as a
+     *  configuration change first; watch the root size directly. */
+    private void installRootLayoutWatch() {
+        root.addOnLayoutChangeListener((v, l, t, r, b,
+                                        ol, ot, orr, ob) -> {
+            int w = r - l, h = b - t;
+            if (w == lastRootW && h == lastRootH) return;
+            boolean first = lastRootW == 0 && lastRootH == 0;
+            lastRootW = w;
+            lastRootH = h;
+            if (first) return;
+            applyScreenFitLayout();
+            positionDock();
+        });
+    }
+
+    /**
+     * WindowInsets, full 1.4 treatment: statusBars / navigationBars /
+     * displayCutout / systemGestures / IME are tracked separately
+     * (API 30+ types; API 28-29 falls back to system-window + cutout
+     * safe insets) plus rounded-corner radius (API 31+). The pure
+     * ScreenFit policy turns them into WebView margins, native safe
+     * area and page CSS variables for the current display mode.
+     * Transiently revealed bars in immersive mode report through
+     * getInsetsIgnoringVisibility on the *other* types only — bar
+     * types are read with visibility applied, and ScreenFit ignores
+     * hidden-bar sizes by mode, so an edge-swipe reveal never makes
+     * the page jump.
+     */
     private void installWindowInsets() {
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            int top = insets.getSystemWindowInsetTop();
-            int bottom = insets.getSystemWindowInsetBottom();
-            int left = insets.getSystemWindowInsetLeft();
-            int right = insets.getSystemWindowInsetRight();
-            if (Build.VERSION.SDK_INT >= 28
-                    && insets.getDisplayCutout() != null) {
-                android.view.DisplayCutout cutout = insets.getDisplayCutout();
-                top = Math.max(top, cutout.getSafeInsetTop());
-                bottom = Math.max(bottom, cutout.getSafeInsetBottom());
-                left = Math.max(left, cutout.getSafeInsetLeft());
-                right = Math.max(right, cutout.getSafeInsetRight());
+            if (Build.VERSION.SDK_INT >= 30) {
+                android.graphics.Insets st = insets.getInsets(
+                        android.view.WindowInsets.Type.statusBars());
+                android.graphics.Insets nv = insets.getInsets(
+                        android.view.WindowInsets.Type.navigationBars());
+                android.graphics.Insets co = insets.getInsets(
+                        android.view.WindowInsets.Type.displayCutout());
+                android.graphics.Insets ge = insets.getInsets(
+                        android.view.WindowInsets.Type.systemGestures());
+                android.graphics.Insets ime = insets.getInsets(
+                        android.view.WindowInsets.Type.ime());
+                // Bar sizes ignoring visibility, so switching modes
+                // can pad correctly before the show animation ends.
+                android.graphics.Insets stAll = insets
+                        .getInsetsIgnoringVisibility(
+                                android.view.WindowInsets.Type.statusBars());
+                android.graphics.Insets nvAll = insets
+                        .getInsetsIgnoringVisibility(
+                                android.view.WindowInsets.Type
+                                        .navigationBars());
+                rawStatus = new ScreenFit.Insets(
+                        Math.max(st.left, stAll.left),
+                        Math.max(st.top, stAll.top),
+                        Math.max(st.right, stAll.right),
+                        Math.max(st.bottom, stAll.bottom));
+                rawNav = new ScreenFit.Insets(
+                        Math.max(nv.left, nvAll.left),
+                        Math.max(nv.top, nvAll.top),
+                        Math.max(nv.right, nvAll.right),
+                        Math.max(nv.bottom, nvAll.bottom));
+                rawCutout = new ScreenFit.Insets(
+                        co.left, co.top, co.right, co.bottom);
+                rawGesture = new ScreenFit.Insets(
+                        ge.left, ge.top, ge.right, ge.bottom);
+                rawImeBottom = ime.bottom;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    int radius = 0;
+                    int[] corners = {
+                            android.view.RoundedCorner.POSITION_TOP_LEFT,
+                            android.view.RoundedCorner.POSITION_TOP_RIGHT,
+                            android.view.RoundedCorner
+                                    .POSITION_BOTTOM_LEFT,
+                            android.view.RoundedCorner
+                                    .POSITION_BOTTOM_RIGHT};
+                    for (int pos : corners) {
+                        android.view.RoundedCorner rc =
+                                insets.getRoundedCorner(pos);
+                        if (rc != null) {
+                            radius = Math.max(radius, rc.getRadius());
+                        }
+                    }
+                    cornerRadiusPx = radius;
+                }
+            } else {
+                // API 28-29: system-window insets already exclude
+                // hidden bars; cutout safe insets come separately.
+                int top = insets.getSystemWindowInsetTop();
+                int bottom = insets.getSystemWindowInsetBottom();
+                int left = insets.getSystemWindowInsetLeft();
+                int right = insets.getSystemWindowInsetRight();
+                int coL = 0, coT = 0, coR = 0, coB = 0;
+                if (insets.getDisplayCutout() != null) {
+                    android.view.DisplayCutout cutout =
+                            insets.getDisplayCutout();
+                    coL = cutout.getSafeInsetLeft();
+                    coT = cutout.getSafeInsetTop();
+                    coR = cutout.getSafeInsetRight();
+                    coB = cutout.getSafeInsetBottom();
+                }
+                rawCutout = new ScreenFit.Insets(coL, coT, coR, coB);
+                // Attribute the top inset to the status bar and the
+                // rest to navigation; ScreenFit max()es with cutout.
+                rawStatus = new ScreenFit.Insets(0, top, 0, 0);
+                rawNav = new ScreenFit.Insets(left, 0, right, bottom);
+                rawGesture = ScreenFit.Insets.ZERO;
+                // Window resizes for the keyboard pre-API-30.
+                rawImeBottom = 0;
             }
-            insetTop = top;
-            insetBottom = bottom;
-            insetLeft = left;
-            insetRight = right;
-            applyGuidePadding();
-            positionDock();
+            boolean imeVisible = rawImeBottom > 0;
+            if (imeVisible != lastImeVisible) {
+                lastImeVisible = imeVisible;
+                applyDisplayMode();
+            }
+            applyScreenFitLayout();
             return insets;
         });
         root.requestApplyInsets();
     }
 
+    /**
+     * Recompute and apply the whole screen-fit layout from the latest
+     * raw insets + settings: WebView margins, guide padding, progress
+     * offset, dock/panel/edge-strip placement and page CSS variables.
+     * Safe to call before the WebView/dock panel exist (lazy build).
+     */
+    private void applyScreenFitLayout() {
+        float density = getResources().getDisplayMetrics().density;
+        screenResult = ScreenFit.compute(screenFit, rawStatus, rawNav,
+                rawCutout, rawGesture, rawImeBottom, density);
+        ScreenFit.Insets safe = screenResult.nativeSafePx;
+        insetLeft = safe.left;
+        insetTop = safe.top;
+        insetRight = safe.right;
+        insetBottom = safe.bottom;
+        hingeBand = ScreenFit.hingeBandPx(root.getWidth(),
+                root.getHeight(), density, hingeSensorPresent);
+        if (statusScrim != null) {
+            boolean showScrim = screenFit.mode
+                    == ScreenFit.MODE_FULL_STATUS && customView == null;
+            statusScrim.setVisibility(showScrim
+                    ? View.VISIBLE : View.GONE);
+            if (showScrim) {
+                FrameLayout.LayoutParams sl = (FrameLayout.LayoutParams)
+                        statusScrim.getLayoutParams();
+                int h = Math.max(dp(48), rawStatus.top + dp(28));
+                if (sl.height != h) {
+                    sl.height = h;
+                    statusScrim.setLayoutParams(sl);
+                }
+            }
+        }
+        if (exitImmersiveBtn != null) {
+            exitImmersiveBtn.setVisibility(
+                    screenFit.mode == ScreenFit.MODE_IMMERSIVE
+                            ? View.VISIBLE : View.GONE);
+        }
+        if (web != null) {
+            FrameLayout.LayoutParams wl =
+                    (FrameLayout.LayoutParams) web.getLayoutParams();
+            ScreenFit.Insets pad = ScreenFit.clampPadsForMinContent(
+                    screenResult.webPadPx, root.getWidth(),
+                    root.getHeight(), density);
+            if (wl.leftMargin != pad.left || wl.topMargin != pad.top
+                    || wl.rightMargin != pad.right
+                    || wl.bottomMargin != pad.bottom) {
+                wl.leftMargin = pad.left;
+                wl.topMargin = pad.top;
+                wl.rightMargin = pad.right;
+                wl.bottomMargin = pad.bottom;
+                web.setLayoutParams(wl);
+            }
+        }
+        if (progress != null) {
+            FrameLayout.LayoutParams pl =
+                    (FrameLayout.LayoutParams) progress.getLayoutParams();
+            int top = screenResult.webPadPx.top;
+            if (pl.topMargin != top
+                    || pl.leftMargin != screenResult.webPadPx.left
+                    || pl.rightMargin != screenResult.webPadPx.right) {
+                pl.topMargin = top;
+                pl.leftMargin = screenResult.webPadPx.left;
+                pl.rightMargin = screenResult.webPadPx.right;
+                progress.setLayoutParams(pl);
+            }
+        }
+        applyGuidePadding();
+        positionEdgeStrip();
+        if (dockHandle != null && root.getWidth() > 0) positionDock();
+        pushSafeAreaToPage(false);
+    }
+
     private void applyGuidePadding() {
         if (guideCol == null) return;
-        int side = dp(20);
-        int width = root != null ? root.getWidth() : 0;
-        if (width > dp(640)) {
-            // Large screens: cap the content column instead of
-            // stretching full width.
-            side = Math.max(side, (width - dp(560)) / 2);
+        int widthDp = root != null && root.getWidth() > 0
+                ? Math.round(root.getWidth()
+                        / getResources().getDisplayMetrics().density)
+                : getResources().getConfiguration().screenWidthDp;
+        int side = dp(ScreenFit.guideSidePaddingDp(widthDp));
+        // Guide is native UI: always inside the native safe area,
+        // plus positive user margins, in every display mode.
+        // Negative (intrusion) tuning applies to page content only,
+        // never to native key controls.
+        int padL = side + insetLeft
+                + dp(Math.max(0, screenFit.padLeftDp));
+        int padR = side + insetRight
+                + dp(Math.max(0, screenFit.padRightDp));
+        if (hingeBand != null && hingeBand[0] > 0
+                && root != null && root.getWidth() > 0) {
+            // Vertical hinge: keep the whole guide column (key
+            // controls included) in the left pane, clear of the
+            // hinge keep-out band.
+            padL = dp(20) + insetLeft
+                    + dp(Math.max(0, screenFit.padLeftDp));
+            padR = Math.max(padR, root.getWidth() - hingeBand[0]
+                    + dp(20));
         }
-        guideCol.setPadding(side + insetLeft, dp(24) + insetTop,
-                side + insetRight, dp(24) + insetBottom);
+        guideCol.setPadding(padL,
+                dp(24) + insetTop
+                        + dp(Math.max(0, screenFit.padTopDp)),
+                padR,
+                dp(24) + insetBottom
+                        + dp(Math.max(0, screenFit.padBottomDp)));
+    }
+
+    /** Edge-reveal strip follows the dock side and avoids cutout /
+     *  navigation / gesture areas. */
+    private void positionEdgeStrip() {
+        if (edgeStrip == null || root == null) return;
+        boolean left = dockLeftPref();
+        FrameLayout.LayoutParams ep =
+                (FrameLayout.LayoutParams) edgeStrip.getLayoutParams();
+        ep.gravity = (left ? Gravity.START : Gravity.END)
+                | Gravity.CENTER_VERTICAL;
+        ep.leftMargin = left ? insetLeft : 0;
+        ep.rightMargin = left ? 0 : insetRight;
+        ep.topMargin = insetTop;
+        ep.bottomMargin = insetBottom;
+        edgeStrip.setLayoutParams(ep);
+    }
+
+    /**
+     * Push the current safe-area to the page: CSS variables
+     * --shell-safe-* and --stardock-safe-* (CSS px), a
+     * data-stardock-display-mode attribute on <html>, and a
+     * 'stardock-safe-area' CustomEvent. Pages can also use
+     * env(safe-area-inset-*) with viewport-fit=cover (ensured by the
+     * injected script); the variables carry the exact remaining
+     * inset after native padding, so neither double-pads.
+     */
+    private void pushSafeAreaToPage(boolean force) {
+        if (web == null || screenResult == null) return;
+        String key = screenFit.mode + ":" + screenResult.cssLeftDp
+                + "," + screenResult.cssTopDp + ","
+                + screenResult.cssRightDp + ","
+                + screenResult.cssBottomDp;
+        if (!force && key.equals(lastCssPushKey)) return;
+        lastCssPushKey = key;
+        String js = "(function(){try{"
+                + "var d={mode:'" + ScreenFit.modeKey(screenFit.mode)
+                + "',left:" + screenResult.cssLeftDp
+                + ",top:" + screenResult.cssTopDp
+                + ",right:" + screenResult.cssRightDp
+                + ",bottom:" + screenResult.cssBottomDp + "};"
+                + "window.__stardockSafeArea=d;"
+                + "var st=document.getElementById('stardock-safe-vars');"
+                + "if(!st){st=document.createElement('style');"
+                + "st.id='stardock-safe-vars';"
+                + "(document.head||document.documentElement)"
+                + ".appendChild(st);}"
+                + "st.textContent=':root{"
+                + "--shell-safe-left:'+d.left+'px;"
+                + "--shell-safe-top:'+d.top+'px;"
+                + "--shell-safe-right:'+d.right+'px;"
+                + "--shell-safe-bottom:'+d.bottom+'px;"
+                + "--stardock-safe-left:'+d.left+'px;"
+                + "--stardock-safe-top:'+d.top+'px;"
+                + "--stardock-safe-right:'+d.right+'px;"
+                + "--stardock-safe-bottom:'+d.bottom+'px;}';"
+                + "if(document.documentElement){"
+                + "document.documentElement.dataset"
+                + ".stardockDisplayMode=d.mode;}"
+                + "window.dispatchEvent(new CustomEvent("
+                + "'stardock-safe-area',{detail:d}));"
+                + "}catch(e){}})();";
+        try {
+            web.evaluateJavascript(js, null);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void refreshGuide() {
@@ -1495,10 +2047,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         updateDockButtons();
         if (show) {
             refreshSuspendedSection();
-            // Home uses the shell theme bars, not the page theme-color.
+            // Home uses the shell theme bars, not the page theme-color:
+            // transparent bar over the guide gradient + shell contrast.
             try {
-                getWindow().setStatusBarColor(darkMode
-                        ? Color.rgb(10, 15, 36) : Color.rgb(244, 247, 255));
+                getWindow().setStatusBarColor(Color.TRANSPARENT);
+                applyBarAppearance();
             } catch (Throwable ignored) {
             }
         }
@@ -1567,16 +2120,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         return dp(Math.round(48 * Math.max(1f, scale)));
     }
 
+    private int dockVisibleRows() {
+        return DOCK_ROWS + (screenFit.mode == ScreenFit.MODE_IMMERSIVE
+                ? 1 : 0);
+    }
+
     private int dockPanelHeight() {
-        return dp(16) + DOCK_ROWS * dockRowHeight()
-                + (DOCK_ROWS - 1) * dp(DOCK_ROW_GAP);
+        int rows = dockVisibleRows();
+        return dp(16) + rows * dockRowHeight()
+                + (rows - 1) * dp(DOCK_ROW_GAP);
     }
 
     /** Panel height clamped to the safe area (landscape overflow fix:
      *  the old 376dp panel exceeded landscape height and the last
      *  row was unreachable; content now scrolls inside). */
     private int dockPanelClampedHeight() {
-        int available = root.getHeight() - insetTop - insetBottom - dp(16);
+        int available = root.getHeight() - insetTop - insetBottom - dp(16); // native safe area
         if (available <= 0) return dockPanelHeight();
         return Math.min(dockPanelHeight(), Math.max(dp(160), available));
     }
@@ -1700,6 +2259,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // Back mirrors the system back key exactly (history -> home ->
         // minimize) and is therefore ALWAYS enabled — in 1.0 it greyed
         // out with no history, leaving no way out of an imported site.
+        // Immersive exit path 3 of 3 (edge swipe + system gesture
+        // are the others): always reachable from the dock, shown
+        // only while immersive. Screen-reader reachable too.
+        exitImmersiveBtn = dockRow("⤢", R.string.screen_exit_immersive,
+                v -> {
+                    setDockExpanded(false);
+                    exitImmersive();
+                });
+        exitImmersiveBtn.setVisibility(
+                screenFit.mode == ScreenFit.MODE_IMMERSIVE
+                        ? View.VISIBLE : View.GONE);
         backBtn = dockRow("←", R.string.dock_back, v -> {
             setDockExpanded(false);
             handleBack();
@@ -2013,10 +2583,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         }
                         if (moved) {
                             lp.gravity = Gravity.TOP | Gravity.START;
-                            lp.leftMargin = clamp(startLeft + dx, 0,
-                                    root.getWidth() - v.getWidth());
-                            lp.topMargin = clamp(startTop + dy, 0,
-                                    root.getHeight() - v.getHeight());
+                            lp.leftMargin = clamp(startLeft + dx,
+                                    insetLeft + dp(4),
+                                    Math.max(insetLeft + dp(4),
+                                            root.getWidth() - insetRight
+                                                    - dp(4) - v.getWidth()));
+                            lp.topMargin = clamp(startTop + dy,
+                                    insetTop + dp(4),
+                                    Math.max(insetTop + dp(4),
+                                            root.getHeight() - insetBottom
+                                                    - dp(4) - v.getHeight()));
                             v.setLayoutParams(lp);
                             positionPanel();
                         }
@@ -2050,18 +2626,30 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void positionDock() {
+        if (dockHandle == null || root == null) return;
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
-        boolean left = prefs.getBoolean("dockLeft", false);
-        float yFrac = prefs.getFloat("dockY", 0.68f);
+        boolean left = dockLeftPref();
+        float yFrac = dockYPref();
+        int handleW = dockHandle.getWidth() > 0
+                ? dockHandle.getWidth() : dp(56);
+        int handleH = dockHandle.getHeight() > 0
+                ? dockHandle.getHeight() : dp(56);
+        ScreenFit.Insets safe = screenResult != null
+                ? screenResult.nativeSafePx
+                : new ScreenFit.Insets(insetLeft, insetTop,
+                        insetRight, insetBottom);
         lp.gravity = Gravity.TOP | Gravity.START;
-        lp.leftMargin = left ? insetLeft + dp(12)
-                : Math.max(insetLeft + dp(12),
-                        root.getWidth() - insetRight - dp(68));
-        lp.topMargin = clamp((int) (root.getHeight() * yFrac),
-                insetTop + dp(8),
-                Math.max(insetTop + dp(8),
-                        root.getHeight() - insetBottom - dp(64)));
+        // Avoid cutout/nav on the dock side + user edge distance.
+        lp.leftMargin = ScreenFit.dockLeftMargin(left, root.getWidth(),
+                handleW, safe, dp(screenFit.dockEdgeDp));
+        lp.topMargin = ScreenFit.avoidHingeTop(
+                ScreenFit.dockTopMargin(
+                        (int) (root.getHeight() * yFrac),
+                        root.getHeight(), handleH, safe,
+                        cornerRadiusPx, dp(8)),
+                handleH, hingeBand);
         dockHandle.setLayoutParams(lp);
+        positionEdgeStrip();
         positionPanel();
     }
 
@@ -2070,11 +2658,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 (FrameLayout.LayoutParams) dockHandle.getLayoutParams();
         boolean left = lp.leftMargin + dockHandle.getWidth() / 2
                 < root.getWidth() / 2;
-        final int target = left ? dp(12)
-                : Math.max(dp(12), root.getWidth() - dp(68));
-        prefs.edit().putBoolean("dockLeft", left)
-                .putFloat("dockY", root.getHeight() == 0 ? 0.68f
-                        : (float) lp.topMargin / root.getHeight())
+        ScreenFit.Insets safe = screenResult != null
+                ? screenResult.nativeSafePx
+                : new ScreenFit.Insets(insetLeft, insetTop,
+                        insetRight, insetBottom);
+        final int target = ScreenFit.dockLeftMargin(left,
+                root.getWidth(),
+                dockHandle.getWidth() > 0 ? dockHandle.getWidth()
+                        : dp(56),
+                safe, dp(screenFit.dockEdgeDp));
+        prefs.edit()
+                .putBoolean(screenOrientPrefix() + "dock_left", left)
+                .putFloat(screenOrientPrefix() + "dock_y",
+                        root.getHeight() == 0 ? 0.68f
+                                : (float) lp.topMargin / root.getHeight())
                 .apply();
         haptic(dockHandle, HapticFeedbackConstants.CLOCK_TICK);
         if (animationsEnabled() && lp.leftMargin != target) {
@@ -2125,10 +2722,27 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         pp.leftMargin = clamp(pp.leftMargin, insetLeft + dp(8),
                 Math.max(insetLeft + dp(8),
                         root.getWidth() - insetRight - dp(DOCK_PANEL_W) - dp(8)));
-        pp.topMargin = clamp(hp.topMargin + dockHandle.getHeight() - panelH,
-                insetTop + dp(8),
-                Math.max(insetTop + dp(8),
-                        root.getHeight() - insetBottom - panelH - dp(8)));
+        pp.topMargin = ScreenFit.avoidHingeTop(
+                clamp(hp.topMargin + dockHandle.getHeight() - panelH,
+                        insetTop + dp(8),
+                        Math.max(insetTop + dp(8),
+                                root.getHeight() - insetBottom - panelH
+                                        - dp(8))),
+                panelH, hingeBand);
+        pp.width = dp(DOCK_PANEL_W);
+        if (hingeBand != null && hingeBand[0] > 0) {
+            // Panel must not cross a vertical hinge band.
+            if (left) {
+                pp.width = Math.min(pp.width,
+                        Math.max(dp(140), hingeBand[0] - pp.leftMargin
+                                - dp(8)));
+            } else if (pp.leftMargin < hingeBand[2]) {
+                pp.leftMargin = hingeBand[2] + dp(8);
+                pp.width = Math.min(pp.width, Math.max(dp(140),
+                        root.getWidth() - insetRight - pp.leftMargin
+                                - dp(8)));
+            }
+        }
         dockPanel.setLayoutParams(pp);
     }
 
@@ -2257,6 +2871,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 + getString(loading ? R.string.dock_stop : R.string.dock_reload));
     }
 
+    /** Leave immersive for safe mode (dock button path). */
+    private void exitImmersive() {
+        if (screenFit.mode != ScreenFit.MODE_IMMERSIVE) return;
+        screenFit.mode = ScreenFit.MODE_SAFE;
+        saveScreenFit();
+        applyDisplayMode();
+        applyScreenFitLayout();
+        pushSafeAreaToPage(true);
+        applyDockMode();
+        log("screen-fit exit immersive -> safe");
+        Toast.makeText(this, R.string.screen_mode_safe,
+                Toast.LENGTH_SHORT).show();
+    }
+
     /** Dock visibility modes: 0 auto-hide, 1 always, 2 hidden. */
     private int dockMode() {
         return prefs.getInt("dockMode", 0);
@@ -2264,7 +2892,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void applyDockMode() {
         int mode = dockMode();
-        edgeStrip.setVisibility(mode == 2 ? View.VISIBLE : View.GONE);
+        // Edge strip is also the immersive edge-swipe exit path, so
+        // it stays armed in immersive even when the dock is shown.
+        edgeStrip.setVisibility(mode == 2
+                || screenFit.mode == ScreenFit.MODE_IMMERSIVE
+                ? View.VISIBLE : View.GONE);
         if (mode == 2 && !dockExpanded) {
             dockHandle.setVisibility(View.INVISIBLE);
         } else {
@@ -2276,12 +2908,26 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void scheduleFade() {
         if (fadeRunnable != null) handler.removeCallbacks(fadeRunnable);
-        if (dockMode() != 0) return;
+        boolean immersive = screenFit.mode == ScreenFit.MODE_IMMERSIVE;
+        boolean fade = dockMode() == 0
+                || (immersive && screenFit.dockAutoFade
+                        && dockMode() != 2);
+        if (!fade) return;
         fadeRunnable = () -> {
             if (dockExpanded) {
                 setDockExpanded(false);
             }
-            dockHandle.animate().alpha(0.35f).setDuration(400).start();
+            // Immersive: fade to 18%, never disappear, still tappable
+            // (touch restores 100% in the drag handler). Normal
+            // auto-hide keeps the 1.3 35% resting alpha.
+            float target = screenFit.mode == ScreenFit.MODE_IMMERSIVE
+                    ? 0.18f : 0.35f;
+            if (animationsEnabled()) {
+                dockHandle.animate().alpha(target)
+                        .setDuration(400).start();
+            } else {
+                dockHandle.setAlpha(target);
+            }
         };
         handler.postDelayed(fadeRunnable, dockExpanded ? 4000 : 3000);
     }
@@ -2830,6 +3476,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             return;
                         }
                         suspendedStore.removeForProfile(p.id);
+                        deleteScreenFitForProfile(p.id);
                         suspendedSignature = "";
                         log("profile deleted " + p.id);
                         if (profiles.list.isEmpty()) {
@@ -2955,6 +3602,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     R.string.dock_mode_changed, name),
                                     Toast.LENGTH_SHORT).show();
                         }),
+                new SheetItem("▣",
+                        getString(R.string.settings_screen_fit,
+                                getString(screenModeNameRes(screenFit.mode))),
+                        getString(R.string.settings_screen_fit_desc), false,
+                        this::showScreenFitSettings),
                 new SheetItem("↻", getString(R.string.settings_clear_cache),
                         getString(R.string.settings_clear_cache_desc), false,
                         () -> builder()
@@ -2996,6 +3648,596 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                         })
                                 .setNegativeButton(R.string.cancel, null)
                                 .show()));
+    }
+
+    private int screenModeNameRes(int mode) {
+        switch (ScreenFit.clampMode(mode)) {
+            case ScreenFit.MODE_IMMERSIVE:
+                return R.string.screen_mode_immersive;
+            case ScreenFit.MODE_FULL_STATUS:
+                return R.string.screen_mode_full_status;
+            default:
+                return R.string.screen_mode_safe;
+        }
+    }
+
+    private int screenModeDescRes(int mode) {
+        switch (ScreenFit.clampMode(mode)) {
+            case ScreenFit.MODE_IMMERSIVE:
+                return R.string.screen_mode_immersive_desc;
+            case ScreenFit.MODE_FULL_STATUS:
+                return R.string.screen_mode_full_status_desc;
+            default:
+                return R.string.screen_mode_safe_desc;
+        }
+    }
+
+    /**
+     * 1.4 显示适配 settings (spec sections 2-4): display-mode picker
+     * （安全区 default / 全屏沉浸 / 全屏+状态栏）, advanced intrusion
+     * switch gating negative margins, immersive dock-fade switch,
+     * four-side sliders with steppers （上/下 -32..+96, 左/右
+     * -24..+64) + dock offset (4..64), magnetic snap, double-tap
+     * zero, live preview behind the sheet, insets readout and
+     * reset-with-undo. Parameters are per profile, tuning per
+     * profile x orientation; the title names both.
+     */
+    private void showScreenFitSettings() {
+        LinearLayout col = sheetColumn();
+        final TextView title = text("", 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        col.addView(title, matchWrap(0, 0, 0, dp(4)));
+        TextView sub = text(getString(R.string.screen_fit_subtitle),
+                13, ink2());
+        sub.setLineSpacing(0, 1.25f);
+        col.addView(sub, matchWrap(0, 0, 0, dp(16)));
+
+        final TextView readout = text("", 12, ink2());
+        readout.setLineSpacing(0, 1.3f);
+        readout.setBackground(Glass.surface(glassSpec(18, false)));
+        readout.setPadding(dp(16), dp(12), dp(16), dp(12));
+
+        final Runnable[] refresh = new Runnable[1];
+        final LinearLayout modeCol = new LinearLayout(this);
+        modeCol.setOrientation(LinearLayout.VERTICAL);
+        col.addView(modeCol, matchWrap(0, 0, 0, dp(4)));
+
+        // Advanced switches: intrusion (negative margins) + fade.
+        final TextView intrusionRow = toggleRow();
+        intrusionRow.setOnClickListener(v -> {
+            screenFit.allowIntrusion = !screenFit.allowIntrusion;
+            if (!screenFit.allowIntrusion
+                    && screenFit.hasNegativePad()) {
+                screenFit.sanitized();
+                Toast.makeText(this,
+                        R.string.screen_intrusion_clamped,
+                        Toast.LENGTH_SHORT).show();
+            }
+            saveScreenFit();
+            applyScreenFitLayout();
+            log("screen-fit allowIntrusion="
+                    + screenFit.allowIntrusion);
+            refresh[0].run();
+        });
+        col.addView(intrusionRow, matchWrap(0, 0, 0, dp(8)));
+        final TextView fadeRow = toggleRow();
+        fadeRow.setOnClickListener(v -> {
+            screenFit.dockAutoFade = !screenFit.dockAutoFade;
+            saveScreenFit();
+            applyDockMode();
+            log("screen-fit dockAutoFade=" + screenFit.dockAutoFade);
+            refresh[0].run();
+        });
+        col.addView(fadeRow, matchWrap(0, 0, 0, dp(16)));
+
+        TextView tuneTitle = text(getString(R.string.screen_tune_title),
+                13, ink2());
+        tuneTitle.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        tuneTitle.setLetterSpacing(0.08f);
+        col.addView(tuneTitle, matchWrap(dp(4), 0, 0, dp(8)));
+
+        final TextView warning = text(
+                "⚠ " + getString(R.string.screen_intrusion_warning),
+                13, dangerText());
+        warning.setPadding(dp(4), dp(4), dp(4), dp(8));
+        warning.setVisibility(View.GONE);
+        col.addView(warning, matchWrap(0, 0, 0, 0));
+
+        final SeekBar[] bars = new SeekBar[5];
+        final TextView[] valueLabels = new TextView[5];
+        final int[] labelRes = {
+                R.string.screen_pad_left, R.string.screen_pad_top,
+                R.string.screen_pad_right, R.string.screen_pad_bottom,
+                R.string.screen_dock_edge};
+        for (int i = 0; i < 5; i++) {
+            final int idx = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView label = text(getString(labelRes[i]), 14, ink());
+            label.setMinHeight(dp(48));
+            label.setGravity(Gravity.CENTER_VERTICAL);
+            final long[] lastTap = {0};
+            label.setOnClickListener(v -> {
+                long now = System.currentTimeMillis();
+                if (now - lastTap[0] < 350) {
+                    setScreenSliderValue(idx,
+                            idx == 4 ? ScreenFit.DEFAULT_DOCK_EDGE_DP
+                                    : 0);
+                    saveScreenFit();
+                    applyScreenFitLayout();
+                    refresh[0].run();
+                }
+                lastTap[0] = now;
+            });
+            row.addView(label, new LinearLayout.LayoutParams(
+                    dp(92), ViewGroup.LayoutParams.WRAP_CONTENT));
+            Button minus = stepperButton("−", labelRes[i], -1);
+            minus.setOnClickListener(v -> {
+                setScreenSliderValue(idx, screenSliderValue(idx) - 1);
+                saveScreenFit();
+                applyScreenFitLayout();
+                refresh[0].run();
+            });
+            row.addView(minus, new LinearLayout.LayoutParams(
+                    dp(44), dp(48)));
+            SeekBar bar = new SeekBar(this);
+            bar.setMinimumHeight(dp(48));
+            bar.setOnSeekBarChangeListener(
+                    new SeekBar.OnSeekBarChangeListener() {
+                        @Override
+                        public void onProgressChanged(SeekBar seekBar,
+                                                      int progress,
+                                                      boolean fromUser) {
+                            if (!fromUser) return;
+                            setScreenSliderValue(idx,
+                                    progress + sliderMin(idx));
+                            saveScreenFit();
+                            // Live preview: layout + dock + CSS
+                            // vars update while the finger is down;
+                            // the WebView itself is never reloaded.
+                            applyScreenFitLayout();
+                            screenRefreshLight = true;
+                            refresh[0].run();
+                            screenRefreshLight = false;
+                        }
+
+                        @Override
+                        public void onStartTrackingTouch(SeekBar seekBar) {
+                        }
+
+                        @Override
+                        public void onStopTrackingTouch(SeekBar seekBar) {
+                            if (idx < 4) {
+                                int snapped = ScreenFit.snapPadDp(
+                                        screenSliderValue(idx),
+                                        idx == 1 || idx == 3);
+                                if (snapped != screenSliderValue(idx)) {
+                                    setScreenSliderValue(idx, snapped);
+                                    saveScreenFit();
+                                    applyScreenFitLayout();
+                                    refresh[0].run();
+                                }
+                            }
+                            log("screen-fit slider " + idx + "="
+                                    + screenSliderValue(idx) + "dp");
+                        }
+                    });
+            final long[] lastDown = {0};
+            bar.setOnTouchListener((v, e) -> {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastDown[0] < 300) {
+                        setScreenSliderValue(idx,
+                                idx == 4
+                                        ? ScreenFit.DEFAULT_DOCK_EDGE_DP
+                                        : 0);
+                        saveScreenFit();
+                        applyScreenFitLayout();
+                        refresh[0].run();
+                    }
+                    lastDown[0] = now;
+                }
+                return false;
+            });
+            row.addView(bar, new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button plus = stepperButton("+", labelRes[i], 1);
+            plus.setOnClickListener(v -> {
+                setScreenSliderValue(idx, screenSliderValue(idx) + 1);
+                saveScreenFit();
+                applyScreenFitLayout();
+                refresh[0].run();
+            });
+            row.addView(plus, new LinearLayout.LayoutParams(
+                    dp(44), dp(48)));
+            TextView value = text("", 13, accentText());
+            value.setGravity(Gravity.END);
+            row.addView(value, new LinearLayout.LayoutParams(
+                    dp(60), ViewGroup.LayoutParams.WRAP_CONTENT));
+            bars[i] = bar;
+            valueLabels[i] = value;
+            col.addView(row, matchWrap(0, 0, 0, dp(2)));
+        }
+
+        col.addView(readout, matchWrap(0, dp(12), 0, dp(12)));
+
+        Button reset = bigButton(getString(R.string.screen_reset),
+                false);
+        reset.setOnClickListener(v -> {
+            final ScreenFit.Settings before = screenFit.copy();
+            screenFit = new ScreenFit.Settings();
+            saveScreenFit();
+            applyDisplayMode();
+            applyScreenFitLayout();
+            applyDockMode();
+            log("screen-fit reset to defaults");
+            refresh[0].run();
+            if (screenDialog != null && screenDialog.isShowing()) {
+                screenDialog.dismiss();
+            }
+            showUndoBar(() -> {
+                screenFit = before;
+                saveScreenFit();
+                applyDisplayMode();
+                applyScreenFitLayout();
+                applyDockMode();
+                if (screenDialog != null && screenDialog.isShowing()
+                        && screenDialogRefresh != null) {
+                    screenDialogRefresh.run();
+                }
+                log("screen-fit reset undone");
+            });
+        });
+        col.addView(reset, matchWrap(0, 0, 0, dp(8)));
+
+        refresh[0] = () -> {
+            if (!screenRefreshLight) {
+            title.setText(getString(R.string.screen_fit_title_profile,
+                    displayName(current),
+                    getString(screenLandscape
+                            ? R.string.screen_landscape
+                            : R.string.screen_portrait)));
+            modeCol.removeAllViews();
+            // Spec order: safe (default), fullscreen+status
+            // (recommended), immersive.
+            int[] order = {ScreenFit.MODE_SAFE,
+                    ScreenFit.MODE_FULL_STATUS,
+                    ScreenFit.MODE_IMMERSIVE};
+            for (int mode : order) {
+                final int m = mode;
+                boolean selected = screenFit.mode == m;
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setBackground(Glass.button(
+                        glassSpec(18, selected),
+                        darkMode ? Color.argb(80, 255, 255, 255)
+                                : Color.argb(60, 60, 90, 180)));
+                row.setElevation(dp(3));
+                row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                row.setMinimumHeight(dp(56));
+                row.setClickable(true);
+                row.setFocusable(true);
+                row.setContentDescription(
+                        getString(screenModeNameRes(m)) + "，"
+                                + getString(screenModeDescRes(m)));
+                TextView radio = text(selected ? "●" : "○", 16,
+                        selected ? accentText() : ink2());
+                radio.setGravity(Gravity.CENTER);
+                radio.setImportantForAccessibility(
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                row.addView(radio, new LinearLayout.LayoutParams(
+                        dp(32), ViewGroup.LayoutParams.WRAP_CONTENT));
+                LinearLayout texts = new LinearLayout(this);
+                texts.setOrientation(LinearLayout.VERTICAL);
+                TextView t = text(getString(screenModeNameRes(m))
+                        + (m == ScreenFit.MODE_FULL_STATUS
+                                ? " · " + getString(
+                                        R.string.screen_recommended)
+                                : ""), 15, ink());
+                t.setTypeface(Typeface.create(selected
+                        ? "sans-serif" : "sans-serif-medium",
+                        selected ? Typeface.BOLD : Typeface.NORMAL));
+                texts.addView(t, matchWrap(0, 0, 0, dp(2)));
+                TextView d = text(getString(screenModeDescRes(m)), 13,
+                        ink2());
+                d.setMaxLines(2);
+                texts.addView(d, matchWrap(0, 0, 0, 0));
+                row.addView(texts, new LinearLayout.LayoutParams(0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                row.setOnClickListener(v -> {
+                    if (screenFit.mode == m) return;
+                    screenFit.mode = m;
+                    saveScreenFit();
+                    applyDisplayMode();
+                    applyScreenFitLayout();
+                    applyDockMode();
+                    pushSafeAreaToPage(true);
+                    log("screen-fit mode=" + ScreenFit.modeKey(m)
+                            + " profile=" + current.id
+                            + " orient=" + (screenLandscape
+                            ? "landscape" : "portrait"));
+                    refresh[0].run();
+                    if (m == ScreenFit.MODE_IMMERSIVE) {
+                        maybeShowImmersiveHint();
+                    }
+                });
+                installPressScale(row);
+                modeCol.addView(row, matchWrap(0, 0, 0, dp(8)));
+            }
+            }
+            intrusionRow.setText((screenFit.allowIntrusion
+                    ? "● " : "○ ")
+                    + getString(R.string.screen_allow_intrusion));
+            intrusionRow.setContentDescription(
+                    getString(R.string.screen_allow_intrusion) + "，"
+                            + getString(screenFit.allowIntrusion
+                            ? R.string.screen_on
+                            : R.string.screen_off));
+            fadeRow.setText((screenFit.dockAutoFade ? "● " : "○ ")
+                    + getString(R.string.screen_dock_auto_fade));
+            fadeRow.setContentDescription(
+                    getString(R.string.screen_dock_auto_fade) + "，"
+                            + getString(screenFit.dockAutoFade
+                            ? R.string.screen_on
+                            : R.string.screen_off));
+            warning.setVisibility(screenFit.hasNegativePad()
+                    ? View.VISIBLE : View.GONE);
+            for (int i = 0; i < 5; i++) {
+                int v = screenSliderValue(i);
+                int min = sliderMin(i);
+                bars[i].setMax(sliderMax(i) - min);
+                int progress = v - min;
+                if (bars[i].getProgress() != progress) {
+                    bars[i].setProgress(progress);
+                }
+                boolean warn = v < 0;
+                bars[i].setProgressTintList(ColorStateList.valueOf(
+                        warn ? dangerText()
+                                : darkMode ? mint()
+                                : Color.rgb(11, 122, 92)));
+                bars[i].setThumbTintList(ColorStateList.valueOf(
+                        warn ? dangerText()
+                                : darkMode ? cream()
+                                : Color.rgb(138, 109, 0)));
+                bars[i].setContentDescription(
+                        getString(labelRes[i]) + "，"
+                                + getString(R.string.screen_dp_value, v));
+                valueLabels[i].setText(getString(
+                        R.string.screen_dp_value, v));
+                valueLabels[i].setTextColor(warn ? dangerText()
+                        : accentText());
+            }
+            readout.setText(screenReadoutText());
+        };
+        refresh[0].run();
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        AlertDialog dialog = builder().setView(scroll)
+                .setPositiveButton(R.string.screen_done, null)
+                .create();
+        screenDialog = dialog;
+        screenDialogRefresh = refresh[0];
+        dialog.setOnDismissListener(d -> {
+            if (screenDialog == dialog) {
+                screenDialog = null;
+                screenDialogRefresh = null;
+            }
+        });
+        dialog.show();
+        // Bottom sheet with light dim so the live preview (page /
+        // guide / dock behind) stays visible while tuning. On a
+        // vertical-hinge foldable the sheet stays in the left pane.
+        try {
+            android.view.Window w = dialog.getWindow();
+            if (w != null) {
+                boolean hingeLeft = hingeBand != null
+                        && hingeBand[0] > 0;
+                w.setGravity(Gravity.BOTTOM
+                        | (hingeLeft ? Gravity.START : Gravity.CENTER));
+                w.setDimAmount(0.25f);
+                int maxH = root.getHeight() > 0
+                        ? (int) (root.getHeight() * 0.82f)
+                        : ViewGroup.LayoutParams.WRAP_CONTENT;
+                int width = hingeLeft
+                        ? Math.max(dp(300), hingeBand[0] - dp(16))
+                        : ViewGroup.LayoutParams.MATCH_PARENT;
+                w.setLayout(width, maxH);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private TextView toggleRow() {
+        TextView row = text("", 15, ink());
+        row.setBackground(Glass.button(glassSpec(18, false),
+                darkMode ? Color.argb(80, 255, 255, 255)
+                        : Color.argb(60, 60, 90, 180)));
+        row.setPadding(dp(16), dp(14), dp(16), dp(14));
+        row.setMinHeight(dp(56));
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setClickable(true);
+        row.setFocusable(true);
+        installPressScale(row);
+        return row;
+    }
+
+    private Button stepperButton(String glyph, int labelRes, int dir) {
+        Button b = new Button(this);
+        b.setText(glyph);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        b.setTextColor(ink());
+        b.setAllCaps(false);
+        b.setBackground(Glass.button(glassSpec(14, false),
+                darkMode ? Color.argb(80, 255, 255, 255)
+                        : Color.argb(60, 60, 90, 180)));
+        b.setContentDescription(getString(labelRes) + " "
+                + getString(dir > 0 ? R.string.screen_step_up
+                        : R.string.screen_step_down));
+        installPressScale(b);
+        return b;
+    }
+
+    private int sliderMin(int idx) {
+        switch (idx) {
+            case 0:
+            case 2:
+                return screenFit.allowIntrusion
+                        ? ScreenFit.MIN_PAD_HORIZONTAL_DP : 0;
+            case 1:
+            case 3:
+                return screenFit.allowIntrusion
+                        ? ScreenFit.MIN_PAD_VERTICAL_DP : 0;
+            default:
+                return ScreenFit.MIN_DOCK_EDGE_DP;
+        }
+    }
+
+    private int sliderMax(int idx) {
+        switch (idx) {
+            case 0:
+            case 2:
+                return ScreenFit.MAX_PAD_HORIZONTAL_DP;
+            case 1:
+            case 3:
+                return ScreenFit.MAX_PAD_VERTICAL_DP;
+            default:
+                return ScreenFit.MAX_DOCK_EDGE_DP;
+        }
+    }
+
+    /** First immersive entry: one-time occlusion/exit hint with a
+     *  "don't show again" checkbox, remembered globally. */
+    private void maybeShowImmersiveHint() {
+        if (prefs.getBoolean("screen_immersive_hint_done", false)) {
+            return;
+        }
+        CheckBox check = new CheckBox(this);
+        check.setText(R.string.screen_hint_never);
+        check.setTextColor(ink());
+        check.setMinHeight(dp(48));
+        LinearLayout wrap = new LinearLayout(this);
+        wrap.setOrientation(LinearLayout.VERTICAL);
+        wrap.setPadding(dp(20), dp(12), dp(20), dp(4));
+        wrap.addView(check);
+        builder().setMessage(R.string.screen_immersive_hint)
+                .setView(wrap)
+                .setPositiveButton(R.string.ok, (d, i) -> {
+                    if (check.isChecked()) {
+                        prefs.edit().putBoolean(
+                                "screen_immersive_hint_done", true)
+                                .apply();
+                    }
+                })
+                .show();
+    }
+
+    /** Glass undo bar (5s) for reset-to-defaults. */
+    private void showUndoBar(final Runnable undo) {
+        if (undoBar != null) {
+            root.removeView(undoBar);
+            undoBar = null;
+        }
+        if (undoDismiss != null) handler.removeCallbacks(undoDismiss);
+        undoBar = new LinearLayout(this);
+        undoBar.setOrientation(LinearLayout.HORIZONTAL);
+        undoBar.setGravity(Gravity.CENTER_VERTICAL);
+        undoBar.setBackground(Glass.surface(glassSpec(18, true)));
+        undoBar.setElevation(dp(20));
+        undoBar.setPadding(dp(16), dp(8), dp(8), dp(8));
+        TextView label = text(getString(R.string.screen_reset_done),
+                14, ink());
+        undoBar.addView(label, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button btn = new Button(this);
+        btn.setText(R.string.screen_undo);
+        btn.setTextColor(accentText());
+        btn.setAllCaps(false);
+        btn.setMinHeight(dp(48));
+        btn.setBackgroundColor(Color.TRANSPARENT);
+        btn.setOnClickListener(v -> {
+            if (undoBar != null) {
+                root.removeView(undoBar);
+                undoBar = null;
+            }
+            undo.run();
+        });
+        undoBar.addView(btn);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.BOTTOM;
+        lp.leftMargin = dp(20) + insetLeft;
+        lp.rightMargin = dp(20) + insetRight;
+        lp.bottomMargin = dp(16) + insetBottom;
+        root.addView(undoBar, lp);
+        undoDismiss = () -> {
+            if (undoBar != null) {
+                root.removeView(undoBar);
+                undoBar = null;
+            }
+        };
+        handler.postDelayed(undoDismiss, 5000);
+    }
+
+    private int screenSliderValue(int idx) {
+        switch (idx) {
+            case 0:
+                return screenFit.padLeftDp;
+            case 1:
+                return screenFit.padTopDp;
+            case 2:
+                return screenFit.padRightDp;
+            case 3:
+                return screenFit.padBottomDp;
+            default:
+                return screenFit.dockEdgeDp;
+        }
+    }
+
+    private void setScreenSliderValue(int idx, int dpValue) {
+        switch (idx) {
+            case 0:
+                screenFit.padLeftDp = dpValue;
+                break;
+            case 1:
+                screenFit.padTopDp = dpValue;
+                break;
+            case 2:
+                screenFit.padRightDp = dpValue;
+                break;
+            case 3:
+                screenFit.padBottomDp = dpValue;
+                break;
+            default:
+                screenFit.dockEdgeDp = dpValue;
+                break;
+        }
+        screenFit.sanitized();
+    }
+
+    /** Live readout of raw insets + computed CSS vars (dp), so the
+     *  user/community testers can verify cutout/gesture handling on
+     *  their exact device and screenshot it into a bug report. */
+    private String screenReadoutText() {
+        float density = getResources().getDisplayMetrics().density;
+        ScreenFit.Result r = screenResult;
+        return getString(R.string.screen_readout,
+                Math.round(rawStatus.top / density),
+                Math.round(rawNav.bottom / density),
+                Math.round(rawCutout.left / density),
+                Math.round(rawCutout.top / density),
+                Math.round(rawCutout.right / density),
+                Math.round(rawCutout.bottom / density),
+                Math.round(rawGesture.bottom / density),
+                Math.round(cornerRadiusPx / density),
+                r == null ? 0 : r.cssLeftDp,
+                r == null ? 0 : r.cssTopDp,
+                r == null ? 0 : r.cssRightDp,
+                r == null ? 0 : r.cssBottomDp);
     }
 
     private void showAbout() {
@@ -4094,20 +5336,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (destroyed || getWindow() == null) return;
         Integer parsed = parseCssColor(color);
         if (parsed == null) return;
+        lastThemeColor = parsed;
         try {
-            getWindow().setStatusBarColor(parsed);
-            boolean lightBar = luminance(parsed) > 0.6f;
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.view.WindowInsetsController controller =
-                        getWindow().getInsetsController();
-                if (controller != null) {
-                    controller.setSystemBarsAppearance(
-                            lightBar ? android.view.WindowInsetsController
-                                    .APPEARANCE_LIGHT_STATUS_BARS : 0,
-                            android.view.WindowInsetsController
-                                    .APPEARANCE_LIGHT_STATUS_BARS);
-                }
+            if (screenFit.mode != ScreenFit.MODE_IMMERSIVE) {
+                getWindow().setStatusBarColor(parsed);
             }
+            applyBarAppearance();
         } catch (Throwable ignored) {
         }
     }
@@ -4451,6 +5685,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             view.evaluateJavascript(INJECTED_JS, null);
         } catch (Throwable ignored) {
         }
+        // Exact native safe-area vars on top of the env() fallback.
+        pushSafeAreaToPage(true);
     }
 
     /**
@@ -4465,16 +5701,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             "(function(){"
             + "if(window.__shellInjected)return;window.__shellInjected=true;"
             + "function bridge(){return window.shellBridge;}"
-            + "function viewport(){try{if(document.head&&!document.querySelector('meta[name=\"viewport\"]')){"
-            + "var m=document.createElement('meta');m.name='viewport';"
+            + "function viewport(){try{var m=document.querySelector('meta[name=\"viewport\"]');"
+            + "if(!m&&document.head){m=document.createElement('meta');m.name='viewport';"
             + "m.content='width=device-width, initial-scale=1, viewport-fit=cover';"
-            + "document.head.appendChild(m);}}catch(e){}}"
+            + "document.head.appendChild(m);}"
+            + "else if(m&&m.content.indexOf('viewport-fit')<0){"
+            + "m.content=m.content+', viewport-fit=cover';}}catch(e){}}"
             + "viewport();"
             + "try{document.addEventListener('DOMContentLoaded',viewport);}catch(e){}"
-            + "try{var st=document.createElement('style');st.textContent="
-            + "':root{--shell-safe-top:env(safe-area-inset-top);--shell-safe-bottom:env(safe-area-inset-bottom);"
-            + "--shell-safe-left:env(safe-area-inset-left);--shell-safe-right:env(safe-area-inset-right);}';"
-            + "(document.head||document.documentElement).appendChild(st);}catch(e){}"
+            + "try{if(!document.getElementById('stardock-safe-vars')){"
+            + "var st=document.createElement('style');st.id='stardock-safe-vars';st.textContent="
+            + "':root{--shell-safe-top:env(safe-area-inset-top,0px);--shell-safe-bottom:env(safe-area-inset-bottom,0px);"
+            + "--shell-safe-left:env(safe-area-inset-left,0px);--shell-safe-right:env(safe-area-inset-right,0px);"
+            + "--stardock-safe-top:env(safe-area-inset-top,0px);--stardock-safe-bottom:env(safe-area-inset-bottom,0px);"
+            + "--stardock-safe-left:env(safe-area-inset-left,0px);--stardock-safe-right:env(safe-area-inset-right,0px);}';"
+            + "(document.head||document.documentElement).appendChild(st);}}catch(e){}"
             + "try{if(!navigator.share){navigator.share=function(d){d=d||{};"
             + "bridge().share(d.title||document.title||'',d.text||'',d.url||location.href);"
             + "return Promise.resolve();};}}catch(e){}"

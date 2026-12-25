@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v3.4.1 static checks: perf tiers, suspended preview + expand/collapse, compat fixes."""
+"""v3.5 static checks: perf tiers, suspended preview + expand/collapse, compat fixes."""
 import plistlib, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,7 +12,7 @@ fails=[]
 def check(cond,msg):
     print(('OK   ' if cond else 'FAIL ')+msg)
     if not cond: fails.append(msg)
-check(info['CFBundleShortVersionString']=='3.4.1' and info['CFBundleVersion']=='341','version 3.4.1 (341)')
+check(info['CFBundleShortVersionString']=='3.5' and info['CFBundleVersion']=="350",'version 3.5 (350)')
 check(info['CFBundleIdentifier']=='com.mystar.htmlshell','Bundle ID unchanged')
 for token,msg in [
  ('takeSnapshotWithConfiguration','suspended snapshot via takeSnapshot'),

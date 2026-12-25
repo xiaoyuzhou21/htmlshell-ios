@@ -1,4 +1,9 @@
-// 星坞 StarDock v3.4.1 — HTML runner shell
+// 星坞 StarDock v3.5 — HTML runner shell
+// v3.5 屏幕适配：安全区/沉浸全屏/全屏+状态栏三模式（旧状态栏+全屏铺满
+// 双开关自动迁移）、四边边距/顶部底部避让/悬浮坞距边缘/大屏最大宽度
+// 微调（滑杆+数值+实时预览+恢复默认）、全局或按配置独立保存、灵动岛/
+// 刘海/Home 指示条避让、横竖屏与 iPad 尺寸类布局、viewport-fit=cover 与
+// --stardock-* CSS 变量/事件把模式与四边 inset 传给网页。
 // v3.4.1 小版：主界面挂起预览区可展开/收起（状态持久化，默认展开）
 // v3.4 性能+兼容+交互精修：玻璃按设备/发热/低电量/降低透明度自动分档
 // （设置可手动覆盖）、阴影路径与图层瘦身、符号/颜色缓存、共享
@@ -1876,6 +1881,13 @@ typedef NS_ENUM(NSInteger, DockMode) {
 typedef NS_ENUM(NSInteger, DockState) {
     DockStateExpanded, DockStateBright, DockStateFaded, DockStateAllHidden,
 };
+// v3.5 display modes. Safe: web frame = safe area (avoids Dynamic
+// Island / notch / home indicator). Immersive: full bounds, status
+// bar hidden + home indicator auto-hides. FullStatus: full bounds
+// with the status bar kept.
+typedef NS_ENUM(NSInteger, ScreenMode) {
+    ScreenModeSafe = 0, ScreenModeImmersive = 1, ScreenModeFullStatus = 2,
+};
 
 @interface ShellViewController : UIViewController <
     WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
@@ -1915,6 +1927,8 @@ typedef NS_ENUM(NSInteger, DockState) {
 @property (nonatomic, strong) UIView *findBar;
 @property (nonatomic, strong) UITextField *findField;
 @property (nonatomic, strong) UILabel *domainPill;
+@property (nonatomic, strong) UIButton *exitImmersiveButton;
+@property (nonatomic, strong) UIView *statusScrim;
 @property (nonatomic, strong) UIView *suspendedBar;
 @property (nonatomic, strong) UIScrollView *suspendedScroll;
 @property (nonatomic, strong) UILabel *suspendedTitleLabel;
@@ -1972,6 +1986,16 @@ typedef NS_ENUM(NSInteger, DockState) {
 - (void)showToast:(NSString *)text success:(BOOL)success;
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message;
 - (void)applyDockSettings;
+// v3.5 screen adaptation: per profile x orientation (spec §4).
+// Flat dict: mode/allowIntrusion/dockAutoFade (per profile) +
+// insetTop/Bottom/Left/Right/dockEdge/maxWidth (per orientation).
+- (NSDictionary *)effectiveScreenSettings;
+- (NSDictionary *)effectiveScreenSettingsForLandscape:(BOOL)landscape;
+- (void)saveScreenSettings:(NSDictionary *)settings forLandscape:(BOOL)landscape;
+- (void)applyScreenSettingsToAllProfiles;
+- (void)applyScreenSettings;
+- (void)applyScreenSettingsAnimated:(BOOL)animated;
+- (void)exitImmersive;
 - (void)markPendingTeachLight;
 - (void)applyDesktopUA;
 - (void)applySchemeSettings;
@@ -2014,6 +2038,151 @@ static NSString * const kSuspendedExpanded = @"ui.suspendedExpanded";
 // v3.4.1 suspended-section geometry (see installSuspendedBar).
 static const CGFloat kSuspendedHeaderHeight = 44; // >=44pt touch row
 static const CGFloat kSuspendedCardsHeight = 142; // 136pt card + margins
+
+// v3.5 screen adaptation storage (spec §3/§4). Per profile:
+//   screen.profiles[pid] = {mode, allowIntrusion, dockAutoFade,
+//     portrait:{insetTop,insetBottom,insetLeft,insetRight,dockEdge,maxWidth},
+//     landscape:{...}}
+// Mode is shared across orientations; fine-tuning is separate.
+// A profile with no entry (newly created/imported) gets the global
+// default: safe mode + zero insets -- it never inherits another
+// profile's immersive mode. Existing profiles are seeded once at
+// upgrade from the legacy status-bar/full-bleed switches so their
+// display does not change. Ranges: top/bottom -32..+96,
+// left/right -24..+64 (negatives only with allowIntrusion),
+// dockEdge 4..64 (default 12 from the safe-area edge).
+static NSString * const kScreenProfiles = @"screen.profiles";
+static NSString * const kScreenMigrated = @"screen.migratedV35";
+static NSString * const kScreenImmersiveHintShown = @"screen.immersiveHintShown";
+// Interim v3.5 keys (pre-spec build); read once during migration.
+static NSString * const kScreenGlobal = @"screen.global";
+static NSString * const kScreenPerProfile = @"screen.perProfile";
+static CGFloat HSClamp(CGFloat v, CGFloat lo, CGFloat hi) {
+    return MAX(lo, MIN(hi, v));
+}
+static NSNumber *HSNum(id v, double fallback) {
+    return [v isKindOfClass:NSNumber.class] ? v : @(fallback);
+}
+static NSDictionary *HSScreenOrientationSanitized(NSDictionary *raw, BOOL allowIntrusion) {
+    if (![raw isKindOfClass:NSDictionary.class]) raw = @{};
+    CGFloat minTB = allowIntrusion ? -32 : 0;
+    CGFloat minLR = allowIntrusion ? -24 : 0;
+    return @{
+        @"insetTop": @(HSClamp(HSNum(raw[@"insetTop"], 0).doubleValue, minTB, 96)),
+        @"insetBottom": @(HSClamp(HSNum(raw[@"insetBottom"], 0).doubleValue, minTB, 96)),
+        @"insetLeft": @(HSClamp(HSNum(raw[@"insetLeft"], 0).doubleValue, minLR, 64)),
+        @"insetRight": @(HSClamp(HSNum(raw[@"insetRight"], 0).doubleValue, minLR, 64)),
+        @"dockEdge": @(HSClamp(HSNum(raw[@"dockEdge"], 12).doubleValue, 4, 64)),
+        @"maxWidth": @(HSClamp(HSNum(raw[@"maxWidth"], 1100).doubleValue, 640, 1600)),
+    };
+}
+static NSDictionary *HSScreenEntrySanitized(NSDictionary *raw) {
+    if (![raw isKindOfClass:NSDictionary.class]) raw = @{};
+    BOOL allow = [raw[@"allowIntrusion"] boolValue];
+    return @{
+        @"mode": @(MAX(0, MIN(2, HSNum(raw[@"mode"], 0).integerValue))),
+        @"allowIntrusion": @(allow),
+        @"dockAutoFade": raw[@"dockAutoFade"] ? @([raw[@"dockAutoFade"] boolValue]) : @YES,
+        @"portrait": HSScreenOrientationSanitized(raw[@"portrait"], allow),
+        @"landscape": HSScreenOrientationSanitized(raw[@"landscape"], allow),
+    };
+}
+static NSInteger HSScreenMigratedMode(void) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    BOOL full = [d boolForKey:kFullBleed];
+    BOOL status = [d boolForKey:kStatusBarVisible];
+    if (full) return status ? ScreenModeFullStatus : ScreenModeImmersive;
+    return status ? ScreenModeSafe : ScreenModeImmersive;
+}
+// Seed every pre-existing profile once (upgrade), from interim
+// per-profile/global dicts if present, else the legacy switches.
+static void HSScreenMigrateExistingProfiles(NSArray<NSString *> *profileIDs) {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    if ([d boolForKey:kScreenMigrated]) return;
+    NSMutableDictionary *all = [[d dictionaryForKey:kScreenProfiles] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSDictionary *interimPer = [d dictionaryForKey:kScreenPerProfile];
+    NSDictionary *interimGlobal = [d dictionaryForKey:kScreenGlobal];
+    for (NSString *pid in profileIDs) {
+        if (!pid.length || all[pid]) continue;
+        NSDictionary *flat = [interimPer[pid] isKindOfClass:NSDictionary.class]
+            ? interimPer[pid] : interimGlobal;
+        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+        if ([flat isKindOfClass:NSDictionary.class]) {
+            entry[@"mode"] = HSNum(flat[@"mode"], HSScreenMigratedMode());
+            NSDictionary *orient = @{
+                @"insetTop": HSNum(flat[@"insetTop"], 0),
+                @"insetBottom": HSNum(flat[@"insetBottom"], 0),
+                @"insetLeft": HSNum(flat[@"insetLeft"], 0),
+                @"insetRight": HSNum(flat[@"insetRight"], 0),
+                @"dockEdge": HSNum(flat[@"dockEdge"], 12),
+                @"maxWidth": HSNum(flat[@"maxWidth"], 1100)};
+            entry[@"portrait"] = orient;
+            entry[@"landscape"] = orient;
+        } else {
+            entry[@"mode"] = @(HSScreenMigratedMode());
+        }
+        all[pid] = HSScreenEntrySanitized(entry);
+    }
+    [d setObject:all forKey:kScreenProfiles];
+    [d setBool:YES forKey:kScreenMigrated];
+}
+static NSDictionary *HSScreenEntryForProfile(NSString *pid) {
+    NSDictionary *all = [NSUserDefaults.standardUserDefaults
+        dictionaryForKey:kScreenProfiles];
+    NSDictionary *raw = pid.length && [all[pid] isKindOfClass:NSDictionary.class]
+        ? all[pid] : nil;
+    return HSScreenEntrySanitized(raw); // no entry -> safe + zeros
+}
+static NSDictionary *HSScreenEffectiveSettings(NSString *pid, BOOL landscape) {
+    NSDictionary *entry = HSScreenEntryForProfile(pid);
+    NSMutableDictionary *flat = [entry[landscape ? @"landscape" : @"portrait"]
+        mutableCopy];
+    flat[@"mode"] = entry[@"mode"];
+    flat[@"allowIntrusion"] = entry[@"allowIntrusion"];
+    flat[@"dockAutoFade"] = entry[@"dockAutoFade"];
+    return flat;
+}
+static void HSScreenSaveSettings(NSDictionary *flat, NSString *pid, BOOL landscape) {
+    if (!pid.length) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all = [[d dictionaryForKey:kScreenProfiles] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSMutableDictionary *entry = [HSScreenEntryForProfile(pid) mutableCopy];
+    entry[@"mode"] = HSNum(flat[@"mode"], 0);
+    entry[@"allowIntrusion"] = @([flat[@"allowIntrusion"] boolValue]);
+    entry[@"dockAutoFade"] = flat[@"dockAutoFade"]
+        ? @([flat[@"dockAutoFade"] boolValue]) : @YES;
+    entry[landscape ? @"landscape" : @"portrait"] = @{
+        @"insetTop": HSNum(flat[@"insetTop"], 0),
+        @"insetBottom": HSNum(flat[@"insetBottom"], 0),
+        @"insetLeft": HSNum(flat[@"insetLeft"], 0),
+        @"insetRight": HSNum(flat[@"insetRight"], 0),
+        @"dockEdge": HSNum(flat[@"dockEdge"], 12),
+        @"maxWidth": HSNum(flat[@"maxWidth"], 1100)};
+    all[pid] = HSScreenEntrySanitized(entry);
+    [d setObject:all forKey:kScreenProfiles];
+    // Keep legacy switches in sync for a possible downgrade.
+    NSInteger mode = [entry[@"mode"] integerValue];
+    [d setBool:mode != ScreenModeSafe forKey:kFullBleed];
+    [d setBool:mode != ScreenModeImmersive forKey:kStatusBarVisible];
+}
+static void HSScreenDeleteProfile(NSString *pid) {
+    if (!pid.length) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all = [[d dictionaryForKey:kScreenProfiles] mutableCopy];
+    if (!all) return;
+    [all removeObjectForKey:pid];
+    [d setObject:all forKey:kScreenProfiles];
+}
+static void HSScreenCopyProfile(NSString *src, NSString *dst) {
+    if (!src.length || !dst.length) return;
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *all = [[d dictionaryForKey:kScreenProfiles] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    all[dst] = HSScreenEntryForProfile(src);
+    [d setObject:all forKey:kScreenProfiles];
+}
 
 static void HSRegisterDefaults(void) {
     [NSUserDefaults.standardUserDefaults registerDefaults:@{
@@ -2073,12 +2242,76 @@ static void HSRegisterDefaults(void) {
     NSUInteger _suspendedCount; // for header title / a11y label
     BOOL _suspendedToggleAnimating; // refresh must not snap mid-spring
     NSInteger _suspendedToggleGeneration; // stale spring completions
+    NSString *_lastScreenSignature; // dedupe CSS-var pushes to page
 }
 
 #pragma mark Status bar / orientation
 
+- (BOOL)isLandscapeNow {
+    return self.view.bounds.size.width > self.view.bounds.size.height;
+}
+- (NSDictionary *)effectiveScreenSettings {
+    return HSScreenEffectiveSettings(self.currentProfileID, [self isLandscapeNow]);
+}
+- (NSDictionary *)effectiveScreenSettingsForLandscape:(BOOL)landscape {
+    return HSScreenEffectiveSettings(self.currentProfileID, landscape);
+}
+- (void)saveScreenSettings:(NSDictionary *)settings forLandscape:(BOOL)landscape {
+    HSScreenSaveSettings(settings, self.currentProfileID, landscape);
+}
+- (void)applyScreenSettingsToAllProfiles {
+    NSDictionary *entry = HSScreenEntryForProfile(self.currentProfileID);
+    for (NSDictionary *p in self.profiles) {
+        if ([p[@"id"] isKindOfClass:NSString.class]) {
+            HSScreenCopyProfile(self.currentProfileID, p[@"id"]);
+        }
+    }
+    (void)entry;
+    [self applyScreenSettings];
+}
+- (ScreenMode)screenMode {
+    return (ScreenMode)[[self effectiveScreenSettings][@"mode"] integerValue];
+}
+- (void)applyScreenSettings { [self applyScreenSettingsAnimated:NO]; }
+- (void)applyScreenSettingsAnimated:(BOOL)animated {
+    [self setNeedsStatusBarAppearanceUpdate];
+    if ([self respondsToSelector:@selector(setNeedsUpdateOfHomeIndicatorAutoHidden)]) {
+        [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+    }
+    [self.view setNeedsLayout];
+    void (^layout)(void) = ^{
+        [self layoutWebView];
+        [self layoutDockAnimated:NO];
+        [self layoutChrome];
+    };
+    if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.25 animations:layout]; // spec: <=300ms
+    } else {
+        layout();
+    }
+    _lastScreenSignature = nil; // force a fresh CSS-var push
+    [self pushScreenInfoToPage];
+    [self scheduleDockTimer];
+}
+- (void)exitImmersive {
+    if ([self screenMode] != ScreenModeImmersive) return;
+    NSMutableDictionary *cfg = [[self effectiveScreenSettings] mutableCopy];
+    cfg[@"mode"] = @(ScreenModeSafe);
+    [self saveScreenSettings:cfg forLandscape:[self isLandscapeNow]];
+    [self applyScreenSettingsAnimated:YES];
+    [self dockWakeBright];
+    [self showToast:NSLocalizedString(@"已退出沉浸，回到安全区", nil) success:YES];
+}
 - (BOOL)prefersStatusBarHidden {
-    return ![NSUserDefaults.standardUserDefaults boolForKey:kStatusBarVisible];
+    // Keyboard up in immersive: status bar returns temporarily so
+    // the user is not lost (spec §2.6).
+    return [self screenMode] == ScreenModeImmersive && _keyboardHeight <= 0;
+}
+- (BOOL)prefersHomeIndicatorAutoHidden {
+    return [self screenMode] == ScreenModeImmersive;
+}
+- (UIStatusBarAnimation)preferredStatusBarUpdateAnimation {
+    return UIStatusBarAnimationFade;
 }
 - (UIStatusBarStyle)preferredStatusBarStyle {
     return _statusBarDarkContent ? UIStatusBarStyleDarkContent
@@ -2402,6 +2635,7 @@ static void HSRegisterDefaults(void) {
         if ([p[@"id"] isEqualToString:pid]) toRemove = p;
     }
     if (toRemove) [self.profiles removeObject:toRemove];
+    HSScreenDeleteProfile(pid); // spec §4.3: params die with profile
     [NSFileManager.defaultManager
         removeItemAtPath:[self profileDirectoryForID:pid] error:nil];
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
@@ -2486,6 +2720,7 @@ static void HSRegisterDefaults(void) {
     NSString *srcWWW = [self wwwDirectoryForProfileID:profile[@"id"]];
     NSString *name = [NSString stringWithFormat:NSLocalizedString(@"%@ 副本", nil), profile[@"name"] ?: NSLocalizedString(@"配置", nil)];
     NSMutableDictionary *copy = [self createProfileWithName:name];
+    if (copy) HSScreenCopyProfile(profile[@"id"], copy[@"id"]); // spec §4.3
     if (!copy) {
         [self showAlertWithTitle:NSLocalizedString(@"复制失败", nil)
                          message:NSLocalizedString(@"新建配置目录失败，请检查剩余空间后重试。", nil)];
@@ -2632,6 +2867,13 @@ static void HSRegisterDefaults(void) {
     self.guideToken = [NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-"
                                                                         withString:@""];
     [self loadProfiles];
+    {
+        NSMutableArray<NSString *> *ids = [NSMutableArray array];
+        for (NSDictionary *p in self.profiles) {
+            if ([p[@"id"] isKindOfClass:NSString.class]) [ids addObject:p[@"id"]];
+        }
+        HSScreenMigrateExistingProfiles(ids);
+    }
     // v3.4: v1 Documents sync (recursive signature scan + possible
     // whole-tree copy) no longer blocks first frame on the main
     // thread. appDidBecomeActive runs it on a utility queue right
@@ -2646,6 +2888,7 @@ static void HSRegisterDefaults(void) {
     _coldStartHomePending = YES;
     [self rebuildWebViewAndLoad];
     [self applyDockSettings];
+    [self applyScreenSettings];
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(appDidBecomeActive)
                name:UIApplicationDidBecomeActiveNotification object:nil];
@@ -2755,11 +2998,13 @@ static void HSRegisterDefaults(void) {
     CGRect frame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
     CGRect inView = [self.view convertRect:frame fromView:nil];
     _keyboardHeight = MAX(0, self.view.bounds.size.height - inView.origin.y);
+    [self setNeedsStatusBarAppearanceUpdate];
     [self layoutDockAnimated:YES];
     [self layoutToast];
 }
 - (void)keyboardWillHide:(NSNotification *)note {
     _keyboardHeight = 0;
+    [self setNeedsStatusBarAppearanceUpdate];
     [self layoutDockAnimated:YES];
     [self layoutToast];
 }
@@ -2777,11 +3022,119 @@ static void HSRegisterDefaults(void) {
     [self layoutDockAnimated:NO];
     [self layoutChrome];
 }
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    // Rotation / island / home-indicator changes land here; relayout
+    // everything that keys off the safe area in one pass.
+    [self layoutWebView];
+    [self layoutDockAnimated:NO];
+    [self layoutChrome];
+}
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        [self layoutWebView];
+        [self layoutDockAnimated:NO];
+        [self layoutChrome];
+    } completion:nil];
+}
+// The web frame for the current mode + fine-tune insets. Safe mode
+// starts from the safe area; both full modes start from the whole
+// screen. Extra insets then shrink it; on regular-width (iPad /
+// large) size classes the width is capped and centred so content
+// does not stretch edge to edge unless the user set width to max.
+- (CGRect)webContentRect {
+    NSDictionary *cfg = [self effectiveScreenSettings];
+    ScreenMode mode = (ScreenMode)[cfg[@"mode"] integerValue];
+    CGRect rect = mode == ScreenModeSafe
+        ? self.view.safeAreaLayoutGuide.layoutFrame : self.view.bounds;
+    if (CGRectIsEmpty(rect)) rect = self.view.bounds;
+    CGFloat top = [cfg[@"insetTop"] doubleValue];
+    CGFloat bottom = [cfg[@"insetBottom"] doubleValue];
+    CGFloat left = [cfg[@"insetLeft"] doubleValue];
+    CGFloat right = [cfg[@"insetRight"] doubleValue];
+    // Spec §3.5: content floor 240x320; negative insets (advanced
+    // intrusion) expand the rect back into the safe area.
+    CGFloat maxInsetH = MAX(0, rect.size.height - 320);
+    CGFloat maxInsetW = MAX(0, rect.size.width - 240);
+    if (top + bottom > maxInsetH) {
+        CGFloat excess = top + bottom - maxInsetH;
+        bottom = MAX(-32, bottom - excess);
+        top = MIN(top, maxInsetH - bottom);
+    }
+    if (left + right > maxInsetW) {
+        CGFloat excess = left + right - maxInsetW;
+        right = MAX(-24, right - excess);
+        left = MIN(left, maxInsetW - right);
+    }
+    rect = UIEdgeInsetsInsetRect(rect, UIEdgeInsetsMake(top, left, bottom, right));
+    rect = CGRectIntersection(rect, self.view.bounds);
+    // Spec §7 breakpoints by width: <600 compact (no cap),
+    // 600-839 cap 720 centred, >=840 cap at user maxWidth.
+    CGFloat maxWidth = [cfg[@"maxWidth"] doubleValue];
+    CGFloat viewW = self.view.bounds.size.width;
+    CGFloat cap = viewW < 600 ? 0 : (viewW < 840 ? MIN(maxWidth, 720) : maxWidth);
+    if (cap > 0 && cap < 1600 && rect.size.width > cap) {
+        rect.origin.x += (rect.size.width - cap) / 2;
+        rect.size.width = cap;
+    }
+    return CGRectIntegral(rect);
+}
 - (void)layoutWebView {
     if (!self.webView) return;
-    BOOL fullBleed = [NSUserDefaults.standardUserDefaults boolForKey:kFullBleed];
-    self.webView.frame = fullBleed ? self.view.bounds
-                                   : self.view.safeAreaLayoutGuide.layoutFrame;
+    self.webView.frame = [self webContentRect];
+    [self pushScreenInfoToPage];
+}
+// Tell the page the current mode and how much of each edge sits
+// under the island/notch/home indicator (safe overlap, px), plus
+// the frame's distance from each screen edge. Pages can use the
+// --stardock-* CSS variables, window.__stardockScreen, or listen
+// for the 'stardock:screen' CustomEvent. env(safe-area-inset-*)
+// keeps working natively via viewport-fit=cover.
+- (void)pushScreenInfoToPage {
+    if (!self.webView) return;
+    NSDictionary *cfg = [self effectiveScreenSettings];
+    ScreenMode mode = (ScreenMode)[cfg[@"mode"] integerValue];
+    NSString *modeName = mode == ScreenModeImmersive ? @"immersive"
+                       : mode == ScreenModeFullStatus ? @"fullscreen-status" : @"safe";
+    CGRect frame = self.webView.frame;
+    CGRect bounds = self.view.bounds;
+    UIEdgeInsets safe = self.view.safeAreaInsets;
+    CGFloat overlapTop = MAX(0, safe.top - frame.origin.y);
+    CGFloat overlapBottom = MAX(0, safe.bottom - (bounds.size.height - CGRectGetMaxY(frame)));
+    CGFloat overlapLeft = MAX(0, safe.left - frame.origin.x);
+    CGFloat overlapRight = MAX(0, safe.right - (bounds.size.width - CGRectGetMaxX(frame)));
+    NSString *sig = [NSString stringWithFormat:@"%@|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f|%.0f",
+        modeName, overlapTop, overlapBottom, overlapLeft, overlapRight,
+        frame.origin.y, bounds.size.height - CGRectGetMaxY(frame),
+        frame.origin.x, bounds.size.width - CGRectGetMaxX(frame)];
+    if ([sig isEqualToString:_lastScreenSignature]) return;
+    _lastScreenSignature = sig;
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){try{var s={mode:'%@',safeTop:%.1f,safeBottom:%.1f,"
+        @"safeLeft:%.1f,safeRight:%.1f,frameTop:%.1f,frameBottom:%.1f,"
+        @"frameLeft:%.1f,frameRight:%.1f};window.__stardockScreen=s;"
+        @"var r=document.documentElement;if(r){r.dataset.stardockMode=s.mode;"
+        @"var st=r.style;st.setProperty('--stardock-mode',s.mode);"
+        @"st.setProperty('--stardock-safe-top',s.safeTop+'px');"
+        @"st.setProperty('--stardock-safe-bottom',s.safeBottom+'px');"
+        @"st.setProperty('--stardock-safe-left',s.safeLeft+'px');"
+        @"st.setProperty('--stardock-safe-right',s.safeRight+'px');"
+        @"st.setProperty('--stardock-frame-top',s.frameTop+'px');"
+        @"st.setProperty('--stardock-frame-bottom',s.frameBottom+'px');"
+        @"st.setProperty('--stardock-frame-left',s.frameLeft+'px');"
+        @"st.setProperty('--stardock-frame-right',s.frameRight+'px');"
+        @"st.setProperty('--shell-safe-top',s.safeTop+'px');"
+        @"st.setProperty('--shell-safe-bottom',s.safeBottom+'px');"
+        @"st.setProperty('--shell-safe-left',s.safeLeft+'px');"
+        @"st.setProperty('--shell-safe-right',s.safeRight+'px');}"
+        @"window.dispatchEvent(new CustomEvent('stardock:screen',{detail:s}));"
+        @"}catch(e){}})()",
+        modeName, overlapTop, overlapBottom, overlapLeft, overlapRight,
+        frame.origin.y, bounds.size.height - CGRectGetMaxY(frame),
+        frame.origin.x, bounds.size.width - CGRectGetMaxX(frame)];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
 #pragma mark WebView construction
@@ -2793,15 +3146,23 @@ static void HSRegisterDefaults(void) {
     return @"(function(){"
     "if(window.__shellInjected)return;window.__shellInjected=true;"
     "function post(m){try{window.webkit.messageHandlers.shellBridge.postMessage(m);}catch(e){}}"
-    // viewport fallback
-    "try{if(!document.querySelector('meta[name=\"viewport\"]')){"
-    "var m=document.createElement('meta');m.name='viewport';"
-    "m.content='width=device-width, initial-scale=1, viewport-fit=cover';"
-    "(document.head||document.documentElement).appendChild(m);}}catch(e){}"
-    // safe-area CSS variables for pages that want them
+    // viewport: ensure viewport-fit=cover so env(safe-area-inset-*)
+    // reports the real island/notch/home-indicator insets (v3.5:
+    // also patch a page's own viewport meta that lacks it).
+    "try{var vm=document.querySelector('meta[name=\"viewport\"]');"
+    "if(!vm){vm=document.createElement('meta');vm.name='viewport';"
+    "vm.content='width=device-width, initial-scale=1, viewport-fit=cover';"
+    "(document.head||document.documentElement).appendChild(vm);}"
+    "else if(!/viewport-fit/.test(vm.content||'')){"
+    "vm.content=(vm.content?vm.content+', ':'')+'viewport-fit=cover';}}catch(e){}"
+    // safe-area CSS variables for pages that want them; native code
+    // then overwrites --shell-safe-*/--stardock-* with exact px for
+    // the current display mode (pushScreenInfoToPage).
     "try{var st=document.createElement('style');st.textContent="
     "':root{--shell-safe-top:env(safe-area-inset-top);--shell-safe-bottom:env(safe-area-inset-bottom);"
-    "--shell-safe-left:env(safe-area-inset-left);--shell-safe-right:env(safe-area-inset-right);}';"
+    "--shell-safe-left:env(safe-area-inset-left);--shell-safe-right:env(safe-area-inset-right);"
+    "--stardock-safe-top:env(safe-area-inset-top);--stardock-safe-bottom:env(safe-area-inset-bottom);"
+    "--stardock-safe-left:env(safe-area-inset-left);--stardock-safe-right:env(safe-area-inset-right);}';"
     "(document.head||document.documentElement).appendChild(st);}catch(e){}"
     // navigator.share polyfill
     "try{if(!navigator.share){navigator.share=function(d){d=d||{};"
@@ -3656,9 +4017,11 @@ static void HSRegisterDefaults(void) {
         (self.suspendedExpanded ? kSuspendedCardsHeight : 0);
     CGFloat leftInset = [self dockOnLeft] ? 76 : 16;
     CGFloat rightInset = [self dockOnLeft] ? 16 : 76;
-    CGFloat width = MAX(0, self.view.bounds.size.width - leftInset - rightInset);
+    CGFloat available = MAX(0, self.view.bounds.size.width - leftInset - rightInset);
+    CGFloat width = MIN(available, 760); // iPad: don't stretch full width
+    CGFloat barX = leftInset + (available - width) / 2;
     self.suspendedBar.frame = CGRectMake(
-        leftInset, safe.origin.y + safe.size.height - height - 8,
+        barX, safe.origin.y + safe.size.height - height - 8,
         width, height);
     self.suspendedHeaderButton.frame =
         CGRectMake(0, 0, width, kSuspendedHeaderHeight);
@@ -4060,6 +4423,7 @@ static void HSRegisterDefaults(void) {
         self2.previousProfileID = self2.currentProfileID;
         self2.currentProfileID = profileID;
         [self2 saveProfiles];
+        [self2 applyScreenSettings]; // per-profile screen setup, if on
         HSFeedbackSelection();
         [self2 rebuildWebViewAndLoad];
         [self2 animateWebTransitionFromRight:YES];
@@ -4232,7 +4596,11 @@ static void HSRegisterDefaults(void) {
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
     [super traitCollectionDidChange:previous];
-    if (previous.userInterfaceStyle == self.traitCollection.userInterfaceStyle) return;
+    BOOL sizeClassChanged =
+        previous.horizontalSizeClass != self.traitCollection.horizontalSizeClass ||
+        previous.verticalSizeClass != self.traitCollection.verticalSizeClass;
+    if (previous.userInterfaceStyle == self.traitCollection.userInterfaceStyle &&
+        !sizeClassChanged) return;
     // Semantic materials adapt automatically; re-tint icons/labels and
     // CGColor rims (which do not auto-update) for the new appearance.
     for (DockButton *b in self.dockButtons) {
@@ -4247,9 +4615,12 @@ static void HSRegisterDefaults(void) {
     [self refreshSuspendedPreviews];
     self.view.backgroundColor = HSBgBase();
     self.webView.backgroundColor = HSBgBase();
+    [self layoutWebView];
     [self layoutDockAnimated:NO];
+    [self layoutChrome];
 }
 - (void)bringChromeToFront {
+    if (self.statusScrim) [self.view bringSubviewToFront:self.statusScrim];
     if (self.suspendedBar) [self.view bringSubviewToFront:self.suspendedBar];
     if (self.dockEdge) [self.view bringSubviewToFront:self.dockEdge];
     if (self.dockTeachLight) [self.view bringSubviewToFront:self.dockTeachLight];
@@ -4260,6 +4631,8 @@ static void HSRegisterDefaults(void) {
     if (self.findBar) [self.view bringSubviewToFront:self.findBar];
     if (self.errorCard) [self.view bringSubviewToFront:self.errorCard];
     if (self.toastView) [self.view bringSubviewToFront:self.toastView];
+    if (self.exitImmersiveButton)
+        [self.view bringSubviewToFront:self.exitImmersiveButton];
 }
 - (CGRect)dockSafeRect {
     CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
@@ -4286,8 +4659,15 @@ static void HSRegisterDefaults(void) {
     BOOL left = [self dockOnLeft];
     CGFloat d = [self dockHandleDiameter];
     CGFloat centerY = [self dockCenterY];
+    // v3.5: dock distance from the safe-area edge is user-tunable;
+    // the safe rect itself already avoids island/notch/corners/home.
+    CGFloat edgeGap = [[self effectiveScreenSettings][@"dockEdge"] doubleValue];
     CGFloat idleOpacity = [NSUserDefaults.standardUserDefaults
         doubleForKey:kDockIdleOpacity];
+    if ([self screenMode] == ScreenModeImmersive) {
+        // Spec §5.3: immersive dock fades to 18%, never disappears.
+        idleOpacity = 0.18;
+    }
     if (self.videoPlaying &&
         self.view.bounds.size.width > self.view.bounds.size.height) {
         idleOpacity = MIN(idleOpacity, 0.25);
@@ -4297,23 +4677,23 @@ static void HSRegisterDefaults(void) {
     CGFloat handleAlpha = 1;
     switch (self.dockState) {
         case DockStateExpanded:
-            handleX = left ? safe.origin.x + 10
-                           : safe.origin.x + safe.size.width - 10 - d;
+            handleX = left ? safe.origin.x + edgeGap
+                           : safe.origin.x + safe.size.width - edgeGap - d;
             handleAlpha = 0;
             break;
         case DockStateBright:
-            handleX = left ? safe.origin.x + 10
-                           : safe.origin.x + safe.size.width - 10 - d;
+            handleX = left ? safe.origin.x + edgeGap
+                           : safe.origin.x + safe.size.width - edgeGap - d;
             handleAlpha = 1;
             break;
         case DockStateFaded:
-            handleX = left ? safe.origin.x + 10 - 16
-                           : safe.origin.x + safe.size.width - 10 - d + 16;
+            handleX = left ? safe.origin.x + edgeGap - 16
+                           : safe.origin.x + safe.size.width - edgeGap - d + 16;
             handleAlpha = idleOpacity;
             break;
         case DockStateAllHidden:
-            handleX = left ? safe.origin.x + 10 - 20
-                           : safe.origin.x + safe.size.width - 10 - d + 20;
+            handleX = left ? safe.origin.x + edgeGap - 20
+                           : safe.origin.x + safe.size.width - edgeGap - d + 20;
             handleAlpha = 0;
             break;
     }
@@ -4331,8 +4711,8 @@ static void HSRegisterDefaults(void) {
     keyH = MIN(keyH, MAX(44.0, maxKeyH));
     CGFloat capsuleContentH = 7 * keyH + 17;
     CGFloat capsuleH = MIN(capsuleContentH, safe.size.height - 24);
-    CGFloat capsuleX = left ? safe.origin.x + 10
-                            : safe.origin.x + safe.size.width - 10 - capsuleW;
+    CGFloat capsuleX = left ? safe.origin.x + edgeGap
+                            : safe.origin.x + safe.size.width - edgeGap - capsuleW;
     CGFloat capsuleY = centerY - capsuleH / 2;
     capsuleY = MAX(safe.origin.y + 12,
                    MIN(safe.origin.y + safe.size.height - 12 - capsuleH, capsuleY));
@@ -4346,7 +4726,7 @@ static void HSRegisterDefaults(void) {
     // top safe area and bottom 34pt home-indicator zone.
     CGFloat edgeX = left ? 0 : self.view.bounds.size.width - 20;
     CGFloat edgeTop = MAX(safe.origin.y, centerY - 90);
-    CGFloat edgeBottom = MIN(self.view.bounds.size.height - 34, centerY + 90);
+    CGFloat edgeBottom = MIN(safe.origin.y + safe.size.height, centerY + 90);
     CGRect edgeFrame = CGRectMake(edgeX, edgeTop, 20, MAX(0, edgeBottom - edgeTop));
     self.dockEdge.frame = edgeFrame;
     self.dockEdge.onLeftSide = left;
@@ -4356,8 +4736,10 @@ static void HSRegisterDefaults(void) {
         (self.dockState == DockStateFaded || self.dockState == DockStateAllHidden);
     // Teach light frame.
     CGFloat lightH = d * 2.4;
+    CGFloat lightY = HSClamp(centerY - lightH / 2, safe.origin.y,
+                             MAX(safe.origin.y, safe.origin.y + safe.size.height - lightH));
     self.dockTeachLight.frame = CGRectMake(left ? 0 : self.view.bounds.size.width - 3,
-                                           centerY - lightH / 2, 3, lightH);
+                                           lightY, 3, lightH);
     // Capsule internals.
     HSGlassSurfaceView *blur = [self.dockCapsule viewWithTag:100];
     blur.frame = CGRectMake(0, 0, capsuleW, capsuleH);
@@ -4393,6 +4775,7 @@ static void HSRegisterDefaults(void) {
         self.dockCapsule.frame = capsuleFrame;
         self.dockCapsule.alpha = self.videoFullscreen ? 0 : 1;
         self.dockCapsule.hidden = self.dockState != DockStateExpanded || self.videoFullscreen;
+        if (self.exitImmersiveButton) [self layoutChrome];
     };
     if (animated && !reduceMotion) {
         [UIView animateWithDuration:0.32 delay:0
@@ -4407,6 +4790,10 @@ static void HSRegisterDefaults(void) {
     }
 }
 - (void)setDockState:(DockState)state animated:(BOOL)animated {
+    if (state == DockStateAllHidden &&
+        [self screenMode] == ScreenModeImmersive) {
+        state = DockStateFaded; // 18% floor in immersive (spec §5.3)
+    }
     DockState old = self.dockState;
     self.dockState = state;
     if (state != DockStateAllHidden) self.dockTempHidden = NO;
@@ -4474,6 +4861,10 @@ static void HSRegisterDefaults(void) {
     _dockTimer = nil;
     if (self.videoFullscreen || self.presentedViewController) return;
     DockMode mode = [self dockMode];
+    BOOL immersive = [self screenMode] == ScreenModeImmersive;
+    BOOL autoFade = [[self effectiveScreenSettings][@"dockAutoFade"] boolValue];
+    if (immersive && !autoFade &&
+        self.dockState != DockStateExpanded) return; // stays visible
     NSTimeInterval interval = 0;
     void (^action)(void) = nil;
     __weak typeof(self) weakSelf = self;
@@ -4484,7 +4875,7 @@ static void HSRegisterDefaults(void) {
     } else if (self.dockState == DockStateBright) {
         if (self.guideShowing) return;
         if (mode == DockModeAlways) return;
-        if (mode == DockModeHidden) {
+        if (mode == DockModeHidden && !immersive) {
             interval = 2.5;
             action = ^{ [weakSelf setDockState:DockStateAllHidden animated:YES]; };
         } else {
@@ -4874,6 +5265,59 @@ static void HSRegisterDefaults(void) {
     self.domainPill.layer.masksToBounds = YES;
     self.domainPill.alpha = 0;
     [self.view addSubview:self.domainPill];
+    // v3.5 status-bar scrim (full+status mode, light text): top
+    // gradient darkening so white status text stays >=4.5:1.
+    self.statusScrim = [[UIView alloc] init];
+    self.statusScrim.userInteractionEnabled = NO;
+    self.statusScrim.hidden = YES;
+    CAGradientLayer *scrimGradient = [CAGradientLayer layer];
+    scrimGradient.colors = @[(id)[UIColor.blackColor colorWithAlphaComponent:0.45].CGColor,
+                             (id)UIColor.clearColor.CGColor];
+    scrimGradient.startPoint = CGPointMake(0.5, 0);
+    scrimGradient.endPoint = CGPointMake(0.5, 1);
+    [self.statusScrim.layer addSublayer:scrimGradient];
+    [self.view addSubview:self.statusScrim];
+    // v3.5 immersive exit, path 3 of 3: a labelled button shown
+    // beside the expanded dock (never gesture-only, spec §2.3/§8.7).
+    self.exitImmersiveButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.exitImmersiveButton setTitle:NSLocalizedString(@"退出沉浸", nil)
+                              forState:UIControlStateNormal];
+    self.exitImmersiveButton.titleLabel.font =
+        [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    [self.exitImmersiveButton setTitleColor:HSCreamInk()
+                                   forState:UIControlStateNormal];
+    self.exitImmersiveButton.backgroundColor = HSCream();
+    self.exitImmersiveButton.layer.cornerRadius = 22;
+    self.exitImmersiveButton.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.exitImmersiveButton.layer.shadowOpacity = 0.35;
+    self.exitImmersiveButton.layer.shadowRadius = 12;
+    self.exitImmersiveButton.layer.shadowOffset = CGSizeMake(0, 3);
+    self.exitImmersiveButton.accessibilityLabel =
+        NSLocalizedString(@"退出沉浸", nil);
+    self.exitImmersiveButton.hidden = YES;
+    [self.exitImmersiveButton addTarget:self action:@selector(exitImmersive)
+                       forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.exitImmersiveButton];
+    // Immersive exit, path 1 of 3: swipe up from the bottom edge.
+    // (Path 2 is the system home gesture / app switcher, which iOS
+    // owns; the home indicator auto-hides but stays reachable.)
+    UIScreenEdgePanGestureRecognizer *edgeUp =
+        [[UIScreenEdgePanGestureRecognizer alloc]
+            initWithTarget:self action:@selector(immersiveEdgeSwipe:)];
+    edgeUp.edges = UIRectEdgeBottom;
+    edgeUp.name = @"shell.immersiveEdgeUp";
+    [self.view addGestureRecognizer:edgeUp];
+}
+- (void)immersiveEdgeSwipe:(UIScreenEdgePanGestureRecognizer *)g {
+    if ([self screenMode] != ScreenModeImmersive) return;
+    if (g.state == UIGestureRecognizerStateChanged ||
+        g.state == UIGestureRecognizerStateEnded) {
+        if ([g translationInView:self.view].y < -48) {
+            g.enabled = NO;
+            g.enabled = YES; // cancel this gesture after firing once
+            [self exitImmersive];
+        }
+    }
 }
 - (void)ensureToast {
     if (self.toastView) return;
@@ -4944,10 +5388,36 @@ static void HSRegisterDefaults(void) {
         self.errorCard.frame = CGRectMake((self.view.bounds.size.width - w) / 2,
             (self.view.bounds.size.height - fit.height) / 2, w, fit.height);
     }
+    // Scrim only when white status text sits over full-screen content.
+    BOOL showScrim = [self screenMode] == ScreenModeFullStatus &&
+                     !_statusBarDarkContent;
+    self.statusScrim.hidden = !showScrim;
+    if (showScrim) {
+        CGFloat scrimH = self.view.safeAreaInsets.top + 28;
+        self.statusScrim.frame = CGRectMake(0, 0,
+            self.view.bounds.size.width, scrimH);
+        self.statusScrim.layer.sublayers.firstObject.frame =
+            self.statusScrim.bounds;
+    }
+    // Exit-immersive button beside the expanded capsule.
+    BOOL showExit = [self screenMode] == ScreenModeImmersive &&
+                    self.dockState == DockStateExpanded && !self.videoFullscreen;
+    self.exitImmersiveButton.hidden = !showExit;
+    if (showExit && self.dockCapsule) {
+        CGFloat bw = 104, bh = 44;
+        CGRect capsule = self.dockCapsule.frame;
+        CGFloat bx = [self dockOnLeft]
+            ? CGRectGetMaxX(capsule) + 12
+            : CGRectGetMinX(capsule) - 12 - bw;
+        CGFloat by = HSClamp(CGRectGetMidY(capsule) - bh / 2,
+                             safe.origin.y + 8,
+                             safe.origin.y + safe.size.height - bh - 8);
+        self.exitImmersiveButton.frame = CGRectMake(bx, by, bw, bh);
+    }
 }
 - (void)layoutToast {
     if (!self.toastView) return;
-    CGFloat maxW = self.view.bounds.size.width * 0.86;
+    CGFloat maxW = MIN(self.view.bounds.size.width * 0.86, 560);
     CGSize textSize = [self.toastLabel sizeThatFits:CGSizeMake(maxW - 64, CGFLOAT_MAX)];
     CGFloat w = MIN(maxW, textSize.width + 64);
     CGFloat h = MAX(44, textSize.height + 24);
@@ -6000,6 +6470,10 @@ static void HSRegisterDefaults(void) {
     if (webView == self.webView) [self saveInteractionState];
 }
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    if (webView == self.webView) {
+        _lastScreenSignature = nil;
+        [self pushScreenInfoToPage];
+    }
     [self updateDockButtons];
     self.progressBar.alpha = 0;
     NSURL *url = webView.URL;
@@ -6756,11 +7230,21 @@ static void HSRegisterDefaults(void) {
     self.webView.scrollView.backgroundColor = parsed;
     CGFloat r, g, b, a;
     if ([parsed getRed:&r green:&g blue:&b alpha:&a]) {
-        CGFloat luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        BOOL darkContent = luminance > 0.6;
+        // WCAG relative luminance; choose black or white status text,
+        // whichever contrasts more. The better of the two is always
+        // >= sqrt(21) ~= 4.58:1, satisfying the >=4.5:1 spec line.
+        CGFloat (^lin)(CGFloat) = ^CGFloat(CGFloat c) {
+            return c <= 0.03928 ? c / 12.92
+                                : pow((c + 0.055) / 1.055, 2.4);
+        };
+        CGFloat lum = 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        CGFloat vsWhite = 1.05 / (lum + 0.05);
+        CGFloat vsBlack = (lum + 0.05) / 0.05;
+        BOOL darkContent = vsBlack >= vsWhite;
         if (darkContent != _statusBarDarkContent) {
             _statusBarDarkContent = darkContent;
             [self setNeedsStatusBarAppearanceUpdate];
+            [self layoutChrome]; // scrim follows text colour
         }
     }
 }
@@ -6908,7 +7392,13 @@ static void HSRegisterDefaults(void) {
 }
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    self.webView.frame = self.view.safeAreaLayoutGuide.layoutFrame;
+    CGRect rect = self.view.safeAreaLayoutGuide.layoutFrame;
+    if (self.traitCollection.horizontalSizeClass == UIUserInterfaceSizeClassRegular &&
+        rect.size.width > 1100) {
+        rect.origin.x += (rect.size.width - 1100) / 2;
+        rect.size.width = 1100;
+    }
+    self.webView.frame = rect;
 }
 - (void)dealloc {
     @try {
@@ -8351,6 +8841,25 @@ static UILabel *HSSectionTitle(NSString *title) {
 @property (nonatomic, strong) UILabel *zoomValue;
 @property (nonatomic, strong) UILabel *storageLabel;
 @property (nonatomic, assign) BOOL previewExpanded;
+// v3.5 screen adaptation controls
+@property (nonatomic, strong) UISegmentedControl *screenModeSeg;
+@property (nonatomic, strong) UISegmentedControl *screenOrientSeg;
+@property (nonatomic, strong) UILabel *screenCaption;
+@property (nonatomic, strong) UILabel *screenOrientCaption;
+@property (nonatomic, strong) UISwitch *screenIntrusionSwitch;
+@property (nonatomic, strong) UILabel *screenWarningLabel;
+@property (nonatomic, strong) UISwitch *screenAutoFadeSwitch;
+@property (nonatomic, strong) UIButton *screenUndoButton;
+@property (nonatomic, strong) NSDictionary *screenUndoConfig;
+@property (nonatomic, assign) BOOL screenEditingLandscape;
+@property (nonatomic, strong) UIView *screenPreviewPhone;
+@property (nonatomic, strong) UIView *screenPreviewWeb;
+@property (nonatomic, strong) UIView *screenPreviewIsland;
+@property (nonatomic, strong) UIView *screenPreviewHome;
+@property (nonatomic, strong) UIView *screenPreviewDock;
+@property (nonatomic, strong) UILabel *screenPreviewCaption;
+@property (nonatomic, strong) NSMutableArray<UISlider *> *screenSliders;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *screenSliderValues;
 @end
 @implementation SettingsViewController
 - (void)viewDidLoad {
@@ -8514,10 +9023,6 @@ static UILabel *HSSectionTitle(NSString *title) {
     [content addSubview:card2];
     cy = 6;
     struct { NSString *title; NSString *sub; NSString *key; SEL action; } switches2[] = {
-        {NSLocalizedString(@"状态栏显示", nil), NSLocalizedString(@"时间、电量与灵动岛区域", nil), kStatusBarVisible,
-         @selector(statusBarChanged:)},
-        {NSLocalizedString(@"网页全屏铺满", nil), NSLocalizedString(@"关：网页避开灵动岛与底部；开：铺满整屏", nil), kFullBleed,
-         @selector(fullBleedChanged:)},
         {NSLocalizedString(@"桌面版网站（桌面 UA）", nil), NSLocalizedString(@"以桌面 Safari 身份打开网页", nil), kDesktopUA,
          @selector(desktopUAChanged:)},
         {NSLocalizedString(@"保持亮屏", nil), NSLocalizedString(@"看视频/演示时不自动锁屏", nil), kKeepAwake,
@@ -8529,7 +9034,7 @@ static UILabel *HSSectionTitle(NSString *title) {
         {NSLocalizedString(@"跨源隔离（WASM 线程）", nil), NSLocalizedString(@"下发 COOP/COEP 头，可能影响外链资源", nil), kCrossOriginIsolation,
          @selector(coiChanged:)},
     };
-    for (NSInteger i = 0; i < 7; i++) {
+    for (NSInteger i = 0; i < 5; i++) {
         UISwitch *sw = HSSwitch([defaults boolForKey:switches2[i].key]);
         [sw addTarget:self action:switches2[i].action
             forControlEvents:UIControlEventValueChanged];
@@ -8586,6 +9091,204 @@ static UILabel *HSSectionTitle(NSString *title) {
     [card2 addSubview:glassRow];
     cy += 52 + 8;
     card2.frame = CGRectMake(0, y, w, cy);
+    y += cy + 22;
+
+    // --- 显示适配 (v3.5, spec §2-§4) ---
+    self.screenEditingLandscape =
+        self.shell.view.bounds.size.width > self.shell.view.bounds.size.height;
+    UILabel *titleScreen = HSSectionTitle(NSLocalizedString(@"显示适配", nil));
+    titleScreen.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:titleScreen];
+    y += 24;
+    UIView *cardScreen = HSCardView();
+    [content addSubview:cardScreen];
+    cy = 14;
+    // Live preview: phone outline + island + home bar + web frame +
+    // dock dot, redrawn on every change; the real page behind this
+    // sheet relayouts at the same time (applyScreenSettings).
+    CGFloat phoneH = 168, phoneW = 84;
+    self.screenPreviewPhone = [[UIView alloc] initWithFrame:
+        CGRectMake((w - phoneW) / 2, cy, phoneW, phoneH)];
+    self.screenPreviewPhone.layer.cornerRadius = 18;
+    self.screenPreviewPhone.layer.borderWidth = 1.5;
+    self.screenPreviewPhone.layer.borderColor = HSHairline().CGColor;
+    self.screenPreviewPhone.backgroundColor =
+        [HSTextSecondary() colorWithAlphaComponent:0.10];
+    self.screenPreviewPhone.clipsToBounds = YES;
+    [cardScreen addSubview:self.screenPreviewPhone];
+    self.screenPreviewWeb = [[UIView alloc] init];
+    self.screenPreviewWeb.backgroundColor =
+        [HSMint() colorWithAlphaComponent:0.35];
+    self.screenPreviewWeb.layer.cornerRadius = 6;
+    [self.screenPreviewPhone addSubview:self.screenPreviewWeb];
+    self.screenPreviewIsland = [[UIView alloc] initWithFrame:
+        CGRectMake((phoneW - 30) / 2, 5, 30, 9)];
+    self.screenPreviewIsland.backgroundColor = UIColor.blackColor;
+    self.screenPreviewIsland.layer.cornerRadius = 4.5;
+    [self.screenPreviewPhone addSubview:self.screenPreviewIsland];
+    self.screenPreviewHome = [[UIView alloc] initWithFrame:
+        CGRectMake((phoneW - 34) / 2, phoneH - 8, 34, 4)];
+    self.screenPreviewHome.backgroundColor =
+        [HSTextPrimary() colorWithAlphaComponent:0.7];
+    self.screenPreviewHome.layer.cornerRadius = 2;
+    [self.screenPreviewPhone addSubview:self.screenPreviewHome];
+    self.screenPreviewDock = [[UIView alloc] init];
+    self.screenPreviewDock.backgroundColor = HSCream();
+    self.screenPreviewDock.layer.cornerRadius = 7;
+    [self.screenPreviewPhone addSubview:self.screenPreviewDock];
+    cy += phoneH + 8;
+    self.screenPreviewCaption = HSLabel(@"", 12, UIFontWeightRegular, HSTextSecondary());
+    self.screenPreviewCaption.textAlignment = NSTextAlignmentCenter;
+    self.screenPreviewCaption.frame = CGRectMake(14, cy, w - 28, 18);
+    [cardScreen addSubview:self.screenPreviewCaption];
+    cy += 18 + 10;
+    // Display mode: safe (default) / immersive / full+status
+    self.screenModeSeg = HSSegmented(@[NSLocalizedString(@"安全区", nil),
+        NSLocalizedString(@"全屏沉浸", nil), NSLocalizedString(@"全屏+状态栏", nil)]);
+    self.screenModeSeg.frame = CGRectMake(14, cy, w - 28, 40);
+    self.screenModeSeg.accessibilityLabel = NSLocalizedString(@"显示适配", nil);
+    [self.screenModeSeg addTarget:self action:@selector(screenModeChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [cardScreen addSubview:self.screenModeSeg];
+    cy += 40 + 8;
+    self.screenCaption = HSLabel(@"", 13, UIFontWeightRegular, HSTextSecondary());
+    self.screenCaption.numberOfLines = 2;
+    self.screenCaption.frame = CGRectMake(16, cy, w - 32, 34);
+    [cardScreen addSubview:self.screenCaption];
+    cy += 34 + 6;
+    // Editing target: this profile, portrait/landscape separately.
+    UIView *screenOrientRow = HSRow(NSLocalizedString(@"微调方向", nil), nil, nil);
+    screenOrientRow.frame = CGRectMake(0, cy, w, 52);
+    self.screenOrientSeg = HSSegmented(@[NSLocalizedString(@"竖屏", nil),
+        NSLocalizedString(@"横屏", nil)]);
+    self.screenOrientSeg.frame = CGRectMake(w - 16 - 168, 6, 168, 40);
+    [self.screenOrientSeg addTarget:self action:@selector(screenOrientChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    [screenOrientRow addSubview:self.screenOrientSeg];
+    [cardScreen addSubview:screenOrientRow];
+    cy += 52;
+    self.screenOrientCaption = HSLabel(@"", 13, UIFontWeightRegular, HSTextSecondary());
+    self.screenOrientCaption.frame = CGRectMake(16, cy, w - 32, 18);
+    [cardScreen addSubview:self.screenOrientCaption];
+    cy += 18 + 8;
+    // Fine-tune sliders. Four edges: two-line rows with steppers,
+    // magnetic snap on release, double-tap to zero (spec §3.3).
+    self.screenSliders = [NSMutableArray array];
+    self.screenSliderValues = [NSMutableArray array];
+    NSArray<NSArray *> *screenRows = @[
+        @[NSLocalizedString(@"上边距", nil), @-32, @96],
+        @[NSLocalizedString(@"下边距", nil), @-32, @96],
+        @[NSLocalizedString(@"左边距", nil), @-24, @64],
+        @[NSLocalizedString(@"右边距", nil), @-24, @64],
+        @[NSLocalizedString(@"悬浮坞距边缘", nil), @4, @64],
+        @[NSLocalizedString(@"大屏最大宽度", nil), @640, @1600],
+    ];
+    for (NSInteger i = 0; i < (NSInteger)screenRows.count; i++) {
+        BOOL edgeRow = i < 4;
+        CGFloat rowH = edgeRow ? 76 : 52;
+        UIView *row = [[UIView alloc] initWithFrame:CGRectMake(0, cy, w, rowH)];
+        UILabel *label = HSLabel(screenRows[i][0], 15, UIFontWeightMedium, HSTextPrimary());
+        label.frame = CGRectMake(16, edgeRow ? 8 : 15, 104, 22);
+        [row addSubview:label];
+        UISlider *slider = [[UISlider alloc] init];
+        slider.minimumValue = [screenRows[i][1] floatValue];
+        slider.maximumValue = [screenRows[i][2] floatValue];
+        slider.minimumTrackTintColor = HSMintDeep();
+        slider.accessibilityLabel = screenRows[i][0];
+        slider.tag = i;
+        slider.frame = edgeRow ? CGRectMake(16, 36, w - 32, 36)
+                               : CGRectMake(124, 8, w - 124 - 76, 36);
+        [slider addTarget:self action:@selector(screenSliderChanged:)
+            forControlEvents:UIControlEventValueChanged];
+        [slider addTarget:self action:@selector(screenSliderReleased:)
+            forControlEvents:UIControlEventTouchUpInside |
+                            UIControlEventTouchUpOutside];
+        UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc]
+            initWithTarget:self action:@selector(screenSliderDoubleTapped:)];
+        doubleTap.numberOfTapsRequired = 2;
+        doubleTap.cancelsTouchesInView = NO;
+        [slider addGestureRecognizer:doubleTap];
+        [row addSubview:slider];
+        [self.screenSliders addObject:slider];
+        UILabel *value = HSLabel(@"", 14, UIFontWeightMedium, HSTextSecondary());
+        value.textAlignment = NSTextAlignmentRight;
+        value.frame = edgeRow ? CGRectMake(w - 16 - 132, 8, 56, 22)
+                              : CGRectMake(w - 70, 15, 54, 22);
+        [row addSubview:value];
+        [self.screenSliderValues addObject:value];
+        if (edgeRow) {
+            for (NSInteger b = 0; b < 2; b++) {
+                UIButton *step = HSGhostButton(b == 0 ? @"−" : @"+", nil);
+                step.tag = i * 2 + b;
+                step.frame = CGRectMake(w - 16 - 68 + b * 36, 2, 32, 32);
+                step.accessibilityLabel = [NSString stringWithFormat:
+                    b == 0 ? NSLocalizedString(@"%@ 减少", nil)
+                           : NSLocalizedString(@"%@ 增加", nil),
+                    screenRows[i][0]];
+                [step addTarget:self action:@selector(screenStepperTapped:)
+                    forControlEvents:UIControlEventTouchUpInside];
+                [row addSubview:step];
+            }
+        }
+        [cardScreen addSubview:row];
+        cy += rowH;
+    }
+    // Advanced intrusion switch + warning (spec §3.1/§3.2)
+    self.screenIntrusionSwitch = HSSwitch(NO);
+    [self.screenIntrusionSwitch addTarget:self
+        action:@selector(screenIntrusionChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    UIView *intrusionRow = HSRow(NSLocalizedString(@"侵入安全区（高级）", nil),
+        NSLocalizedString(@"允许边距为负，内容伸进灵动岛/挖孔区域", nil),
+        self.screenIntrusionSwitch);
+    intrusionRow.frame = CGRectMake(0, cy, w, 52);
+    HSLayoutRowControl(intrusionRow, w);
+    [cardScreen addSubview:intrusionRow];
+    cy += 52;
+    self.screenWarningLabel = HSLabel(
+        [NSString stringWithFormat:@"⚠ %@",
+            NSLocalizedString(@"内容可能被灵动岛/挖孔遮挡", nil)],
+        13, UIFontWeightSemibold, UIColor.systemOrangeColor);
+    self.screenWarningLabel.numberOfLines = 2;
+    self.screenWarningLabel.frame = CGRectMake(16, cy, w - 32, 34);
+    self.screenWarningLabel.hidden = YES;
+    [cardScreen addSubview:self.screenWarningLabel];
+    cy += 34 + 2;
+    // Immersive dock auto-fade switch (spec §5.3)
+    self.screenAutoFadeSwitch = HSSwitch(YES);
+    [self.screenAutoFadeSwitch addTarget:self
+        action:@selector(screenAutoFadeChanged:)
+        forControlEvents:UIControlEventValueChanged];
+    UIView *fadeRow = HSRow(NSLocalizedString(@"沉浸时悬浮坞自动淡出", nil),
+        NSLocalizedString(@"3 秒无操作淡至 18%，不完全消失", nil),
+        self.screenAutoFadeSwitch);
+    fadeRow.frame = CGRectMake(0, cy, w, 52);
+    HSLayoutRowControl(fadeRow, w);
+    [cardScreen addSubview:fadeRow];
+    cy += 52 + 6;
+    UIButton *screenReset = HSGhostButton(NSLocalizedString(@"恢复默认", nil),
+                                          @"arrow.counterclockwise");
+    screenReset.frame = CGRectMake(14, cy, w - 28, 46);
+    [screenReset addTarget:self action:@selector(screenResetTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [cardScreen addSubview:screenReset];
+    cy += 46 + 10;
+    self.screenUndoButton = HSGhostButton(NSLocalizedString(@"撤销恢复", nil),
+                                          @"arrow.uturn.backward");
+    self.screenUndoButton.frame = CGRectMake(14, cy, w - 28, 46);
+    self.screenUndoButton.hidden = YES;
+    [self.screenUndoButton addTarget:self action:@selector(screenUndoTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [cardScreen addSubview:self.screenUndoButton];
+    cy += 46 + 10;
+    UIButton *applyAll = HSGhostButton(NSLocalizedString(@"应用到全部配置", nil),
+                                       @"square.on.square");
+    applyAll.frame = CGRectMake(14, cy, w - 28, 46);
+    [applyAll addTarget:self action:@selector(screenApplyAllTapped)
+        forControlEvents:UIControlEventTouchUpInside];
+    [cardScreen addSubview:applyAll];
+    cy += 46 + 12;
+    cardScreen.frame = CGRectMake(0, y, w, cy);
     y += cy + 22;
 
     // --- 手势 ---
@@ -8698,6 +9401,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 
     content.frame = CGRectMake(x, 0, w, y);
     self.scrollView.contentSize = CGSizeMake(self.view.bounds.size.width, y);
+    [self refreshScreenControls];
     [self refreshPreview];
     [self refreshStorageLabel];
 }
@@ -8798,13 +9502,208 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self refreshPreview];
     [self.shell showToast:NSLocalizedString(@"按键位置已重置到右侧 72% 高度", nil) success:YES];
 }
-- (void)statusBarChanged:(UISwitch *)sw {
-    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kStatusBarVisible];
-    [self.shell setNeedsStatusBarAppearanceUpdate];
+#pragma mark Screen adaptation (v3.5)
+- (NSArray<NSString *> *)screenSliderKeys {
+    return @[@"insetTop", @"insetBottom", @"insetLeft", @"insetRight",
+             @"dockEdge", @"maxWidth"];
 }
-- (void)fullBleedChanged:(UISwitch *)sw {
-    [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kFullBleed];
-    [self.shell applyDockSettings];
+- (NSDictionary *)editingScreenConfig {
+    return [self.shell effectiveScreenSettingsForLandscape:
+        self.screenEditingLandscape];
+}
+- (void)refreshScreenControls {
+    NSDictionary *cfg = [self editingScreenConfig];
+    NSInteger mode = [cfg[@"mode"] integerValue];
+    BOOL allow = [cfg[@"allowIntrusion"] boolValue];
+    self.screenModeSeg.selectedSegmentIndex = mode;
+    self.screenCaption.text = mode == ScreenModeImmersive
+        ? NSLocalizedString(@"全屏沉浸：铺满整屏，状态栏与底部横条自动隐藏", nil)
+        : mode == ScreenModeFullStatus
+        ? NSLocalizedString(@"全屏+状态栏：铺满整屏，保留时间电量", nil)
+        : NSLocalizedString(@"安全区：网页避开灵动岛、刘海与底部横条", nil);
+    self.screenOrientSeg.selectedSegmentIndex =
+        self.screenEditingLandscape ? 1 : 0;
+    self.screenOrientCaption.text = [NSString stringWithFormat:
+        NSLocalizedString(@"「%@」· %@ · 每个配置独立保存", nil),
+        self.shell.currentProfile[@"name"] ?: @"",
+        self.screenEditingLandscape ? NSLocalizedString(@"横屏", nil)
+                                     : NSLocalizedString(@"竖屏", nil)];
+    self.screenIntrusionSwitch.on = allow;
+    self.screenAutoFadeSwitch.on = [cfg[@"dockAutoFade"] boolValue];
+    NSArray<NSString *> *keys = [self screenSliderKeys];
+    BOOL anyNegative = NO;
+    for (NSInteger i = 0; i < (NSInteger)keys.count; i++) {
+        CGFloat v = [cfg[keys[i]] doubleValue];
+        UISlider *slider = self.screenSliders[i];
+        if (i < 4) slider.minimumValue = allow ? (i < 2 ? -32 : -24) : 0;
+        slider.value = v;
+        BOOL negative = i < 4 && v < 0;
+        anyNegative = anyNegative || negative;
+        slider.minimumTrackTintColor = negative
+            ? UIColor.systemOrangeColor : HSMintDeep();
+        self.screenSliderValues[i].text = (i == 5 && v >= 1600)
+            ? NSLocalizedString(@"不限", nil)
+            : [NSString stringWithFormat:@"%ld", (long)lround(v)];
+        self.screenSliderValues[i].textColor = negative
+            ? UIColor.systemOrangeColor : HSTextSecondary();
+        slider.accessibilityValue = [NSString stringWithFormat:
+            NSLocalizedString(@"%ld 点", nil), (long)lround(v)];
+    }
+    self.screenWarningLabel.hidden = !anyNegative;
+    // Preview geometry, scaled from the real screen (portrait phone
+    // outline; landscape values still preview proportionally).
+    CGRect phone = self.screenPreviewPhone.bounds;
+    CGSize screen = self.shell.view.bounds.size;
+    CGFloat sx = screen.width > 0 ? phone.size.width / screen.width : 0.2;
+    CGFloat sy = screen.height > 0 ? phone.size.height / screen.height : 0.2;
+    UIEdgeInsets safe = self.shell.view.safeAreaInsets;
+    CGFloat baseTop = mode == ScreenModeSafe ? safe.top : 0;
+    CGFloat baseBottom = mode == ScreenModeSafe ? safe.bottom : 0;
+    CGFloat baseLeft = mode == ScreenModeSafe ? safe.left : 0;
+    CGFloat baseRight = mode == ScreenModeSafe ? safe.right : 0;
+    CGFloat webX = (baseLeft + [cfg[@"insetLeft"] doubleValue]) * sx;
+    CGFloat webY = (baseTop + [cfg[@"insetTop"] doubleValue]) * sy;
+    CGFloat webW = phone.size.width - webX -
+        (baseRight + [cfg[@"insetRight"] doubleValue]) * sx;
+    CGFloat webH = phone.size.height - webY -
+        (baseBottom + [cfg[@"insetBottom"] doubleValue]) * sy;
+    self.screenPreviewWeb.frame = CGRectMake(webX, webY,
+                                             MAX(8, webW), MAX(8, webH));
+    self.screenPreviewHome.alpha = mode == ScreenModeImmersive ? 0.25 : 1;
+    BOOL dockLeft = [[NSUserDefaults.standardUserDefaults stringForKey:kDockSide]
+        isEqualToString:@"left"];
+    CGFloat dockGap = [cfg[@"dockEdge"] doubleValue] * sx;
+    CGFloat dockD = 14;
+    self.screenPreviewDock.frame = CGRectMake(
+        dockLeft ? baseLeft * sx + dockGap
+                 : phone.size.width - baseRight * sx - dockGap - dockD,
+        phone.size.height * 0.66, dockD, dockD);
+    NSString *modeName = mode == ScreenModeImmersive
+        ? NSLocalizedString(@"全屏沉浸", nil)
+        : mode == ScreenModeFullStatus
+        ? NSLocalizedString(@"全屏+状态栏", nil)
+        : NSLocalizedString(@"安全区", nil);
+    self.screenPreviewCaption.text = [NSString stringWithFormat:
+        NSLocalizedString(@"当前：%@ · 上 %ld · 下 %ld · 左 %ld · 右 %ld", nil),
+        modeName, (long)lround([cfg[@"insetTop"] doubleValue]),
+        (long)lround([cfg[@"insetBottom"] doubleValue]),
+        (long)lround([cfg[@"insetLeft"] doubleValue]),
+        (long)lround([cfg[@"insetRight"] doubleValue])];
+}
+- (void)saveScreenConfig:(NSDictionary *)cfg animated:(BOOL)animated {
+    [self.shell saveScreenSettings:cfg
+                      forLandscape:self.screenEditingLandscape];
+    [self.shell applyScreenSettingsAnimated:animated];
+    [self refreshScreenControls];
+}
+- (void)screenModeChanged:(UISegmentedControl *)seg {
+    HSFeedbackSelection();
+    NSMutableDictionary *cfg = [[self editingScreenConfig] mutableCopy];
+    cfg[@"mode"] = @(seg.selectedSegmentIndex);
+    [self saveScreenConfig:cfg animated:YES];
+    if (seg.selectedSegmentIndex == ScreenModeImmersive &&
+        ![NSUserDefaults.standardUserDefaults
+            boolForKey:kScreenImmersiveHintShown]) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:NSLocalizedString(@"全屏沉浸", nil)
+            message:NSLocalizedString(@"顶部内容可能被灵动岛遮挡。退出沉浸：从底部边缘上滑、系统手势，或展开悬浮坞点「退出沉浸」按钮。", nil)
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"知道了", nil)
+            style:UIAlertActionStyleDefault handler:nil]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"不再提示", nil)
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                [NSUserDefaults.standardUserDefaults
+                    setBool:YES forKey:kScreenImmersiveHintShown];
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    }
+}
+- (void)screenOrientChanged:(UISegmentedControl *)seg {
+    HSFeedbackSelection();
+    self.screenEditingLandscape = seg.selectedSegmentIndex == 1;
+    [self refreshScreenControls];
+}
+- (void)screenSliderChanged:(UISlider *)slider {
+    CGFloat step = slider.tag == 5 ? 20 : 1;
+    CGFloat v = lround(slider.value / step) * step;
+    slider.value = v;
+    NSMutableDictionary *cfg = [[self editingScreenConfig] mutableCopy];
+    cfg[[self screenSliderKeys][slider.tag]] = @(v);
+    [self saveScreenConfig:cfg animated:NO]; // live, no reload
+}
+- (void)screenSliderReleased:(UISlider *)slider {
+    if (slider.tag >= 4) return;
+    // Magnetic snap on release (threshold 3): 0/±8/±16 (+32 top/bottom).
+    NSArray<NSNumber *> *points = slider.tag < 2
+        ? @[@-16, @-8, @0, @8, @16, @32] : @[@-16, @-8, @0, @8, @16];
+    for (NSNumber *point in points) {
+        if (fabs(slider.value - point.doubleValue) <= 3 &&
+            slider.value != point.doubleValue) {
+            slider.value = point.floatValue;
+            [self screenSliderChanged:slider];
+            break;
+        }
+    }
+}
+- (void)screenSliderDoubleTapped:(UITapGestureRecognizer *)g {
+    UISlider *slider = (UISlider *)g.view;
+    if (slider.tag >= 4) return;
+    slider.value = 0;
+    [self screenSliderChanged:slider];
+}
+- (void)screenStepperTapped:(UIButton *)button {
+    NSInteger index = button.tag / 2;
+    CGFloat delta = button.tag % 2 == 0 ? -1 : 1;
+    NSMutableDictionary *cfg = [[self editingScreenConfig] mutableCopy];
+    NSString *key = [self screenSliderKeys][index];
+    cfg[key] = @([cfg[key] doubleValue] + delta);
+    [self saveScreenConfig:cfg animated:NO];
+}
+- (void)screenIntrusionChanged:(UISwitch *)sw {
+    NSMutableDictionary *cfg = [[self editingScreenConfig] mutableCopy];
+    cfg[@"allowIntrusion"] = @(sw.on);
+    [self saveScreenConfig:cfg animated:NO];
+    if (!sw.on) {
+        // Sanitizer clamped negatives back to 0 (spec §3.1).
+        [self.shell showToast:
+            NSLocalizedString(@"已关闭侵入安全区，负边距已回到 0", nil)];
+    }
+}
+- (void)screenAutoFadeChanged:(UISwitch *)sw {
+    NSMutableDictionary *cfg = [[self editingScreenConfig] mutableCopy];
+    cfg[@"dockAutoFade"] = @(sw.on);
+    [self saveScreenConfig:cfg animated:NO];
+}
+- (void)screenResetTapped {
+    self.screenUndoConfig = [self editingScreenConfig];
+    NSMutableDictionary *cfg = [@{@"mode": @0, @"allowIntrusion": @NO,
+        @"dockAutoFade": @YES, @"insetTop": @0, @"insetBottom": @0,
+        @"insetLeft": @0, @"insetRight": @0, @"dockEdge": @12,
+        @"maxWidth": @1100} mutableCopy];
+    [self saveScreenConfig:cfg animated:YES];
+    self.screenUndoButton.hidden = NO;
+    [self.shell showToast:NSLocalizedString(@"已恢复默认屏幕适配", nil)
+                  success:YES];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        weakSelf.screenUndoButton.hidden = YES;
+        weakSelf.screenUndoConfig = nil;
+    });
+}
+- (void)screenUndoTapped {
+    if (!self.screenUndoConfig) return;
+    [self saveScreenConfig:self.screenUndoConfig animated:YES];
+    self.screenUndoButton.hidden = YES;
+    self.screenUndoConfig = nil;
+}
+- (void)screenApplyAllTapped {
+    [self.shell applyScreenSettingsToAllProfiles];
+    [self refreshScreenControls];
+    [self.shell showToast:NSLocalizedString(@"已应用到全部配置", nil)
+                  success:YES];
 }
 - (void)desktopUAChanged:(UISwitch *)sw {
     [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kDesktopUA];

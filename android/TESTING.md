@@ -240,9 +240,41 @@ Please tick off what you tried / 请逐项试并反馈结果：
 ```
 Device / 机型:
 Android version / Android 版本:
-星坞 StarDock (HTMLShell) version: 1.3.1 (experimental, emulator-lightly-verified)
+星坞 StarDock (HTMLShell) version: 1.4 (experimental, emulator-lightly-verified)
 Step / 出问题步骤:
 Expected / 预期:
 Actual / 实际:
 Self-check log screenshot / 自检日志截图:
 ```
+
+## 1.4 屏幕适配 / Screen fit checklist
+
+- [ ] (1.4) 默认安全区：内容不压挖孔/刘海/手势条，状态栏+导航栏常显 /
+  Safe Area default: content clear of cutout and gesture bar
+- [ ] (1.4) 三模式切换即时预览；全屏+状态栏浅色页面状态栏可读（暗罩）/
+  Three modes switch live; status bar readable over light pages
+- [ ] (1.4) 首次沉浸提示出现一次，「不再提示」后不再出现 /
+  First-immersive hint once, never again after opting out
+- [ ] (1.4) 沉浸三路退出：边缘滑动 / 系统手势 / 坞内「退出沉浸」/
+  Immersive exit via edge swipe, system gesture and dock button
+- [ ] (1.4) 沉浸坞 3 秒淡至约 18% 不消失，点坞恢复；键盘弹起状态栏回来 /
+  Dock fades to ~18% in immersive, tap restores; keyboard brings status bar back
+- [ ] (1.4) 四边滑杆实时预览不重载；上/下 -32..+96、左/右 -24..+64；
+  负值无高级开关调不出，开开关有警示色+遮挡文案，关开关负值回 0 /
+  Sliders preview live; ranges and negative gating/warning as spec
+- [ ] (1.4) 磁吸 0/±8/±16/+32、双击归零、步进器 ±1、恢复默认 5 秒撤销 /
+  Magnetic snap, double-tap zero, steppers, reset with undo
+- [ ] (1.4) 两配置调不同模式/微调互不串；新配置默认安全区不继承沉浸；
+  旋转后横屏微调独立、转回竖屏值还在；删配置参数随删 /
+  Per-profile and per-orientation isolation; new profile defaults
+- [ ] (1.4) 横屏挖孔转侧边避让正确，坞拖边记忆（按方向）/
+  Landscape side-cutout avoidance and dock edge memory
+- [ ] (1.4) 页面读 `--shell-safe-*` / `env(safe-area-inset-*)` 与
+  `stardock-safe-area` 事件数值正确（设置页读数可对照）/
+  Page CSS safe-area vars match the settings readout
+- [ ] (1.4) 折叠屏展开：坞/面板/主页控件不跨铰链；平板限宽居中；
+  分屏拖拽不崩不重载不丢滚动 / Foldable hinge keep-out, tablet
+  centred column, split-screen reflow without reload
+- [ ] (1.4 回归) 1.4 覆盖安装 1.3.1 数据保留；导入可选、冷启动主页、
+  挂起预览展开收起、退出选择、多开隔离、新建配置不闪退 /
+  Overlay install keeps data; import/home/suspend/exit/multi-open regressions
