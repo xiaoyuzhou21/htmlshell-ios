@@ -45,6 +45,9 @@ background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-sh
 <button class="btn" id="saveBtn" type="button">保存并打开</button>
 </div>
 
+<div class="card" id="permCard" hidden><h3 style="margin:4px 0" id="permTitle">权限</h3>
+<div id="permBody"></div>
+<button class="btn ghost" id="permClose" type="button">关闭权限面板</button></div>
 <div class="card"><h3 style="margin:4px 0">已保存</h3><div id="list"></div>
 <p class="note" id="empty">还没有保存的页面。</p></div>
 <p class="note">数据只存在本机浏览器（localStorage），不上传。清浏览器数据会丢失，请自行备份重要文件。</p>
@@ -52,6 +55,8 @@ background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-sh
 <div id="viewer"><iframe id="frame" sandbox="allow-scripts allow-modals allow-forms"></iframe></div>
 <button id="closeBtn" type="button">关闭</button>
 <script src="../stardock-play.js"></script>
+<script src="permission-core.js"></script>
+<script src="stardock-api.js"></script>
 <script>
 var KEY='stardock-pwa-pages';
 function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){return[]}}
@@ -60,15 +65,46 @@ function render(){var pages=load(),list=document.getElementById('list');list.inn
 document.getElementById('empty').style.display=pages.length?'none':'block';
 pages.forEach(function(p,i){var d=document.createElement('div');d.className='item';
 var s=document.createElement('span');s.textContent=p.title;d.appendChild(s);
-var o=document.createElement('button');o.textContent='打开';o.onclick=function(){open(p.html)};d.appendChild(o);
+var o=document.createElement('button');o.textContent='打开';o.onclick=function(){open(p.html,p.title,null)};d.appendChild(o);
+var pb=document.createElement('button');pb.className='del';pb.textContent='权限';
+pb.onclick=function(){showPermPanel(p.title,null)};d.appendChild(pb);
 var x=document.createElement('button');x.className='del';x.textContent='删除';
 x.onclick=function(){var a=load();a.splice(i,1);save(a);render()};d.appendChild(x);list.appendChild(d);});}
-var currentPrepared=null;
-function open(html){document.getElementById('frame').srcdoc=html;
-document.getElementById('viewer').style.display='block';document.getElementById('closeBtn').style.display='block';}
-function openPrepared(prep){if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=prep;open(prep.html);}
+var currentPrepared=null,currentAppKey=null,apiSource=null;
+async function injectAPI(html,appKey,manifest){
+  if(apiSource===null){try{apiSource=await (await fetch('stardock-api.js')).text();}catch(e){apiSource='';}}
+  var rec=permRecord(appKey,manifest);
+  var eff=StarDockPermissions.effectivePermissions(rec);
+  var boot='<scr'+'ipt>'+apiSource+'<\/scr'+'ipt><scr'+'ipt>(function(){'
+    +'var pending={},seq=0;'
+    +'window.addEventListener("message",function(e){var d=e.data||{};'
+    +'if(d.sdReply&&pending[d.id]){var f=pending[d.id];delete pending[d.id];f(d.value);}});'
+    +'function ask(type,data){return new Promise(function(res){var id=++seq;pending[id]=res;'
+    +'parent.postMessage(Object.assign({sd:type,id:id},data||{}),"*");'
+    +'setTimeout(function(){if(pending[id]){delete pending[id];res(false);}},120000);});}'
+    +'window.StarDock=StarDockAPI.createStarDock({platform:"pwa",appVersion:"pwa",env:window,'
+    +'permissions:'+JSON.stringify(eff)+',hostCaps:{},'
+    +'authorize:function(perm){return ask("authorize",{perm:perm});}});'
+    +'var allow='+JSON.stringify(rec.networkAllowlist||null)+',netOn='+JSON.stringify(eff.indexOf('network')>=0)+';'
+    +'function hostOk(u){try{var h=new URL(u,location.href).hostname;'
+    +'if(!h)return true;if(!netOn)return false;if(!allow)return true;'
+    +'return allow.some(function(p){return p===h||(p.indexOf("*.")===0&&h.endsWith(p.slice(1))&&h.split(".").length===p.split(".").length);});'
+    +'}catch(e){return true;}}'
+    +'var of=window.fetch;if(of)window.fetch=function(u,o){var url=typeof u==="string"?u:(u&&u.url)||"";'
+    +'if(!hostOk(url)){parent.postMessage({sd:"log",perm:"network",host:(function(){try{return new URL(url,location.href).hostname}catch(e){return ""}})(),result:"deny"},"*");'
+    +'return Promise.reject(new TypeError("StarDock: network host not allowed"));}'
+    +'return of.apply(this,arguments);};'
+    +'})();<\/scr'+'ipt>';
+  return boot+html;
+}
+async function open(html,title,manifest){
+  currentAppKey=(manifest&&manifest.id)||title||'未命名页面';
+  document.getElementById('frame').srcdoc=await injectAPI(html,currentAppKey,manifest);
+  document.getElementById('viewer').style.display='block';document.getElementById('closeBtn').style.display='block';}
+function openPrepared(prep,title){if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=prep;
+  open(prep.html,title||(prep.manifest&&prep.manifest.name)||'试玩内容',prep.manifest);}
 function setStatus(t){document.getElementById('status').textContent=t||'';}
-function add(title,html){var a=load();a.unshift({title:title||'未命名页面',html:html});save(a);render();open(html);}
+function add(title,html){var a=load();a.unshift({title:title||'未命名页面',html:html});save(a);render();open(html,title||'未命名页面',null);}
 document.getElementById('closeBtn').onclick=function(){document.getElementById('viewer').style.display='none';
 this.style.display='none';document.getElementById('frame').srcdoc='';
 if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=null;};
@@ -81,6 +117,91 @@ else add(document.getElementById('title').value||f.name.replace(/\.html?$/i,''),
 }catch(e){alert('没打开这个文件：'+(e&&e.message||'格式不支持')+'。加密包请装星坞打开。');}};
 document.getElementById('saveBtn').onclick=function(){var t=document.getElementById('code').value.trim();
 if(!t){alert('先粘贴 HTML 代码');return}add(document.getElementById('title').value,t);};
+/* StarDock API v2 + 细粒度权限（PWA）：记录存 localStorage，
+ * 内容页在沙箱 iframe 里经 postMessage 向外壳请求授权；浏览器
+ * 自身的相机/定位等权限仍由浏览器弹窗，外壳只做声明∩开关、
+ * 时效、域名白名单（fetch 包装，尽力而为）、日志与撤销。 */
+var PERM_KEY='stardock-pwa-permissions';
+var PERM_LABELS={network:'联网',lan:'局域网联机',storage:'本地存储',camera:'相机',microphone:'麦克风',location:'定位',clipboard:'剪贴板',downloads:'下载',notifications:'通知',sensors:'运动传感器',bluetooth:'蓝牙',nfc:'NFC',secureStore:'加密存储',backgroundSync:'后台同步',files:'文件选取',photos:'相册'};
+function loadPerms(){try{return JSON.parse(localStorage.getItem(PERM_KEY)||'{}')}catch(e){return{}}}
+function savePerms(o){try{localStorage.setItem(PERM_KEY,JSON.stringify(o))}catch(e){}}
+function permRecord(appKey,manifest){
+  var all=loadPerms(),rec=all[appKey];
+  var declared=manifest?StarDockPermissions.normalizePermissions(manifest.permissions):null;
+  if(!rec){rec={declared:declared,granted:{},tiers:{},networkAllowlist:manifest?StarDockPermissions.normalizeAllowlist(manifest.networkAllowlist):null,userAllowlist:[],permissionReasons:(manifest&&manifest.permissionReasons)||{},accessLog:[]};
+    (declared||StarDockPermissions.UNDECLARED_DEFAULTS).forEach(function(p){rec.granted[p]=true;rec.tiers[p]=StarDockPermissions.defaultTier(p);});
+    all[appKey]=rec;savePerms(all);return rec;}
+  if(manifest&&declared){
+    var diff=StarDockPermissions.diffPermissions(rec,manifest);
+    if(diff.added.length||diff.removed.length||diff.allowlistChange){
+      rec.declared=declared;
+      declared.forEach(function(p){if(!(p in rec.granted)){rec.granted[p]=true;rec.tiers[p]=StarDockPermissions.defaultTier(p);}});
+      rec.networkAllowlist=StarDockPermissions.normalizeAllowlist(manifest.networkAllowlist);
+      rec.permissionReasons=manifest.permissionReasons||{};
+      rec.accessLog=StarDockPermissions.appendLog(rec.accessLog,{type:'grant',detail:'manifest updated'});
+      all[appKey]=rec;savePerms(all);
+      setStatus('权限有变化：新增 '+(diff.added.join('、')||'无')+'；移除 '+(diff.removed.join('、')||'无')+(diff.addedSensitive.length?'；含敏感权限，可在权限面板撤销':''));
+    }
+  }
+  return rec;
+}
+function updatePerm(appKey,fn){var all=loadPerms();var rec=all[appKey];if(!rec)return null;fn(rec);all[appKey]=rec;savePerms(all);return rec;}
+var sessionApproved={};
+window.addEventListener('message',function(e){
+  var d=e.data||{};if(!d.sd||!currentAppKey)return;
+  var frame=document.getElementById('frame');
+  function reply(v){if(frame.contentWindow)frame.contentWindow.postMessage({sdReply:true,id:d.id,value:v},'*');}
+  if(d.sd==='log'){updatePerm(currentAppKey,function(rec){rec.accessLog=StarDockPermissions.appendLog(rec.accessLog,{type:'use',perm:d.perm,host:d.host,result:d.result});});return;}
+  if(d.sd!=='authorize')return;
+  var rec=permRecord(currentAppKey,null);
+  var decision=StarDockPermissions.decide(rec,d.perm,sessionApproved[currentAppKey]||[]);
+  if(decision==='allow'){updatePerm(currentAppKey,function(r){r.accessLog=StarDockPermissions.appendLog(r.accessLog,{type:'use',perm:d.perm,result:'allow'});});reply(true);return;}
+  if(decision==='deny'){updatePerm(currentAppKey,function(r){r.accessLog=StarDockPermissions.appendLog(r.accessLog,{type:'use',perm:d.perm,result:'deny'});});reply(false);return;}
+  var tier=StarDockPermissions.tierOf(rec,d.perm);
+  var ok=confirm('「'+currentAppKey+'」请求'+(PERM_LABELS[d.perm]||d.perm)+'权限（'+(tier==='once'?'仅本次':'本次运行')+'）。允许吗？');
+  if(ok&&tier==='session'){(sessionApproved[currentAppKey]=sessionApproved[currentAppKey]||[]).push(d.perm);}
+  updatePerm(currentAppKey,function(r){r.accessLog=StarDockPermissions.appendLog(r.accessLog,{type:ok?'grant':'use',perm:d.perm,result:ok?'allow':'deny',detail:tier});});
+  reply(ok);
+});
+function showPermPanel(appKey,manifest){
+  var rec=permRecord(appKey,manifest);
+  var card=document.getElementById('permCard'),body=document.getElementById('permBody');
+  document.getElementById('permTitle').textContent='权限 · '+appKey;
+  body.innerHTML='';
+  var declared=StarDockPermissions.declaredPermissions(rec);
+  var note=document.createElement('p');note.className='note';
+  note.textContent='联网范围：'+(rec.networkAllowlist?'仅 '+rec.networkAllowlist.join('、'):'任意服务器（未声明域名白名单）')+'。浏览器自身的相机/定位弹窗仍由浏览器决定。';
+  body.appendChild(note);
+  declared.forEach(function(perm){
+    var row=document.createElement('div');row.className='item';
+    var label=document.createElement('span');
+    var on=rec.granted[perm]!==false;
+    label.textContent=(PERM_LABELS[perm]||perm)+'：'+(on?'已授权':'已撤销')+'（'+({once:'仅一次',session:'本次运行',always:'始终'}[StarDockPermissions.tierOf(rec,perm)])+'）';
+    row.appendChild(label);
+    var t=document.createElement('button');t.className='del';t.textContent=on?'撤销':'恢复';
+    t.onclick=function(){updatePerm(appKey,function(r){r.granted[perm]=!on;r.accessLog=StarDockPermissions.appendLog(r.accessLog,{type:on?'revoke':'grant',perm:perm,result:on?'deny':'allow'});});showPermPanel(appKey,null);};
+    row.appendChild(t);
+    var sel=document.createElement('select');
+    ['once','session','always'].forEach(function(tier){var o=document.createElement('option');o.value=tier;o.textContent={once:'仅一次',session:'本次运行',always:'始终'}[tier];if(StarDockPermissions.tierOf(rec,perm)===tier)o.selected=true;sel.appendChild(o);});
+    sel.onchange=function(){updatePerm(appKey,function(r){r.tiers[perm]=sel.value;});showPermPanel(appKey,null);};
+    row.appendChild(sel);body.appendChild(row);
+  });
+  function actionBtn(text,fn){var b=document.createElement('button');b.className='btn ghost';b.textContent=text;b.onclick=fn;body.appendChild(b);}
+  actionBtn('撤销全部权限（不删数据）',function(){updatePerm(appKey,function(r){declared.forEach(function(p){r.granted[p]=false;});r.accessLog=StarDockPermissions.appendLog(r.accessLog,{type:'revoke',result:'deny',detail:'app'});});showPermPanel(appKey,null);});
+  actionBtn('恢复到声明集',function(){updatePerm(appKey,function(r){declared.forEach(function(p){r.granted[p]=true;});r.accessLog=StarDockPermissions.appendLog(r.accessLog,{type:'grant',result:'allow',detail:'restore'});});showPermPanel(appKey,null);});
+  actionBtn('撤销所有应用的敏感权限',function(){var all=loadPerms();Object.keys(all).forEach(function(k){var r=all[k];StarDockPermissions.declaredPermissions(r).forEach(function(p){if(StarDockPermissions.isSensitive(p))r.granted[p]=false;});r.accessLog=StarDockPermissions.appendLog(r.accessLog,{type:'revoke',result:'deny',detail:'global sensitive'});});savePerms(all);showPermPanel(appKey,null);});
+  var logTitle=document.createElement('p');logTitle.className='note';logTitle.textContent='访问记录（本地，不上报，最多保留 90 天）';body.appendChild(logTitle);
+  (rec.accessLog||[]).slice(-20).reverse().forEach(function(e){
+    var row=document.createElement('div');row.className='item';
+    row.textContent=new Date(e.t).toLocaleString()+' · '+e.type+(e.perm?' · '+(PERM_LABELS[e.perm]||e.perm):'')+(e.host?' · '+e.host:'')+(e.result?' · '+e.result:'');
+    body.appendChild(row);
+  });
+  actionBtn('清空访问记录',function(){updatePerm(appKey,function(r){r.accessLog=[{t:Date.now(),type:'revoke',detail:'log cleared'}];});showPermPanel(appKey,null);});
+  card.hidden=false;card.scrollIntoView({behavior:'smooth'});
+}
+document.getElementById('permClose').onclick=function(){document.getElementById('permCard').hidden=true;};
+/* 外壳自身也暴露 StarDock（Web 标准实现；不支持如实 false）。 */
+if(window.StarDockAPI)window.StarDock=StarDockAPI.createStarDock({platform:'pwa',appVersion:'pwa',env:window,permissions:null,hostCaps:{}});
 render();
 /* 分享直达：?id=<精选id> 打开即玩；?url=<https直链> 看清来源后手动试玩。
  * 两者都给深链按钮：装了星坞导入保存进度（App 内确认，不静默安装）。 */

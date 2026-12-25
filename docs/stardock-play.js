@@ -111,10 +111,23 @@
    * 相对资源引用改写为 blob URL（单文件包零改写）。 */
   function entryHTML(files) {
     var dec = new TextDecoder('utf-8');
-    var entry = null;
+    var entry = null, manifestOut = null;
     if (files.has('manifest.json')) {
       try {
         var manifest = JSON.parse(dec.decode(files.get('manifest.json')));
+        manifestOut = {
+          id: typeof manifest.id === 'string' ? manifest.id : null,
+          name: typeof manifest.name === 'string' ? manifest.name : null,
+          permissions: Array.isArray(manifest.permissions)
+            ? manifest.permissions.filter(function (x) {
+                return typeof x === 'string'; }) : null,
+          networkAllowlist: Array.isArray(manifest.networkAllowlist)
+            ? manifest.networkAllowlist.filter(function (x) {
+                return typeof x === 'string'; }) : null,
+          permissionReasons: manifest.permissionReasons &&
+            typeof manifest.permissionReasons === 'object'
+            ? manifest.permissionReasons : null
+        };
         if (manifest.encrypted || manifest.encryption) throw fail('encrypted', '加密精选包需在星坞 App 内打开');
         if (manifest.entry && !String(manifest.entry).split('/').includes('..') && files.has(manifest.entry)) entry = manifest.entry;
       } catch (e) { if (e.code) throw e; /* manifest 坏则按普通包找入口 */ }
@@ -141,7 +154,7 @@
       blobURLs.push(url);
       return '<' + tag + pre + attr + '=' + q + url + q;
     });
-    return { html: html, entry: entry, blobURLs: blobURLs };
+    return { html: html, entry: entry, blobURLs: blobURLs, manifest: manifestOut };
   }
 
   async function fetchFirst(urls) {
