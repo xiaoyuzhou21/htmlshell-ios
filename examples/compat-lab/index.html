@@ -2,63 +2,667 @@
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>星坞兼容实验室 StarDock Compat Lab</title>
-<style>body{font-family:system-ui;margin:16px;background:#0b1020;color:#e8ecff}
-li{margin:4px 0}.ok{color:#7ee2a8}.bad{color:#ff9a9a}.warn{color:#ffd97e}
-button{padding:10px 16px;border-radius:12px;border:0}</style></head>
-<body><h1>星坞兼容实验室</h1><p id="sum">检测中…</p><ul id="list"></ul>
-<button onclick="location.reload()">重测</button>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;margin:0;padding:16px;background:#0b1020;color:#e8ecff;line-height:1.55}
+h1{font-size:22px;margin:4px 0}h2{font-size:16px;margin:22px 0 6px;color:#a9bedd}
+p{margin:6px 0}.muted{color:#93a4c8;font-size:13px}
+.card{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.14);border-radius:16px;padding:14px;margin:12px 0}
+#sum{font-size:17px;font-weight:700}
+ul{list-style:none;padding:0;margin:6px 0}li{margin:5px 0;font-size:14px;word-break:break-word}
+.ok{color:#7ee2a8}.bad{color:#ff9a9a}.warn{color:#ffd97e}.man{color:#9ecbff}.run{color:#93a4c8}
+.id{font-family:ui-monospace,monospace;font-size:12px;opacity:.75}
+.detail{display:block;font-size:12px;color:#93a4c8;margin-left:22px}
+button{padding:9px 14px;border-radius:12px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#e8ecff;font-size:14px;margin:4px 6px 4px 0;cursor:pointer}
+button:active{background:rgba(255,255,255,.22)}
+textarea{width:100%;min-height:110px;border-radius:12px;border:1px solid rgba(255,255,255,.25);background:rgba(0,0,0,.35);color:#e8ecff;padding:10px;font-family:ui-monospace,monospace;font-size:12px}
+video{max-width:100%;border-radius:12px;display:none;margin-top:8px}
+input[type=file]{margin:6px 0}
+</style></head>
+<body>
+<h1>⭐ 星坞兼容实验室</h1>
+<p class="muted">公开兼容测试集自测页（规范：仓库 <span class="id">docs/compat-testset.md</span>）。
+自动项真运行、非存在性检测；需权限/需人眼判断的项一律手工触发，绝不自动弹窗。
+无外部依赖、断网可跑。结果可导出 JSON 回传。</p>
+<div class="card">
+<p id="sum">检测中…</p>
+<p id="env" class="muted"></p>
+<button id="rerun" type="button">重测自动项</button>
+<button id="copyReport" type="button">复制 JSON 报告</button>
+<button id="dlReport" type="button">下载 JSON 报告</button>
+<p id="reportHint" class="muted"></p>
+<textarea id="report" readonly placeholder="报告生成后显示在这里（复制失败时可长按全选）"></textarea>
+</div>
+<div id="cats"></div>
+<p class="muted">判读：✅ 通过 · ⚠️ 降级可用/需复测 · ❌ 不支持或真失败 · 🖐 手工项待判定。
+核心项与可选项分开计分，手工项不计入自动兼容率——不拿降级和未测凑数。</p>
 <script>
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial 1.0.0
-// Self-test matrix: frameworks/engines/storage/media/sensors/routing guards.
-// Each case must degrade silently (warn) rather than crash the page.
-var cases=[];
-function t(name,fn){cases.push([name,fn]);}
-t('ES module / dynamic import',function(){return typeof Promise==='function';});
-t('localStorage 读写',function(){localStorage.setItem('__cl','1');var v=localStorage.getItem('__cl');localStorage.removeItem('__cl');return v==='1';});
-t('sessionStorage',function(){return !!window.sessionStorage;});
-t('IndexedDB 存在',function(){return !!window.indexedDB;});
-t('fetch 本地相对文件',function(){return fetch('data.json').then(function(r){return r.ok;});});
-t('Canvas 2D',function(){return !!document.createElement('canvas').getContext('2d');});
-t('WebGL',function(){var c=document.createElement('canvas');return !!(c.getContext('webgl2')||c.getContext('webgl'));});
-t('WebAssembly',function(){return typeof WebAssembly==='object';});
-t('Worker 构造器',function(){return typeof Worker==='function';});
-t('crypto.getRandomValues',function(){var a=new Uint8Array(4);crypto.getRandomValues(a);return true;});
-t('crypto.subtle（安全上下文）',function(){return !!(crypto&&crypto.subtle);});
-t('isSecureContext',function(){return window.isSecureContext===true;});
-t('navigator.share / canShare',function(){return typeof navigator.share==='function';});
-t('clipboard.writeText',function(){return !!(navigator.clipboard&&navigator.clipboard.writeText);});
-t('clipboard.readText',function(){return !!(navigator.clipboard&&navigator.clipboard.readText);});
-t('Notification 守卫（不报错）',function(){return typeof Notification!=='undefined';});
-t('navigator.vibrate 守卫',function(){return typeof navigator.vibrate==='function';});
-t('serviceWorker 守卫（注册失败静默）',function(){
-  if(!('serviceWorker' in navigator))return 'warn';
-  return navigator.serviceWorker.register('sw.js').then(function(){return true;},function(){return 'warn';});});
-t('geolocation 存在',function(){return !!navigator.geolocation;});
-t('getUserMedia 存在',function(){return !!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia);});
-t('DeviceOrientation 存在',function(){return typeof DeviceOrientationEvent!=='undefined';});
-t('screen.orientation',function(){return !!(screen.orientation&&screen.orientation.lock);});
-t('requestFullscreen',function(){return !!document.documentElement.requestFullscreen;});
-t('wakeLock',function(){return !!(navigator.wakeLock&&navigator.wakeLock.request);});
-t('structuredClone',function(){return typeof structuredClone==='function';});
-t('ResizeObserver',function(){return typeof ResizeObserver==='function';});
-t('IntersectionObserver',function(){return typeof IntersectionObserver==='function';});
-t('history.pushState 路由',function(){history.pushState({},'',location.pathname+'#route');return location.hash==='#route';});
-t('StarDock 能力 API',function(){return !!window.StarDock;});
-t('安全区 CSS 变量',function(){return getComputedStyle(document.documentElement).getPropertyValue('--stardock-safe-top')!=='';});
-t('blob URL',function(){var u=URL.createObjectURL(new Blob(['x']));URL.revokeObjectURL(u);return true;});
-t('AudioContext',function(){return !!(window.AudioContext||window.webkitAudioContext);});
-t('matchMedia 深色',function(){return typeof matchMedia==='function';});
-var list=document.getElementById('list'),ok=0,warn=0,bad=0,done=0;
-cases.forEach(function(c){
-  var li=document.createElement('li');li.textContent=c[0]+' …';list.appendChild(li);
-  Promise.resolve().then(c[1]).then(function(v){
-    done++;
-    if(v==='warn'){warn++;li.className='warn';li.textContent='⚠ '+c[0]+'（降级可用）';}
-    else if(v){ok++;li.className='ok';li.textContent='✅ '+c[0];}
-    else{bad++;li.className='bad';li.textContent='❌ '+c[0];}
-    document.getElementById('sum').textContent=
-      '通过 '+ok+' / 降级 '+warn+' / 不支持 '+bad+'（共 '+cases.length+'）'+
-      (done===cases.length?' — 兼容率 '+(Math.round((ok+warn)/cases.length*100))+'%':'');
-  },function(e){done++;bad++;li.className='bad';li.textContent='❌ '+c[0]+'：'+e;});
-});
+// Compat Lab v2: 81 cases / 12 categories. Registry ids are stable and must
+// stay in sync with docs/compat-testset.md (tools/check-compat-lab.py gates it).
+// Levels: core = must work for ordinary content; opt = feature-detect + degrade;
+// manual = needs permission prompt or human judgement, never auto-triggered.
+'use strict';
+var LAB_VERSION = '2.0.0';
+var CATS = {
+  A:'A 运行时与模块 ESM', B:'B Worker 与并行', C:'C WebAssembly',
+  D:'D 图形 WebGL/WebGPU', E:'E 存储与隔离', F:'F 网络与文件',
+  G:'G 媒体', H:'H 设备能力', I:'I 构建产物 Vite/React/Vue/Three',
+  J:'J 规模与低内存', K:'K 生命周期与恢复', L:'L 宿主与安全上下文'
+};
+// [id, cat, name, level, pass criterion]
+var REGISTRY = [
+['ESM-01','A','静态 ESM import（module.js）','core','import 命名导出并调用函数得正确结果'],
+['ESM-02','A','动态 import()','core','运行时 import() 懒模块并读到导出值'],
+['ESM-03','A','import maps','opt','importmap 裸导入可解析；不支持须可特性检测降级'],
+['ESM-04','A','现代语法（可选链/空合并/类字段）','opt','引擎可解析并执行；旧引擎须构建降级'],
+['RUN-01','A','structuredClone 深拷贝','core','嵌套对象克隆且与源互不影响'],
+['RUN-02','A','Resize/IntersectionObserver','core','两类观察器构造并收到一次回调'],
+['RUN-03','A','matchMedia（深色/减少动态）','core','媒体查询可求值不抛错'],
+['WRK-01','B','经典 Worker 往返计算','core','Worker 加载本地脚本并回传计算结果'],
+['WRK-02','B','Module Worker（import 共享模块）','opt','type:module Worker 内 import 成功并回传'],
+['WRK-03','B','SharedWorker 守卫','opt','存在则可用，不存在须可检测、不崩页'],
+['WRK-04','B','crossOriginIsolated / SharedArrayBuffer','opt','跨源隔离成立才可用；否则明确降级单线程'],
+['WASM-01','C','WASM 字节实例化并调用导出','core','instantiate 后 add(20,22)=42'],
+['WASM-02','C','WASM 流式实例化（MIME）','core','instantiateStreaming 成功，托管 MIME 为 application/wasm'],
+['WASM-03','C','WASM 编译/校验 API','opt','WebAssembly.compile/validate 可用'],
+['GFX-01','D','Canvas 2D 绘制+回读','core','填充后 getImageData 读到预期像素'],
+['GFX-02','D','WebGL1 上下文+清屏','core','建上下文、clear、读像素正确'],
+['GFX-03','D','WebGL2 绘制+readPixels','core','WebGL2 三角形绘制并回读像素'],
+['GFX-04','D','WebGPU adapter','opt','navigator.gpu.requestAdapter 返回适配器；无则降级 WebGL'],
+['GFX-05','D','OffscreenCanvas','opt','离屏画布 2D 绘制可用；无则降级普通 Canvas'],
+['GFX-06','D','requestAnimationFrame 帧率采样','core','连续帧回调且帧间隔中位数 ≤50ms'],
+['STO-01','E','localStorage 读写删','core','set/get/remove 全程正确'],
+['STO-02','E','localStorage 重载持久','core','埋点后重载/重开仍在（首次为埋点提示）'],
+['STO-03','E','sessionStorage 读写','core','同会话读写正确'],
+['STO-04','E','IndexedDB 事务读写删','core','建库、写、读回、删除全程成功'],
+['STO-05','E','OPFS 文件读写','opt','getDirectory 写文件并读回；无则降级 IndexedDB'],
+['STO-06','E','Cookie 读写','core','document.cookie 写入后可读回'],
+['STO-07','E','storage.estimate/persist','opt','配额估算可读；persist 结果如实报告'],
+['STO-08','E','Cache API 守卫','opt','caches 可用或可检测降级，不崩页'],
+['STO-09','E','双配置数据隔离','manual','两配置互写标记互不可见（规程见规范）'],
+['NET-01','F','fetch 相对路径本地文件','core','fetch data.json 成功且内容正确'],
+['NET-02','F','fetch 绝对路径（根托管）','core','fetch /data.json 成功（构建产物绝对路径前提）'],
+['NET-03','F','fetch Range 分段','opt','Range 请求返回 206 或可识别的整文件降级'],
+['NET-04','F','fetch AbortController','core','中止请求以 AbortError 拒绝、不挂死'],
+['NET-05','F','SPA 路由回退 fetch','opt','无扩展名路径回退入口页或明确 404 不崩'],
+['NET-06','F','文件上传 input','manual','选文件后页面读到名称/大小/内容'],
+['NET-07','F','blob 下载导出','manual','生成文件落到下载/分享面板且内容正确'],
+['NET-08','F','WebSocket 构造器守卫','opt','构造器存在；不自动连接外部地址'],
+['NET-09','F','断网 fetch 失败不崩','manual','断网后本地页可用、远程请求明确失败可重试'],
+['MED-01','G','视频格式 canPlayType 矩阵','core','MP4/H.264 至少 probably/maybe'],
+['MED-02','G','音频格式 canPlayType 矩阵','core','MP3 或 M4A 至少 maybe'],
+['MED-03','G','AudioContext 创建','core','上下文可建；suspended 须手势 resume 提示'],
+['MED-04','G','MediaSource / ManagedMediaSource','opt','MSE 存在或可检测降级原生播放'],
+['MED-05','G','canvas.captureStream→video','opt','画布流进 video 并开始播放'],
+['MED-06','G','HLS 原生支持','opt','canPlayType m3u8 非空或降级 hls.js/MP4'],
+['DEV-01','H','地理定位','manual','授权后拿到坐标；拒绝时明确报错不挂死'],
+['DEV-02','H','相机 getUserMedia','manual','授权后预览出画；拒绝时明确报错'],
+['DEV-03','H','麦克风 getUserMedia','manual','授权后拿到音轨；拒绝时明确报错'],
+['DEV-04','H','DeviceOrientation 守卫','opt','事件类型存在或可检测降级'],
+['DEV-05','H','navigator.share/canShare 守卫','opt','存在则形状正确；无则复制链接降级'],
+['DEV-06','H','clipboard.writeText 守卫','opt','存在；真写须手势（手工复核）'],
+['DEV-07','H','clipboard.readText 守卫','opt','存在；真读须授权确认'],
+['DEV-08','H','Notification 守卫','opt','存在或守卫静默降级，不抛错中断'],
+['DEV-09','H','navigator.vibrate 守卫','opt','存在或静默无-op，不抛错'],
+['DEV-10','H','requestFullscreen 守卫','opt','元素全屏 API 存在或 CSS 铺满降级'],
+['DEV-11','H','wakeLock 守卫','opt','存在或宿主常亮设置替代'],
+['DEV-12','H','screen.orientation 守卫','opt','存在；lock 失败须 catch 降级'],
+['BLD-01','I','Vite hashed JS asset 加载','core','assets/app-<hash>.js 加载并执行'],
+['BLD-02','I','Vite hashed CSS asset 生效','core','assets/app-<hash>.css 加载且样式生效'],
+['BLD-03','I','代码分割懒 chunk','core','动态 import 懒 chunk 成功（React.lazy/Vue 异步组件模式）'],
+['BLD-04','I','React 模式夹具（root 挂载+事件）','core','根节点挂载、状态更新、事件委托工作（模式夹具非真 React）'],
+['BLD-05','I','Vue 模式夹具（Proxy 响应式）','core','Proxy 响应式触发副作用更新（模式夹具非真 Vue）'],
+['BLD-06','I','Three 模式夹具（WebGL 场景循环）','core','WebGL 场景连续渲染多帧不丢上下文（模式夹具非真 Three）'],
+['BLD-07','I','SPA history 路由','core','pushState 改路由且可读回'],
+['BLD-08','I','中文/空格文件名资源','opt','fetch 编码后的中文文件名成功'],
+['PERF-01','J','5MB Blob 生成+读取','core','生成 5MB 并读回校验长度'],
+['PERF-02','J','1000 DOM 节点渲染','core','批量建节点并完成一帧布局'],
+['PERF-03','J','deviceMemory/硬件并发报告','opt','如实报告设备内存档位与逻辑核数（无则未知）'],
+['PERF-04','J','低内存分配探针','manual','分步分配至上限不崩、释放后可继续（封顶规程）'],
+['PERF-05','J','大包导入分档','manual','10/50/200MB 分档导入打开计时（规程见规范）'],
+['LIFE-01','K','visibility/pagehide 埋点','core','生命周期监听可注册且状态可读'],
+['LIFE-02','K','切后台再回前台','manual','后台 1 分钟回前台页面状态不丢'],
+['LIFE-03','K','online/offline 状态','core','navigator.onLine 可读且事件可监听'],
+['LIFE-04','K','杀进程/崩溃恢复','manual','埋点后杀 App 重开标记仍在、页面可恢复'],
+['LIFE-05','K','重载会话恢复','core','sessionStorage 标记跨重载保留'],
+['HOST-01','L','isSecureContext','core','安全上下文为 true（敏感 API 前提）'],
+['HOST-02','L','crypto.subtle.digest','opt','SHA-256 摘要计算成功'],
+['HOST-03','L','crypto.getRandomValues','core','随机数填充成功'],
+['HOST-04','L','StarDock 能力 API 形状','opt','window.StarDock 存在且 capabilities 形状正确；浏览器降级'],
+['HOST-05','L','安全区 CSS 变量','opt','--stardock-safe-top 等变量有值或 env() 降级'],
+['HOST-06','L','Service Worker 注册守卫','opt','注册成功或失败静默降级，不二次抛错'],
+['HOST-07','L','origin/scheme 报告','core','如实报告 origin 与 scheme 供矩阵归档']
+];
+
+function pass(d){return{s:'pass',d:d||''};}
+function warn(d){return{s:'warn',d:d||''};}
+function fail(d){return{s:'fail',d:d||''};}
+function guard(name,present,detail){return present?pass(detail||'存在'):warn(name+' 不存在，须特性检测降级');}
+function withTimeout(p,ms){return Promise.race([p,new Promise(function(_,rej){
+  setTimeout(function(){rej(new Error('超时 '+ms+'ms'));},ms);})]);}
+function workerRoundTrip(worker,msg){
+  return withTimeout(new Promise(function(res,rej){
+    worker.onmessage=function(e){res(e.data);};
+    worker.onerror=function(e){rej(new Error(e.message||'worker error'));};
+    worker.postMessage(msg);
+  }),6000).then(function(d){try{worker.terminate();}catch(e){}return d;},
+    function(e){try{worker.terminate();}catch(_){}throw e;});
+}
+var RUN = {
+'ESM-01':function(){return import('./module.js').then(function(m){
+  return m.LAB_MODULE_VALUE==='esm-ok'&&m.labAdd(2,3)===5?pass('命名导出+函数调用正确'):fail('导出值异常');});},
+'ESM-02':function(){return import('./chunk-lazy.js').then(function(m){
+  return m.LAZY_CHUNK_VALUE==='lazy-chunk-ok'?pass('动态 import 成功'):fail('懒模块值异常');});},
+'ESM-03':function(){
+  // Probe only: injecting a real importmap after load is unreliable across
+  // engines, so report support honestly instead of faking a pass.
+  var ok=false;try{ok=!!(HTMLScriptElement.supports&&HTMLScriptElement.supports('importmap'));}catch(e){}
+  return ok?pass('HTMLScriptElement.supports(importmap)=true'):warn('import maps 不支持/不可探测，裸导入须打包预解析');},
+'ESM-04':function(){
+  try{var v=eval('(()=>{class A{#x=1;get x(){return this.#x}};var o={a:{b:2}};return o?.a?.b??0;})()');
+    return v===2?pass('可选链/空合并/类私有字段可执行'):fail('求值异常 '+v);}
+  catch(e){return warn('现代语法解析失败，构建目标须降级：'+e.message);}},
+'RUN-01':function(){if(typeof structuredClone!=='function')return fail('structuredClone 不存在');
+  var src={a:[1,{b:2}]};var c=structuredClone(src);c.a[1].b=9;
+  return src.a[1].b===2&&c.a[0]===1?pass('深拷贝互不影响'):fail('克隆语义异常');},
+'RUN-02':function(){
+  if(typeof ResizeObserver!=='function'||typeof IntersectionObserver!=='function')
+    return fail('观察器缺失 RO='+typeof ResizeObserver+' IO='+typeof IntersectionObserver);
+  return withTimeout(new Promise(function(res){
+    var seen=0,el=document.createElement('div');el.style.cssText='width:10px;height:10px';
+    document.body.appendChild(el);
+    var done=function(){try{ro.disconnect();io.disconnect();el.remove();}catch(e){}res(seen);};
+    var ro=new ResizeObserver(function(){seen|=1;if(seen===3)done();});
+    var io=new IntersectionObserver(function(){seen|=2;if(seen===3)done();});
+    ro.observe(el);io.observe(el);setTimeout(done,2500);
+  }),4000).then(function(seen){return seen===3?pass('RO+IO 回调均收到'):warn('回调不全 seen='+seen);});},
+'RUN-03':function(){if(typeof matchMedia!=='function')return fail('matchMedia 不存在');
+  var d=matchMedia('(prefers-color-scheme: dark)').matches;
+  var r=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return pass('dark='+d+' reducedMotion='+r);},
+'WRK-01':function(){if(typeof Worker!=='function')return fail('Worker 不存在');
+  return workerRoundTrip(new Worker('worker.js'),{type:'add',a:20,b:22}).then(function(d){
+    return d.result===42?pass('经典 Worker 回传 42'):fail('回传异常 '+JSON.stringify(d));});},
+'WRK-02':function(){if(typeof Worker!=='function')return fail('Worker 不存在');
+  var w;try{w=new Worker('worker-module.js',{type:'module'});}
+  catch(e){return warn('Module Worker 构造失败：'+e.message);}
+  return workerRoundTrip(w,{a:20,b:22}).then(function(d){
+    return d.result===42?pass('Module Worker 内 import 成功，回传 42'):fail('回传异常');},
+    function(e){return warn('Module Worker 不可用，降级经典 Worker：'+e.message);});},
+'WRK-03':function(){return guard('SharedWorker',typeof SharedWorker==='function','SharedWorker 存在');},
+'WRK-04':function(){
+  var iso=window.crossOriginIsolated===true,sab=typeof SharedArrayBuffer!=='undefined';
+  return iso&&sab?pass('crossOriginIsolated=true，SAB 可用')
+    :warn('crossOriginIsolated='+iso+' SAB='+sab+'，WASM 线程须降级单线程');},
+'WASM-01':function(){if(typeof WebAssembly!=='object')return fail('WebAssembly 不存在');
+  return fetch('tiny.wasm').then(function(r){return r.arrayBuffer();})
+    .then(function(b){return WebAssembly.instantiate(b,{});})
+    .then(function(r){var v=r.instance.exports.add(20,22);
+      return v===42?pass('add(20,22)=42'):fail('导出调用异常 '+v);});},
+'WASM-02':function(){if(!WebAssembly.instantiateStreaming)return warn('instantiateStreaming 不存在，降级字节实例化');
+  return WebAssembly.instantiateStreaming(fetch('tiny.wasm'),{}).then(function(r){
+    return r.instance.exports.add(1,2)===3?pass('流式实例化成功（MIME 正确）'):fail('导出异常');},
+    function(e){return fail('流式实例化失败（常见因 MIME 非 application/wasm）：'+e.message);});},
+'WASM-03':function(){return guard('WebAssembly.compile',
+  typeof WebAssembly==='object'&&typeof WebAssembly.compile==='function'&&typeof WebAssembly.validate==='function',
+  'compile/validate 可用');},
+'GFX-01':function(){var c=document.createElement('canvas');c.width=c.height=4;
+  var x=c.getContext('2d');if(!x)return fail('Canvas2D 上下文为空');
+  x.fillStyle='rgb(255,0,0)';x.fillRect(0,0,4,4);
+  var p=x.getImageData(1,1,1,1).data;
+  return p[0]>200&&p[1]<60?pass('像素回读 rgb('+p[0]+','+p[1]+','+p[2]+')'):fail('像素异常');},
+'GFX-02':function(){var c=document.createElement('canvas');c.width=c.height=4;
+  var gl=c.getContext('webgl');if(!gl)return fail('WebGL1 上下文为空');
+  gl.clearColor(0,1,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  var p=new Uint8Array(4);gl.readPixels(1,1,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
+  return p[1]>200?pass('WebGL1 清屏回读正确'):fail('WebGL1 像素异常');},
+'GFX-03':function(){var c=document.createElement('canvas');c.width=c.height=8;
+  var gl=c.getContext('webgl2');if(!gl)return fail('WebGL2 上下文为空');
+  gl.clearColor(0,0,1,1);gl.clear(gl.COLOR_BUFFER_BIT);
+  var p=new Uint8Array(4);gl.readPixels(2,2,1,1,gl.RGBA,gl.UNSIGNED_BYTE,p);
+  return p[2]>200?pass('WebGL2 绘制回读正确'):fail('WebGL2 像素异常');},
+'GFX-04':function(){if(!navigator.gpu)return warn('navigator.gpu 不存在，降级 WebGL2');
+  return withTimeout(navigator.gpu.requestAdapter(),6000).then(function(a){
+    return a?pass('WebGPU adapter 已获得'):warn('WebGPU 无可用 adapter，降级 WebGL2');},
+    function(e){return warn('requestAdapter 失败，降级 WebGL2：'+e.message);});},
+'GFX-05':function(){if(typeof OffscreenCanvas!=='function')return warn('OffscreenCanvas 不存在，降级普通 Canvas');
+  try{var c=new OffscreenCanvas(4,4);var x=c.getContext('2d');
+    if(!x)return warn('OffscreenCanvas 2D 上下文为空');
+    x.fillRect(0,0,4,4);return pass('离屏画布绘制成功');}
+  catch(e){return warn('OffscreenCanvas 异常：'+e.message);}},
+'GFX-06':function(){return withTimeout(new Promise(function(res){
+    var ts=[],n=0;var step=function(t){ts.push(t);if(++n<30)requestAnimationFrame(step);else res(ts);};
+    requestAnimationFrame(step);}),5000).then(function(ts){
+    var gaps=[];for(var i=1;i<ts.length;i++)gaps.push(ts[i]-ts[i-1]);
+    gaps.sort(function(a,b){return a-b;});var med=gaps[Math.floor(gaps.length/2)];
+    return med<=50?pass('30 帧中位间隔 '+med.toFixed(1)+'ms'):warn('帧间隔偏大中位 '+med.toFixed(1)+'ms');});},
+'STO-01':function(){try{localStorage.setItem('__compat_lab','1');
+  var v=localStorage.getItem('__compat_lab');localStorage.removeItem('__compat_lab');
+  return v==='1'?pass('读写删正确'):fail('读回异常');}
+  catch(e){return fail('localStorage 抛错：'+e.message);}},
+'STO-02':function(){try{
+  var prev=localStorage.getItem('__compat_lab_persist');
+  localStorage.setItem('__compat_lab_persist',String(Date.now()));
+  return prev?pass('上次埋点仍在（'+prev+'），重载持久成立')
+             :warn('已埋点，点「重测」或重开后应变 ✅；首次不算通过');}
+  catch(e){return fail('localStorage 抛错：'+e.message);}},
+'STO-03':function(){try{sessionStorage.setItem('__compat_lab','1');
+  var v=sessionStorage.getItem('__compat_lab');sessionStorage.removeItem('__compat_lab');
+  return v==='1'?pass('读写正确'):fail('读回异常');}
+  catch(e){return fail('sessionStorage 抛错：'+e.message);}},
+'STO-04':function(){if(!window.indexedDB)return fail('IndexedDB 不存在');
+  return withTimeout(new Promise(function(res,rej){
+    var req=indexedDB.open('compat-lab',1);
+    req.onupgradeneeded=function(){req.result.createObjectStore('kv');};
+    req.onerror=function(){rej(req.error);};
+    req.onsuccess=function(){var db=req.result;
+      var tx=db.transaction('kv','readwrite');tx.objectStore('kv').put('idb-ok','k');
+      tx.oncomplete=function(){
+        var g=db.transaction('kv').objectStore('kv').get('k');
+        g.onsuccess=function(){
+          var del=db.transaction('kv','readwrite').objectStore('kv').delete('k');
+          del.onsuccess=function(){db.close();res(g.result);};
+          del.onerror=function(){rej(del.error);};};
+        g.onerror=function(){rej(g.error);};};
+      tx.onerror=function(){rej(tx.error);};};
+  }),6000).then(function(v){return v==='idb-ok'?pass('建库/写/读/删全程成功'):fail('读回异常 '+v);});},
+'STO-05':function(){if(!(navigator.storage&&navigator.storage.getDirectory))
+    return warn('OPFS 不存在，降级 IndexedDB');
+  return withTimeout(navigator.storage.getDirectory().then(function(root){
+    return root.getFileHandle('compat-lab.txt',{create:true});
+  }).then(function(h){return h.createWritable().then(function(w){
+      return w.write('opfs-ok').then(function(){return w.close();});})
+    .then(function(){return h.getFile();});
+  }).then(function(f){return f.text();}),8000).then(function(t){
+    return t==='opfs-ok'?pass('OPFS 写读回正确'):fail('OPFS 读回异常');},
+    function(e){return warn('OPFS 不可用，降级 IndexedDB：'+e.message);});},
+'STO-06':function(){try{
+  document.cookie='__compat_lab=1; path=/; max-age=60; SameSite=Lax';
+  var ok=document.cookie.indexOf('__compat_lab=1')>=0;
+  document.cookie='__compat_lab=; path=/; max-age=0';
+  return ok?pass('Cookie 写入后可读回'):warn('Cookie 写后不可见（origin/策略限制）');}
+  catch(e){return warn('Cookie 抛错：'+e.message);}},
+'STO-07':function(){if(!(navigator.storage&&navigator.storage.estimate))
+    return warn('storage.estimate 不存在，配额未知');
+  return navigator.storage.estimate().then(function(e){
+    var mb=function(n){return n==null?'?':(n/1048576).toFixed(1)+'MB';};
+    var persisted=navigator.storage.persisted?navigator.storage.persisted():Promise.resolve(null);
+    return persisted.then(function(p){
+      return pass('usage='+mb(e.usage)+' quota='+mb(e.quota)+' persisted='+p);});});},
+'STO-08':function(){return guard('Cache API',typeof caches!=='undefined','caches 存在');},
+'NET-01':function(){return fetch('data.json').then(function(r){
+  if(!r.ok)return fail('HTTP '+r.status);
+  return r.json().then(function(j){return j.ok===true?pass('相对路径 fetch 内容正确'):fail('内容异常');});});},
+'NET-02':function(){return fetch('/data.json').then(function(r){
+  return r.ok?pass('绝对路径 /data.json 可达（根托管成立）')
+             :warn('绝对路径 HTTP '+r.status+'（非根托管时构建产物须 base=./）');},
+  function(e){return warn('绝对路径 fetch 失败：'+e.message);});},
+'NET-03':function(){return fetch('data.json',{headers:{Range:'bytes=0-3'}}).then(function(r){
+  return r.status===206?pass('Range 返回 206 分段')
+    :warn('Range 返回 '+r.status+' 整文件降级（大媒体拖动受影响）');});},
+'NET-04':function(){if(typeof AbortController!=='function')return fail('AbortController 不存在');
+  var c=new AbortController();var p=fetch('data.json',{signal:c.signal});c.abort();
+  return p.then(function(){return warn('中止后仍返回，Abort 语义异常');},
+    function(e){return e&&e.name==='AbortError'?pass('以 AbortError 拒绝'):warn('拒绝类型 '+e);});},
+'NET-05':function(){return fetch('spa-route-probe').then(function(r){
+  return r.ok?pass('无扩展名路径回退成功（HTTP '+r.status+'）')
+             :warn('无扩展名路径 HTTP '+r.status+'，SPA 深链刷新须 hash 路由降级');},
+  function(e){return warn('SPA 回退 fetch 失败：'+e.message);});},
+'NET-08':function(){return guard('WebSocket',typeof WebSocket==='function','WebSocket 构造器存在（未自动连接）');},
+'MED-01':function(){var v=document.createElement('video');
+  var m={mp4:v.canPlayType('video/mp4; codecs="avc1.42E01E"'),webm:v.canPlayType('video/webm; codecs="vp9"'),
+         hls:v.canPlayType('application/vnd.apple.mpegurl')};
+  var d='mp4='+(m.mp4||'no')+' webm='+(m.webm||'no')+' hls='+(m.hls||'no');
+  return m.mp4?pass(d):fail('MP4/H.264 不可播 '+d);},
+'MED-02':function(){var a=document.createElement('audio');
+  var m={mp3:a.canPlayType('audio/mpeg'),m4a:a.canPlayType('audio/mp4'),ogg:a.canPlayType('audio/ogg; codecs="opus"')};
+  var d='mp3='+(m.mp3||'no')+' m4a='+(m.m4a||'no')+' ogg='+(m.ogg||'no');
+  return (m.mp3||m.m4a)?pass(d):fail('MP3/M4A 均不可播 '+d);},
+'MED-03':function(){var AC=window.AudioContext||window.webkitAudioContext;
+  if(!AC)return fail('AudioContext 不存在');
+  var ctx=new AC();var st=ctx.state;var sr=ctx.sampleRate;
+  if(ctx.close)ctx.close();
+  return st==='running'?pass('AudioContext running @'+sr+'Hz')
+    :warn('AudioContext '+st+'，须用户手势 resume() 后出声');},
+'MED-04':function(){var ms=typeof MediaSource!=='undefined',mms=typeof ManagedMediaSource!=='undefined';
+  return (ms||mms)?pass('MediaSource='+ms+' Managed='+mms):warn('MSE 不存在，流媒体降级原生/MP4');},
+'MED-05':function(){var c=document.createElement('canvas');c.width=c.height=16;
+  if(!c.captureStream)return warn('captureStream 不存在');
+  var v=document.createElement('video');v.muted=true;v.playsInline=true;
+  v.srcObject=c.captureStream(5);
+  return withTimeout(v.play(),4000).then(function(){v.pause();v.srcObject=null;
+    return pass('画布流进 video 并播放');},
+    function(e){return warn('captureStream 播放失败：'+e.message);});},
+'MED-06':function(){var v=document.createElement('video');
+  var h=v.canPlayType('application/vnd.apple.mpegurl');
+  return h?pass('HLS 原生 canPlayType='+h):warn('HLS 无原生支持，须 hls.js+MSE 或 MP4');},
+'DEV-04':function(){return guard('DeviceOrientationEvent',typeof DeviceOrientationEvent!=='undefined','方向事件类型存在');},
+'DEV-05':function(){var s=typeof navigator.share==='function',cs=typeof navigator.canShare==='function';
+  return s?pass('share 存在 canShare='+cs):warn('navigator.share 不存在，分享降级复制链接');},
+'DEV-06':function(){return guard('clipboard.writeText',
+  !!(navigator.clipboard&&navigator.clipboard.writeText),'writeText 存在（真写须手势复核）');},
+'DEV-07':function(){return guard('clipboard.readText',
+  !!(navigator.clipboard&&navigator.clipboard.readText),'readText 存在（真读须授权）');},
+'DEV-08':function(){return guard('Notification',typeof Notification!=='undefined',
+  'Notification 存在 permission='+(typeof Notification!=='undefined'?Notification.permission:'?'));},
+'DEV-09':function(){return guard('navigator.vibrate',typeof navigator.vibrate==='function','vibrate 存在');},
+'DEV-10':function(){return guard('requestFullscreen',
+  !!document.documentElement.requestFullscreen,'元素全屏 API 存在');},
+'DEV-11':function(){return guard('wakeLock',!!(navigator.wakeLock&&navigator.wakeLock.request),'wakeLock 存在');},
+'DEV-12':function(){return guard('screen.orientation',
+  !!(screen.orientation&&screen.orientation.lock),'orientation.lock 存在（失败须 catch）');},
+'BLD-01':function(){return new Promise(function(res){
+  var s=document.createElement('script');s.src='assets/app-a1b2c3d4.js';
+  s.onload=function(){res(window.__compatLabViteAsset==='vite-asset-ok'
+    ?pass('hashed JS 加载并执行'):fail('hashed JS 执行值异常'));};
+  s.onerror=function(){res(fail('hashed JS 加载失败'));};
+  document.head.appendChild(s);});},
+'BLD-02':function(){return new Promise(function(res){
+  var l=document.createElement('link');l.rel='stylesheet';l.href='assets/app-a1b2c3d4.css';
+  l.onload=function(){var el=document.createElement('div');el.className='compat-lab-vite-fixture';
+    document.body.appendChild(el);
+    var col=getComputedStyle(el).color;el.remove();
+    res(col==='rgb(126, 226, 168)'?pass('hashed CSS 生效 '+col):warn('CSS 已加载但样式未生效 '+col));};
+  l.onerror=function(){res(fail('hashed CSS 加载失败'));};
+  document.head.appendChild(l);});},
+'BLD-03':function(){return import('./chunk-lazy.js').then(function(m){
+  return m.LAZY_CHUNK_VALUE==='lazy-chunk-ok'?pass('懒 chunk 动态加载成功'):fail('懒 chunk 值异常');});},
+'BLD-04':function(){
+  // Pattern fixture only: root mount + state render + event delegation,
+  // the shape React/Vue builds rely on. Not a real framework bundle.
+  var root=document.createElement('div');var state={n:0};
+  var render=function(){root.innerHTML='<button data-act="inc">count '+state.n+'</button>';};
+  root.addEventListener('click',function(e){
+    if(e.target.dataset&&e.target.dataset.act==='inc'){state.n++;render();}});
+  document.body.appendChild(root);render();
+  root.querySelector('button').click();
+  var ok=root.textContent.indexOf('count 1')>=0;root.remove();
+  return ok?pass('root 挂载+状态重渲染+事件委托工作（模式夹具）'):fail('挂载模式异常');},
+'BLD-05':function(){
+  var seen=[];var state=new Proxy({n:0},{set:function(t,k,v){t[k]=v;seen.push(v);return true;}});
+  state.n=1;state.n=2;
+  return seen.join(',')==='1,2'?pass('Proxy 响应式副作用触发（模式夹具）'):fail('响应式异常');},
+'BLD-06':function(){var c=document.createElement('canvas');c.width=c.height=32;
+  var gl=c.getContext('webgl2')||c.getContext('webgl');
+  if(!gl)return fail('WebGL 上下文为空，Three 类内容不可跑');
+  return withTimeout(new Promise(function(res){
+    var frames=0;var step=function(){
+      gl.clearColor(frames/30,0.2,0.6,1);gl.clear(gl.COLOR_BUFFER_BIT);
+      if(++frames<30)requestAnimationFrame(step);else res(frames);};
+    requestAnimationFrame(step);}),5000).then(function(f){
+    return f===30&&!gl.isContextLost()?pass('WebGL 场景连续渲染 30 帧未丢上下文（模式夹具）')
+      :warn('渲染帧数/上下文异常 frames='+f);});},
+'BLD-07':function(){try{var before=location.hash;
+  history.pushState({},'',location.pathname+'#compat-route');
+  var ok=location.hash==='#compat-route';
+  history.pushState({},'',location.pathname+before);
+  return ok?pass('pushState 路由可读回'):fail('路由读回异常');}
+  catch(e){return warn('pushState 抛错，SPA 须 hash 路由降级：'+e.message);}},
+'BLD-08':function(){return fetch(encodeURI('中文 资源.json')).then(function(r){
+  return r.ok?pass('中文/空格文件名 fetch 成功'):warn('中文文件名 HTTP '+r.status);},
+  function(e){return warn('中文文件名 fetch 失败：'+e.message);});},
+'PERF-01':function(){var chunk=new Uint8Array(1024*1024);chunk.fill(7);
+  var blob=new Blob([chunk,chunk,chunk,chunk,chunk]);
+  return blob.arrayBuffer().then(function(b){
+    return b.byteLength===5*1024*1024?pass('5MB Blob 生成+读回长度正确'):fail('长度异常 '+b.byteLength);});},
+'PERF-02':function(){var t0=performance.now();var host=document.createElement('div');
+  var html='';for(var i=0;i<1000;i++)html+='<span>'+i+'</span>';
+  host.innerHTML=html;document.body.appendChild(host);
+  var h=host.offsetHeight;var ms=performance.now()-t0;host.remove();
+  return h>=0?pass('1000 节点建+布局 '+ms.toFixed(1)+'ms'):fail('布局异常');},
+'PERF-03':function(){var dm=navigator.deviceMemory,hc=navigator.hardwareConcurrency;
+  return (dm||hc)?pass('deviceMemory='+(dm||'未知')+'GB hardwareConcurrency='+(hc||'未知'))
+    :warn('deviceMemory/核数均不可读，低内存档位未知');},
+'LIFE-01':function(){var ok=false;
+  try{var f=function(){};document.addEventListener('visibilitychange',f);
+    window.addEventListener('pagehide',f);
+    document.removeEventListener('visibilitychange',f);
+    window.removeEventListener('pagehide',f);ok=true;}catch(e){}
+  return ok?pass('visibilityState='+document.visibilityState+'，监听可注册'):fail('生命周期监听异常');},
+'LIFE-03':function(){return pass('navigator.onLine='+navigator.onLine+'（事件监听见手工断网项）');},
+'LIFE-05':function(){try{
+  var prev=sessionStorage.getItem('__compat_lab_session');
+  sessionStorage.setItem('__compat_lab_session',String(Date.now()));
+  return prev?pass('session 标记跨重载保留'):warn('已埋 session 标记，重载后应变 ✅');}
+  catch(e){return fail('sessionStorage 抛错：'+e.message);}},
+'HOST-01':function(){return window.isSecureContext===true
+  ?pass('isSecureContext=true'):fail('isSecureContext=false，敏感 API（subtle/剪贴板/SW 等）受限');},
+'HOST-02':function(){if(!(crypto&&crypto.subtle&&crypto.subtle.digest))
+    return warn('crypto.subtle 不存在（常见因非安全上下文），降级 JS 实现');
+  return crypto.subtle.digest('SHA-256',new TextEncoder().encode('compat-lab'))
+    .then(function(h){return h.byteLength===32?pass('SHA-256 摘要 32 字节'):fail('摘要长度异常');});},
+'HOST-03':function(){var a=new Uint8Array(16);crypto.getRandomValues(a);
+  return pass('getRandomValues 填充成功');},
+'HOST-04':function(){var sd=window.StarDock;
+  if(!sd)return warn('无 window.StarDock（普通浏览器/PWA 预期降级）');
+  try{var caps=typeof sd.capabilities==='function'?sd.capabilities():null;
+    return pass('StarDock platform='+(sd.platform||'?')+' version='+(sd.version||'?')+
+      ' caps='+JSON.stringify(caps));}
+  catch(e){return warn('StarDock 存在但 capabilities 异常：'+e.message);}},
+'HOST-05':function(){var v=getComputedStyle(document.documentElement)
+    .getPropertyValue('--stardock-safe-top');
+  return v&&v.trim()!==''?pass('--stardock-safe-top='+v.trim())
+    :warn('无星坞安全区变量，页面须 env(safe-area-inset-*) 降级');},
+'HOST-06':function(){
+  if(!('serviceWorker' in navigator))return warn('无 serviceWorker，本地文件天然离线、SW 降级');
+  return withTimeout(navigator.serviceWorker.register('sw-probe.js'),4000).then(function(){
+    return pass('SW 注册成功');},
+    function(e){return warn('SW 注册失败已静默降级（本地包预期）：'+e.message);});},
+'HOST-07':function(){return pass('origin='+location.origin+' scheme='+location.protocol+
+  ' href 路径深度='+(location.pathname.split('/').length-1));}
+};
+
+// Manual cases: action (optional) + human verdict. Permission prompts only
+// ever fire from these buttons, never on page load.
+var MANUAL = {
+'STO-09':{hint:'规程：本配置点「埋隔离标记」→ 切到另一配置打开本页看标记应为「无」→ 切回本配置应仍在。两配置都测完再判定。',
+  action:function(el){try{
+    var prev=localStorage.getItem('__compat_lab_isolation');
+    localStorage.setItem('__compat_lab_isolation','profile-mark-'+Date.now());
+    el.textContent='本配置原标记：'+(prev||'无（首次或已隔离）')+'；已写入新标记。';}
+    catch(e){el.textContent='localStorage 抛错：'+e.message;}}},
+'NET-06':{hint:'点下方文件框选任意文件（再试 accept=image/* 与拍照入口，如宿主提供）。读到名称/大小即通过。',
+  action:function(el,host){var inp=document.createElement('input');inp.type='file';
+    inp.onchange=function(){var f=inp.files&&inp.files[0];
+      el.textContent=f?('已选：'+f.name+'（'+f.size+' 字节，'+(f.type||'类型未知')+'）'):'未选文件';};
+    host.appendChild(inp);}},
+'NET-07':{hint:'点「生成下载文件」：应落到下载目录或弹分享面板，打开内容为 compat-lab-download-ok。',
+  action:function(el){var a=document.createElement('a');
+    a.href=URL.createObjectURL(new Blob(['compat-lab-download-ok'],{type:'text/plain'}));
+    a.download='compat-lab-download.txt';document.body.appendChild(a);a.click();a.remove();
+    el.textContent='已触发 blob 下载，请确认文件落点与内容后判定。';}},
+'NET-09':{hint:'先开飞行模式/断 Wi-Fi，再点「断网探测」：本地页应照常、远程请求应明确失败；恢复网络后重试应成功。',
+  action:function(el){el.textContent='探测中… onLine='+navigator.onLine;
+    fetch('https://example.com/',{mode:'no-cors'}).then(function(){
+      el.textContent='远程请求有响应（可能未真断网）onLine='+navigator.onLine;},
+      function(e){el.textContent='远程请求明确失败（预期）：'+e.message+' onLine='+navigator.onLine;});}},
+'DEV-01':{hint:'点「请求定位」：授权后显示坐标（报告只记成败，不记坐标）；拒绝须明确报错不挂死。',
+  action:function(el){if(!navigator.geolocation){el.textContent='geolocation 不存在';return;}
+    el.textContent='请求中…';
+    navigator.geolocation.getCurrentPosition(
+      function(){el.textContent='定位成功（坐标不写入报告）';},
+      function(e){el.textContent='定位失败 code='+e.code+' '+e.message;},
+      {timeout:15000});}},
+'DEV-02':{hint:'点「请求相机」：授权后下方预览出画；测完点「停止」释放。拒绝须明确报错。',
+  action:function(el,host){if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia)){
+      el.textContent='getUserMedia 不存在';return;}
+    el.textContent='请求中…';
+    navigator.mediaDevices.getUserMedia({video:true}).then(function(stream){
+      var v=document.createElement('video');v.autoplay=true;v.playsInline=true;v.muted=true;
+      v.style.display='block';v.srcObject=stream;host.appendChild(v);
+      var stop=document.createElement('button');stop.textContent='停止相机';
+      stop.onclick=function(){stream.getTracks().forEach(function(t){t.stop();});v.remove();stop.remove();};
+      host.appendChild(stop);el.textContent='相机已出画（请人眼确认后判定）';},
+      function(e){el.textContent='相机失败：'+e.name+' '+e.message;});}},
+'DEV-03':{hint:'点「请求麦克风」：授权后显示音轨状态；拒绝须明确报错。',
+  action:function(el){if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia)){
+      el.textContent='getUserMedia 不存在';return;}
+    el.textContent='请求中…';
+    navigator.mediaDevices.getUserMedia({audio:true}).then(function(stream){
+      var t=stream.getAudioTracks()[0];
+      el.textContent='麦克风音轨：'+(t?t.readyState:'无');
+      stream.getTracks().forEach(function(x){x.stop();});},
+      function(e){el.textContent='麦克风失败：'+e.name+' '+e.message;});}},
+'PERF-04':{hint:'封顶规程：分步分配 16→32→64MB 并触摸每页，任一步失败即停；不崩、释放后页面可继续即通过。低内存机勿与其它大应用同开。',
+  action:function(el){var blocks=[];try{
+      [16,32,64].forEach(function(mb){
+        var b=new Uint8Array(mb*1024*1024);
+        for(var i=0;i<b.length;i+=4096)b[i]=1;
+        blocks.push(b);el.textContent='已分配并触摸累计 '+(blocks.length)+' 块，最新 '+mb+'MB';});
+      el.textContent='64MB 档分配+触摸完成未崩；已释放。';
+    }catch(e){el.textContent='分配失败（记录档位后判定）：'+e.message;}
+    blocks=null;}},
+'PERF-05':{hint:'规程见规范 §大包分档：分别导入 10/50/200MB 整站（多文件与单大文件各一），记录导入耗时、首开耗时、是否崩/白屏。本页不生成大包。'},
+'LIFE-02':{hint:'点「埋后台标记」→ 切后台/锁屏 1 分钟 → 回前台看标记与页面状态是否不丢，再判定。',
+  action:function(el){try{localStorage.setItem('__compat_lab_bg',String(Date.now()));
+    el.textContent='已埋后台标记，现在切后台 1 分钟再回来。';}
+    catch(e){el.textContent='埋点失败：'+e.message;}}},
+'LIFE-04':{hint:'点「埋恢复标记」→ 从最近任务划掉/强杀 App → 重开本配置：标记应在、页面可继续，再判定。',
+  action:function(el){try{var prev=localStorage.getItem('__compat_lab_crash');
+    localStorage.setItem('__compat_lab_crash','alive-'+Date.now());
+    el.textContent='上次恢复标记：'+(prev||'无')+'；已埋新标记，现在杀 App 重开复核。';}
+    catch(e){el.textContent='埋点失败：'+e.message;}}}
+};
+
+var results = {};   // id -> {s,d}
+var manualVerdict = {}; // id -> 'pass'|'fail'
+function envInfo(){
+  var sd=window.StarDock||null;
+  return {
+    labVersion:LAB_VERSION, ts:new Date().toISOString(),
+    ua:navigator.userAgent, origin:location.origin, scheme:location.protocol,
+    isSecureContext:window.isSecureContext===true,
+    stardock:sd?{platform:sd.platform||null,version:sd.version||null}:null,
+    language:navigator.language,
+    screen:{w:screen.width,h:screen.height,dpr:window.devicePixelRatio||1},
+    deviceMemory:navigator.deviceMemory||null,
+    hardwareConcurrency:navigator.hardwareConcurrency||null,
+    onLine:navigator.onLine
+  };
+}
+function summary(){
+  var core={pass:0,warn:0,fail:0,total:0},opt={pass:0,warn:0,fail:0,total:0},
+      man={pass:0,fail:0,pending:0,total:0};
+  REGISTRY.forEach(function(r){
+    var id=r[0],level=r[3];
+    if(level==='manual'){man.total++;
+      if(manualVerdict[id]==='pass')man.pass++;
+      else if(manualVerdict[id]==='fail')man.fail++;
+      else man.pending++;}
+    else{var bucket=level==='core'?core:opt;bucket.total++;
+      var res=results[id];if(res)bucket[res.s]++;}
+  });
+  return {core:core,opt:opt,manual:man};
+}
+function buildReport(){
+  return {env:envInfo(),summary:summary(),
+    results:REGISTRY.map(function(r){
+      var id=r[0];
+      if(r[3]==='manual')return{id:id,cat:r[1],name:r[2],level:r[3],
+        status:manualVerdict[id]||'pending',detail:(results[id]&&results[id].d)||''};
+      var res=results[id]||{s:'pending',d:''};
+      return{id:id,cat:r[1],name:r[2],level:r[3],status:res.s,detail:res.d};
+    })};
+}
+function refreshSummary(){
+  var s=summary();
+  var pct=function(b){return b.total?Math.round(b.pass/b.total*100):0;};
+  document.getElementById('sum').textContent=
+    '核心 '+s.core.pass+'/'+s.core.total+' 通过（'+pct(s.core)+'%）· '+
+    '可选 '+s.opt.pass+'/'+s.opt.total+' 通过 · 降级 '+(s.core.warn+s.opt.warn)+
+    ' · 不支持 '+(s.core.fail+s.opt.fail)+
+    ' · 手工 '+s.manual.pass+' 过 / '+s.manual.fail+' 不过 / '+s.manual.pending+' 待判';
+  document.getElementById('report').value=JSON.stringify(buildReport(),null,2);
+}
+var ICON={pass:'✅',warn:'⚠️',fail:'❌',pending:'🖐'};
+function render(){
+  var host=document.getElementById('cats');host.innerHTML='';
+  Object.keys(CATS).forEach(function(cat){
+    var h=document.createElement('h2');h.textContent=CATS[cat];host.appendChild(h);
+    var ul=document.createElement('ul');
+    REGISTRY.filter(function(r){return r[1]===cat;}).forEach(function(r){
+      var id=r[0],level=r[3];
+      var li=document.createElement('li');li.id='case-'+id;
+      var head=document.createElement('span');
+      head.textContent='… '+r[2]+' ';
+      var idSpan=document.createElement('span');idSpan.className='id';
+      idSpan.textContent=id+' · '+(level==='core'?'核心':level==='opt'?'可选':'手工');
+      head.appendChild(idSpan);li.appendChild(head);
+      var detail=document.createElement('span');detail.className='detail';
+      detail.textContent='通过标准：'+r[4];li.appendChild(detail);
+      if(level==='manual'){
+        li.className='man';head.textContent='🖐 '+r[2]+' ';head.appendChild(idSpan);
+        var m=MANUAL[id]||{};
+        var hint=document.createElement('span');hint.className='detail';
+        hint.textContent=m.hint||'';li.appendChild(hint);
+        var out=document.createElement('span');out.className='detail';li.appendChild(out);
+        if(m.action){var ab=document.createElement('button');ab.type='button';
+          ab.textContent='执行手工步骤';
+          ab.onclick=function(){try{m.action(out,li);}catch(e){out.textContent='异常：'+e.message;}};
+          li.appendChild(ab);}
+        ['pass','fail'].forEach(function(v){
+          var b=document.createElement('button');b.type='button';
+          b.textContent=v==='pass'?'判定通过':'判定不通过';
+          b.onclick=function(){manualVerdict[id]=v;
+            results[id]={s:v,d:out.textContent||''};
+            head.textContent=(v==='pass'?'✅ ':'❌ ')+r[2]+' ';head.appendChild(idSpan);
+            li.className=v==='pass'?'ok':'bad';refreshSummary();};
+          li.appendChild(b);});
+      }
+      ul.appendChild(li);
+    });
+    host.appendChild(ul);
+  });
+}
+function runAuto(){
+  var autos=REGISTRY.filter(function(r){return r[3]!=='manual';});
+  var chain=Promise.resolve();
+  autos.forEach(function(r){
+    chain=chain.then(function(){
+      var id=r[0];
+      var fn=RUN[id];
+      var p=fn?Promise.resolve().then(fn):Promise.resolve(fail('无 runner（注册表漂移）'));
+      return withTimeout(p,10000).then(function(res){return res;},
+        function(e){return fail('异常/超时：'+(e&&e.message||e));})
+      .then(function(res){
+        results[id]=res;
+        var li=document.getElementById('case-'+id);
+        if(li){li.className=res.s==='pass'?'ok':res.s==='warn'?'warn':'bad';
+          var head=li.querySelector('span');
+          var idSpan=head.querySelector('.id');
+          head.textContent=ICON[res.s]+' '+r[2]+' ';
+          if(idSpan)head.appendChild(idSpan);
+          var detail=li.querySelector('.detail');
+          if(detail)detail.textContent=(res.d||'')+'｜通过标准：'+r[4];}
+        refreshSummary();
+      });
+    });
+  });
+  return chain;
+}
+document.getElementById('env').textContent=
+  'origin='+location.origin+' · scheme='+location.protocol+
+  ' · secureContext='+window.isSecureContext+
+  ' · StarDock='+(window.StarDock?(window.StarDock.platform||'yes'):'无（浏览器/PWA）')+
+  ' · '+REGISTRY.length+' 项 / '+Object.keys(CATS).length+' 类目';
+document.getElementById('rerun').onclick=function(){results={};render();runAuto();};
+document.getElementById('copyReport').onclick=function(){
+  var text=document.getElementById('report').value;
+  var hint=document.getElementById('reportHint');
+  var done=function(){hint.textContent='报告已复制，可粘贴回传。';};
+  if(navigator.clipboard&&navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(done,function(){
+      hint.textContent='复制被拒，请长按下方文本框全选复制。';});
+  }else hint.textContent='无剪贴板 API，请长按下方文本框全选复制。';
+};
+document.getElementById('dlReport').onclick=function(){
+  var a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([document.getElementById('report').value],
+    {type:'application/json'}));
+  a.download='stardock-compat-report.json';
+  document.body.appendChild(a);a.click();a.remove();
+};
+render();refreshSummary();runAuto();
 </script></body></html>
