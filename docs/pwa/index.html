@@ -11,7 +11,7 @@
 <meta name="theme-color" content="#0b2a4a">
 <style>
 :root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3}
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
 background:radial-gradient(800px 500px at 15% -10%,#1d4e7e 0,transparent 60%),linear-gradient(160deg,#071a30,#0b2a4a);min-height:100vh;padding:22px 16px 40px}
 .wrap{max-width:640px;margin:0 auto}h1{font-size:24px;margin:6px 0}.sub{color:var(--muted);line-height:1.6;font-size:14px}
 .card{margin:14px 0;padding:16px;border-radius:22px;background:linear-gradient(135deg,rgba(255,255,255,.16),rgba(255,255,255,.05));
@@ -49,6 +49,7 @@ ZIP 整站、多开隔离与局域网联机请用<a href="../">原生版</a>。<
 </div>
 <div id="viewer"><iframe id="frame" sandbox="allow-scripts allow-modals allow-forms allow-popups"></iframe></div>
 <button id="closeBtn" type="button">关闭</button>
+<script src="../stardock-play.js"></script>
 <script>
 var KEY='stardock-pwa-pages';
 function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){return[]}}
@@ -71,6 +72,23 @@ f.text().then(function(t){add(document.getElementById('title').value||f.name.rep
 document.getElementById('saveBtn').onclick=function(){var t=document.getElementById('code').value.trim();
 if(!t){alert('先粘贴 HTML 代码');return}add(document.getElementById('title').value,t);};
 render();
-if('serviceWorker' in navigator){navigator.serviceWorker.register('sw.js').catch(function(){});}
+/* 分享直达：?id=<精选id> 或 ?url=<https直链> 打开即玩，零门槛 */
+(async function(){
+  var qs=new URLSearchParams(location.search), id=qs.get('id'), url=qs.get('url');
+  try{
+    if(id){
+      var cats=['https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json','https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json'];
+      for(var i=0;i<cats.length;i++){var r=await fetch(cats[i],{cache:'no-store'});if(!r.ok)continue;
+        var d=await r.json();var app=(d.apps||[]).find(function(a){return String(a.id)===id});if(!app)break;
+        var mirror=String(app.downloadURL).replace('https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');
+        var prep=await StarDockPlay.preparePlay([mirror,app.downloadURL],'package');open(prep.html);return;}
+    }else if(url){
+      var parsed=new URL(url);
+      if(parsed.protocol==='https:'&&/\.(html?|zip|stardock)$/i.test(parsed.pathname)){
+        var prep2=await StarDockPlay.preparePlay([parsed.href],/\.(zip|stardock)$/i.test(parsed.pathname)?'package':'html');open(prep2.html);}
+    }
+  }catch(e){/* 失败留在PWA首页，可手动导入 */}
+})();
+if('serviceWorker'  in navigator){navigator.serviceWorker.register('sw.js').catch(function(){});}
 </script>
 </body></html>

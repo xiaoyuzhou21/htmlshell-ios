@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>星坞 StarDock — 分享</title>
-<meta name="description" content="朋友分享给你的星坞内容：已装星坞一键打开，没装先看预览再装 App 或用 PWA 轻量版。">
+<meta name="description" content="朋友分享给你的星坞内容：没装星坞点开直接玩，装了深链导入。">
 <meta property="og:title" content="星坞 StarDock 分享">
 <meta property="og:description" content="在星坞里打开朋友分享的 HTML 小应用。">
 <link rel="icon" href="../icon.png">
 <style>
 :root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3}
-*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
+*{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
 background:radial-gradient(900px 600px at 15% -10%,#1d4e7e 0,transparent 60%),radial-gradient(800px 600px at 110% 10%,#0f5c4d 0,transparent 55%),linear-gradient(160deg,#071a30,#0b2a4a 55%,#081c33);min-height:100vh;padding:28px 18px 48px}
 .wrap{max-width:640px;margin:0 auto;text-align:center}
 img.icon{width:88px;height:88px;border-radius:24px;box-shadow:0 18px 44px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.5)}
@@ -29,6 +29,12 @@ background:linear-gradient(135deg,var(--cream),var(--mint));box-shadow:inset 0 1
 .pick{display:block;padding:14px 16px;margin:10px 0;border-radius:18px;text-decoration:none;color:var(--ink);
 background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.25)}
 .pick b{display:block;font-size:16px;margin-bottom:4px}.pick span{font-size:13px;color:var(--muted);line-height:1.55}
+#viewer{position:fixed;inset:0;background:#fff;display:none;z-index:20}#viewer iframe{width:100%;height:100%;border:0}
+#viewerBar{position:fixed;left:0;right:0;bottom:0;z-index:21;display:none;gap:10px;padding:12px 14px calc(12px + env(safe-area-inset-bottom));
+background:rgba(7,26,48,.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px)}
+#viewerBar button{flex:1;border:0;border-radius:14px;padding:13px;font-weight:700;font-size:15px;cursor:pointer;color:#0b2a4a;background:linear-gradient(135deg,var(--cream),var(--mint))}
+#viewerBar button.ghost{background:rgba(255,255,255,.14);color:var(--ink)}
+#playStatus{font-size:13px;color:var(--mint);min-height:18px}
 </style>
 </head>
 <body><div class="wrap">
@@ -43,7 +49,9 @@ background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.25)}
   <p id="itemDesc"></p>
   <div id="itemTags"></div>
   <p class="note" id="itemNote"></p>
-  <a class="btn" id="openBtn" href="#" aria-disabled="true">在星坞打开</a>
+  <button class="btn" id="playBtn" type="button" hidden>立即玩（免安装）</button>
+  <p id="playStatus" role="status"></p>
+  <a class="btn ghost" id="openBtn" href="#" aria-disabled="true">已装星坞？在星坞打开</a>
   <button class="btn ghost" id="copyBtn" type="button">复制这个分享链接</button>
 </div>
 
@@ -60,8 +68,11 @@ background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.25)}
   <a class="btn ghost" href="../pwa/" id="pwaBtn">打开 PWA 轻量版</a>
 </div>
 
+<div id="viewer"><iframe id="playFrame" sandbox="allow-scripts allow-modals allow-forms allow-popups" title="星坞试玩"></iframe></div>
+<div id="viewerBar"><button id="viewerClose" type="button" class="ghost">关闭试玩</button><button id="viewerInstall" type="button">装进星坞，保存进度</button></div>
 <p class="note"><a href="https://github.com/xiaoyuzhou21/htmlshell-ios">GitHub</a> · PolyForm Noncommercial · <span id="footNote">中文默认，中英双语</span></p>
 </div>
+<script src="../stardock-play.js"></script>
 <script>
 'use strict';
 /* 分享落地页：?id=<精选id> 或 ?name=&author=&desc=[&url=<https直链>]
@@ -76,14 +87,14 @@ var $ = function (id) { return document.getElementById(id); };
 var STR = {
   zh: {
     title: '星坞 StarDock 分享', sub: '朋友分享给你的 HTML 小应用，在星坞里打开。',
-    loading: '正在读取分享内容…', open: '在星坞打开', copy: '复制这个分享链接', copied: '已复制 ✓',
+    loading: '正在读取分享内容…', open: '已装星坞？在星坞打开', play: '立即玩（免安装）', playing: '正在加载，马上就能玩…', played: '已玩上，用时 ', seconds: ' 秒', playFail: '浏览器试玩没打开（可能是跨域或加密包），可装星坞后导入。', lanPlay: '联机内容可先单人试玩，装星坞后扫码联机。', closePlay: '关闭试玩', installSave: '装进星坞，保存进度', copy: '复制这个分享链接', copied: '已复制 ✓',
     picksTitle: '星坞精选推荐', picksSub: '官方精选内容包，点开预览、一键导入。',
     installTitle: '还没有星坞？',
-    installBody: '装好星坞后回到这个链接，点「在星坞打开」即可导入（导入前会确认来源与权限，不会静默安装）。不想装也可以先用 PWA 轻量版。',
+    installBody: '没装也能点「立即玩」先玩。装好星坞后回到这个链接，点「在星坞打开」即可导入保存进度（导入前确认来源与权限，不会静默安装）。',
     installBtn: '去安装星坞（iPhone / Android / 电脑版）', pwaBtn: '打开 PWA 轻量版',
     foot: '中文默认，中英双语', langBtn: 'English',
     curated: '星坞精选', lan: '局域网联机', solo: '单机', perm: '权限 ',
-    curatedNote: '已装星坞点上面按钮直接导入；没装先看预览，装好后回到本页再点。',
+    curatedNote: '没装星坞点「立即玩」直接玩；已装点「在星坞打开」导入保存进度。',
     localNote: '这是本地内容的预览卡：链接里只有名称/作者/简介，没有文件本身。请让发送者把 .stardock / .html 包发给你，装好星坞后在 App 内导入打开。',
     hostedNote: '内容托管在外部直链，点上面按钮在星坞内确认来源后下载导入。来源域名：',
     notFound: '没找到这个精选内容（可能已下架或链接有误），下面是精选推荐。',
@@ -93,10 +104,10 @@ var STR = {
   },
   en: {
     title: 'StarDock Share', sub: 'An HTML mini-app a friend shared with you — open it in StarDock.',
-    loading: 'Loading shared content…', open: 'Open in StarDock', copy: 'Copy this share link', copied: 'Copied ✓',
+    loading: 'Loading shared content…', open: 'Have StarDock? Open in app', play: 'Play now (no install)', playing: 'Loading…', played: 'Playing in ', seconds: 's', playFail: 'Browser play failed (CORS or encrypted package). Install StarDock to import.', lanPlay: 'Multiplayer title: solo preview here, install StarDock for LAN play.', closePlay: 'Close', installSave: 'Install StarDock to save progress', copy: 'Copy this share link', copied: 'Copied ✓',
     picksTitle: 'StarDock Picks', picksSub: 'Official curated packages — tap to preview, one-tap import.',
     installTitle: "Don't have StarDock yet?",
-    installBody: 'Install StarDock, come back to this link and tap "Open in StarDock" to import (source and permissions are confirmed first; nothing installs silently). Or try the PWA lite version.',
+    installBody: 'No install needed: tap "Play now" first. With StarDock installed, return here and open in app to save progress (source and permissions confirmed first).',
     installBtn: 'Install StarDock (iPhone / Android / Desktop)', pwaBtn: 'Open the PWA lite version',
     foot: 'Chinese by default, bilingual', langBtn: '中文',
     curated: 'StarDock Pick', lan: 'LAN multiplayer', solo: 'Solo', perm: 'Permission ',
@@ -117,7 +128,7 @@ function applyLang() {
   $('langBtn').textContent = t('langBtn');
   $('pageTitle').textContent = t('title');
   $('pageSub').textContent = t('sub');
-  $('openBtn').textContent = t('open');
+  $('openBtn').textContent = t('open'); $('playBtn').textContent = t('play'); $('viewerClose').textContent = t('closePlay'); $('viewerInstall').textContent = t('installSave');
   $('copyBtn').textContent = t('copy');
   $('picksTitle').textContent = t('picksTitle');
   $('picksSub').textContent = t('picksSub');
@@ -146,7 +157,7 @@ function setOpenLink(downloadUrl, name) {
     '&name=' + encodeURIComponent(clip(name, 80));
   $('openBtn').removeAttribute('aria-disabled');
 }
-function hideOpen() { $('openBtn').style.display = 'none'; }
+function hideOpen() { $('openBtn').style.display = 'none'; $('playBtn').hidden = true; playTarget = null; }
 function addTag(text) {
   var el = document.createElement('span');
   el.className = 'tag'; el.textContent = text;
@@ -196,7 +207,7 @@ function renderPicks(apps) {
 
 async function render() {
   applyLang();
-  $('openBtn').style.display = '';
+  $('openBtn').style.display = ''; $('playBtn').hidden = true; $('playStatus').textContent = ''; playTarget = null;
   $('openBtn').setAttribute('aria-disabled', 'true');
   var id = clip(qs.get('id'), 80);
   var name = clip(qs.get('name'), 80);
@@ -221,6 +232,9 @@ async function render() {
     (Array.isArray(app.permissions) ? app.permissions : []).slice(0, 8)
       .forEach(function (p) { addTag(t('perm') + clip(p, 40)); });
     setOpenLink(mirrorURL(app.downloadURL), app.name);
+    setPlay([mirrorURL(app.downloadURL), app.downloadURL], 'package');
+    if (app.lan && app.lan.supported) $('playStatus').textContent = t('lanPlay');
+    if (qs.get('autoplay') === '1') $('playBtn').click();
     renderPicks(apps.filter(function (a) { return String(a.id) !== id; }));
     return;
   }
@@ -235,6 +249,8 @@ async function render() {
       showItem(name || t('unnamed'), author ? t('by') + author : '', desc,
         t('hostedNote') + hosted.hostname);
       setOpenLink(hosted.href, name);
+      setPlay([hosted.href], /\.(zip|stardock)$/i.test(hosted.pathname) ? 'package' : 'html');
+      if (qs.get('autoplay') === '1') $('playBtn').click();
     } else {
       showItem(name || t('unnamed'), author ? t('by') + author : '', desc, t('localNote'));
       hideOpen();
@@ -250,6 +266,36 @@ async function render() {
   if (apps3) renderPicks(apps3);
   else $('itemNote').textContent = t('loadFail');
 }
+var playTarget = null; /* {urls:[], kind:'package'|'html'} */
+var pageStart = performance.now();
+function setPlay(urls, kind) {
+  playTarget = { urls: urls, kind: kind };
+  $('playBtn').hidden = false;
+}
+$('playBtn').onclick = async function () {
+  if (!playTarget) return;
+  $('playBtn').disabled = true;
+  $('playStatus').textContent = t('playing');
+  try {
+    var prepared = await StarDockPlay.preparePlay(playTarget.urls, playTarget.kind);
+    var frame = $('playFrame');
+    frame.onload = function () {
+      var secs = ((performance.now() - pageStart) / 1000).toFixed(1);
+      $('playStatus').textContent = t('played') + secs + t('seconds');
+    };
+    frame.srcdoc = prepared.html;
+    $('viewer').style.display = 'block';
+    $('viewerBar').style.display = 'flex';
+  } catch (e) {
+    $('playStatus').textContent = t('playFail');
+  } finally { $('playBtn').disabled = false; }
+};
+$('viewerClose').onclick = function () {
+  $('viewer').style.display = 'none';
+  $('viewerBar').style.display = 'none';
+  $('playFrame').srcdoc = '';
+};
+$('viewerInstall').onclick = function () { location.href = '../'; };
 render();
 </script>
 </body></html>
