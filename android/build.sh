@@ -4,10 +4,10 @@
 # build-tools 34.0.0. Point ANDROID_HOME at the SDK (or ANDROID_SDK_ROOT).
 #
 #   export ANDROID_HOME=$HOME/Android/Sdk
-#   ./build.sh            # -> build/StarDock-android-1.8.0-debug.apk
-#
-# The APK is signed with a locally generated DEBUG key (build/debug.keystore)
-# so it can be installed directly for testing. It is NOT a release signature.
+#   ./build.sh            # -> build/StarDock-android-1.8.1-release.apk (formal key)
+# Formal signing: set STARDOCK_KEYSTORE + STARDOCK_KS_PASS (+ STARDOCK_KEY_ALIAS,
+# default stardock). CI injects them from GitHub Secrets. Without them the
+# build falls back to a local DEBUG key for testing only (NOT a release signature).
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -31,7 +31,7 @@ echo "== aapt2 compile/link resources =="
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 28 --target-sdk-version 34 \
-  --version-code 22 --version-name 1.8.0 \
+  --version-code 23 --version-name 1.8.1 \
   "$OUT/compiled_res.zip"
 
 echo "== javac =="
@@ -55,14 +55,23 @@ cp "$OUT/unsigned.apk" "$OUT/packaged.apk"
 (cd "$OUT" && zip -q packaged.apk classes.dex)
 "$BT/zipalign" -f 4 "$OUT/packaged.apk" "$OUT/aligned.apk"
 
-echo "== sign (debug key) =="
-if [ ! -f "$OUT/debug.keystore" ]; then
-  keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android \
-    -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
-    -validity 10000 -dname "CN=Android Debug,O=HTMLShell,C=US" >/dev/null 2>&1
+if [ -n "${STARDOCK_KEYSTORE:-}" ] && [ -n "${STARDOCK_KS_PASS:-}" ]; then
+  echo "== sign (formal release key) =="
+  APK="$OUT/StarDock-android-1.8.1-release.apk"
+  "$BT/apksigner" sign --ks "$STARDOCK_KEYSTORE" --ks-pass env:STARDOCK_KS_PASS \
+    --key-pass env:STARDOCK_KS_PASS --ks-key-alias "${STARDOCK_KEY_ALIAS:-stardock}" \
+    --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$APK" "$OUT/aligned.apk"
+else
+  echo "== sign (DEBUG key fallback — NOT for release) =="
+  APK="$OUT/StarDock-android-1.8.1-debug.apk"
+  if [ ! -f "$OUT/debug.keystore" ]; then
+    keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android \
+      -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+      -validity 10000 -dname "CN=Android Debug,O=HTMLShell,C=US" >/dev/null 2>&1
+  fi
+  "$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
+    --key-pass pass:android --ks-key-alias androiddebugkey \
+    --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$APK" "$OUT/aligned.apk"
 fi
-"$BT/apksigner" sign --ks "$OUT/debug.keystore" --ks-pass pass:android \
-  --key-pass pass:android --ks-key-alias androiddebugkey \
-  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$OUT/StarDock-android-1.8.0-debug.apk" "$OUT/aligned.apk"
-
-echo "Done: $OUT/StarDock-android-1.8.0-debug.apk"
+"$BT/apksigner" verify --print-certs "$APK" | grep -i "SHA-256" || true
+echo "Done: $APK"

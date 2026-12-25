@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.10.1 — Android 正式签名迁移（iOS 3.10.0 / Android 1.8.1 / 桌面 1.3.0）
+
+- Android 自 1.8.1 起改用正式 release 签名（RSA 4096，有效期至 2056 年，SHA256 指纹 6C:B3:…:C1:A9），CI 经 GitHub Secrets 注入，私钥不进仓库
+- ⚠️ 旧 debug 签名版需卸载后装正式版（数据不保留，推广前迁移）；此后覆盖升级保数据
+- iOS / 桌面无功能变更，沿用 3.10.0 / 1.3.0
+
 ## v3.10.0 — LAN v2 加密与续传（iOS 3.10.0 / Android 1.8.0 / 桌面 1.3.0）
 
 - LAN v2 能力增补（wire v=1 不变，caps 协商 `enc/replay-log/chunk`，规范见 `docs/lan-protocol.md` §12）：ECDH P-256 + HKDF-SHA256 + AES-256-GCM 加密帧（counter 防重放），与旧端明文互通

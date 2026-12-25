@@ -21,18 +21,14 @@
 - **Obtainium**：Android 用户可用 Obtainium 直接跟踪本仓库 Release 更新：
   添加应用 → 来源选 GitHub → 填 `xiaoyuzhou21/htmlshell-ios`，APK 资产自动识别。
 
-## ⚠️ Android 正式签名（最重要，先做）
+## ✅ Android 正式签名（已迁移，2026-12-25）
 
-当前 APK 为 **debug 签名**。Android 以签名识别应用身份：**签名 keystore 一旦丢失，
-老用户将无法覆盖升级**，只能卸载重装（数据全丢）。
-
-迁移步骤（由维护者本人在可信机器上执行，私钥永不进仓库、永不发给任何人）：
-
-1. 生成正式 keystore：`keytool -genkeypair -v -keystore stardock-release.jks -alias stardock -keyalg RSA -keysize 2048 -validity 10000`
-2. **多处离线备份** keystore 文件与口令（密码管理器 + 离线介质），这是应用的命根子。
-3. 构建时通过环境变量/本地 properties 注入签名配置，`.gitignore` 排除 `*.jks`/`*.keystore`。
-4. 注意：debug → 正式签名切换时，老用户需卸载重装一次（签名不同无法覆盖）；
-   越早切换，受影响用户越少。切换前在 Release 说明中醒目提示并提供数据导出指引。
+自 Android 1.8.1 起 APK 使用**正式 release 签名**（推广前完成，无存量用户受影响）：
+证书 CN=StarDock, O=xiaoyuzhou21, C=CN，RSA 4096，有效期至 2056 年，
+SHA256 指纹 `6C:B3:4D:16:01:BF:54:A0:29:A9:2D:8D:B3:D1:48:9B:8F:25:5B:8E:48:EB:B0:1E:44:D0:DA:F0:27:9F:C1:A9`。
+CI 通过 GitHub Actions Secrets 注入 keystore 签名，私钥永不进仓库。
+**旧 debug 签名版需卸载后装正式版（数据不保留）；此后同签名覆盖升级保数据。**
+Keystore 与口令须多处离线备份：丢失将无法发布同签名更新。
 
 ## 待办（需账号 / 审核 / 积累）
 

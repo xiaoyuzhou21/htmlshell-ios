@@ -1,4 +1,4 @@
-name: Build Android APK (experimental)
+name: Build Android APK (release-signed)
 on:
   workflow_dispatch:
   push:
@@ -18,10 +18,20 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" >/dev/null
-      - name: Build debug APK
+      - name: Decode release keystore from Secrets
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/stardock-release.jks"
+          chmod 600 "$RUNNER_TEMP/stardock-release.jks"
+      - name: Build release-signed APK
         working-directory: android
+        env:
+          STARDOCK_KEYSTORE: ${{ runner.temp }}/stardock-release.jks
+          STARDOCK_KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          STARDOCK_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: bash ./build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: StarDock-android-debug-apk
+          name: StarDock-android-release-apk
           path: android/build/*.apk
