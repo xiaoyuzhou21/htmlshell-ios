@@ -163,6 +163,8 @@
 		<string>_stardock._tcp</string>
 		<string>_stardock-dev._tcp</string>
 	</array>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>星坞内容声明蓝牙权限并经你确认后，用于扫描附近蓝牙设备。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>扫码加入联机房间时使用摄像头；网页请求使用摄像头时也会申请权限（例如扫码、拍照上传）</string>
 	<key>NSHumanReadableCopyright</key>

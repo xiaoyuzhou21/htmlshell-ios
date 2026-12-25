@@ -100,6 +100,9 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreLocation/CoreLocation.h>
+#import <UserNotifications/UserNotifications.h>
+#import <CoreBluetooth/CoreBluetooth.h>
+#import <PhotosUI/PhotosUI.h>
 #import <Security/Security.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -2417,6 +2420,8 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
     WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
     UIDocumentPickerDelegate, WKScriptMessageHandler,
     DockHandleDelegate, DockEdgeDelegate, CLLocationManagerDelegate,
+    CBCentralManagerDelegate, UIImagePickerControllerDelegate,
+    UINavigationControllerDelegate, PHPickerViewControllerDelegate,
     UIGestureRecognizerDelegate>
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) LocalSchemeHandler *schemeHandler;
@@ -2534,6 +2539,8 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 // (network+storage); sensitive permissions are denied the same
 // way. check* also tells the user.
 - (BOOL)packageAllowsPermission:(NSString *)permission;
+- (void)presentPermissionPanelForProfile:(NSDictionary *)profile
+                     fromViewController:(UIViewController *)presenter;
 - (BOOL)checkPackagePermission:(NSString *)permission;
 - (BOOL)checkPackagePermissionWithAlert:(NSString *)permission;
 - (void)pushLANStateToPage;
@@ -2901,8 +2908,118 @@ static NSComparisonResult HSCompareVersions(NSString *a, NSString *b) {
 // is NOT treated as a package manifest. Permission confirmation
 // is not a complete sandbox (see SECURITY.md).
 static NSArray<NSString *> *HSPackagePermissionNames(void) {
+    // Canonical list: api/permission-core.js PERMISSIONS (keep in sync).
     return @[@"network", @"lan", @"storage", @"camera", @"microphone",
-             @"location", @"clipboard", @"downloads", @"notifications"];
+             @"location", @"clipboard", @"downloads", @"notifications",
+             @"sensors", @"bluetooth", @"nfc", @"secureStore",
+             @"backgroundSync", @"files", @"photos"];
+}
+static NSString *HSCanonicalPermission(NSString *raw) {
+    if (![raw isKindOfClass:NSString.class]) return nil;
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    for (NSString *perm in HSPackagePermissionNames()) {
+        if ([perm caseInsensitiveCompare:trimmed] == NSOrderedSame)
+            return perm;
+    }
+    return nil;
+}
+static BOOL HSPermissionIsSensitive(NSString *perm) {
+    return [HSPackagePermissionNames() containsObject:perm] &&
+        ![perm isEqualToString:@"network"] &&
+        ![perm isEqualToString:@"storage"];
+}
+static NSString *HSDefaultTier(NSString *perm) {
+    if ([@[@"camera", @"microphone", @"location", @"bluetooth", @"nfc"]
+            containsObject:perm]) return @"once";
+    if ([@[@"clipboard", @"notifications", @"sensors", @"files",
+           @"photos", @"secureStore"] containsObject:perm])
+        return @"session";
+    return @"always";
+}
+static NSDictionary *HSDefaultTiers(NSArray *declared) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    for (NSString *perm in declared) out[perm] = HSDefaultTier(perm);
+    return out;
+}
+static NSArray<NSString *> *HSNormalizeAllowlist(id raw) {
+    if (![raw isKindOfClass:NSArray.class]) return nil;
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:
+            @"^(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+            @"(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$"
+        options:0 error:nil];
+    for (id item in (NSArray *)raw) {
+        if (![item isKindOfClass:NSString.class]) continue;
+        NSString *host = [[(NSString *)item
+            stringByTrimmingCharactersInSet:
+                NSCharacterSet.whitespaceCharacterSet] lowercaseString];
+        if ([host hasSuffix:@"."])
+            host = [host substringToIndex:host.length - 1];
+        if (![re firstMatchInString:host options:0
+                              range:NSMakeRange(0, host.length)])
+            continue;
+        if (![out containsObject:host]) [out addObject:host];
+        if (out.count >= 64) break;
+    }
+    return out;
+}
+static BOOL HSHostMatchesAllowlist(NSString *host, NSArray *allowlist) {
+    if (!allowlist) return YES;
+    NSString *h = host.lowercaseString ?: @"";
+    if ([h hasSuffix:@"."]) h = [h substringToIndex:h.length - 1];
+    if (!h.length) return NO;
+    for (NSString *rule in allowlist) {
+        if ([rule hasPrefix:@"*."]) {
+            if ([h hasSuffix:[rule substringFromIndex:1]] &&
+                [h componentsSeparatedByString:@"."].count ==
+                    [rule componentsSeparatedByString:@"."].count)
+                return YES;
+        } else if ([h isEqualToString:rule]) return YES;
+    }
+    return NO;
+}
+// Access log: metadata-only encoded entries "t|type|perm|host|result|detail"
+static NSString *HSEncodeLogEntry(NSString *type, NSString *perm,
+                                  NSString *host, NSString *result,
+                                  NSString *detail) {
+    NSMutableString *cleanDetail = [NSMutableString string];
+    for (NSUInteger i = 0; i < detail.length && cleanDetail.length < 80;
+         i++) {
+        unichar c = [detail characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || c == ' ' || c == '_' || c == '-')
+            [cleanDetail appendFormat:@"%C", c];
+    }
+    NSString *cleanHost = @"";
+    if (host.length && host.length <= 253) {
+        NSMutableCharacterSet *allowed =
+            [NSCharacterSet alphanumericCharacterSet].mutableCopy;
+        [allowed addCharactersInString:@".-"];
+        if ([host rangeOfCharacterFromSet:allowed.invertedSet].location
+                == NSNotFound)
+            cleanHost = host.lowercaseString;
+    }
+    return [NSString stringWithFormat:@"%lld|%@|%@|%@|%@|%@",
+        (long long)NSDate.date.timeIntervalSince1970, type ?: @"",
+        [HSPackagePermissionNames() containsObject:perm] ? perm : @"",
+        cleanHost,
+        [@[@"allow", @"deny"] containsObject:result] ? result : @"",
+        cleanDetail];
+}
+static NSArray *HSPruneLog(NSArray *log) {
+    NSMutableArray *out = [NSMutableArray array];
+    NSTimeInterval cutoff = NSDate.date.timeIntervalSince1970 -
+        90.0 * 24 * 3600;
+    for (id item in log ?: @[]) {
+        if (![item isKindOfClass:NSString.class]) continue;
+        double t = [(NSString *)item doubleValue];
+        if (t >= cutoff) [out addObject:item];
+    }
+    if (out.count > 1000)
+        return [out subarrayWithRange:
+            NSMakeRange(out.count - 1000, 1000)];
+    return out;
 }
 // Baseline for content with no manifest declaration (three
 // platforms agree): network + profile-isolated storage only.
@@ -2914,11 +3031,38 @@ static NSArray<NSString *> *HSUndeclaredDefaultPermissions(void) {
 }
 // Effective permission set for a profile: the stored declared set
 // when present, otherwise (legacy/plain) the undeclared defaults.
-static NSArray<NSString *> *HSProfileEffectivePermissions(
+static NSArray<NSString *> *HSProfileDeclaredPermissions(
         NSDictionary *profile) {
     id declared = profile[@"pkgPermissions"];
     if ([declared isKindOfClass:NSArray.class]) return declared;
     return HSUndeclaredDefaultPermissions();
+}
+// Effective = declared ∩ granted (granted missing = on, legacy
+// migration; explicit NO = revoked). See docs/permission-audit.md.
+static NSArray<NSString *> *HSProfileEffectivePermissions(
+        NSDictionary *profile) {
+    NSArray *declared = HSProfileDeclaredPermissions(profile);
+    NSDictionary *granted =
+        [profile[@"pkgGranted"] isKindOfClass:NSDictionary.class]
+            ? profile[@"pkgGranted"] : nil;
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *perm in HSPackagePermissionNames()) {
+        if (![declared containsObject:perm]) continue;
+        if (granted && [granted[perm] isKindOfClass:NSNumber.class] &&
+            ![(NSNumber *)granted[perm] boolValue]) continue;
+        [out addObject:perm];
+    }
+    return out;
+}
+static NSString *HSProfileTier(NSDictionary *profile, NSString *perm) {
+    NSDictionary *tiers =
+        [profile[@"pkgTiers"] isKindOfClass:NSDictionary.class]
+            ? profile[@"pkgTiers"] : nil;
+    if (!tiers) return @"always"; // legacy migration
+    NSString *tier = tiers[perm];
+    if ([@[@"always", @"session", @"once"] containsObject:tier])
+        return tier;
+    return HSDefaultTier(perm);
 }
 static NSString *HSPackagePermissionDisplayName(NSString *permission) {
     if ([permission isEqualToString:@"network"])
@@ -2939,6 +3083,20 @@ static NSString *HSPackagePermissionDisplayName(NSString *permission) {
         return NSLocalizedString(@"下载", nil);
     if ([permission isEqualToString:@"notifications"])
         return NSLocalizedString(@"通知", nil);
+    if ([permission isEqualToString:@"sensors"])
+        return NSLocalizedString(@"传感器", nil);
+    if ([permission isEqualToString:@"bluetooth"])
+        return NSLocalizedString(@"蓝牙", nil);
+    if ([permission isEqualToString:@"nfc"])
+        return NSLocalizedString(@"NFC", nil);
+    if ([permission isEqualToString:@"secureStore"])
+        return NSLocalizedString(@"加密存储", nil);
+    if ([permission isEqualToString:@"backgroundSync"])
+        return NSLocalizedString(@"后台同步", nil);
+    if ([permission isEqualToString:@"files"])
+        return NSLocalizedString(@"文件", nil);
+    if ([permission isEqualToString:@"photos"])
+        return NSLocalizedString(@"相册", nil);
     return permission ?: @"";
 }
 // Relative in-package path, or nil when unsafe (absolute, "..", "\").
@@ -3027,11 +3185,12 @@ static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
     if ([rawPermissions isKindOfClass:NSArray.class]) {
         for (id item in (NSArray *)rawPermissions) {
             if (![item isKindOfClass:NSString.class]) continue;
-            NSString *perm = [[(NSString *)item
+            NSString *canonical = HSCanonicalPermission(item);
+            NSString *perm = canonical ?: [[(NSString *)item
                 stringByTrimmingCharactersInSet:
                     NSCharacterSet.whitespaceAndNewlineCharacterSet]
                 lowercaseString];
-            if ([HSPackagePermissionNames() containsObject:perm]) {
+            if (canonical) {
                 if (![permissions containsObject:perm])
                     [permissions addObject:perm];
             } else if (perm.length && unknownPermissions.count < 32) {
@@ -3063,8 +3222,21 @@ static NSDictionary *HSPackageManifestAtStaging(NSString *staging,
             NSLocalizedString(@"这个 .stardock 包的 manifest.json 缺少名称，已取消导入，原内容未动。", nil));
         return nil;
     }
+    NSMutableDictionary *reasons = [NSMutableDictionary dictionary];
+    if ([raw[@"permissionReasons"] isKindOfClass:NSDictionary.class]) {
+        for (id key in (NSDictionary *)raw[@"permissionReasons"]) {
+            NSString *perm = HSCanonicalPermission(key);
+            NSString *reason = HSPackageString(
+                raw[@"permissionReasons"][key], 200);
+            if (perm && reason.length) reasons[perm] = reason;
+        }
+    }
     return @{
         @"formatVersion": @1,
+        @"id": HSPackageString(raw[@"id"], 128),
+        @"networkAllowlist":
+            HSNormalizeAllowlist(raw[@"networkAllowlist"]) ?: [NSNull null],
+        @"permissionReasons": reasons,
         @"name": HSPackageString(raw[@"name"], 80),
         @"version": HSPackageString(raw[@"version"], 40),
         @"author": HSPackageString(raw[@"author"], 80),
@@ -3205,6 +3377,45 @@ static NSMutableDictionary *HSSanitizedProfile(NSDictionary *raw,
     }
     if (HSBoolValue(raw[@"pkgUndeclared"], NO))
         p[@"pkgUndeclared"] = @YES;
+    NSString *pkgId = HSSanitizedDisplayString(raw[@"pkgId"], 128);
+    if (pkgId.length) p[@"pkgId"] = pkgId;
+    if ([raw[@"pkgGranted"] isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *granted = [NSMutableDictionary dictionary];
+        for (id key in (NSDictionary *)raw[@"pkgGranted"]) {
+            NSString *perm = HSCanonicalPermission(key);
+            id value = raw[@"pkgGranted"][key];
+            if (perm && [value isKindOfClass:NSNumber.class])
+                granted[perm] = @([(NSNumber *)value boolValue]);
+        }
+        p[@"pkgGranted"] = granted;
+    }
+    if ([raw[@"pkgTiers"] isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *tiers = [NSMutableDictionary dictionary];
+        for (id key in (NSDictionary *)raw[@"pkgTiers"]) {
+            NSString *perm = HSCanonicalPermission(key);
+            id value = raw[@"pkgTiers"][key];
+            if (perm && [@[@"always", @"session", @"once"]
+                    containsObject:value])
+                tiers[perm] = value;
+        }
+        if (tiers.count) p[@"pkgTiers"] = tiers;
+    }
+    NSArray *allowlist = HSNormalizeAllowlist(raw[@"pkgNetworkAllowlist"]);
+    if (allowlist) p[@"pkgNetworkAllowlist"] = allowlist;
+    NSArray *userAllow = HSNormalizeAllowlist(raw[@"pkgUserAllowlist"]);
+    if (userAllow.count) p[@"pkgUserAllowlist"] = userAllow;
+    if ([raw[@"pkgPermissionReasons"] isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *reasons = [NSMutableDictionary dictionary];
+        for (id key in (NSDictionary *)raw[@"pkgPermissionReasons"]) {
+            NSString *perm = HSCanonicalPermission(key);
+            NSString *reason = HSSanitizedDisplayString(
+                raw[@"pkgPermissionReasons"][key], 200);
+            if (perm && reason.length) reasons[perm] = reason;
+        }
+        if (reasons.count) p[@"pkgPermissionReasons"] = reasons;
+    }
+    if ([raw[@"pkgAccessLog"] isKindOfClass:NSArray.class])
+        p[@"pkgAccessLog"] = HSPruneLog(raw[@"pkgAccessLog"]);
     if ([raw[@"pkgLan"] isKindOfClass:NSDictionary.class]) {
         NSDictionary *lan = raw[@"pkgLan"];
         p[@"pkgLan"] = @{
@@ -3325,6 +3536,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSTimeInterval _sdLastOpenExternal;
     NSTimeInterval _lastShareCardTime;
     NSString *_lastPackageDenyPermission;
+    NSMutableSet<NSString *> *_sdSessionApproved;
+    NSNumber *_sdPendingPickID;
+    NSString *_sdPendingSaveDataUrl;
+    CBCentralManager *_sdCentral;
+    NSNumber *_sdBluetoothID;
+    NSNumber *_sdLocationID;
+    NSString *_sdPendingKind;
 }
 
 #pragma mark Status bar / orientation
@@ -3483,6 +3701,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                             @"pkgFormatVersion", @"pkgName", @"pkgVersion", @"pkgAuthor",
                             @"pkgDescription", @"pkgEntry",
                             @"pkgPermissions", @"pkgUndeclared", @"pkgLan",
+                            @"pkgId", @"pkgGranted", @"pkgTiers",
+                            @"pkgNetworkAllowlist", @"pkgUserAllowlist",
+                            @"pkgPermissionReasons", @"pkgAccessLog",
                             @"pkgMinAppVersion", @"pkgThemeColor",
                             @"pkgIconPath", @"devProjectId",
                             @"devProjectName", @"devSender"]) {
@@ -3919,6 +4140,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         for (NSString *key in @[@"pkgFormatVersion", @"pkgName",
                  @"pkgVersion", @"pkgAuthor", @"pkgDescription",
                  @"pkgEntry", @"pkgPermissions", @"pkgUndeclared", @"pkgLan",
+                 @"pkgId", @"pkgGranted", @"pkgTiers",
+                 @"pkgNetworkAllowlist", @"pkgUserAllowlist",
+                 @"pkgPermissionReasons", @"pkgAccessLog",
                  @"pkgMinAppVersion", @"pkgThemeColor", @"pkgIconPath"]) {
             if (profile[key]) pkgSnapshot[key] = profile[key];
         }
@@ -4203,10 +4427,33 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         _sdKeepAwake;
 }
 - (void)replyStarDockID:(NSNumber *)sdID ok:(BOOL)ok {
+    [self replyStarDockID:sdID result:ok ? @YES : @NO];
+}
+- (void)replyStarDockID:(NSNumber *)sdID result:(id)result {
     if (![sdID isKindOfClass:NSNumber.class]) return;
+    NSData *json = [NSJSONSerialization
+        dataWithJSONObject:@[result ?: [NSNull null]]
+                   options:0 error:nil];
+    NSString *jsonString = json
+        ? [[NSString alloc] initWithData:json
+                                encoding:NSUTF8StringEncoding]
+        : @"[false]";
     NSString *js = [NSString stringWithFormat:
-        @"if(window.__sdDone)window.__sdDone(%lld,%@);",
-        sdID.longLongValue, ok ? @"true" : @"false"];
+        @"if(window.__sdDone)window.__sdDone(%lld,%@[0]);",
+        sdID.longLongValue, jsonString];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+- (void)pushStarDockPermissions {
+    NSData *json = [NSJSONSerialization
+        dataWithJSONObject:
+            HSProfileEffectivePermissions(self.currentProfile)
+                   options:0 error:nil];
+    if (!json) return;
+    NSString *jsonString = [[NSString alloc] initWithData:json
+        encoding:NSUTF8StringEncoding];
+    NSString *js = [NSString stringWithFormat:
+        @"if(window.StarDock&&window.StarDock._setPermissions)"
+        @"window.StarDock._setPermissions(%@);", jsonString];
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 - (void)resetStarDockPageState {
@@ -4682,55 +4929,50 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "reconnecting:!!lanState.reconnecting});"
     "lanEmit({kind:'peers',peers:(lanState.peers||[]).slice()});}};"
     "post({action:'lanStateRequest'});}catch(e){}"
-    // v3.12 capability API: window.StarDock (coexists with
-    // StarDockLAN). haptics/vibrate need no permission but are
-    // rate-limited native-side; share/openExternal go through
-    // system UI (share sheet / confirm-then-Safari); keepAwake is
-    // reset on background and page exit. device() is synchronous:
-    // model class + OS are injected, the rest read live.
-    "try{window.__sdPending={};window.__sdSeq=0;"
-    "window.__sdDone=function(id,ok){var p=window.__sdPending[id];"
-    "if(!p)return;delete window.__sdPending[id];p(!!ok);};"
-    "function sdCall(action,extra){return new Promise(function(res){"
+    // StarDock API v2: shared layer (www/stardock-api.js, same
+    // file on Android/desktop/PWA) + this host adapter. Native
+    // actions post {action:'sdCall', sdAction, payload, id} and
+    // reply via __sdDone(id, result). shortcut/widget/nfc have no
+    // host implementation on iOS (no public API / entitlement):
+    // capabilities() reports them false, calls resolve false.
+    "try{if(!window.StarDock&&window.StarDockAPI){"
+    "window.__sdPending={};window.__sdSeq=0;"
+    "window.__sdDone=function(id,result){var p=window.__sdPending[id];"
+    "if(!p)return;delete window.__sdPending[id];p(result);};"
+    "function sdCall(action,payload){return new Promise(function(res){"
     "var id=++window.__sdSeq;window.__sdPending[id]=res;"
-    "var m={action:action,id:id};for(var k in extra)m[k]=extra[k];post(m);"
-    "setTimeout(function(){window.__sdDone(id,false);},3000);});}"
-    "window.StarDock={available:true,version:1,"
-    "appVersion:'__SD_VERSION__',platform:'ios',"
-    "capabilities:function(){return{haptics:true,vibrate:true,"
-    "keepAwake:true,share:true,openExternal:true,device:true};},"
-    "haptics:function(style){post({action:'sdHaptics',"
+    "post({action:'sdCall',sdAction:action,payload:payload||{},id:id});"
+    "setTimeout(function(){window.__sdDone(id,false);},300000);});}"
+    "window.StarDock=window.StarDockAPI.createStarDock({"
+    "platform:'ios',appVersion:'__SD_VERSION__',env:window,"
+    "permissions:null,"
+    "hostCaps:{haptics:true,vibrate:true,keepAwake:true,share:true,"
+    "openExternal:true,notifications:true,secureStore:true,files:true,"
+    "photos:true,camera:true,location:true,clipboard:true,"
+    "bluetooth:true,lan:true,backgroundSync:true,permissionState:true},"
+    "call:function(action,payload){"
+    "if(action==='keepAwake')return sdCall('keepAwake',payload);"
+    "if(action==='share')return sdCall('share',payload);"
+    "if(action==='openExternal')return sdCall('openExternal',payload);"
+    "return sdCall(action,payload);},"
+    "authorize:function(perm){return sdCall('authorize',{perm:perm})"
+    ".then(function(r){return !!r;});},"
+    "syncHaptics:function(style){post({action:'sdHaptics',"
     "style:String(style||'light')});return true;},"
-    "vibrate:function(p){var ok=typeof p==='number'&&isFinite(p)||"
+    "syncVibrate:function(p){var ok=typeof p==='number'&&isFinite(p)||"
     "Array.isArray(p)&&p.every(function(x){return typeof x==='number'"
     "&&isFinite(x);});if(!ok)return false;"
     "post({action:'sdVibrate',pattern:p});return true;},"
-    "keepAwake:function(on){return sdCall('sdKeepAwake',{on:!!on});},"
-    "device:function(){var s=window.__stardockScreen||{};"
-    "function css(n){try{return parseFloat(getComputedStyle("
-    "document.documentElement).getPropertyValue(n))||0;}catch(e){return 0;}}"
-    "return{platform:'ios',model:'__SD_MODEL__',os:'__SD_OS__',"
-    "userAgent:navigator.userAgent||'',language:navigator.language||'',"
-    "touch:true,maxTouchPoints:navigator.maxTouchPoints||0,"
-    "screen:{width:window.screen?window.screen.width:0,"
-    "height:window.screen?window.screen.height:0,"
-    "scale:window.devicePixelRatio||1,"
-    "devicePixelRatio:window.devicePixelRatio||1},"
-    "safeArea:{top:s.safeTop!=null?s.safeTop:css('--stardock-safe-top'),"
-    "bottom:s.safeBottom!=null?s.safeBottom:css('--stardock-safe-bottom'),"
-    "left:s.safeLeft!=null?s.safeLeft:css('--stardock-safe-left'),"
-    "right:s.safeRight!=null?s.safeRight:css('--stardock-safe-right')},"
+    "deviceInfo:function(){var s=window.__stardockScreen||{};"
+    "return{model:'__SD_MODEL__',os:'__SD_OS__',"
+    "safeArea:{top:s.safeTop||0,bottom:s.safeBottom||0,"
+    "left:s.safeLeft||0,right:s.safeRight||0},"
     "locale:navigator.language||'',"
     "dark:!!(window.matchMedia&&"
-    "window.matchMedia('(prefers-color-scheme: dark)').matches)};},"
-    "share:function(d){d=d||{};return sdCall('sdShare',"
-    "{title:d.title||document.title,text:d.text||'',"
-    "url:d.url||location.href});},"
-    "openExternal:function(u){u=String(u||'');"
-    "if(!/^https?:\/\//i.test(u))return Promise.resolve(false);"
-    "return sdCall('sdOpenExternal',{url:u});}};"
+    "window.matchMedia('(prefers-color-scheme: dark)').matches)};}"
+    "});"
     "window.addEventListener('pagehide',function(){"
-    "post({action:'sdKeepAwake',on:false});});}catch(e){}"
+    "post({action:'sdKeepAwake',on:false});});}}catch(e){}"
     // JS error reporting (throttled native-side)
     "try{window.addEventListener('error',function(e){"
     "post({action:'jsError',message:String(e.message||'').slice(0,300)});});}catch(e){}"
@@ -4753,7 +4995,17 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                                                withString:model];
     script = [script stringByReplacingOccurrencesOfString:@"__SD_OS__"
                                                withString:os];
-    return script;
+    // Shared StarDock API v2 layer (bundled www/stardock-api.js,
+    // byte-identical across platforms; tools/sync-stardock-api.py).
+    static NSString *apiJs;
+    static dispatch_once_t apiOnce;
+    dispatch_once(&apiOnce, ^{
+        NSString *path = [NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:@"www/stardock-api.js"];
+        apiJs = [NSString stringWithContentsOfFile:path
+            encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    });
+    return [apiJs stringByAppendingString:script];
 }
 - (void)rebuildWebViewAndLoad {
     [self resetStarDockPageState]; // v3.12: page exit resets keepAwake
@@ -7972,6 +8224,64 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     [safeUnknown componentsJoinedByString:
                         NSLocalizedString(@"、", nil)]]];
         }
+        id allowlistValue = manifest[@"networkAllowlist"];
+        if ([allowlistValue isKindOfClass:NSArray.class]) {
+            [lines addObject:[NSString stringWithFormat:
+                NSLocalizedString(@"联网范围：仅 %@", nil),
+                [(NSArray *)allowlistValue
+                    componentsJoinedByString:@"、"]]];
+        } else if ([permissions containsObject:@"network"]) {
+            [lines addObject:NSLocalizedString(
+                @"联网范围：可连接任意服务器（未声明域名白名单）。", nil)];
+        }
+        NSDictionary *reasons =
+            [manifest[@"permissionReasons"]
+                isKindOfClass:NSDictionary.class]
+                ? manifest[@"permissionReasons"] : nil;
+        for (NSString *perm in HSPackagePermissionNames()) {
+            if ([reasons[perm] length])
+                [lines addObject:[NSString stringWithFormat:@"· %@：%@",
+                    HSPackagePermissionDisplayName(perm), reasons[perm]]];
+        }
+        // Update/re-import diff vs same manifest id (added
+        // sensitive permissions are called out, not buried).
+        if ([manifest[@"id"] length]) {
+            for (NSDictionary *old in self.profiles) {
+                if (![old[@"pkgId"] isEqualToString:manifest[@"id"]])
+                    continue;
+                NSArray *oldDeclared =
+                    HSProfileDeclaredPermissions(old);
+                NSMutableArray *added = [NSMutableArray array];
+                NSMutableArray *removed = [NSMutableArray array];
+                BOOL addedSensitive = NO;
+                for (NSString *perm in HSPackagePermissionNames()) {
+                    if ([permissions containsObject:perm] &&
+                        ![oldDeclared containsObject:perm]) {
+                        [added addObject:
+                            HSPackagePermissionDisplayName(perm)];
+                        if (HSPermissionIsSensitive(perm))
+                            addedSensitive = YES;
+                    }
+                    if ([oldDeclared containsObject:perm] &&
+                        ![permissions containsObject:perm])
+                        [removed addObject:
+                            HSPackagePermissionDisplayName(perm)];
+                }
+                if (added.count)
+                    [lines addObject:[NSString stringWithFormat:
+                        NSLocalizedString(@"⚠️ 较已导入版本新增权限：%@%@", nil),
+                        [added componentsJoinedByString:@"、"],
+                        addedSensitive
+                            ? NSLocalizedString(
+                                @"（含敏感权限，导入即授予，可在权限区随时撤销）", nil)
+                            : @""]];
+                if (removed.count)
+                    [lines addObject:[NSString stringWithFormat:
+                        NSLocalizedString(@"较已导入版本移除权限：%@", nil),
+                        [removed componentsJoinedByString:@"、"]]];
+                break;
+            }
+        }
         NSDictionary *lan = manifest[@"lan"] ?: @{};
         if ([lan[@"supported"] boolValue]) {
             NSString *lanLine = [lan[@"required"] boolValue]
@@ -8733,6 +9043,54 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                             p[@"pkgPermissions"] =
                                 pkgManifest[@"permissions"] ?: @[];
                             [p removeObjectForKey:@"pkgUndeclared"];
+                            if ([pkgManifest[@"id"] length])
+                                p[@"pkgId"] = pkgManifest[@"id"];
+                            else
+                                [p removeObjectForKey:@"pkgId"];
+                            // Keep user toggles for still-declared
+                            // permissions; new ones default on
+                            // (shown in the import diff).
+                            NSDictionary *prevGranted =
+                                [p[@"pkgGranted"]
+                                    isKindOfClass:NSDictionary.class]
+                                    ? p[@"pkgGranted"] : nil;
+                            NSMutableDictionary *granted =
+                                [NSMutableDictionary dictionary];
+                            for (NSString *perm in
+                                    p[@"pkgPermissions"])
+                                granted[perm] =
+                                    prevGranted[perm] ?: @YES;
+                            p[@"pkgGranted"] = granted;
+                            NSMutableDictionary *tiers =
+                                [HSDefaultTiers(
+                                    p[@"pkgPermissions"])
+                                    mutableCopy];
+                            NSDictionary *prevTiers =
+                                [p[@"pkgTiers"]
+                                    isKindOfClass:NSDictionary.class]
+                                    ? p[@"pkgTiers"] : nil;
+                            for (NSString *perm in prevTiers)
+                                if ([p[@"pkgPermissions"]
+                                        containsObject:perm])
+                                    tiers[perm] = prevTiers[perm];
+                            p[@"pkgTiers"] = tiers;
+                            if ([pkgManifest[@"networkAllowlist"]
+                                    isKindOfClass:NSArray.class])
+                                p[@"pkgNetworkAllowlist"] =
+                                    pkgManifest[@"networkAllowlist"];
+                            else
+                                [p removeObjectForKey:
+                                    @"pkgNetworkAllowlist"];
+                            if ([pkgManifest[@"permissionReasons"]
+                                    isKindOfClass:NSDictionary.class])
+                                p[@"pkgPermissionReasons"] =
+                                    pkgManifest[@"permissionReasons"];
+                            NSMutableArray *log =
+                                [HSPruneLog(p[@"pkgAccessLog"])
+                                    mutableCopy];
+                            [log addObject:HSEncodeLogEntry(
+                                @"diff", nil, nil, nil, @"import")];
+                            p[@"pkgAccessLog"] = HSPruneLog(log);
                             p[@"pkgLan"] = pkgManifest[@"lan"] ?: @{};
                             p[@"pkgMinAppVersion"] =
                                 pkgManifest[@"minAppVersion"] ?: @"";
@@ -8757,6 +9115,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                             p[@"pkgPermissions"] =
                                 HSUndeclaredDefaultPermissions();
                             p[@"pkgUndeclared"] = @YES;
+                            for (NSString *key in @[@"pkgId",
+                                     @"pkgGranted", @"pkgTiers",
+                                     @"pkgNetworkAllowlist",
+                                     @"pkgPermissionReasons"])
+                                [p removeObjectForKey:key];
                         }
                         [p removeObjectForKey:@"interactionState"];
                         [p removeObjectForKey:@"lastURL"];
@@ -9071,7 +9434,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
          [scheme isEqualToString:@"https"]) &&
         (!navigationAction.targetFrame ||
          navigationAction.targetFrame.isMainFrame) &&
-        ![self checkPackagePermission:@"network"]) {
+        ![self networkHostAllowed:url.host]) {
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
@@ -9164,6 +9527,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         _lastScreenSignature = nil;
         [self pushScreenInfoToPage];
         [self pushLANStateToPage]; // v3.6
+        [self pushStarDockPermissions]; // API v2 effective set
     }
     [self updateDockButtons];
     self.progressBar.alpha = 0;
@@ -10013,7 +10377,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     // shellBridge: page-facing polyfills. Main frame for sensitive ones.
     BOOL mainFrame = message.frameInfo.isMainFrame;
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
-    if ([action isEqualToString:@"fullscreen"]) {
+    if ([action isEqualToString:@"sdCall"] && mainFrame) {
+        [self handleSdCall:body];
+    } else if ([action isEqualToString:@"fullscreen"]) {
         [self setVideoFullscreen:HSBoolValue(body[@"on"], NO)];
     } else if ([action isEqualToString:@"video"]) {
         self.videoPlaying = HSBoolValue(body[@"playing"], NO);
@@ -10855,6 +11221,896 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     tools.shell = self;
     [self presentSheet:tools];
 }
+
+#pragma mark StarDock API v2 host bridge
+
+- (NSString *)sdActionPerm:(NSString *)action {
+    NSDictionary *map = @{
+        @"notify": @"notifications",
+        @"secureGet": @"secureStore", @"secureSet": @"secureStore",
+        @"secureRemove": @"secureStore",
+        @"pickFile": @"files", @"saveFile": @"files",
+        @"pickMedia": @"photos", @"takePhoto": @"camera",
+        @"getLocation": @"location",
+        @"clipboardRead": @"clipboard",
+        @"clipboardWrite": @"clipboard",
+        @"requestBluetooth": @"bluetooth",
+        @"discoverLAN": @"lan",
+        @"backgroundSyncRegister": @"backgroundSync",
+    };
+    return map[action];
+}
+
+- (void)handleSdCall:(NSDictionary *)body {
+    NSString *sdAction = HSStringValue(body[@"sdAction"], 64);
+    NSDictionary *payload =
+        [body[@"payload"] isKindOfClass:NSDictionary.class]
+            ? body[@"payload"] : @{};
+    NSNumber *sdID = [body[@"id"] isKindOfClass:NSNumber.class]
+        ? body[@"id"] : nil;
+    if (!sdAction || !sdID) return;
+    NSDictionary *profile = self.currentProfile;
+    if ([sdAction isEqualToString:@"hostInfo"]) {
+        [self replyStarDockID:sdID result:@{
+            @"appVersion": NSBundle.mainBundle
+                .infoDictionary[@"CFBundleShortVersionString"] ?: @"",
+            @"permissions":
+                HSProfileEffectivePermissions(profile),
+        }];
+        return;
+    }
+    if ([sdAction isEqualToString:@"permissionState"]) {
+        NSMutableDictionary *out = [NSMutableDictionary dictionary];
+        NSArray *declared = HSProfileDeclaredPermissions(profile);
+        for (NSString *perm in HSPackagePermissionNames()) {
+            out[perm] = ![declared containsObject:perm]
+                ? @"undeclared"
+                : [self packageAllowsPermission:perm]
+                    ? @"granted" : @"denied";
+        }
+        [self replyStarDockID:sdID result:out];
+        return;
+    }
+    if ([sdAction isEqualToString:@"authorize"]) {
+        [self sdAuthorize:HSStringValue(payload[@"perm"], 64) id:sdID];
+        return;
+    }
+    // keepAwake/share/openExternal reuse the v1 native paths.
+    if ([sdAction isEqualToString:@"keepAwake"]) {
+        _sdKeepAwake = HSBoolValue(payload[@"on"], NO);
+        [self applyIdleTimerState];
+        [self replyStarDockID:sdID ok:YES];
+        return;
+    }
+    if ([sdAction isEqualToString:@"share"] ||
+        [sdAction isEqualToString:@"openExternal"]) {
+        NSMutableDictionary *rewritten = [payload mutableCopy];
+        rewritten[@"id"] = sdID;
+        rewritten[@"action"] = [sdAction isEqualToString:@"share"]
+            ? @"sdShare" : @"sdOpenExternal";
+        // Re-dispatch through the script-message handler logic by
+        // posting to self via a synthetic message is not possible;
+        // handle inline below.
+        if ([sdAction isEqualToString:@"share"]) {
+            [self sdSharePayload:payload id:sdID];
+        } else {
+            [self sdOpenExternalPayload:payload id:sdID];
+        }
+        return;
+    }
+    NSString *perm = [self sdActionPerm:sdAction];
+    if (perm) {
+        if (![self packageAllowsPermission:perm]) {
+            [self logAccessType:@"deny" perm:perm host:nil
+                         result:@"deny" detail:nil];
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        [self logAccessType:@"use" perm:perm host:nil
+                     result:@"allow" detail:nil];
+    }
+    if ([sdAction isEqualToString:@"notify"]) {
+        NSString *title = HSStringValue(payload[@"title"], 120);
+        if (!title.length) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        UNUserNotificationCenter *center =
+            UNUserNotificationCenter.currentNotificationCenter;
+        [center requestAuthorizationWithOptions:
+            UNAuthorizationOptionAlert | UNAuthorizationOptionSound
+            completionHandler:^(BOOL granted, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!granted) {
+                    [self replyStarDockID:sdID ok:NO];
+                    return;
+                }
+                UNMutableNotificationContent *content =
+                    [[UNMutableNotificationContent alloc] init];
+                content.title = title;
+                content.body = HSStringValue(payload[@"body"], 500)
+                    ?: @"";
+                content.sound = UNNotificationSound.defaultSound;
+                UNNotificationRequest *request =
+                    [UNNotificationRequest
+                        requestWithIdentifier:
+                            NSUUID.UUID.UUIDString
+                        content:content trigger:nil];
+                [center addNotificationRequest:request
+                    withCompletionHandler:^(NSError *err) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self replyStarDockID:sdID ok:!err];
+                    });
+                }];
+            });
+        }];
+    } else if ([sdAction isEqualToString:@"secureGet"] ||
+               [sdAction isEqualToString:@"secureSet"] ||
+               [sdAction isEqualToString:@"secureRemove"]) {
+        NSString *key = [NSString stringWithFormat:@"%@\u0000%@",
+            self.currentProfileID ?: @"?",
+            HSStringValue(payload[@"key"], 128) ?: @""];
+        if ([sdAction isEqualToString:@"secureGet"]) {
+            NSString *value = [self keychainValueForKey:key];
+            [self replyStarDockID:sdID
+                           result:value ?: [NSNull null]];
+        } else if ([sdAction isEqualToString:@"secureSet"]) {
+            BOOL ok = [self setKeychainValue:
+                HSStringValue(payload[@"value"], 8192) ?: @""
+                                       forKey:key];
+            [self replyStarDockID:sdID ok:ok];
+        } else {
+            [self replyStarDockID:sdID
+                ok:[self setKeychainValue:nil forKey:key]];
+        }
+    } else if ([sdAction isEqualToString:@"discoverLAN"]) {
+        [self replyStarDockID:sdID result:@{
+            @"state": HSLANManager.sharedManager.stateDictionary ?: @{},
+            @"peers": HSLANManager.sharedManager.peers ?: @[],
+        }];
+    } else if ([sdAction isEqualToString:@"backgroundSyncRegister"]) {
+        // No BGTaskScheduler entitlement in this build: the tag is
+        // registered persistently and surfaced on next launch via
+        // a stardock-sync event; not a system schedule.
+        NSString *tag = HSStringValue(payload[@"tag"], 64);
+        if (!tag.length) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        NSMutableSet *tags = [NSMutableSet setWithArray:
+            [defaults arrayForKey:@"shell.syncTags"] ?: @[]];
+        [tags addObject:[NSString stringWithFormat:@"%@:%@",
+            self.currentProfileID ?: @"?", tag]];
+        [defaults setObject:tags.allObjects forKey:@"shell.syncTags"];
+        [self replyStarDockID:sdID ok:YES];
+    } else if ([sdAction isEqualToString:@"clipboardRead"]) {
+        [self replyStarDockID:sdID
+            result:UIPasteboard.generalPasteboard.string ?: @""];
+    } else if ([sdAction isEqualToString:@"clipboardWrite"]) {
+        UIPasteboard.generalPasteboard.string =
+            HSStringValue(payload[@"text"], 8192) ?: @"";
+        [self replyStarDockID:sdID ok:YES];
+    } else if ([sdAction isEqualToString:@"getLocation"]) {
+        if (!_locationManager) {
+            _locationManager = [[CLLocationManager alloc] init];
+            _locationManager.delegate = self;
+        }
+        CLAuthorizationStatus status =
+            _locationManager.authorizationStatus;
+        if (status == CLAuthorizationStatusNotDetermined) {
+            [_locationManager requestWhenInUseAuthorization];
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        if (status == CLAuthorizationStatusDenied ||
+            status == CLAuthorizationStatusRestricted) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        CLLocation *loc = _locationManager.location;
+        if (loc) {
+            [self replyStarDockID:sdID result:@{
+                @"latitude": @(loc.coordinate.latitude),
+                @"longitude": @(loc.coordinate.longitude),
+                @"accuracy": @(loc.horizontalAccuracy),
+                @"timestamp":
+                    @(loc.timestamp.timeIntervalSince1970 * 1000),
+            }];
+        } else {
+            _sdLocationID = sdID;
+            [_locationManager requestLocation];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(10 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                if ([_sdLocationID isEqualToNumber:sdID]) {
+                    _sdLocationID = nil;
+                    [self replyStarDockID:sdID ok:NO];
+                }
+            });
+        }
+    } else if ([sdAction isEqualToString:@"pickFile"]) {
+        if (_sdPendingPickID) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        _sdPendingPickID = sdID;
+        _sdPendingKind = @"sdPick";
+        UIDocumentPickerViewController *picker =
+            [[UIDocumentPickerViewController alloc]
+                initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+        picker.delegate = self;
+        picker.allowsMultipleSelection =
+            HSBoolValue(payload[@"multiple"], NO);
+        [[self topmostViewController] presentViewController:picker
+            animated:YES completion:nil];
+    } else if ([sdAction isEqualToString:@"saveFile"]) {
+        NSString *dataUrl = HSStringValue(payload[@"dataUrl"],
+            70 * 1024 * 1024);
+        if (_sdPendingPickID || ![dataUrl hasPrefix:@"data:"]) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        NSString *name = HSStringValue(payload[@"name"], 200)
+            ?: @"download";
+        NSString *tmp = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:name];
+        NSString *b64 = [dataUrl componentsSeparatedByString:@","]
+            .lastObject;
+        NSData *data = [[NSData alloc]
+            initWithBase64EncodedString:b64 options:0];
+        if (!data || ![data writeToFile:tmp atomically:YES]) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        _sdPendingPickID = sdID;
+        _sdPendingSaveDataUrl = dataUrl;
+        _sdPendingKind = @"sdSave";
+        UIDocumentPickerViewController *picker =
+            [[UIDocumentPickerViewController alloc]
+                initForExportingURLs:@[[NSURL fileURLWithPath:tmp]]
+                              asCopy:YES];
+        picker.delegate = self;
+        [[self topmostViewController] presentViewController:picker
+            animated:YES completion:nil];
+    } else if ([sdAction isEqualToString:@"pickMedia"]) {
+        if (_sdPendingPickID) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        _sdPendingPickID = sdID;
+        PHPickerConfiguration *config =
+            [[PHPickerConfiguration alloc] init];
+        config.selectionLimit =
+            HSBoolValue(payload[@"multiple"], NO) ? 16 : 1;
+        NSString *kind = HSStringValue(payload[@"kind"], 16);
+        config.filter = [kind isEqualToString:@"video"]
+            ? PHPickerFilter.videosFilter
+            : [kind isEqualToString:@"image"]
+                ? PHPickerFilter.imagesFilter
+                : [PHPickerFilter anyFilterMatchingSubfilters:@[
+                    PHPickerFilter.imagesFilter,
+                    PHPickerFilter.videosFilter]];
+        PHPickerViewController *picker =
+            [[PHPickerViewController alloc] initWithConfiguration:config];
+        picker.delegate = self;
+        [[self topmostViewController] presentViewController:picker
+            animated:YES completion:nil];
+    } else if ([sdAction isEqualToString:@"takePhoto"]) {
+        if (_sdPendingPickID ||
+            ![UIImagePickerController isSourceTypeAvailable:
+                UIImagePickerControllerSourceTypeCamera]) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        _sdPendingPickID = sdID;
+        UIImagePickerController *picker =
+            [[UIImagePickerController alloc] init];
+        picker.sourceType = UIImagePickerControllerSourceTypeCamera;
+        picker.delegate = self;
+        [[self topmostViewController] presentViewController:picker
+            animated:YES completion:nil];
+    } else if ([sdAction isEqualToString:@"requestBluetooth"]) {
+        if (_sdBluetoothID) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        _sdBluetoothID = sdID;
+        if (!_sdCentral) {
+            _sdCentral = [[CBCentralManager alloc] initWithDelegate:self
+                queue:dispatch_get_main_queue()];
+        } else if (_sdCentral.state == CBManagerStatePoweredOn) {
+            [_sdCentral scanForPeripheralsWithServices:nil options:nil];
+            [self sdBluetoothTimeout:sdID];
+        }
+        // poweredOn arrives via centralManagerDidUpdateState
+    } else {
+        [self replyStarDockID:sdID ok:NO];
+    }
+}
+
+- (void)sdBluetoothTimeout:(NSNumber *)sdID {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if ([_sdBluetoothID isEqualToNumber:sdID]) {
+            _sdBluetoothID = nil;
+            [_sdCentral stopScan];
+            [self replyStarDockID:sdID ok:NO];
+        }
+    });
+}
+- (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    if (!_sdBluetoothID) return;
+    if (central.state == CBManagerStatePoweredOn) {
+        [central scanForPeripheralsWithServices:nil options:nil];
+        [self sdBluetoothTimeout:_sdBluetoothID];
+    } else if (central.state == CBManagerStateUnsupported ||
+               central.state == CBManagerStateUnauthorized ||
+               central.state == CBManagerStatePoweredOff) {
+        NSNumber *sdID = _sdBluetoothID;
+        _sdBluetoothID = nil;
+        [self replyStarDockID:sdID ok:NO];
+    }
+}
+- (void)centralManager:(CBCentralManager *)central
+    didDiscoverPeripheral:(CBPeripheral *)peripheral
+        advertisementData:(NSDictionary *)advertisementData
+                     RSSI:(NSNumber *)RSSI {
+    if (!_sdBluetoothID || !peripheral.name.length) return;
+    NSNumber *sdID = _sdBluetoothID;
+    _sdBluetoothID = nil;
+    [central stopScan];
+    [self replyStarDockID:sdID result:@{
+        @"id": peripheral.identifier.UUIDString ?: @"",
+        @"name": peripheral.name ?: @"",
+        @"rssi": RSSI ?: @0,
+    }];
+}
+- (void)locationManager:(CLLocationManager *)manager
+     didUpdateLocations:(NSArray<CLLocation *> *)locations {
+    if (!_sdLocationID) return;
+    NSNumber *sdID = _sdLocationID;
+    _sdLocationID = nil;
+    CLLocation *loc = locations.lastObject;
+    if (!loc) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    [self replyStarDockID:sdID result:@{
+        @"latitude": @(loc.coordinate.latitude),
+        @"longitude": @(loc.coordinate.longitude),
+        @"accuracy": @(loc.horizontalAccuracy),
+        @"timestamp": @(loc.timestamp.timeIntervalSince1970 * 1000),
+    }];
+}
+- (void)locationManager:(CLLocationManager *)manager
+       didFailWithError:(NSError *)error {
+    if (!_sdLocationID) return;
+    NSNumber *sdID = _sdLocationID;
+    _sdLocationID = nil;
+    [self replyStarDockID:sdID ok:NO];
+}
+- (void)picker:(PHPickerViewController *)picker
+    didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    NSNumber *sdID = _sdPendingPickID;
+    _sdPendingPickID = nil;
+    if (!results.count) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    __block NSInteger remaining = results.count;
+    for (PHPickerResult *result in results) {
+        [result.itemProvider loadDataRepresentationForTypeIdentifier:
+            UTTypeData.identifier
+            completionHandler:^(NSData *data, NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (data && data.length <= 10 * 1024 * 1024) {
+                    [out addObject:@{
+                        @"name": result.itemProvider.suggestedName
+                            ?: @"media",
+                        @"size": @(data.length),
+                        @"type": @"application/octet-stream",
+                        @"dataUrl": [NSString stringWithFormat:
+                            @"data:application/octet-stream;base64,%@",
+                            [data base64EncodedStringWithOptions:0]],
+                    }];
+                }
+                if (--remaining == 0) {
+                    [self replyStarDockID:sdID
+                                   result:out.count ? out : @NO];
+                }
+            });
+        }];
+    }
+}
+- (void)imagePickerController:(UIImagePickerController *)picker
+    didFinishPickingMediaWithInfo:(NSDictionary *)info {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    NSNumber *sdID = _sdPendingPickID;
+    _sdPendingPickID = nil;
+    UIImage *image = info[UIImagePickerControllerOriginalImage];
+    NSData *data = image ? UIImageJPEGRepresentation(image, 0.9) : nil;
+    if (!data) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    [self replyStarDockID:sdID result:@{
+        @"name": @"photo.jpg", @"size": @(data.length),
+        @"type": @"image/jpeg",
+        @"dataUrl": [NSString stringWithFormat:
+            @"data:image/jpeg;base64,%@",
+            [data base64EncodedStringWithOptions:0]],
+    }];
+}
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    [self replyStarDockID:_sdPendingPickID ok:NO];
+    _sdPendingPickID = nil;
+}
+
+- (void)sdSharePayload:(NSDictionary *)payload id:(NSNumber *)sdID {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - _lastShareTime < 1.0 || self.presentedViewController) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    _lastShareTime = now;
+    NSMutableArray *items = [NSMutableArray array];
+    NSString *title = HSStringValue(payload[@"title"], 500);
+    NSString *text = HSStringValue(payload[@"text"], 100000);
+    NSString *urlString = HSStringValue(payload[@"url"], 4096);
+    if (title.length) [items addObject:title];
+    if (text.length) [items addObject:text];
+    NSURL *shareURL = urlString.length
+        ? [NSURL URLWithString:urlString] : nil;
+    if (shareURL && ([shareURL.scheme isEqualToString:@"http"] ||
+                     [shareURL.scheme isEqualToString:@"https"]))
+        [items addObject:shareURL];
+    if (!items.count) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:items applicationActivities:nil];
+    share.completionWithItemsHandler =
+        ^(UIActivityType type, BOOL completed, NSArray *returned,
+          NSError *error) {
+            [self replyStarDockID:sdID ok:completed];
+        };
+    share.popoverPresentationController.sourceView = self.view;
+    share.popoverPresentationController.sourceRect =
+        CGRectMake(self.view.bounds.size.width / 2,
+                   self.view.bounds.size.height / 2, 1, 1);
+    [[self topmostViewController] presentViewController:share
+        animated:YES completion:nil];
+}
+- (void)sdOpenExternalPayload:(NSDictionary *)payload
+                           id:(NSNumber *)sdID {
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - _sdLastOpenExternal < 1.0) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    NSString *urlString = HSStringValue(payload[@"url"], 4096);
+    NSURL *target = urlString.length
+        ? [NSURL URLWithString:urlString] : nil;
+    NSString *scheme = target.scheme.lowercaseString ?: @"";
+    if (!target.host.length ||
+        (![scheme isEqualToString:@"http"] &&
+         ![scheme isEqualToString:@"https"])) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    _sdLastOpenExternal = now;
+    NSString *shown = target.absoluteString;
+    if (shown.length > 160)
+        shown = [[shown substringToIndex:160]
+            stringByAppendingString:@"…"];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"在浏览器打开？", nil)
+                         message:[NSString stringWithFormat:
+            NSLocalizedString(@"网页想打开：\n%@", nil), shown]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+                  style:UIAlertActionStyleCancel
+                handler:^(UIAlertAction *a) {
+        [self replyStarDockID:sdID ok:NO];
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"打开", nil)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a) {
+        [UIApplication.sharedApplication openURL:target options:@{}
+            completionHandler:^(BOOL success) {
+            [self replyStarDockID:sdID ok:success];
+        }];
+    }]];
+    [self presentAlertQueued:alert];
+}
+
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSNumber *sdID = _sdPendingPickID;
+    _sdPendingPickID = nil;
+    NSString *kind = _sdPendingKind;
+    _sdPendingKind = nil;
+    if ([kind isEqualToString:@"sdSave"]) {
+        _sdPendingSaveDataUrl = nil;
+        // Export picker already copied the temp file to the
+        // user-chosen destination; reaching here means success.
+        [self replyStarDockID:sdID ok:urls.count > 0];
+        return;
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSURL *picked in urls) {
+        BOOL scoped = [picked startAccessingSecurityScopedResource];
+        NSData *data = [NSData dataWithContentsOfURL:picked];
+        if (scoped) [picked stopAccessingSecurityScopedResource];
+        if (!data || data.length > 10 * 1024 * 1024) {
+            [self replyStarDockID:sdID ok:NO];
+            return;
+        }
+        NSString *mime = [UTType typeWithFilenameExtension:
+            picked.pathExtension].preferredMIMEType
+            ?: @"application/octet-stream";
+        [out addObject:@{
+            @"name": picked.lastPathComponent ?: @"file",
+            @"size": @(data.length), @"type": mime,
+            @"dataUrl": [NSString stringWithFormat:
+                @"data:%@;base64,%@", mime,
+                [data base64EncodedStringWithOptions:0]],
+        }];
+        if (out.count >= 16) break;
+    }
+    [self replyStarDockID:sdID result:out.count ? out : @NO];
+}
+- (void)documentPickerWasCancelled:
+    (UIDocumentPickerViewController *)controller {
+    [self replyStarDockID:_sdPendingPickID ok:NO];
+    _sdPendingPickID = nil;
+    _sdPendingSaveDataUrl = nil;
+    _sdPendingKind = nil;
+}
+
+- (void)sdAuthorize:(NSString *)perm id:(NSNumber *)sdID {
+    NSDictionary *profile = self.currentProfile;
+    if (!perm || ![HSPackagePermissionNames() containsObject:perm]) {
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    if (![self packageAllowsPermission:perm]) {
+        [self logAccessType:@"deny" perm:perm host:nil
+                     result:@"deny" detail:nil];
+        [self replyStarDockID:sdID ok:NO];
+        return;
+    }
+    NSString *tier = HSProfileTier(profile, perm);
+    if ([tier isEqualToString:@"always"] ||
+        ([tier isEqualToString:@"session"] &&
+         [_sdSessionApproved containsObject:perm])) {
+        [self replyStarDockID:sdID ok:YES];
+        return;
+    }
+    NSString *reason = profile[@"pkgPermissionReasons"][perm];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"「%@」请求%@权限", nil),
+            profile[@"name"] ?: @"", HSPackagePermissionDisplayName(perm)]
+                         message:reason.length ? reason
+            : NSLocalizedString(@"作者未说明用途。拒绝不会影响已保存的数据，可随时在配置的权限区改判。", nil)
+                  preferredStyle:UIAlertControllerStyleAlert];
+    NSArray *choices = @[@"仅本次", @"本次运行", @"始终允许", @"拒绝"];
+    for (NSInteger i = 0; i < choices.count; i++) {
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(choices[i], nil)
+                      style:i == 3 ? UIAlertActionStyleCancel
+                                   : UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+            if (i == 3) {
+                [self logAccessType:@"deny" perm:perm host:nil
+                             result:@"deny" detail:nil];
+                [self replyStarDockID:sdID ok:NO];
+                return;
+            }
+            if (i == 1) {
+                if (!_sdSessionApproved)
+                    _sdSessionApproved = [NSMutableSet set];
+                [_sdSessionApproved addObject:perm];
+            } else if (i == 2) {
+                for (NSMutableDictionary *p in self.profiles) {
+                    if ([p[@"id"] isEqualToString:
+                            self.currentProfileID]) {
+                        NSMutableDictionary *tiers =
+                            [p[@"pkgTiers"]
+                                isKindOfClass:NSDictionary.class]
+                                ? [p[@"pkgTiers"] mutableCopy]
+                                : [NSMutableDictionary dictionary];
+                        tiers[perm] = @"always";
+                        p[@"pkgTiers"] = tiers;
+                    }
+                }
+                [self saveProfiles];
+            }
+            [self logAccessType:@"grant" perm:perm host:nil
+                         result:@"allow"
+                         detail:@[@"once", @"session",
+                                  @"always"][i]];
+            [self replyStarDockID:sdID ok:YES];
+        }]];
+    }
+    [self presentAlertQueued:alert];
+}
+
+// Keychain-backed encrypted store (per profile namespace).
+- (NSString *)keychainValueForKey:(NSString *)key {
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"com.mystar.stardock.secure",
+        (__bridge id)kSecAttrAccount: key,
+        (__bridge id)kSecReturnData: @YES,
+    };
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching(
+        (__bridge CFDictionaryRef)query, &result);
+    if (status != errSecSuccess || !result) return nil;
+    NSData *data = (__bridge_transfer NSData *)result;
+    return [[NSString alloc] initWithData:data
+                                 encoding:NSUTF8StringEncoding];
+}
+- (BOOL)setKeychainValue:(NSString *)value forKey:(NSString *)key {
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrService: @"com.mystar.stardock.secure",
+        (__bridge id)kSecAttrAccount: key,
+    };
+    SecItemDelete((__bridge CFDictionaryRef)query);
+    if (!value) return YES;
+    NSMutableDictionary *item = [query mutableCopy];
+    item[(__bridge id)kSecValueData] =
+        [value dataUsingEncoding:NSUTF8StringEncoding];
+    item[(__bridge id)kSecAttrAccessible] =
+        (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
+    return SecItemAdd((__bridge CFDictionaryRef)item, NULL)
+        == errSecSuccess;
+}
+
+
+// Fine-grained permission panel: per-permission toggle/tier,
+// one-tap revoke (single/app/global sensitive), access log.
+// Undeclared permissions cannot be turned on.
+- (void)presentPermissionPanelForProfile:(NSDictionary *)profile
+                     fromViewController:(UIViewController *)presenter {
+    NSMutableDictionary *live = nil;
+    for (NSMutableDictionary *p in self.profiles)
+        if ([p[@"id"] isEqualToString:profile[@"id"]]) live = p;
+    if (!live) return;
+    NSArray *declared = HSProfileDeclaredPermissions(live);
+    NSDictionary *granted =
+        [live[@"pkgGranted"] isKindOfClass:NSDictionary.class]
+            ? live[@"pkgGranted"] : nil;
+    NSMutableArray *lines = [NSMutableArray array];
+    NSArray *allowlist =
+        [live[@"pkgNetworkAllowlist"] isKindOfClass:NSArray.class]
+            ? live[@"pkgNetworkAllowlist"] : nil;
+    [lines addObject:allowlist
+        ? [NSString stringWithFormat:NSLocalizedString(
+              @"联网范围：仅 %@", nil),
+              [allowlist componentsJoinedByString:@"、"]]
+        : NSLocalizedString(@"联网范围：任意服务器（未声明域名白名单）", nil)];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"权限 · %@", nil), live[@"name"] ?: @""]
+                         message:[lines componentsJoinedByString:@"\n"]
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *perm in HSPackagePermissionNames()) {
+        if (![declared containsObject:perm]) continue;
+        BOOL on = !(granted &&
+            [granted[perm] isKindOfClass:NSNumber.class] &&
+            ![(NSNumber *)granted[perm] boolValue]);
+        NSString *tier = HSProfileTier(live, perm);
+        NSString *tierLabel = [tier isEqualToString:@"once"]
+            ? NSLocalizedString(@"仅一次", nil)
+            : [tier isEqualToString:@"session"]
+                ? NSLocalizedString(@"本次运行", nil)
+                : NSLocalizedString(@"始终", nil);
+        NSString *title = [NSString stringWithFormat:@"%@：%@（%@）",
+            HSPackagePermissionDisplayName(perm),
+            on ? NSLocalizedString(@"已授权", nil)
+               : NSLocalizedString(@"已撤销", nil), tierLabel];
+        [alert addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *a) {
+            [self presentPermissionChoicesForProfile:live
+                                                perm:perm
+                                                on:on
+                                         presenter:presenter];
+        }]];
+    }
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"撤销全部权限（不删数据）", nil)
+                  style:UIAlertActionStyleDestructive
+                handler:^(UIAlertAction *a) {
+        NSMutableDictionary *g = [NSMutableDictionary dictionary];
+        for (NSString *perm in declared) g[perm] = @NO;
+        live[@"pkgGranted"] = g;
+        [_sdSessionApproved removeAllObjects];
+        [self appendLogToProfile:live type:@"revoke" perm:nil
+                          result:@"deny" detail:@"app"];
+        [self saveProfiles];
+        [self pushStarDockPermissions];
+        [self presentPermissionPanelForProfile:live
+                            fromViewController:presenter];
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"恢复到声明集", nil)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a) {
+        NSMutableDictionary *g = [NSMutableDictionary dictionary];
+        for (NSString *perm in declared) g[perm] = @YES;
+        live[@"pkgGranted"] = g;
+        [self appendLogToProfile:live type:@"grant" perm:nil
+                          result:@"allow" detail:@"restore"];
+        [self saveProfiles];
+        [self pushStarDockPermissions];
+        [self presentPermissionPanelForProfile:live
+                            fromViewController:presenter];
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"撤销所有应用的敏感权限", nil)
+                  style:UIAlertActionStyleDestructive
+                handler:^(UIAlertAction *a) {
+        for (NSMutableDictionary *p in self.profiles) {
+            NSMutableDictionary *g =
+                [p[@"pkgGranted"] isKindOfClass:NSDictionary.class]
+                    ? [p[@"pkgGranted"] mutableCopy]
+                    : [NSMutableDictionary dictionary];
+            for (NSString *perm in
+                    HSProfileDeclaredPermissions(p))
+                if (HSPermissionIsSensitive(perm)) g[perm] = @NO;
+            p[@"pkgGranted"] = g;
+            [self appendLogToProfile:p type:@"revoke" perm:nil
+                              result:@"deny"
+                              detail:@"global sensitive"];
+        }
+        [_sdSessionApproved removeAllObjects];
+        [self saveProfiles];
+        [self pushStarDockPermissions];
+        [self presentPermissionPanelForProfile:live
+                            fromViewController:presenter];
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"查看访问记录", nil)
+                  style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a) {
+        NSMutableArray *rows = [NSMutableArray array];
+        NSArray *log = HSPruneLog(live[@"pkgAccessLog"]);
+        NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+        fmt.dateFormat = @"MM-dd HH:mm";
+        for (NSString *entry in log.reverseObjectEnumerator) {
+            NSArray *parts = [entry componentsSeparatedByString:@"|"];
+            if (parts.count < 5) continue;
+            NSMutableString *row = [NSMutableString stringWithFormat:
+                @"%@ · %@", [fmt stringFromDate:
+                    [NSDate dateWithTimeIntervalSince1970:
+                        [parts[0] doubleValue]]], parts[1]];
+            if ([parts[2] length])
+                [row appendFormat:@" · %@",
+                    HSPackagePermissionDisplayName(parts[2])];
+            if ([parts[3] length])
+                [row appendFormat:@" · %@", parts[3]];
+            if ([parts[4] length])
+                [row appendFormat:@" · %@", parts[4]];
+            [rows addObject:row];
+            if (rows.count >= 50) break;
+        }
+        UIAlertController *logAlert = [UIAlertController
+            alertControllerWithTitle:
+                NSLocalizedString(@"访问记录（本地，不上报）", nil)
+                             message:rows.count
+                ? [rows componentsJoinedByString:@"\n"]
+                : NSLocalizedString(@"暂无记录。", nil)
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [logAlert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"清空记录", nil)
+                      style:UIAlertActionStyleDestructive
+                    handler:^(UIAlertAction *x) {
+            live[@"pkgAccessLog"] = @[HSEncodeLogEntry(
+                @"revoke", nil, nil, nil, @"log cleared")];
+            [self saveProfiles];
+        }]];
+        [logAlert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"好", nil)
+                      style:UIAlertActionStyleDefault handler:nil]];
+        [(presenter ?: [self topmostViewController])
+            presentViewController:logAlert animated:YES
+                       completion:nil];
+    }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+                  style:UIAlertActionStyleCancel handler:nil]];
+    alert.popoverPresentationController.sourceView =
+        (presenter ?: self).view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake((presenter ?: self).view.bounds.size.width / 2,
+                   (presenter ?: self).view.bounds.size.height / 2,
+                   1, 1);
+    [(presenter ?: [self topmostViewController])
+        presentViewController:alert animated:YES completion:nil];
+}
+- (void)appendLogToProfile:(NSMutableDictionary *)profile
+                      type:(NSString *)type perm:(NSString *)perm
+                    result:(NSString *)result
+                    detail:(NSString *)detail {
+    NSMutableArray *log = [HSPruneLog(profile[@"pkgAccessLog"])
+        mutableCopy];
+    [log addObject:HSEncodeLogEntry(type, perm, nil, result, detail)];
+    profile[@"pkgAccessLog"] = HSPruneLog(log);
+}
+- (void)presentPermissionChoicesForProfile:(NSMutableDictionary *)live
+                                      perm:(NSString *)perm
+                                        on:(BOOL)on
+                                 presenter:(UIViewController *)presenter {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:HSPackagePermissionDisplayName(perm)
+                         message:live[@"pkgPermissionReasons"][perm]
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *choices = on
+        ? @[@"撤销此权限", @"改为仅一次", @"改为本次运行", @"改为始终"]
+        : @[@"恢复此权限"];
+    for (NSInteger i = 0; i < choices.count; i++) {
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(choices[i], nil)
+                      style:i == 0 && on
+                          ? UIAlertActionStyleDestructive
+                          : UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+            NSMutableDictionary *granted =
+                [live[@"pkgGranted"] isKindOfClass:NSDictionary.class]
+                    ? [live[@"pkgGranted"] mutableCopy]
+                    : [NSMutableDictionary dictionary];
+            if (!on) {
+                granted[perm] = @YES;
+                live[@"pkgGranted"] = granted;
+                [self appendLogToProfile:live type:@"grant" perm:perm
+                                  result:@"allow" detail:nil];
+            } else if (i == 0) {
+                granted[perm] = @NO;
+                live[@"pkgGranted"] = granted;
+                [_sdSessionApproved removeObject:perm];
+                [self appendLogToProfile:live type:@"revoke" perm:perm
+                                  result:@"deny" detail:nil];
+            } else {
+                NSMutableDictionary *tiers =
+                    [live[@"pkgTiers"] isKindOfClass:NSDictionary.class]
+                        ? [live[@"pkgTiers"] mutableCopy]
+                        : [NSMutableDictionary dictionary];
+                tiers[perm] = @[@"once", @"session", @"always"][i - 1];
+                live[@"pkgTiers"] = tiers;
+                [_sdSessionApproved removeObject:perm];
+            }
+            [self saveProfiles];
+            [self pushStarDockPermissions];
+            [self presentPermissionPanelForProfile:live
+                                fromViewController:presenter];
+        }]];
+    }
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+                  style:UIAlertActionStyleCancel handler:nil]];
+    alert.popoverPresentationController.sourceView =
+        (presenter ?: self).view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake((presenter ?: self).view.bounds.size.width / 2,
+                   (presenter ?: self).view.bounds.size.height / 2,
+                   1, 1);
+    [(presenter ?: [self topmostViewController])
+        presentViewController:alert animated:YES completion:nil];
+}
+
 #pragma mark .stardock package permissions (v3.7)
 
 // Undeclared permission = denied for every profile: packages use
@@ -10864,6 +12120,37 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 - (BOOL)packageAllowsPermission:(NSString *)permission {
     return [HSProfileEffectivePermissions(self.currentProfile)
         containsObject:permission];
+}
+- (BOOL)networkHostAllowed:(NSString *)host {
+    if (![self packageAllowsPermission:@"network"]) return NO;
+    NSDictionary *profile = self.currentProfile;
+    NSArray *allowlist =
+        [profile[@"pkgNetworkAllowlist"] isKindOfClass:NSArray.class]
+            ? profile[@"pkgNetworkAllowlist"] : nil;
+    if (!allowlist) return YES;
+    if (HSHostMatchesAllowlist(host, allowlist)) return YES;
+    NSArray *userAllow =
+        [profile[@"pkgUserAllowlist"] isKindOfClass:NSArray.class]
+            ? profile[@"pkgUserAllowlist"] : nil;
+    if (userAllow && HSHostMatchesAllowlist(host, userAllow))
+        return YES;
+    [self logAccessType:@"network" perm:@"network" host:host
+                 result:@"deny" detail:@"blocked"];
+    return NO;
+}
+- (void)logAccessType:(NSString *)type perm:(NSString *)perm
+                 host:(NSString *)host result:(NSString *)result
+               detail:(NSString *)detail {
+    NSMutableDictionary *profile = nil;
+    for (NSMutableDictionary *p in self.profiles)
+        if ([p[@"id"] isEqualToString:self.currentProfileID])
+            profile = p;
+    if (!profile) return;
+    NSMutableArray *log = [HSPruneLog(profile[@"pkgAccessLog"])
+        mutableCopy];
+    [log addObject:HSEncodeLogEntry(type, perm, host, result, detail)];
+    profile[@"pkgAccessLog"] = HSPruneLog(log);
+    [self saveProfiles];
 }
 - (NSString *)packagePermissionDeniedText:(NSString *)permission {
     return [NSString stringWithFormat:
@@ -12102,6 +13389,12 @@ static UILabel *HSSectionTitle(NSString *title) {
             [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"重命名", nil)
                 image:HSSymbol(@"pencil", 16, nil) identifier:nil
                 handler:^(__kindof UIAction *a) { [self renameProfile:p]; }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"权限", nil)
+                image:HSSymbol(@"lock.shield", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell presentPermissionPanelForProfile:p
+                                              fromViewController:self];
+                }]];
             [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"复制配置", nil)
                 image:HSSymbol(@"doc.on.doc", 16, nil) identifier:nil
                 handler:^(__kindof UIAction *a) {

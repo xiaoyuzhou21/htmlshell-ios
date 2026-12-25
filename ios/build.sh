@@ -52,6 +52,7 @@ echo "==> link"
     -framework UIKit -framework WebKit -framework Foundation \
     -framework UniformTypeIdentifiers -framework CoreGraphics -framework QuartzCore \
     -framework AVFoundation -framework CoreLocation -framework Security \
+    -framework UserNotifications -framework CoreBluetooth -framework PhotosUI \
     -framework CoreImage -framework ImageIO \
     -lSystem -lobjc -lz -liconv
 chmod +x "$APP/HTMLShell"
@@ -77,6 +78,8 @@ plistlib.dump(d, open(os.path.join(os.environ['APP'],'Info.plist'),'wb'))
 PY
 cp www/index.html "$APP/www/index.html"
 cp www/catalog.html "$APP/www/catalog.html"
+cp www/stardock-api.js "$APP/www/stardock-api.js"
+cp www/permission-core.js "$APP/www/permission-core.js"
 cp PrivacyInfo.xcprivacy "$APP/PrivacyInfo.xcprivacy"
 # Localization: bundle zh-Hans/en .lproj (Localizable.strings +
 # InfoPlist.strings). Source tables carry the real names (zh 星坞 /
