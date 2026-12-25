@@ -1,26 +1,81 @@
-# HTML空壳 (HTMLShell) v3.1 — 源码
+# 星坞 StarDock v3.2.3 — 源码
+
+**星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
 简体中文 | [English](#english)（中英双语界面，跟随系统语言）
 
-iOS HTML 空壳：空壳默认是空的，不用预先打包。App 内导入 HTML / ZIP /
+iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.1，
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，版本 3.2.3（build 323），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
 
-v3.1 修复与升级（详见随包《修复说明.md》）：
+v3.2.3 更新：**App 正式定名「星坞 StarDock」**（原名「HTML空壳 /
+HTML Shell」）。中文系统桌面显示「星坞」，英文系统显示「StarDock」，
+其他语言回退中文「星坞」（`Info.plist` 基础值中文 +
+`zh-Hans.lproj`/`en.lproj` 的 `InfoPlist.strings` 双表
+`CFBundleDisplayName`/`CFBundleName`；中文仍是默认语言）。引导页
+标题、设置/关于页、配置页等 App 内名称同步，副标题「HTML 运行空壳」
+（英文 "HTML runner shell"）；悬浮按键坞原称「星星坞」一并统一为
+「星坞 / StarDock」。Bundle ID `com.mystar.htmlshell` 与内部可执行名
+`HTMLShell` 不变，覆盖安装即升级、配置与数据保留。图标沿用 3.2.2
+新图标：奶油黄折纸星停靠在液态玻璃悬浮坞上、薄荷围巾、深蓝底，
+正与「星坞」之名呼应——星星有坞可停靠。功能与 3.2.2 完全一致。
+
+v3.2.2 更新：**全新 App 图标**——奶油黄折纸幸运星 + 薄荷围巾，
+液态玻璃描边、深海军蓝底（母版 `icon-master.png`，透明星体
+`icon-foreground.png`，`make_icons.py` 由母版生成全尺寸图标/
+启动图/星坞把手图；分身仍以底色+围巾配色+编号角标区分）。
+功能与 3.2.1 完全一致，覆盖升级保留数据。
+
+v3.2.1 修复（详见随包《修复说明.md》）：
+
+- **中文是默认语言**：仍跟随系统语言——系统英文→英文，系统中文→
+  中文，系统为中英之外语言（如日文/法文）→**回退简体中文**（不再
+  回退英文）。实现：`CFBundleDevelopmentRegion=zh-Hans`（开发区域/
+  回退语言）+ 原生主语言判定（主语言 `en*` 才用英文，其余一律
+  `zh-Hans`，即使次选语言是英文也不误显英文）+ 引导页 JS 同规则
+  （`navigator.language` 非 `en` 开头默认中文）。Bundle ID 不变，
+  覆盖升级保留数据；3.2 七键返回/主页、退出落盘、新建配置自查与
+  崩溃记录全部保留。
+
+v3.2 修复（详见随包《修复说明.md》）：
+
+- **星坞七键：明确「返回」+「主页」**。返回=网页历史后退；
+  主页=退出到 App 引导/配置主页（不杀进程、不清数据）。无历史时
+  点返回直接回主页（不死键）；主页上点返回或「打开当前站点」
+  回到离开的原页面。按键组重组为导航组（返回/前进/刷新停止/
+  主页）+ 分隔线 + 应用组（导入/多开/设置），横屏/小屏自动
+  收缩键高适配安全区；自动隐藏/边缘唤出保持，可见即可点。
+- **数据不丢失**：退出/切配置/进后台/返回/前进/刷新/导入前先
+  落盘——触发页面 `htmlshell:save` 保存钩子、失焦触发表单保存、
+  localStorage 同步写标记并读回验证、表单快照（不含密码/隐藏/
+  文件字段）存原生配置目录、触碰 cookie 存储；`interactionState`
+  改为落盘持久化，重新打开恢复上次配置与上次页面。数据存储始终
+  持久化（每配置独立 `WKWebsiteDataStore`，iOS 17+），退出不调用
+  任何清数据 API。限制：WebKit 落盘时机由系统管理，无公开 fsync，
+  详见《修复说明.md》。
+- **新建配置 P0 自查 + 崩溃记录**：新建配置目录先建后入列、失败
+  明确报错不产生半成品配置；数据存储创建异常有兜底；配置列表
+  行索引越界防护；全局未捕获异常/致命信号同步写入崩溃记录，
+  下次打开「设置 → 操作日志」置顶可见（系统强杀/内存终止无法
+  捕获，会以「上次会话未正常结束」标记）。
+
+v3.1 修复与升级：
 
 - **中英双语本地化（简体中文 + English）**：全部界面文案走
   `NSLocalizedString`（以简体中文原文为 key）+
-  `zh-Hans.lproj` / `en.lproj` 的 `Localizable.strings`（各 355 条）；
-  引导页、星星坞按键/无障碍标签、配置列表、导入菜单/进度/结果、
+  `zh-Hans.lproj` / `en.lproj` 的 `Localizable.strings`（各 391 条）；
+  引导页、星坞按键/无障碍标签、配置列表、导入菜单/进度/结果、
   设置页、自检日志页、全部弹窗/错误/Toast、404 页均已覆盖。
-  权限文案与桌面显示名走 `InfoPlist.strings` 双语（中文「HTML空壳」/
-  英文 "HTML Shell"，克隆包自动带序号）。跟随系统：中文→中文，
-  英文→英文，其他语言→回退英文（`CFBundleLocalizations` +
-  `CFBundleDevelopmentRegion=en`）。引导页由原生注入语言
-  （`{{SHELL_LANG}}`），App 外打开时按 `navigator.language` 同规则回退。
+  权限文案与桌面显示名走 `InfoPlist.strings` 双语（v3.2.3 起中文
+  「星坞」/ 英文 "StarDock"，克隆包自动带序号）。跟随系统：中文→中文，
+  英文→英文，其他语言→回退简体中文（中文为默认语言，v3.2.1；
+  `CFBundleLocalizations` + `CFBundleDevelopmentRegion=zh-Hans`，
+  原生按主语言判定 `en*` 才英文）。引导页由原生注入语言
+  （`{{SHELL_LANG}}`），App 外打开时按 `navigator.language` 同规则
+  回退（非 `en` 开头默认中文）。
   已有配置名不改名；新建默认名按当前语言（配置N / Profile N）。
   本地化完整性可用 `python3 tools/check_localizations.py` 自检
   （已并入 `tests/run_tests.sh`）。
@@ -32,7 +87,7 @@ v3.1 修复与升级（详见随包《修复说明.md》）：
   文件夹入口 `UTTypeFolder` + `asCopy:NO`），经微信/QQ/网盘落盘、
   UTI 被标为动态类型/`public.data` 的 `.html` 不再灰掉；选错类型
   按扩展名弹窗说明。导入有进度、成功/失败弹窗。
-- 星星坞六键复活：胶囊点击手势 `cancelsTouchesInView = NO` +
+- 星坞六键复活：胶囊点击手势 `cancelsTouchesInView = NO` +
   `shouldReceiveTouch` 排除按键区（此前默认 YES 吞掉按钮触摸）；
   淡出态点把手第一下直接展开；长按隐藏改为 1.2 秒；拖动阈值
   14pt；入场动画不再把按键 alpha 置 0；后退/前进无历史时点按
@@ -41,7 +96,7 @@ v3.1 修复与升级（详见随包《修复说明.md》）：
   配置 `index.html` 并加载；URL 导入保留。
 - 设置新增「自检 · 操作日志」：记录按键、选择器打开/选中/取消、
   导入结果，可一键复制，方便截图反馈定位。
-- **Apple Liquid Glass（液态玻璃）设计升级**：星星坞把手与六键
+- **Apple Liquid Glass（液态玻璃）设计升级**：星坞把手与七键
   胶囊、Toast/查找栏/错误卡、引导页卡片与按钮、配置列表卡片、
   导入菜单卡片、设置页卡片与预览、日志页、导航栏统一采用半透明
   毛玻璃材质（`UIVisualEffectView` + 语义 `systemMaterial` /
@@ -67,7 +122,7 @@ v3.1 修复与升级（详见随包《修复说明.md》）：
 # 1) 准备 SDK（示例：theos 的 sdks 仓库，体积较大，只取需要的版本）
 git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
 # 2) 构建主包（未签名 arm64 IPA）
-SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh HTMLShell-3.1-unsigned.ipa
+SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.2.3-unsigned.ipa
 # 可选：克隆包（桌面多图标，不同 Bundle ID / 独立沙盒）
 SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build_all.sh outdir
 ```
@@ -100,15 +155,17 @@ iPhoneOS16.5.sdk，跑 `./build.sh`，把未签名 IPA 作为 artifact 上传。
 ```
 
 覆盖解压核心（整站/GBK 文件名/stored/路径穿越拒绝）与 ZIP 写入
-往返、进度回调、取消、预检，并运行本地化自检
+往返、进度回调、取消、预检，并运行本地化自检与
+`tools/check_dock_and_data.py`（七键接线/返回与退出语义/数据落盘
+不变量静态审计）
 （`tools/check_localizations.py`：代码 key 与双语 strings 对齐、
 格式符一致、无中文文案绕过 NSLocalizedString、引导页中英表对齐）。
-UI 行为（选择器、星星坞、玻璃材质、真机切语言）无法在 Linux 上
+UI 行为（选择器、星坞、玻璃材质、真机切语言）无法在 Linux 上
 验证，需真机按《修复说明.md》清单逐项确认。
 
 ## 结构
 
-- `main.m` — 全部 App 逻辑（星星坞按键系统、Liquid Glass 材质
+- `main.m` — 全部 App 逻辑（星坞按键系统、Liquid Glass 材质
   助手、配置/导入/设置/工具、操作日志、粘贴导入、scheme 服务、
   下载、权限、脚本桥）。按 `#pragma mark` 分节。
 - `unzip_min.c/h` — ZIP 解压（stored/deflate、GBK 文件名、CRC、
@@ -117,8 +174,8 @@ UI 行为（选择器、星星坞、玻璃材质、真机切语言）无法在 L
 - `www/index.html` — 内置引导页（空配置时显示，桥 token + 语言注入，
   玻璃 CSS + 深浅色，中英双语）。
 - `zh-Hans.lproj/` / `en.lproj/` — `Localizable.strings`（界面文案，
-  各 355 条）+ `InfoPlist.strings`（显示名/权限/文档类型）。
-  显示名占位符由 `build.sh` 按克隆序号替换。
+  各 391 条）+ `InfoPlist.strings`（显示名/权限/文档类型）。
+  显示名双表为真实名称（星坞 / StarDock），`build.sh` 仅在克隆构建时替换为带序号名。
 - `tools/check_localizations.py` — 本地化完整性自检。
 - `make_icons.py` — 图标/启动图生成（自生成素材，见下）。
 - `Info.plist` / `PrivacyInfo.xcprivacy` — 权限声明与隐私清单。
@@ -139,40 +196,92 @@ UI 行为（选择器、星星坞、玻璃材质、真机切语言）无法在 L
 
 <a id="english"></a>
 
-# HTML Shell (HTML空壳) v3.1 — Source
+# 星坞 StarDock v3.2.3 — Source
 
-[简体中文](#html空壳-htmlshell-v31--源码) | English
+**星坞 StarDock · HTML runner shell**（HTML 运行空壳）
 
-An iOS HTML shell: it ships empty, nothing pre-packed. Import HTML /
+[简体中文](#星坞-stardock-v323--源码) | English
+
+An iOS HTML runner shell: StarDock ships empty, nothing pre-packed. Import HTML /
 ZIP / folders / links / clipboard / pasted code inside the app and the
 whole site loads fully parsed; multiple in-app profiles, each with
 separate storage. Produces an **unsigned IPA** that you sign on-device
 with your own p12 certificate (e.g. via a sideloading signer) — no
-computer needed. Bundle ID `com.mystar.htmlshell`, version 3.1;
+computer needed. Bundle ID `com.mystar.htmlshell`, version 3.2.3 (build 323);
 installing over the old version upgrades in place and keeps all
 profiles and data. Minimum iOS 15; per-profile `WKWebsiteDataStore`
 needs iOS 17+ (older versions isolate by separate origin).
 
 ## Bilingual UI (Simplified Chinese + English)
 
-The interface follows the system language: Chinese → Simplified
-Chinese, English → English, anything else → English fallback
-(`CFBundleLocalizations` = [zh-Hans, en],
-`CFBundleDevelopmentRegion` = en). All native copy goes through
+Chinese is the default language (v3.2.1). The interface follows the
+system language: English → English, Chinese → Simplified Chinese, and
+anything else (e.g. Japanese/French) → Simplified Chinese fallback,
+never English (`CFBundleLocalizations` = [zh-Hans, en],
+`CFBundleDevelopmentRegion` = zh-Hans, plus a native primary-language
+check: English only when the primary language is en*). All native copy goes through
 `NSLocalizedString` (Simplified Chinese source text as the key) with
-`zh-Hans.lproj` / `en.lproj` `Localizable.strings` (355 entries each):
-guide page, Star Dock keys and accessibility labels, profiles list,
+`zh-Hans.lproj` / `en.lproj` `Localizable.strings` (391 entries each):
+guide page, StarDock keys and accessibility labels, profiles list,
 import menu/progress/results, Settings, the self-check operation log,
 and every alert/error/toast, plus the built-in 404 page. Permission
 prompts and the home-screen name are localized via
-`InfoPlist.strings` ("HTML空壳" / "HTML Shell"; clone builds keep
-their numbers in both languages). The guide page receives the
-bundle's preferred localization from native code (`{{SHELL_LANG}}`)
-and falls back to `navigator.language` with the same rule when opened
+`InfoPlist.strings` ("星坞" / "StarDock"; clone builds keep
+their numbers in both languages). The guide page receives the policy
+language from native code (`{{SHELL_LANG}}`) and falls back to
+`navigator.language` with the same rule (non-en → Chinese) when opened
 outside the app. Existing profile names are never renamed; only new
 default names follow the current language (配置N / Profile N).
 Verify completeness with `python3 tools/check_localizations.py`
 (also run by `tests/run_tests.sh`).
+
+v3.2.3: **renamed 星坞 StarDock** (formerly "HTML空壳 / HTML Shell"). Chinese systems show 星坞 on the Home screen, English systems show StarDock, other languages fall back to 星坞 (Chinese base values in Info.plist + zh-Hans/en InfoPlist.strings, both CFBundleDisplayName and CFBundleName; Chinese remains the default language). In-app names (guide title, Settings/About, profiles) match, with the subtitle "HTML runner shell" (HTML 运行空壳). Bundle ID `com.mystar.htmlshell` and the internal executable name `HTMLShell` are unchanged, so installing over the old version upgrades in place and keeps all data. The v3.2.2 icon is kept: the cream-yellow origami star docked on a liquid-glass floating dock, mint scarf, deep navy — a star with a dock to moor at, matching the name. No functional change from v3.2.2.
+
+v3.2.2: **brand-new app icon** — cream-yellow origami lucky star
+with a mint scarf, liquid-glass rim light on deep navy (master
+`icon-master.png`, transparent star `icon-foreground.png`;
+`make_icons.py` derives all icon sizes, launch image and dock
+handle from them; clones keep palette + number-badge variants).
+No functional change from v3.2.1; in-place upgrade keeps all data.
+
+## v3.2.1 fix
+
+- **Chinese is the default language**: system English → English,
+  system Chinese → Chinese, any other system language (e.g.
+  Japanese/French) → Simplified Chinese fallback instead of English.
+  Bundle ID unchanged; in-place upgrade keeps all data; all v3.2
+  fixes retained.
+
+## v3.2 fixes
+
+- **Seven StarDock keys with explicit Back + Home.** Back = web
+  history back; Home = exit to the guide/profile home page (never
+  kills the process, never clears data). Back with no history exits
+  to Home instead of being a dead key; on Home, Back or "Open
+  Current Site" returns to the exact page left. Keys regrouped as
+  navigation (Back/Forward/Reload/Home) + separator + app
+  (Import/Profiles/Settings); key height shrinks to fit short
+  screens/landscape; auto-hide and edge wake-up unchanged, visible
+  always means tappable.
+- **No data loss on exit.** Before exit / profile switch /
+  backgrounding / back / forward / reload / import, page data is
+  flushed: an `htmlshell:save` hook is dispatched, the focused
+  field is blurred so form save handlers run, a localStorage marker
+  is written and read back, form fields are snapshotted natively
+  (never password/hidden/file), and the cookie store is touched.
+  `interactionState` is now persisted to disk; relaunch restores the
+  last profile and last page. Storage is always persistent
+  (per-profile `WKWebsiteDataStore` on iOS 17+); exit never calls
+  any data-clearing API. Limit: WebKit owns disk-commit timing and
+  exposes no fsync — see the release notes.
+- **Create-profile P0 audit + crash record**: the profile directory
+  is created before the index entry and failures are reported
+  instead of leaving half-created profiles; data-store creation is
+  exception-guarded; profile-list row access is bounds-checked;
+  uncaught exceptions / fatal signals are written synchronously to a
+  crash record shown at the top of Settings > Operation Log on next
+  launch (system kills / OOM cannot be caught and are marked as
+  "previous session did not end cleanly").
 
 ## v3.1 fixes
 
@@ -181,7 +290,7 @@ Verify completeness with `python3 tools/check_localizations.py`
   `.html` files saved via chat/cloud apps (dynamic UTI / `public.data`)
   are no longer greyed out. Wrong types get an explanatory alert after
   picking. Imports show progress plus success/failure alerts.
-- Star Dock keys work again: the capsule tap gesture no longer cancels
+- StarDock keys work again: the capsule tap gesture no longer cancels
   button touches (`cancelsTouchesInView = NO` + `shouldReceiveTouch`
   exclusion). The faded handle expands on the first tap; long-press to
   hide is 1.2 s; back/forward with no history show a toast instead of
@@ -207,7 +316,7 @@ commit it — see `.gitignore`).
 
 ```bash
 git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
-SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh HTMLShell-3.1-unsigned.ipa
+SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh StarDock-3.2.3-unsigned.ipa
 # Optional clone IPAs (separate bundle IDs / sandboxes):
 SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build_all.sh outdir
 ```
@@ -235,13 +344,13 @@ environment — check the first Actions log and adjust package names.
 
 Covers the unzip core (whole site / GBK names / stored / path-traversal
 rejection), ZIP write round-trip, progress, cancel and preflight, plus
-the localization self-check. UI behavior (picker, Star Dock, glass,
+the localization self-check. UI behavior (picker, StarDock, glass,
 on-device language switching) can't be verified on Linux; confirm on
 a real iPhone using the checklist in the bundled release notes.
 
 ## Layout
 
-- `main.m` — all app logic (Star Dock, glass helpers, profiles /
+- `main.m` — all app logic (StarDock, glass helpers, profiles /
   import / settings / tools, operation log, paste import, scheme
   serving, downloads, permissions, script bridge).
 - `unzip_min.c/h`, `zip_min.c/h` — ZIP read/write cores.
@@ -255,7 +364,7 @@ a real iPhone using the checklist in the bundled release notes.
 
 ## Open source & assets
 
-MIT licensed ("my star contributors"). Icons, launch image, Star Dock
+MIT licensed ("my star contributors"). Icons, launch image, StarDock
 handle and guide-page star are generated in-project and redistributable
 with the source. No project was forked wholesale; borrowing credits
 (WebSpace MIT, flutter_inappwebview fork Apache-2.0, etc.) are in

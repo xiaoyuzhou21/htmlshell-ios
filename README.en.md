@@ -1,4 +1,4 @@
-# HTMLShell — run local HTML on iPhone & Android
+# StarDock — run local HTML on iPhone & Android
 
 [简体中文](README.md) · [English](README.en.md)
 

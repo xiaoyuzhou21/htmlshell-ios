@@ -3,14 +3,14 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>en</string>
+	<string>zh-Hans</string>
 	<key>CFBundleDisplayName</key>
-	<string>HTML空壳</string>
+	<string>星坞</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>HTML Document</string>
+			<string>HTML 文档</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
@@ -23,7 +23,7 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>ZIP Archive</string>
+			<string>ZIP 压缩包</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
@@ -35,7 +35,7 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>Folder</string>
+			<string>文件夹</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
@@ -47,7 +47,7 @@
 		</dict>
 		<dict>
 			<key>CFBundleTypeName</key>
-			<string>HTML空壳配置备份包</string>
+			<string>星坞配置备份包</string>
 			<key>CFBundleTypeRole</key>
 			<string>Viewer</string>
 			<key>LSHandlerRank</key>
@@ -97,13 +97,13 @@
 		<string>en</string>
 	</array>
 	<key>CFBundleName</key>
-	<string>HTMLShell</string>
+	<string>星坞</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.1</string>
+	<string>3.2.3</string>
 	<key>CFBundleVersion</key>
-	<string>31</string>
+	<string>323</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -125,19 +125,19 @@
 		<string>_https._tcp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
-	<string>Asked when a web page requests the camera (e.g. scanning codes, photo upload)</string>
+	<string>网页请求使用摄像头时申请权限（例如扫码、拍照上传）</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Asked when a web page requests access to local-network devices or a local dev server</string>
+	<string>网页请求访问局域网设备或本地开发服务器时申请权限</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Asked when a web page requests location (e.g. maps, check-ins). Provided only while the page uses it, after you allow</string>
+	<string>网页请求定位时申请权限（例如地图、打卡）。只在你允许后、网页使用期间提供</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Asked when a web page requests the microphone (e.g. recording, voice input)</string>
+	<string>网页请求使用麦克风时申请权限（例如录音、语音输入）</string>
 	<key>NSMotionUsageDescription</key>
-	<string>Asked when a web page requests motion and orientation sensors (e.g. motion or level pages)</string>
+	<string>网页请求动作与方向传感器时申请权限（例如体感、水平仪类页面）</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Asked when a web page requests saving images to your photo library</string>
+	<string>网页请求把图片保存到相册时申请权限</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Asked when a web page requests picking photos or files from your library (e.g. avatar upload)</string>
+	<string>网页请求从相册选图/选文件时申请权限（例如上传头像）</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
@@ -180,7 +180,7 @@
 				<string>public.data</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>HTML空壳配置备份包</string>
+			<string>星坞配置备份包</string>
 			<key>UTTypeIdentifier</key>
 			<string>com.mystar.htmlshell.backup</string>
 			<key>UTTypeTagSpecification</key>

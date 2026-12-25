@@ -52,6 +52,8 @@ public class Importer {
         File index = new File(staging, "index.html");
         FileOutputStream out = new FileOutputStream(index);
         out.write(html.getBytes(StandardCharsets.UTF_8));
+        out.flush();
+        out.getFD().sync();
         out.close();
         Result r = new Result();
         r.fileCount = 1;
@@ -190,10 +192,13 @@ public class Importer {
 
     private static void copy(InputStream in, File target) throws IOException {
         BufferedInputStream bin = new BufferedInputStream(in);
-        BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(target));
+        FileOutputStream fos = new FileOutputStream(target);
+        BufferedOutputStream out = new BufferedOutputStream(fos);
         byte[] buf = new byte[64 * 1024];
         int n;
         while ((n = bin.read(buf)) > 0) out.write(buf, 0, n);
+        out.flush();
+        fos.getFD().sync(); // imported files durable before swap-in
         out.close();
     }
 }

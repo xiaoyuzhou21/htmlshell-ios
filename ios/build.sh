@@ -1,12 +1,12 @@
 #!/bin/bash
-# Build one unsigned HTMLShell v3.1 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.2.3 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-HTMLShell-3.1-unsigned.ipa}"
+OUT="${1:-StarDock-3.2.3-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
-DISPLAY_NAME="${3:-HTML空壳}"
+DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
 PALETTE="${5:-0}"
 CLANG="${CLANG:-clang}"
@@ -39,24 +39,33 @@ import os, plistlib
 d = plistlib.load(open('Info.plist','rb'))
 d['CFBundleIdentifier'] = os.environ['BUNDLE_ID']
 d['CFBundleDisplayName'] = os.environ['DISPLAY_NAME']
+d['CFBundleName'] = os.environ['DISPLAY_NAME']
 plistlib.dump(d, open(os.path.join(os.environ['APP'],'Info.plist'),'wb'))
 PY
 cp www/index.html "$APP/www/index.html"
 cp PrivacyInfo.xcprivacy "$APP/PrivacyInfo.xcprivacy"
 # Localization: bundle zh-Hans/en .lproj (Localizable.strings +
-# InfoPlist.strings). Display-name placeholders are substituted so clone
-# builds keep their own names in both languages (HTML空壳1 / HTML Shell 1).
+# InfoPlist.strings). Source tables carry the real names (zh 星坞 /
+# en StarDock for both CFBundleDisplayName and CFBundleName); clone
+# builds substitute their numbered names (星坞1 / StarDock 1).
 cp -R zh-Hans.lproj en.lproj "$APP/"
 DISPLAY_NAME="$DISPLAY_NAME" APP="$APP" python3 - <<'PYEOF'
 import os
 zh = os.environ['DISPLAY_NAME']
-en = zh.replace('HTML空壳', 'HTML Shell ').strip() if 'HTML空壳' in zh else zh
-for lang, name, token in (('zh-Hans', zh, '__DISPLAY_NAME_ZH__'),
-                          ('en', en, '__DISPLAY_NAME_EN__')):
+en = zh.replace('星坞', 'StarDock ').strip() if '星坞' in zh else zh
+for lang, name, base in (('zh-Hans', zh, '星坞'), ('en', en, 'StarDock')):
     path = os.path.join(os.environ['APP'], lang + '.lproj', 'InfoPlist.strings')
     text = open(path, encoding='utf-8').read()
-    assert token in text, path
-    open(path, 'w', encoding='utf-8').write(text.replace(token, name))
+    assert f'"CFBundleDisplayName" = "{base}";' in text, path
+    assert f'"CFBundleName" = "{base}";' in text, path
+    if name != base:
+        # Only the two name entries; other strings keep the base name
+        # so their keys still match Info.plist document-type names.
+        text = text.replace(f'"CFBundleDisplayName" = "{base}";',
+                            f'"CFBundleDisplayName" = "{name}";')
+        text = text.replace(f'"CFBundleName" = "{base}";',
+                            f'"CFBundleName" = "{name}";')
+    open(path, 'w', encoding='utf-8').write(text)
 PYEOF
 python3 make_icons.py "$APP" "$BADGE" "$PALETTE"
 printf 'APPL????' > "$APP/PkgInfo"

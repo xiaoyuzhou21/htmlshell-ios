@@ -1,5 +1,7 @@
-/* HTML Shell — Info.plist English. __DISPLAY_NAME_EN__ is substituted by build.sh. */
-"CFBundleDisplayName" = "__DISPLAY_NAME_EN__";
+/* 星坞 StarDock — Info.plist English.
+   Home-screen name "StarDock"; clone builds substitute a numbered name. */
+"CFBundleDisplayName" = "StarDock";
+"CFBundleName" = "StarDock";
 "NSCameraUsageDescription" = "Asked when a web page requests the camera (e.g. scanning codes, photo upload)";
 "NSLocalNetworkUsageDescription" = "Asked when a web page requests access to local-network devices or a local dev server";
 "NSLocationWhenInUseUsageDescription" = "Asked when a web page requests location (e.g. maps, check-ins). Provided only while the page uses it, after you allow";
@@ -7,7 +9,7 @@
 "NSMotionUsageDescription" = "Asked when a web page requests motion and orientation sensors (e.g. motion or level pages)";
 "NSPhotoLibraryAddUsageDescription" = "Asked when a web page requests saving images to your photo library";
 "NSPhotoLibraryUsageDescription" = "Asked when a web page requests picking photos or files from your library (e.g. avatar upload)";
-"HTML Document" = "HTML Document";
-"ZIP Archive" = "ZIP Archive";
-"Folder" = "Folder";
-"HTML空壳配置备份包" = "HTML Shell Profile Backup";
+"HTML 文档" = "HTML Document";
+"ZIP 压缩包" = "ZIP Archive";
+"文件夹" = "Folder";
+"星坞配置备份包" = "StarDock Profile Backup";

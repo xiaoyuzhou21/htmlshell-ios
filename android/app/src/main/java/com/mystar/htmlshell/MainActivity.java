@@ -2,19 +2,20 @@ package com.mystar.htmlshell;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlarmManager;
 import android.app.AlertDialog;
 import android.app.DownloadManager;
-import android.app.PendingIntent;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.content.res.ColorStateList;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
@@ -27,6 +28,8 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.GeolocationPermissions;
@@ -63,7 +66,9 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * HTMLShell for Android (EXPERIMENTAL, community testing).
+ * 星坞 StarDock for Android — HTML runner shell (EXPERIMENTAL — only lightly verified on an
+ * emulator, may contain potential issues; community testing on real
+ * devices is welcome).
  * Empty shell: import HTML/ZIP inside the app, multi-open profiles with
  * separate storage, liquid-glass style floating dock (translucent +
  * highlight stroke approximation — Android framework has no backdrop
@@ -93,29 +98,51 @@ public class MainActivity extends Activity {
     private Runnable fadeRunnable;
     private boolean dockExpanded = false;
     private boolean loading = false;
-    private Button reloadBtn, backBtn, fwdBtn;
+    private Button reloadBtn, backBtn, fwdBtn, homeBtn;
+    private Button guideOpenBtn, guideMinBtn;
+    /** True while the guide/home page is shown over an imported site. */
+    private boolean homeShown = false;
     private SharedPreferences prefs;
+    /** True once a profile switch restart is in flight (double-tap guard). */
+    private boolean switching = false;
 
     // ------------------------------------------------------------------ life
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        CrashLog.setLastOp("main-oncreate");
         prefs = getSharedPreferences(ShellApp.PREFS, MODE_PRIVATE);
         profiles = new Profiles(this);
         String curId = prefs.getString(ShellApp.KEY_CURRENT_PROFILE, Profiles.DEFAULT_ID);
         current = profiles.byId(curId);
         if (current == null) {
+            if (profiles.list.isEmpty()) {
+                profiles.list.add(new Profiles.Profile(Profiles.DEFAULT_ID,
+                        null, null, System.currentTimeMillis()));
+                profiles.save();
+            }
             current = profiles.list.get(0);
-            prefs.edit().putString(ShellApp.KEY_CURRENT_PROFILE, current.id).apply();
+            prefs.edit().putString(ShellApp.KEY_CURRENT_PROFILE, current.id).commit();
         }
         site = new LocalSite(profiles.wwwDir(current.id), current.entry);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.rgb(16, 19, 31));
-        web = buildWebView();
-        root.addView(web, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        try {
+            web = buildWebView();
+        } catch (Throwable e) {
+            // Missing/broken WebView provider must not crash the shell:
+            // the guide, profiles and settings still work, and the
+            // failure is recorded in the self-check log.
+            web = null;
+            log("webview unavailable " + e.getClass().getSimpleName()
+                    + " " + CrashLog.scrub(e.getMessage()));
+        }
+        if (web != null) {
+            root.addView(web, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -131,11 +158,24 @@ public class MainActivity extends Activity {
 
         buildDock();
         setContentView(root);
+        registerPredictiveBack();
         refreshGuide();
-        if (current.entry != null) {
-            web.loadUrl(site.entryUrl());
+        if (web != null && current.entry != null) {
+            // Restore the last page of this profile (recorded on every
+            // page finish and on every flush); fall back to the entry.
+            String last = prefs.getString(lastUrlKey(), null);
+            web.loadUrl(isRestorable(last) ? last : site.entryUrl());
+        }
+        if (web == null) {
+            Toast.makeText(this, R.string.webview_unavailable,
+                    Toast.LENGTH_LONG).show();
         }
         log("launch profile=" + current.id + " entry=" + current.entry);
+        if (CrashLog.consumeCrashMarker(getFilesDir())) {
+            Toast.makeText(this, R.string.crash_detected,
+                    Toast.LENGTH_LONG).show();
+            log("previous crash reported to user");
+        }
         handleIncoming(getIntent());
     }
 
@@ -146,22 +186,211 @@ public class MainActivity extends Activity {
         handleIncoming(intent);
     }
 
-    @Override
-    public void onBackPressed() {
-        if (customView != null) {
-            hideCustomView();
-        } else if (dockExpanded) {
-            setDockExpanded(false);
-        } else if (web != null && web.canGoBack()) {
-            web.goBack();
-        } else {
-            super.onBackPressed();
+    /**
+     * Predictive back (Android 13+, targetSdk 34): the manifest opts in
+     * with android:enableOnBackInvokedCallback="true", so on API 33+ the
+     * system back gesture/button is delivered to this callback instead of
+     * onBackPressed(). On API 28-32 onBackPressed() below is used. Both
+     * funnel into handleBack() so semantics are identical everywhere.
+     */
+    private void registerPredictiveBack() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                    OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                    new OnBackInvokedCallback() {
+                        @Override
+                        public void onBackInvoked() {
+                            handleBack();
+                        }
+                    });
         }
     }
 
     @Override
+    public void onBackPressed() {
+        handleBack();
+    }
+
+    /**
+     * One back semantics for the system back key/gesture AND the dock
+     * "Back" button (1.1 fix — previously, with no web history, back
+     * finished the activity and the dock back button was disabled, so
+     * there was no convenient way out):
+     *   fullscreen video -> exit fullscreen
+     *   dock expanded    -> collapse dock
+     *   web history      -> go back one page
+     *   no history       -> show home/guide page (data flushed first)
+     *   already home     -> minimize to launcher (moveTaskToBack);
+     *                       the process and all site data stay intact.
+     * Back NEVER clears cache/history/storage and never finishes the
+     * activity, so no profile data can be lost by pressing back.
+     */
+    private void handleBack() {
+        if (customView != null) {
+            hideCustomView();
+        } else if (dockExpanded) {
+            setDockExpanded(false);
+        } else if (!isHomeVisible() && web != null && web.canGoBack()) {
+            web.goBack();
+        } else if (!isHomeVisible()) {
+            goHome();
+        } else {
+            minimizeApp();
+        }
+    }
+
+    private boolean isHomeVisible() {
+        return current.entry == null || homeShown;
+    }
+
+    /** Show the home/guide page over the site; site + data stay loaded. */
+    private void goHome() {
+        flushWebData("home");
+        homeShown = true;
+        refreshGuide();
+        log("back -> home");
+        Toast.makeText(this, R.string.toast_home, Toast.LENGTH_SHORT).show();
+    }
+
+    /** Leave the site view and return to the last page. */
+    private void openSite() {
+        homeShown = false;
+        refreshGuide();
+        if (web != null && web.getUrl() == null && current.entry != null) {
+            String last = prefs.getString(lastUrlKey(), null);
+            web.loadUrl(isRestorable(last) ? last : site.entryUrl());
+        }
+        log("home -> site");
+    }
+
+    /**
+     * Minimize instead of exiting: flush everything, then move the task
+     * to the back. Reopening from the launcher/recents resumes the same
+     * profile and page; even if the system later kills the process, the
+     * flushed cookies/storage and the recorded last URL restore it.
+     */
+    private void minimizeApp() {
+        flushWebData("minimize");
+        log("minimize (moveTaskToBack)");
+        Toast.makeText(this, R.string.toast_minimized, Toast.LENGTH_SHORT).show();
+        moveTaskToBack(true);
+    }
+
+    // ------------------------------------------------------- data safety
+
+    private String lastUrlKey() {
+        return "lastUrl_" + Profiles.sanitize(current.id);
+    }
+
+    private boolean isRestorable(String url) {
+        if (url == null || url.isEmpty() || "about:blank".equals(url)) return false;
+        Uri uri = Uri.parse(url);
+        String scheme = uri.getScheme();
+        return site.isLocal(uri) || "http".equals(scheme) || "https".equals(scheme);
+    }
+
+    private void recordLastUrl(String url) {
+        if (isRestorable(url)) {
+            // commit() (synchronous) so the value survives an immediate
+            // process kill / profile-switch restart.
+            prefs.edit().putString(lastUrlKey(), url).commit();
+        }
+    }
+
+    /**
+     * Flush web data to disk WITHOUT clearing anything:
+     *  - CookieManager.flush() writes cookies to persistent storage.
+     *  - localStorage / IndexedDB / WebSQL are persisted by the WebView
+     *    itself (domStorageEnabled + databaseEnabled are on); there is no
+     *    framework flush API for them, so we poke the page with a tiny JS
+     *    read-back (localStorage length + a no-op IndexedDB open probe is
+     *    deliberately avoided to not create databases) and log the result
+     *    as verification that storage is alive, then flush cookies again
+     *    in the callback. WebStorage has no flush API either; its data is
+     *    managed/persisted by the WebView and is only ever deleted from
+     *    Settings at the user's explicit request.
+     *  - The current URL is recorded (commit) for restore on reopen.
+     * Called on home/minimize, onPause, onStop, before profile switch
+     * (via flushThen) and onDestroy. Never clears cache/history/storage.
+     */
+    private void flushWebData(final String reason) {
+        flushThen(reason, null);
+    }
+
+    private void flushThen(final String reason, final Runnable after) {
+        try {
+            CookieManager.getInstance().flush();
+        } catch (Exception ignored) {
+        }
+        try {
+            if (web != null) recordLastUrl(web.getUrl());
+        } catch (Exception ignored) {
+        }
+        final boolean[] done = {false};
+        final Runnable finish = () -> {
+            if (done[0]) return;
+            done[0] = true;
+            try {
+                CookieManager.getInstance().flush();
+            } catch (Exception ignored) {
+            }
+            if (after != null) {
+                try {
+                    after.run();
+                } catch (Throwable e) {
+                    // A failing follow-up (e.g. profile switch) must be
+                    // reported, never crash the app from a JS callback or
+                    // the flush timeout. 1.1 let this propagate uncaught.
+                    log("flush follow-up failed " + e.getClass().getSimpleName()
+                            + " " + CrashLog.scrub(e.getMessage()));
+                    switching = false;
+                    Toast.makeText(MainActivity.this,
+                            R.string.profile_switch_failed,
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        };
+        if (web == null) {
+            finish.run();
+            return;
+        }
+        try {
+            web.evaluateJavascript(
+                    "(function(){try{return 'ls='+(window.localStorage"
+                            + "?localStorage.length:-1)}catch(e){return 'ls=err'}})()",
+                    value -> {
+                        log("flush " + reason + " " + value);
+                        finish.run();
+                    });
+            // Never let a hung page block exit/switch: hard timeout.
+            handler.postDelayed(finish, 700);
+        } catch (Exception e) {
+            finish.run();
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        // Going to background / minimizing / switching apps: persist now.
+        flushWebData("pause");
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        flushWebData("stop");
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
-        if (web != null) web.destroy();
+        // Flush only — destroying the view must not clear any data.
+        flushWebData("destroy");
+        if (web != null) {
+            ViewGroup parent = (ViewGroup) web.getParent();
+            if (parent != null) parent.removeView(web);
+            web.destroy();
+        }
         super.onDestroy();
     }
 
@@ -212,6 +441,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
+                recordLastUrl(url);
                 updateDockButtons();
             }
 
@@ -472,12 +702,23 @@ public class MainActivity extends Activity {
         Button profilesBtn = bigButton(getString(R.string.profiles), false);
         profilesBtn.setOnClickListener(v -> showProfiles());
         col.addView(profilesBtn, matchWrap(0, 0, 0, dp(12)));
+
+        guideOpenBtn = bigButton(getString(R.string.guide_open_site), true);
+        guideOpenBtn.setOnClickListener(v -> openSite());
+        col.addView(guideOpenBtn, matchWrap(0, 0, 0, dp(12)));
+
+        guideMinBtn = bigButton(getString(R.string.guide_minimize), false);
+        guideMinBtn.setOnClickListener(v -> minimizeApp());
+        col.addView(guideMinBtn, matchWrap(0, 0, 0, dp(12)));
         return scroll;
     }
 
     private void refreshGuide() {
         boolean empty = current.entry == null;
-        guide.setVisibility(empty ? View.VISIBLE : View.GONE);
+        guide.setVisibility(empty || homeShown ? View.VISIBLE : View.GONE);
+        if (guideOpenBtn != null) {
+            guideOpenBtn.setVisibility(empty ? View.GONE : View.VISIBLE);
+        }
         guideProfile.setText(getString(R.string.current_profile, displayName(current)));
     }
 
@@ -506,16 +747,24 @@ public class MainActivity extends Activity {
         dockPanel.setOrientation(LinearLayout.VERTICAL);
         dockPanel.setBackground(glassDrawable(Color.argb(185, 22, 27, 45)));
         dockPanel.setPadding(dp(8), dp(8), dp(8), dp(8));
+        // Back mirrors the system back key exactly (history -> home ->
+        // minimize) and is therefore ALWAYS enabled — in 1.0 it greyed
+        // out with no history, leaving no way out of an imported site.
         backBtn = dockRow("←", R.string.dock_back, v -> {
-            if (web.canGoBack()) web.goBack();
             setDockExpanded(false);
+            handleBack();
+        });
+        homeBtn = dockRow("⌂", R.string.dock_home, v -> {
+            setDockExpanded(false);
+            if (!isHomeVisible()) goHome();
         });
         fwdBtn = dockRow("→", R.string.dock_forward, v -> {
-            if (web.canGoForward()) web.goForward();
+            if (web != null && web.canGoForward()) web.goForward();
             setDockExpanded(false);
         });
         reloadBtn = dockRow("↻", R.string.dock_reload, v -> {
-            if (loading) web.stopLoading(); else web.reload();
+            if (web == null) { /* no WebView provider */ }
+            else if (loading) web.stopLoading(); else web.reload();
             setDockExpanded(false);
         });
         dockRow("⬇", R.string.dock_import, v -> {
@@ -531,7 +780,7 @@ public class MainActivity extends Activity {
             showSettings();
         });
         FrameLayout.LayoutParams panelLp = new FrameLayout.LayoutParams(
-                dp(168), ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(176), ViewGroup.LayoutParams.WRAP_CONTENT);
         root.addView(dockPanel, panelLp);
         dockPanel.setVisibility(View.GONE);
 
@@ -555,11 +804,11 @@ public class MainActivity extends Activity {
         b.setTextColor(Color.WHITE);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
-        b.setBackground(glassDrawable(Color.argb(70, 255, 255, 255)));
+        b.setBackground(rippleGlass(Color.argb(70, 255, 255, 255)));
         b.setContentDescription(getString(labelRes));
         b.setOnClickListener(click);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
         lp.bottomMargin = dp(6);
         dockPanel.addView(b, lp);
         return b;
@@ -644,8 +893,8 @@ public class MainActivity extends Activity {
         pp.gravity = Gravity.TOP | Gravity.START;
         boolean left = hp.leftMargin + dockHandle.getWidth() / 2 < root.getWidth() / 2;
         pp.leftMargin = left ? hp.leftMargin
-                : Math.max(dp(8), hp.leftMargin + dockHandle.getWidth() - dp(168));
-        int panelH = dp(48 * 6 + 8 * 2 + 6 * 6);
+                : Math.max(dp(8), hp.leftMargin + dockHandle.getWidth() - dp(176));
+        int panelH = dp(44 * 7 + 8 * 2 + 6 * 7);
         pp.topMargin = clamp(hp.topMargin + dockHandle.getHeight() - panelH,
                 dp(8), Math.max(dp(8), root.getHeight() - panelH - dp(8)));
         dockPanel.setLayoutParams(pp);
@@ -665,10 +914,16 @@ public class MainActivity extends Activity {
 
     private void updateDockButtons() {
         if (backBtn == null) return;
-        backBtn.setEnabled(web.canGoBack());
-        backBtn.setAlpha(web.canGoBack() ? 1f : 0.4f);
-        fwdBtn.setEnabled(web.canGoForward());
-        fwdBtn.setAlpha(web.canGoForward() ? 1f : 0.4f);
+        // Back/Home always work (history -> home -> minimize), never greyed.
+        backBtn.setEnabled(true);
+        backBtn.setAlpha(1f);
+        if (homeBtn != null) {
+            homeBtn.setEnabled(true);
+            homeBtn.setAlpha(isHomeVisible() ? 0.55f : 1f);
+        }
+        boolean canFwd = web != null && web.canGoForward();
+        fwdBtn.setEnabled(canFwd);
+        fwdBtn.setAlpha(canFwd ? 1f : 0.4f);
         reloadBtn.setText((loading ? "■  " : "↻  ")
                 + getString(loading ? R.string.dock_stop : R.string.dock_reload));
     }
@@ -809,10 +1064,14 @@ public class MainActivity extends Activity {
                     current.entry = r.entry;
                     current.updatedAt = System.currentTimeMillis();
                     profiles.save();
+                    prefs.edit().remove(lastUrlKey()).commit();
+                    homeShown = false;
                     site = new LocalSite(profiles.wwwDir(current.id), current.entry);
                     refreshGuide();
-                    web.clearCache(true);
-                    web.loadUrl(site.entryUrl());
+                    if (web != null) {
+                        web.clearCache(true);
+                        web.loadUrl(site.entryUrl());
+                    }
                     log("import ok " + source + " files=" + r.fileCount + " entry=" + r.entry);
                     Toast.makeText(this,
                             getString(R.string.import_success, r.fileCount, r.entry),
@@ -896,25 +1155,37 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------- profiles
 
     private void showProfiles() {
-        final List<Profiles.Profile> items = new ArrayList<>(profiles.list);
-        String[] labels = new String[items.size() + 1];
-        for (int i = 0; i < items.size(); i++) {
-            Profiles.Profile p = items.get(i);
-            labels[i] = (p.id.equals(current.id) ? "● " : "○ ") + displayName(p)
-                    + "\n" + (p.entry == null
-                    ? getString(R.string.profile_empty_site) : p.entry);
+        CrashLog.setLastOp("show-profiles");
+        try {
+            final List<Profiles.Profile> items = new ArrayList<>(profiles.list);
+            String[] labels = new String[items.size() + 1];
+            for (int i = 0; i < items.size(); i++) {
+                Profiles.Profile p = items.get(i);
+                labels[i] = (p.id != null && p.id.equals(current.id) ? "\u25cf " : "\u25cb ")
+                        + displayName(p)
+                        + "\n" + (p.entry == null
+                        ? getString(R.string.profile_empty_site) : p.entry);
+            }
+            labels[items.size()] = getString(R.string.profile_new);
+            new AlertDialog.Builder(this)
+                    .setTitle(R.string.profiles_title)
+                    .setItems(labels, (d, which) -> {
+                        if (which == items.size()) createProfile();
+                        else if (which >= 0 && which < items.size()) {
+                            profileOptions(items.get(which));
+                        }
+                    })
+                    .show();
+        } catch (Throwable e) {
+            log("show profiles failed " + e.getClass().getSimpleName()
+                    + " " + CrashLog.scrub(e.getMessage()));
+            Toast.makeText(this, R.string.profile_switch_failed,
+                    Toast.LENGTH_LONG).show();
         }
-        labels[items.size()] = getString(R.string.profile_new);
-        new AlertDialog.Builder(this)
-                .setTitle(R.string.profiles_title)
-                .setItems(labels, (d, which) -> {
-                    if (which == items.size()) createProfile();
-                    else profileOptions(items.get(which));
-                })
-                .show();
     }
 
     private void createProfile() {
+        CrashLog.setLastOp("create-profile");
         final EditText input = new EditText(this);
         input.setHint(R.string.profile_name_hint);
         new AlertDialog.Builder(this)
@@ -922,16 +1193,33 @@ public class MainActivity extends Activity {
                 .setMessage(R.string.profile_switch_restart)
                 .setView(input)
                 .setPositiveButton(R.string.ok, (d, i) -> {
-                    String name = input.getText().toString().trim();
-                    Profiles.Profile p = profiles.create(name.isEmpty() ? null : name);
-                    log("profile created " + p.id);
-                    switchProfile(p);
+                    try {
+                        String name = input.getText() == null ? ""
+                                : input.getText().toString();
+                        Profiles.Profile p = profiles.create(name);
+                        if (p == null) {
+                            // Save/dir creation failed: nothing was added,
+                            // existing profiles and data are untouched.
+                            log("profile create failed (rolled back)");
+                            Toast.makeText(this, R.string.profile_create_failed,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        log("profile created " + p.id);
+                        switchProfile(p);
+                    } catch (Throwable e) {
+                        log("profile create failed " + e.getClass().getSimpleName()
+                                + " " + CrashLog.scrub(e.getMessage()));
+                        Toast.makeText(this, R.string.profile_create_failed,
+                                Toast.LENGTH_LONG).show();
+                    }
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
     }
 
     private void profileOptions(final Profiles.Profile p) {
+        if (p == null) return;
         String[] items = {
                 getString(R.string.ok) + " / " + displayName(p),
                 getString(R.string.profile_rename),
@@ -940,18 +1228,28 @@ public class MainActivity extends Activity {
                 .setTitle(displayName(p))
                 .setMessage(R.string.profile_switch_restart)
                 .setItems(items, (d, which) -> {
-                    if (which == 0) {
-                        if (!p.id.equals(current.id)) switchProfile(p);
-                    } else if (which == 1) {
-                        renameProfile(p);
-                    } else {
-                        confirmDeleteProfile(p);
+                    try {
+                        if (which == 0) {
+                            if (p.id != null && !p.id.equals(current.id)) {
+                                switchProfile(p);
+                            }
+                        } else if (which == 1) {
+                            renameProfile(p);
+                        } else if (which == 2) {
+                            confirmDeleteProfile(p);
+                        }
+                    } catch (Throwable e) {
+                        log("profile option failed " + e.getClass().getSimpleName()
+                                + " " + CrashLog.scrub(e.getMessage()));
+                        Toast.makeText(this, R.string.profile_switch_failed,
+                                Toast.LENGTH_LONG).show();
                     }
                 })
                 .show();
     }
 
     private void renameProfile(final Profiles.Profile p) {
+        CrashLog.setLastOp("rename-profile");
         final EditText input = new EditText(this);
         input.setText(p.name == null ? "" : p.name);
         input.setHint(R.string.profile_name_hint);
@@ -959,29 +1257,54 @@ public class MainActivity extends Activity {
                 .setTitle(R.string.profile_rename)
                 .setView(input)
                 .setPositiveButton(R.string.ok, (d, i) -> {
-                    String name = input.getText().toString().trim();
-                    p.name = name.isEmpty() ? null : name;
-                    profiles.save();
-                    refreshGuide();
-                    log("profile renamed " + p.id);
+                    try {
+                        String name = input.getText() == null ? ""
+                                : input.getText().toString();
+                        if (!profiles.rename(p, name)) {
+                            Toast.makeText(this, R.string.profile_rename_failed,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        refreshGuide();
+                        log("profile renamed " + p.id);
+                    } catch (Throwable e) {
+                        log("profile rename failed " + e.getClass().getSimpleName()
+                                + " " + CrashLog.scrub(e.getMessage()));
+                        Toast.makeText(this, R.string.profile_rename_failed,
+                                Toast.LENGTH_LONG).show();
+                    }
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
     }
 
     private void confirmDeleteProfile(final Profiles.Profile p) {
+        CrashLog.setLastOp("delete-profile");
         new AlertDialog.Builder(this)
                 .setMessage(getString(R.string.profile_delete_confirm, displayName(p)))
                 .setPositiveButton(R.string.profile_delete, (d, i) -> {
-                    boolean wasCurrent = p.id.equals(current.id);
-                    profiles.remove(p);
-                    log("profile deleted " + p.id);
-                    if (profiles.list.isEmpty()) {
-                        profiles.list.add(new Profiles.Profile(Profiles.DEFAULT_ID,
-                                null, null, System.currentTimeMillis()));
-                        profiles.save();
+                    try {
+                        boolean wasCurrent = p.id != null && p.id.equals(current.id);
+                        if (!profiles.remove(p)) {
+                            // Metadata save failed: profile + files kept.
+                            Toast.makeText(this, R.string.profile_delete_failed,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                        log("profile deleted " + p.id);
+                        if (profiles.list.isEmpty()) {
+                            profiles.list.add(new Profiles.Profile(Profiles.DEFAULT_ID,
+                                    null, null, System.currentTimeMillis()));
+                            profiles.save();
+                        }
+                        refreshGuide();
+                        if (wasCurrent) switchProfile(profiles.list.get(0));
+                    } catch (Throwable e) {
+                        log("profile delete failed " + e.getClass().getSimpleName()
+                                + " " + CrashLog.scrub(e.getMessage()));
+                        Toast.makeText(this, R.string.profile_delete_failed,
+                                Toast.LENGTH_LONG).show();
                     }
-                    if (wasCurrent) switchProfile(profiles.list.get(0));
                 })
                 .setNegativeButton(R.string.cancel, null)
                 .show();
@@ -994,19 +1317,68 @@ public class MainActivity extends Activity {
      * cache / IndexedDB) lives in per-profile WebView data directories.
      * Note: deleting a profile removes its files; its WebView data
      * directory is reclaimed when the app data is cleared (framework
-     * limitation — there is no API to delete another suffix's data).
+     * limitation -- there is no API to delete another suffix's data).
+     *
+     * 1.1.1 restart fix: the old code scheduled an AlarmManager
+     * PendingIntent 150 ms ahead and then finish()+killProcess().
+     * Relaunching from an alarm with the process dead is a background
+     * activity launch (blocked on Android 10+, gated by OEM auto-start
+     * rules, and inexact alarms can be deferred far beyond 150 ms), so
+     * on a real phone creating a profile made the app vanish and never
+     * return -- reported as a flash-exit/crash. Now RestartActivity is
+     * started in the ":restart" process while this activity is still in
+     * the foreground (always allowed), and only then is this process
+     * killed; RestartActivity relaunches MainActivity once the old
+     * process is gone. The target profile id is committed BEFORE the
+     * kill, so even if relaunch somehow fails, reopening the app lands
+     * in the new profile with all data intact. If starting
+     * RestartActivity itself throws, we stay alive on the old profile,
+     * restore the old id, and tell the user -- no crash, no data loss.
      */
-    private void switchProfile(Profiles.Profile p) {
-        prefs.edit().putString(ShellApp.KEY_CURRENT_PROFILE, p.id).commit();
-        log("switch profile -> " + p.id + " (restart)");
-        Intent intent = new Intent(this, MainActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-        PendingIntent pending = PendingIntent.getActivity(this, 0, intent,
-                PendingIntent.FLAG_CANCEL_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
-        am.set(AlarmManager.RTC, System.currentTimeMillis() + 150, pending);
-        finish();
-        Process.killProcess(Process.myPid());
+    private void switchProfile(final Profiles.Profile p) {
+        CrashLog.setLastOp("switch-profile");
+        if (p == null || !Profiles.needsRestart(current.id, p.id, switching)) {
+            if (p != null && p.id != null && !p.id.equals(current.id) && switching) {
+                log("switch ignored (already switching) -> " + p.id);
+            }
+            return;
+        }
+        switching = true;
+        final String previousId = current.id;
+        // Flush the outgoing profile's cookies/storage + record its last
+        // URL BEFORE the process restart, so nothing is lost in the kill.
+        flushThen("switch-profile", () -> {
+            boolean committed = prefs.edit()
+                    .putString(ShellApp.KEY_CURRENT_PROFILE, p.id).commit();
+            boolean saved = profiles.save();
+            log("switch profile -> " + p.id + " (restart, committed="
+                    + committed + " saved=" + saved + ")");
+            try {
+                Intent intent = new Intent(this, RestartActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(intent);
+            } catch (Throwable e) {
+                // Stay alive: restore the previous profile id if that
+                // profile still exists; if it was just deleted, keep the
+                // target id and ask for a manual reopen instead.
+                switching = false;
+                log("restart launch failed " + e.getClass().getSimpleName()
+                        + " " + CrashLog.scrub(e.getMessage()));
+                if (profiles.byId(previousId) != null) {
+                    prefs.edit().putString(ShellApp.KEY_CURRENT_PROFILE,
+                            previousId).commit();
+                    Toast.makeText(this, R.string.profile_switch_failed,
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(this, R.string.profile_switch_manual,
+                            Toast.LENGTH_LONG).show();
+                }
+                return;
+            }
+            finish();
+            Process.killProcess(Process.myPid());
+        });
     }
 
     // ------------------------------------------------------------- settings
@@ -1037,19 +1409,24 @@ public class MainActivity extends Activity {
                             log("dock mode=" + dockMode());
                             break;
                         case 3:
-                            web.clearCache(true);
+                            if (web != null) web.clearCache(true);
                             log("cache cleared");
                             Toast.makeText(this, R.string.cleared, Toast.LENGTH_SHORT).show();
                             break;
                         case 4:
                             CookieManager.getInstance().removeAllCookies(null);
                             WebStorage.getInstance().deleteAllData();
-                            web.clearCache(true);
-                            web.clearHistory();
-                            web.clearFormData();
+                            if (web != null) {
+                                web.clearCache(true);
+                                web.clearHistory();
+                                web.clearFormData();
+                            }
+                            prefs.edit().remove(lastUrlKey()).commit();
                             log("web data cleared");
                             Toast.makeText(this, R.string.cleared, Toast.LENGTH_SHORT).show();
-                            if (current.entry != null) web.loadUrl(site.entryUrl());
+                            if (web != null && current.entry != null) {
+                                web.loadUrl(site.entryUrl());
+                            }
                             break;
                     }
                 })
@@ -1165,7 +1542,7 @@ public class MainActivity extends Activity {
         b.setText(label);
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         b.setTextColor(primary ? Color.rgb(10, 30, 24) : Color.WHITE);
-        b.setBackground(glassDrawable(primary
+        b.setBackground(rippleGlass(primary
                 ? Color.argb(235, 143, 227, 192)
                 : Color.argb(120, 40, 48, 75)));
         b.setMinHeight(dp(56));
@@ -1185,19 +1562,21 @@ public class MainActivity extends Activity {
         return d;
     }
 
+    /** Glass fill + ripple so every tap has visible press feedback. */
+    private RippleDrawable rippleGlass(int fill) {
+        return new RippleDrawable(
+                ColorStateList.valueOf(Color.argb(90, 255, 255, 255)),
+                glassDrawable(fill), glassDrawable(Color.WHITE));
+    }
+
     private File logFile() {
         return new File(getFilesDir(), "shell.log");
     }
 
     private void log(String msg) {
-        try {
-            String line = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.ROOT)
-                    .format(new Date()) + " " + msg + "\n";
-            FileOutputStream out = new FileOutputStream(logFile(), true);
-            out.write(line.getBytes("UTF-8"));
-            out.close();
-        } catch (Exception ignored) {
-        }
+        String line = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.ROOT)
+                .format(new Date()) + " " + msg;
+        CrashLog.appendLog(getFilesDir(), line);
     }
 
     private String readLog() {

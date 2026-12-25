@@ -1,4 +1,4 @@
-/* HTML Shell — English.
+/* StarDock — English.
    Keys are the Simplified Chinese source strings used with
    NSLocalizedString in main.m. Format specifiers must match keys. */
 "未知错误" = "Unknown error";
@@ -6,14 +6,14 @@
 "%ld分钟前" = "%ld min ago";
 "%ld小时前" = "%ld hr ago";
 "%ld天前" = "%ld days ago";
-"（暂无操作日志。点星星坞按键、打开导入、选择文件后，这里会记录每一步。）" = "(No operation log yet. Tap Star Dock keys, open Import, or pick a file, and each step will be recorded here.)";
+"（暂无操作日志。点星坞按键、打开导入、选择文件后，这里会记录每一步。）" = "(No operation log yet. Tap StarDock keys, open Import, or pick a file, and each step will be recorded here.)";
 "403 已拒绝：跨配置访问" = "403 Forbidden: cross-profile access";
 "403 已拒绝：路径超出站点目录" = "403 Forbidden: path outside site directory";
 "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>找不到页面</title><style>body{font-family:-apple-system,sans-serif;background:#0b0d14;color:#f2ead2;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100dvh;margin:0;padding:24px;text-align:center}h1{font-size:22px}p{color:#b9c0d8;font-size:14px;word-break:break-all}button{margin:8px;padding:12px 22px;border-radius:14px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:#f2ead2;font-size:15px}</style></head><body><h1>404 · 找不到这个页面</h1><p>%@</p><div><button onclick=\"history.back()\">返回上一页</button><button onclick=\"location.href='/index.html'\">回站点首页</button></div></body></html>" = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Page Not Found</title><style>body{font-family:-apple-system,sans-serif;background:#0b0d14;color:#f2ead2;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100dvh;margin:0;padding:24px;text-align:center}h1{font-size:22px}p{color:#b9c0d8;font-size:14px;word-break:break-all}button{margin:8px;padding:12px 22px;border-radius:14px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:#f2ead2;font-size:15px}</style></head><body><h1>404 · Page not found</h1><p>%@</p><div><button onclick=\"history.back()\">Go Back</button><button onclick=\"location.href='/index.html'\">Site Home</button></div></body></html>";
 "默认" = "Default";
 "416 Range 不可满足" = "416 Range Not Satisfiable";
 "已处理 %d / %d 个文件 · %@%@" = "Processed %d / %d files · %@%@";
-"星星坞，点按展开按键，长按隐藏，可拖动" = "Star Dock. Tap to expand keys, long-press to hide, drag to move";
+"星坞，点按展开按键，长按隐藏，可拖动" = "StarDock. Tap to expand keys, long-press to hide, drag to move";
 "已锁定竖屏" = "Portrait locked";
 "已锁定横屏" = "Landscape locked";
 "profiles.json 损坏，已备份到 %@，按目录重建索引" = "profiles.json was corrupt; backed up to %@ and rebuilt the index from folders";
@@ -36,7 +36,6 @@
 "站点文件已在外部更新，已重新加载" = "Site files changed externally; reloaded";
 "内存警告：已清 URL 缓存" = "Memory warning: URL cache cleared";
 "已切换到「%@」· 单独存储" = "Switched to “%@” · separate storage";
-"后退" = "Back";
 "前进" = "Forward";
 "刷新" = "Reload";
 "导入" = "Import";
@@ -47,19 +46,17 @@
 "停止加载" = "Stop loading";
 "已切换网页身份并重新加载" = "Web identity switched and page reloaded";
 "网页权限记忆已重置，下次请求会重新询问" = "Web permission memory reset; you'll be asked again next time";
-"点星星展开按键，静置会自动淡出贴边" = "Tap the star to expand the keys; it fades to the edge when idle";
-"星星坞按键长按已触发，吞掉随后的点按" = "Star Dock long-press fired; swallowing the following tap";
+"星坞按键长按已触发，吞掉随后的点按" = "StarDock long-press fired; swallowing the following tap";
 "刷新/停止" = "Reload/Stop";
-"星星坞按键：%@ (tag=%ld)" = "Star Dock key: %@ (tag=%ld)";
-"没有可后退的页面" = "No page to go back to";
+"星坞按键：%@ (tag=%ld)" = "StarDock key: %@ (tag=%ld)";
 "没有可前进的页面" = "No page to go forward to";
-"星星坞按键长按 tag=%ld" = "Star Dock key long-press tag=%ld";
+"星坞按键长按 tag=%ld" = "StarDock key long-press tag=%ld";
 "还没有上一个配置可切换" = "No previous profile to switch to yet";
-"星星坞：点胶囊背景，收起" = "Star Dock: capsule background tapped, collapsing";
-"星星坞把手点按 state=%ld" = "Star Dock handle tapped state=%ld";
-"星星坞把手长按（1.2秒）隐藏" = "Star Dock handle long-press (1.2s), hiding";
+"星坞：点胶囊背景，收起" = "StarDock: capsule background tapped, collapsing";
+"星坞把手点按 state=%ld" = "StarDock handle tapped state=%ld";
+"星坞把手长按（1.2秒）隐藏" = "StarDock handle long-press (1.2s), hiding";
 "已隐藏，从停靠侧边缘向内滑唤出" = "Hidden. Swipe in from the docked edge to bring it back";
-"星星坞边缘点按 state=%ld" = "Star Dock edge tapped state=%ld";
+"星坞边缘点按 state=%ld" = "StarDock edge tapped state=%ld";
 "查找页内文字" = "Find in page";
 "重试" = "Retry";
 "回站点首页" = "Site Home";
@@ -129,7 +126,7 @@
 "链接已复制" = "Link copied";
 "在 Safari 打开" = "Open in Safari";
 "分享链接" = "Share Link";
-"HTML空壳" = "HTML Shell";
+"星坞" = "StarDock";
 "网页" = "Web Page";
 "确定" = "OK";
 "不允许" = "Don't Allow";
@@ -141,7 +138,7 @@
 "%@ 请求使用%@。选择会被记住，可在系统设置里改 App 权限。" = "%@ is requesting %@. Your choice will be remembered; you can change app permissions in system Settings.";
 "允许使用动作传感器？" = "Allow Motion Sensors?";
 "%@ 请求动作与方向传感器数据。" = "%@ is requesting motion and orientation sensor data.";
-"定位已被系统拒绝，可在系统设置里为 HTML空壳 开启" = "Location was denied by the system. You can enable it for HTML Shell in system Settings";
+"定位已被系统拒绝，可在系统设置里为 星坞 开启" = "Location was denied by the system. You can enable it for StarDock in system Settings";
 "已下载 %@（在 Documents/Downloads）" = "Downloaded %@ (in Documents/Downloads)";
 "下载失败" = "Download Failed";
 "已保存 %@（%@）" = "Saved %@ (%@)";
@@ -313,7 +310,7 @@
 "记录最近操作：点了哪个按键、选择器选中/取消、导入成功或失败原因。出问题时打开这里截图，或一键复制发回来定位。" = "Records recent actions: which key you tapped, picker selections/cancels, and import success or failure reasons. If something goes wrong, open this, screenshot it, or copy it in one tap and send it back for diagnosis.";
 "查看操作日志" = "View Operation Log";
 "关于" = "About";
-"HTML空壳 %@ · 当前配置「%@」\n空壳不预打包，导入即全解析；多开配置单独存储。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app" = "HTML Shell %@ · Current profile “%@”\nThe shell ships empty, nothing pre-packed; imports are parsed in full, and each profile stores separately.\nOpen-source borrowing: WebSpace (MIT) container-isolation experience and the flutter_inappwebview fork (Apache-2.0) dataStore engineering details — ideas and license-compatible parts only; see the bundled README for credits.\nYou can also try WebSpace's official unsigned IPA for comparison (multi-profile isolation for online sites, but no ZIP site import): github.com/theoden8/webspace_app";
+"星坞 %@ · HTML 运行空壳\n当前配置「%@」\n星坞不预打包，导入即全解析；多开配置单独存储。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app" = "StarDock %@ · HTML runner shell\nCurrent profile “%@”\nStarDock ships empty, nothing pre-packed; imports are parsed in full, and each profile stores separately.\nOpen-source borrowing: WebSpace (MIT) container-isolation experience and the flutter_inappwebview fork (Apache-2.0) dataStore engineering details — ideas and license-compatible parts only; see the bundled README for credits.\nYou can also try WebSpace's official unsigned IPA for comparison (multi-profile isolation for online sites, but no ZIP site import): github.com/theoden8/webspace_app";
 "导出诊断日志" = "Export Diagnostics Log";
 "按键一直显示，不自动隐藏" = "Keys always shown, never auto-hide";
 "静置后淡出贴边，轻点边缘唤出" = "Fades to the edge when idle; tap the edge to wake";
@@ -333,7 +330,7 @@
 "(暂无日志)\n" = "(no log yet)\n";
 "操作日志" = "Operation Log";
 "一键复制" = "Copy All";
-"HTML空壳 %@ 操作日志（最近在最下面）\n%@" = "HTML Shell %@ operation log (newest at the bottom)\n%@";
+"星坞 %@ 操作日志（最近在最下面）\n%@" = "StarDock %@ operation log (newest at the bottom)\n%@";
 "操作日志已一键复制" = "Operation log copied";
 "已复制" = "Copied";
 "操作日志已复制到剪贴板，可直接粘贴发送。" = "The operation log is on your clipboard, ready to paste and send.";
@@ -356,3 +353,44 @@
 "缩放 %ld%%" = "Zoom %ld%%";
 "缩放已复位 100%" = "Zoom reset to 100%";
 "404 Not Found: %@" = "404 Not Found: %@";
+/* v3.2: Back / Exit-to-Home keys + data flush. */
+"主页" = "Home";
+"从主页打开当前站点（恢复上次页面）" = "Open current site from Home (restore last page)";
+"切到后台" = "backgrounding";
+"切换网页身份" = "switching web identity";
+"切换配置" = "switching profile";
+"已保存并回到主页，站点与数据都保留" = "Saved and back Home — your site and data are kept";
+"已回到上次页面" = "Back to your last page";
+"已在主页，先导入站点即可开始" = "Already on Home — import a site to get started";
+"已恢复表单快照 %ld 项" = "Restored %ld form fields from snapshot";
+"应用即将终止：已保存当前配置与页面" = "App terminating: current profile and page saved";
+"应用进后台：已保存当前配置、页面与表单快照" = "App backgrounded: profile, page and form snapshot saved";
+"数据落盘（%@）：localStorage 写入验证 %@，表单快照 %ld 项，cookie %ld 个" = "Data flush (%@): localStorage write check %@, %ld form fields snapshotted, %ld cookies";
+"数据落盘（%@）：页面未及时响应，已按超时继续（数据存储本身为持久化）" = "Data flush (%@): page did not respond in time, continued after timeout (storage itself is persistent)";
+"未通过（页面可能禁用了存储）" = "failed (the page may have storage disabled)";
+"没有上一页，已保存并回到主页" = "No previous page — saved and back Home";
+"点星星展开「返回 / 主页」等按键，静置会自动淡出贴边" = "Tap the star to expand Back / Home and more; it fades to the edge when idle";
+"返回" = "Back";
+"返回上一页" = "Back to previous page";
+"返回键：主页上继续打开站点" = "Back key: resume site from Home";
+"返回键：没有上一页，回主页" = "Back key: no previous page, exit to Home";
+"返回键：网页历史后退" = "Back key: web history back";
+"还没有站点，先导入即可开始" = "No site yet — import one to get started";
+"退出到主页" = "Exit to Home";
+"退出到主页：先落盘再离开站点" = "Exit to Home: flush data first, then leave the site";
+"通过" = "passed";
+/* v3.2 P0 audit: create-profile hardening + crash capture. */
+"【上次崩溃/异常记录】\n%@\n【本次操作日志】\n%@" = "[Previous crash/exception record]\n%@\n[This session log]\n%@";
+"上次会话未正常结束（可能崩溃或被系统终止）；如有崩溃记录已置于日志顶部，请一键复制反馈" = "Previous session did not end cleanly (possible crash or system termination); any crash record is at the top of the log — please copy and send it";
+"切换到配置「%@」(%@)，%@，重建 WebView" = "Switching to profile \"%@\" (%@), %@, rebuilding WebView";
+"已有站点" = "has a site";
+"新建配置「%@」(%@)，共 %lu 个" = "Created profile \"%@\" (%@), %lu total";
+"新建配置失败" = "Could not create profile";
+"新建配置失败：目录创建失败 %@ (%@)" = "Create profile failed: directory creation failed %@ (%@)";
+"新建配置目录失败，请检查剩余空间后重试。" = "Could not create the new profile directory. Check free space and retry.";
+"检测到上次崩溃/异常记录，见「设置 → 操作日志」顶部" = "Previous crash/exception record found — see the top of Settings > Operation Log";
+"空配置，加载引导页" = "empty profile, loading guide page";
+"配置列表行索引越界 row=%ld count=%lu，已忽略" = "Profile list row out of bounds row=%ld count=%lu, ignored";
+"配置数据存储创建异常，已回退默认存储：%@" = "Profile data store creation raised, fell back to default store: %@";
+"配置目录创建失败，请检查剩余空间后重试。原有配置与数据未受影响。" = "Could not create the profile directory. Check free space and retry. Existing profiles and data are unaffected.";
+"默认配置目录创建失败，使用内存配置启动" = "Default profile directory creation failed; starting with an in-memory profile";

@@ -1,132 +1,93 @@
 #!/usr/bin/env python3
-"""Generate HTMLShell app icons + launch image with PIL.
+"""Generate HTMLShell app icons + launch image from the master artwork.
 
-Design: cream-yellow origami-style star with a mint scarf on a deep
-navy background, echoing my star.
+Design (v3.2.2): cream-yellow origami lucky star with a mint scarf,
+liquid-glass rim light on a deep navy background (AI-generated master,
+icon-master.png; transparent star cutout in icon-foreground.png).
+Clone palettes re-tint the background and scarf; badges are unchanged.
+Only Pillow is required (no numpy), so CI builds keep working.
 """
-import math
+import colorsys
 import os
 import sys
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Clone palettes: (background, glow, scarf, scarf_tail)
-PALETTES=[
- ((11,13,20),(58,74,140),(140,224,196),(112,205,176)),
- ((20,10,26),(110,58,140),(255,183,213),(240,140,190)),
- ((8,22,20),(40,130,110),(255,233,176),(245,201,92)),
- ((26,14,8),(150,90,40),(160,220,255),(110,190,240)),
- ((10,18,34),(50,100,180),(255,205,160),(250,170,110)),
- ((22,8,14),(150,50,80),(170,240,210),(130,220,185)),
+PALETTES = [
+    ((11, 13, 20), (58, 74, 140), (140, 224, 196), (112, 205, 176)),
+    ((20, 10, 26), (110, 58, 140), (255, 183, 213), (240, 140, 190)),
+    ((8, 22, 20), (40, 130, 110), (255, 233, 176), (245, 201, 92)),
+    ((26, 14, 8), (150, 90, 40), (160, 220, 255), (110, 190, 240)),
+    ((10, 18, 34), (50, 100, 180), (255, 205, 160), (250, 170, 110)),
+    ((22, 8, 14), (150, 50, 80), (170, 240, 210), (130, 220, 185)),
 ]
-BADGE=None
-PALETTE=0
-
-SS = 4  # supersampling factor
+BADGE = None
+PALETTE = 0
 
 
-def star_points(cx, cy, r_outer, r_inner, rotation=-math.pi / 2):
-    pts = []
-    for i in range(10):
-        r = r_outer if i % 2 == 0 else r_inner
-        a = rotation + i * math.pi / 5
-        pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
-    return pts
+def _master():
+    return Image.open(os.path.join(HERE, "icon-master.png")).convert("RGB")
+
+
+def _foreground():
+    return Image.open(os.path.join(HERE, "icon-foreground.png")).convert("RGBA")
+
+
+def recolor(img, palette):
+    """Tint dark background toward palette bg; hue-shift mint scarf."""
+    if palette % len(PALETTES) == 0:
+        return img
+    bg, _glow, scarf, _tail = PALETTES[palette % len(PALETTES)]
+    r, g, b = img.split()
+    v = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    # Background: dark pixels blended toward the palette background.
+    dark = v.point(lambda x: 200 if x < 60 else 0 if x > 130
+                   else int(200 * (130 - x) / 70))
+    img = Image.composite(Image.new("RGB", img.size, bg), img,
+                          dark.filter(ImageFilter.GaussianBlur(2)))
+    # Scarf: mint pixels (G clearly above R) hue-shifted to palette scarf.
+    diff = ImageChops.subtract(g, r)
+    mint = diff.point(lambda x: 255 if x > 42 else 0 if x < 14
+                      else int(255 * (x - 14) / 28))
+    mint = ImageChops.multiply(mint, v.point(lambda x: 255 if x > 90 else 0))
+    target_h = colorsys.rgb_to_hsv(*(c / 255 for c in scarf))[0]
+    delta = int(round((target_h - 0.42) * 255)) % 256
+    h, s, vv = img.convert("HSV").split()
+    shifted = Image.merge("HSV", (h.point(lambda x, d=delta: (x + d) % 256),
+                                  s, vv)).convert("RGB")
+    return Image.composite(shifted, img,
+                           mint.filter(ImageFilter.GaussianBlur(1.5)))
 
 
 def draw_icon(size):
-    s = size * SS
-    bg,glow,scarf,scarf_tail=PALETTES[PALETTE % len(PALETTES)]
-    img = Image.new("RGB", (s, s), bg)
-    d = ImageDraw.Draw(img, "RGBA")
-
-    # Radial-ish glow: concentric translucent circles.
-    cx, cy = s / 2, s * 0.46
-    for i in range(24, 0, -1):
-        r = s * 0.62 * i / 24
-        alpha = int(46 * (1 - i / 24) ** 2)
-        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=glow+(alpha,))
-
-    # Tiny background stars.
-    import random
-    rng = random.Random(42)
-    for _ in range(46):
-        x, y = rng.uniform(0, s), rng.uniform(0, s)
-        r = rng.uniform(1.2, 3.2) * SS * size / 1024
-        a = rng.randint(60, 170)
-        d.ellipse([x - r, y - r, x + r, y + r], fill=(255, 240, 205, a))
-
-    # Main star with soft shadow.
-    shadow = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(shadow)
-    sd.polygon(star_points(cx, cy + s * 0.018, s * 0.335, s * 0.145), fill=(0, 0, 0, 130))
-    shadow = shadow.filter(ImageFilter.GaussianBlur(s * 0.012))
-    img.paste(Image.alpha_composite(img.convert("RGBA"), shadow).convert("RGB"), (0, 0))
-    d = ImageDraw.Draw(img, "RGBA")
-
-    pts = star_points(cx, cy, s * 0.335, s * 0.145)
-    d.polygon(pts, fill=(255, 233, 176, 255), outline=(245, 201, 92, 255), width=max(2, int(s * 0.008)))
-
-    # Facet lines from centre to inner vertices (origami feel).
-    for i in range(1, 10, 2):
-        d.line([cx, cy, pts[i][0], pts[i][1]], fill=(240, 198, 110, 160), width=max(1, int(s * 0.004)))
-
-    # Face.
-    eye_r = s * 0.016
-    for ex in (cx - s * 0.055, cx + s * 0.055):
-        d.ellipse([ex - eye_r, cy - eye_r, ex + eye_r, cy + eye_r], fill=(122, 90, 26, 255))
-    d.arc([cx - s * 0.045, cy + s * 0.005, cx + s * 0.045, cy + s * 0.075],
-          start=15, end=165, fill=(122, 90, 26, 255), width=max(2, int(s * 0.007)))
-    # Cheeks.
-    for ex in (cx - s * 0.105, cx + s * 0.105):
-        r = s * 0.026
-        d.ellipse([ex - r, cy + s * 0.02 - r * 0.6, ex + r, cy + s * 0.02 + r * 0.6],
-                  fill=(255, 170, 150, 110))
-
-    # Mint scarf: band + tail.
-    band_y = cy + s * 0.115
-    d.rounded_rectangle([cx - s * 0.13, band_y, cx + s * 0.13, band_y + s * 0.055],
-                        radius=s * 0.028, fill=scarf+(255,))
-    tail = [(cx + s * 0.055, band_y + s * 0.04), (cx + s * 0.145, band_y + s * 0.04),
-            (cx + s * 0.17, band_y + s * 0.19), (cx + s * 0.085, band_y + s * 0.20)]
-    d.polygon(tail, fill=scarf_tail+(255,))
-
-    return img.resize((size, size), Image.LANCZOS)
+    return recolor(_master(), PALETTE).resize((size, size), Image.LANCZOS)
 
 
 def draw_star_asset(size):
     """Transparent origami star + mint scarf for the dock handle / UI."""
-    s = size * SS
-    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img, "RGBA")
-    cx, cy = s / 2, s * 0.48
-    pts = star_points(cx, cy, s * 0.44, s * 0.19)
-    d.polygon(pts, fill=(255, 233, 176, 255), outline=(245, 201, 92, 255),
-              width=max(2, int(s * 0.012)))
-    for i in range(1, 10, 2):
-        d.line([cx, cy, pts[i][0], pts[i][1]], fill=(240, 198, 110, 170),
-               width=max(1, int(s * 0.006)))
-    eye_r = s * 0.021
-    for ex in (cx - s * 0.072, cx + s * 0.072):
-        d.ellipse([ex - eye_r, cy - eye_r, ex + eye_r, cy + eye_r],
-                  fill=(122, 90, 26, 255))
-    d.arc([cx - s * 0.058, cy + s * 0.008, cx + s * 0.058, cy + s * 0.096],
-          start=15, end=165, fill=(122, 90, 26, 255), width=max(2, int(s * 0.009)))
-    band_y = cy + s * 0.15
-    d.rounded_rectangle([cx - s * 0.17, band_y, cx + s * 0.17, band_y + s * 0.072],
-                        radius=s * 0.036, fill=(140, 224, 196, 255))
-    tail = [(cx + s * 0.07, band_y + s * 0.055), (cx + s * 0.19, band_y + s * 0.055),
-            (cx + s * 0.225, band_y + s * 0.25), (cx + s * 0.11, band_y + s * 0.26)]
-    d.polygon(tail, fill=(112, 205, 176, 255))
-    return img.resize((size, size), Image.LANCZOS)
+    star = _foreground()
+    if PALETTE % len(PALETTES) != 0:
+        rgb = recolor(Image.alpha_composite(
+            Image.new("RGBA", star.size, (8, 10, 24, 255)), star).convert("RGB"),
+            PALETTE)
+        star = rgb.convert("RGBA")
+        star.putalpha(_foreground().split()[3])
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    k = size * 0.96 / max(star.size)
+    sw, sh = int(star.width * k), int(star.height * k)
+    canvas.paste(star.resize((sw, sh), Image.LANCZOS),
+                 ((size - sw) // 2, (size - sh) // 2),
+                 star.resize((sw, sh), Image.LANCZOS))
+    return canvas
 
 
 def draw_launch(w, h):
-    img = Image.new("RGB", (w, h), (11, 13, 20))
-    icon = draw_icon(320)
-    if BADGE:
-        icon = add_badge(icon, BADGE)
-    img.paste(icon, ((w - 320) // 2, (h - 320) // 2))
+    img = Image.new("RGB", (w, h), PALETTES[PALETTE % len(PALETTES)][0])
+    star = draw_star_asset(int(min(w, h) * 0.66))
+    img.paste(star, ((w - star.width) // 2, (h - star.height) // 2), star)
     return img
 
 
@@ -149,30 +110,31 @@ def add_badge(img, text):
     s = img.width
     d = ImageDraw.Draw(img, "RGBA")
     r = s * 0.165
-    cx, cy = s - r - s*0.045, s - r - s*0.045
-    d.ellipse([cx-r, cy-r, cx+r, cy+r], fill=(245,201,92,255),
-              outline=(255,255,255,255), width=max(3,int(s*0.012)))
+    cx, cy = s - r - s * 0.045, s - r - s * 0.045
+    d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=(245, 201, 92, 255),
+              outline=(255, 255, 255, 255), width=max(3, int(s * 0.012)))
     font = None
     for path in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
                  "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
         if os.path.exists(path):
-            font = ImageFont.truetype(path, int(r*1.25)); break
+            font = ImageFont.truetype(path, int(r * 1.25))
+            break
     if font is None:
         font = ImageFont.load_default()
-    d.text((cx, cy), text, font=font, fill=(60,40,0,255), anchor="mm")
+    d.text((cx, cy), text, font=font, fill=(60, 40, 0, 255), anchor="mm")
     return img
 
 
 def main(outdir):
     os.makedirs(outdir, exist_ok=True)
-    master = draw_icon(1024)
+    master = recolor(_master(), PALETTE)
     if BADGE:
         master = add_badge(master, BADGE)
     for name, size in ICON_SIZES.items():
-        master.resize((size, size), Image.LANCZOS).save(os.path.join(outdir, name))
+        master.resize((size, size), Image.LANCZOS).save(
+            os.path.join(outdir, name), optimize=True)
     draw_launch(750, 1334).save(os.path.join(outdir, "LaunchImage@2x.png"))
     draw_launch(1320, 2868).save(os.path.join(outdir, "LaunchImage@3x.png"))
-    # Dock handle star asset (48pt @1x/2x/3x -> 48/96/144px, transparent).
     star = draw_star_asset(144)
     star.save(os.path.join(outdir, "star@3x.png"))
     star.resize((96, 96), Image.LANCZOS).save(os.path.join(outdir, "star@2x.png"))

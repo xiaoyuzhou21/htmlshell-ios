@@ -1,6 +1,6 @@
 # 开源借鉴与出处声明
 
-HTML空壳 v3.1 为自研实现，未整仓 fork 任何开源项目，也未复制
+星坞 v3.1 为自研实现，未整仓 fork 任何开源项目，也未复制
 GPL/AGPL/无许可证项目的代码。以下为借鉴的思路与工程经验，
 均为许可证兼容（MIT / Apache-2.0）或纯思路借鉴：
 
@@ -50,7 +50,7 @@ GPL/AGPL/无许可证项目的代码。以下为借鉴的思路与工程经验�
 
 ## English summary
 
-HTML Shell v3.1 is an original implementation. It does not fork any
+StarDock v3.1 is an original implementation. It does not fork any
 open-source project wholesale and copies no GPL/AGPL/unlicensed code.
 Ideas and engineering experience were borrowed from license-compatible
 sources only: WebSpace (MIT; per-site `WKWebsiteDataStore` isolation,
@@ -58,7 +58,7 @@ container lifecycle, unsigned-IPA sideloading; its CC BY-NC-SA assets
 were not used), the flutter_inappwebview fork (Apache-2.0; container
 manager details, independently reimplemented), and design references
 only (GlassHTMLStudio, PixelShelf, Dysprosium, Capacitor/Cordova,
-Tsumigeya/Feather release practices). Icons, launch image, Star Dock
+Tsumigeya/Feather release practices). Icons, launch image, StarDock
 handle and the guide-page star SVG are generated in-project
 (`make_icons.py` + hand-written SVG) and redistributable under MIT.
 "Liquid Glass" is Apple's design-language name; v3.1 approximates the

@@ -1,4 +1,12 @@
-// HTMLShell v3.1 — WKWebView shell that runs your own HTML on iOS.
+// 星坞 StarDock v3.2.3 — HTML runner shell: WKWebView shell that runs your own HTML on iOS.
+// (Internal executable/bundle name stays HTMLShell; Bundle ID unchanged for in-place upgrade.)
+// v3.2 fixes: explicit Back + Exit-to-Home keys in the StarDock
+// (7 keys; Back = web history, Home = guide/profile home, never kills
+// the process or clears data), and data-loss hardening: page data is
+// flushed (save hook + localStorage write/read-back verify + form
+// snapshot + cookie-store touch) before exit / profile switch /
+// backgrounding, interactionState is persisted to disk, and relaunch
+// restores the last profile and last page.
 // v3.1 fixes: permissive document picker (UTTypeData + asCopy), dock
 // capsule tap no longer cancels button touches, faded handle expands
 // on first tap, paste-HTML import, in-app operation log (Settings).
@@ -9,8 +17,8 @@
 // 独立 WKWebsiteDataStore（iOS 17+）单独存储，互不串数据。
 //
 // v3 重点（用户反馈「页面设计布局按键显示与隐藏」最不完善）：
-//   * 星星坞按键系统：48pt 星标把手停靠侧边，展开六键胶囊
-//     （后退/前进/刷新停止/导入/多开角标/设置），自动隐藏状态机、
+//   * 星坞按键系统：48pt 星标把手停靠侧边，展开七键胶囊
+//     （返回/前进/刷新停止/主页/导入/多开角标/设置），自动隐藏状态机、
 //     边缘唤出、拖动换边、常显/自动隐藏/完全隐藏三模式、
 //     大小/透明度/位置可调持久化、横屏避灵动岛、全屏视频自动隐藏。
 //   * 引导/配置列表/导入 Sheet/设置页深色品牌重做；状态栏默认显示。
@@ -24,13 +32,17 @@
 // THIRD_PARTY_NOTICES.md）：WebSpace (MIT) 的容器生命周期经验、
 // flutter_inappwebview fork (Apache-2.0) 的 dataStore 工程细节等。
 //
-// Localization: every user-facing string goes through NSLocalizedString
-// with the Simplified Chinese source text as the key; zh-Hans.lproj and
-// en.lproj Localizable.strings carry both languages. The system picks
-// Chinese for zh, English for en, and English for everything else
-// (CFBundleLocalizations + CFBundleDevelopmentRegion=en in Info.plist).
-// Existing profile names are stored data and are never renamed; only
-// newly created default names follow the current language.
+// Localization (v3.2.1: Chinese is the default language): every
+// user-facing string goes through NSLocalizedString with the Simplified
+// Chinese source text as the key; zh-Hans.lproj and en.lproj
+// Localizable.strings carry both languages. Language policy follows the
+// system primary language: en* -> English, everything else (zh*, ja,
+// fr, ...) -> Simplified Chinese. CFBundleDevelopmentRegion=zh-Hans
+// makes Chinese the bundle fallback, and HSAppLanguage() below enforces
+// the same rule in code so a non-zh/en primary language never falls
+// through to a secondary English preference. Existing profile names are
+// stored data and are never renamed; only newly created default names
+// follow the current language.
 
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
@@ -40,8 +52,58 @@
 #import <Security/Security.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <signal.h>
+#import <execinfo.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <string.h>
+#import <stdlib.h>
 #import "unzip_min.h"
 #import "zip_min.h"
+
+#pragma mark - Language policy (Chinese default, v3.2.1)
+
+// The app follows the system primary language, with Simplified Chinese
+// as the default: English only when the primary preferred language is
+// en*; Chinese for zh* and for every other language (ja, fr, ...).
+// This is enforced in code instead of relying on
+// NSBundle.preferredLocalizations alone: with e.g. Japanese primary and
+// English secondary, preferredLocalizations would pick en.lproj, but
+// the required fallback is Chinese. CFBundleDevelopmentRegion=zh-Hans
+// covers the system-resolved resources (InfoPlist.strings) the same way.
+static NSString *HSAppLanguage(void) {
+    static NSString *language;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *primary =
+            [NSLocale preferredLanguages].firstObject ?: @"";
+        language = [primary.lowercaseString hasPrefix:@"en"]
+            ? @"en" : @"zh-Hans";
+    });
+    return language;
+}
+
+// format_arg: the returned string is a format string derived from the
+// (literal) key, so -Wformat-security stays silent like the system macro.
+static NSString *HSLocalizedString(NSString *key)
+    __attribute__((format_arg(1)));
+static NSString *HSLocalizedString(NSString *key) {
+    static NSBundle *bundle;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [NSBundle.mainBundle
+            pathForResource:HSAppLanguage() ofType:@"lproj"];
+        bundle = path ? [NSBundle bundleWithPath:path] : nil;
+    });
+    // Missing entry -> the key itself, which is the Chinese source text.
+    return bundle ? [bundle localizedStringForKey:key value:key table:nil]
+                  : key;
+}
+
+// Route every existing NSLocalizedString call site through the policy
+// above; call sites and .strings tables are unchanged.
+#undef NSLocalizedString
+#define NSLocalizedString(key, comment) HSLocalizedString(key)
 
 // iOS 17+ per-profile data stores (declared here; SDK may be older).
 @interface WKWebsiteDataStore (HTMLShellProfileStores)
@@ -159,10 +221,36 @@ static NSMutableArray<NSString *> *HSRecentLogLines(void) {
     dispatch_once(&once, ^{ lines = [NSMutableArray array]; });
     return lines;
 }
+static NSString *HSCrashLogPath(void) {
+    return [DocumentsDirectory()
+        stringByAppendingPathComponent:@"HTMLShell-crash.log"];
+}
+static NSString *HSPreviousCrashText(void) {
+    NSString *text = [NSString stringWithContentsOfFile:HSCrashLogPath()
+                                               encoding:NSUTF8StringEncoding
+                                                  error:nil];
+    if (!text.length) return nil;
+    if (text.length > 16384) {
+        text = [text substringFromIndex:text.length - 16384];
+    }
+    return text;
+}
 static NSString *HSRecentLogText(void) {
     NSMutableArray<NSString *> *lines = HSRecentLogLines();
+    NSString *recent = nil;
     @synchronized (lines) {
-        if (lines.count) return [lines componentsJoinedByString:@"\n"];
+        if (lines.count) recent = [lines componentsJoinedByString:@"\n"];
+    }
+    if (recent) {
+        // v3.2: a previous crash/exception record always shows on top
+        // of the log page after relaunch, not buried under new lines.
+        NSString *crash = HSPreviousCrashText();
+        if (crash.length) {
+            return [NSString stringWithFormat:
+                NSLocalizedString(@"【上次崩溃/异常记录】\n%@\n【本次操作日志】\n%@", nil),
+                crash, recent];
+        }
+        return recent;
     }
     NSString *path = [DocumentsDirectory()
         stringByAppendingPathComponent:@"HTMLShell-diagnostics.log"];
@@ -175,7 +263,7 @@ static NSString *HSRecentLogText(void) {
         return [[all subarrayWithRange:NSMakeRange(from, all.count - from)]
             componentsJoinedByString:@"\n"];
     }
-    return NSLocalizedString(@"（暂无操作日志。点星星坞按键、打开导入、选择文件后，这里会记录每一步。）", nil);
+    return NSLocalizedString(@"（暂无操作日志。点星坞按键、打开导入、选择文件后，这里会记录每一步。）", nil);
 }
 static void HSLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
 static void HSLog(NSString *format, ...) {
@@ -218,6 +306,82 @@ static void HSLog(NSString *format, ...) {
         [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
         [h closeFile];
     });
+}
+
+// v3.2 global crash/exception capture. Uncaught ObjC exceptions and
+// fatal signals append synchronously to Documents/HTMLShell-crash.log
+// (HSLog's async file write could lose the last lines in a crash);
+// the log page shows that record on top after relaunch. Limits:
+// watchdog/OOM/jetsam kills and force-quit cannot be caught by any
+// in-process handler -- the session-running flag (viewDidLoad) at
+// least marks "previous session did not end cleanly" for those.
+static char HSCrashPathC[1024];
+static NSUncaughtExceptionHandler *HSPreviousExceptionHandler;
+static void HSAppendCrashText(NSString *text) {
+    NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:HSCrashLogPath()];
+    if (!h) {
+        [text writeToFile:HSCrashLogPath() atomically:YES
+                 encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    [h seekToEndOfFile];
+    [h writeData:[text dataUsingEncoding:NSUTF8StringEncoding]];
+    [h synchronizeFile];
+    [h closeFile];
+}
+static void HSUncaughtExceptionHandler(NSException *exception) {
+    @try {
+        NSDateFormatter *f = [[NSDateFormatter alloc] init];
+        f.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+        NSMutableString *text = [NSMutableString stringWithFormat:
+            @"=== uncaught exception %@ ===\nname: %@\nreason: %@\nuserInfo: %@\nstack:\n%@\n",
+            [f stringFromDate:NSDate.date], exception.name,
+            exception.reason ?: @"", exception.userInfo ?: @{},
+            [exception.callStackSymbols componentsJoinedByString:@"\n"]];
+        HSAppendCrashText(text);
+    } @catch (NSException *ignored) {}
+    if (HSPreviousExceptionHandler) HSPreviousExceptionHandler(exception);
+}
+static void HSSignalHandler(int sig) {
+    // Async-signal-safe-ish: raw write(2) + backtrace_symbols_fd only.
+    int fd = open(HSCrashPathC, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        char header[64];
+        const char *prefix = "=== fatal signal ";
+        size_t len = strlen(prefix);
+        memcpy(header, prefix, len);
+        int n = sig;
+        char digits[8];
+        int d = 0;
+        if (n == 0) digits[d++] = '0';
+        while (n > 0 && d < 7) { digits[d++] = (char)('0' + n % 10); n /= 10; }
+        while (d > 0) header[len++] = digits[--d];
+        memcpy(header + len, " ===\n", 5);
+        len += 5;
+        (void)write(fd, header, len);
+        void *frames[64];
+        int count = backtrace(frames, 64);
+        if (count > 0) backtrace_symbols_fd(frames, count, fd);
+        close(fd);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+}
+static void HSInstallCrashHandlers(void) {
+    NSString *path = HSCrashLogPath();
+    const char *utf8 = path.UTF8String;
+    if (utf8) {
+        strncpy(HSCrashPathC, utf8, sizeof(HSCrashPathC) - 1);
+        HSCrashPathC[sizeof(HSCrashPathC) - 1] = '\0';
+    }
+    HSPreviousExceptionHandler = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(HSUncaughtExceptionHandler);
+    signal(SIGABRT, HSSignalHandler);
+    signal(SIGSEGV, HSSignalHandler);
+    signal(SIGBUS, HSSignalHandler);
+    signal(SIGILL, HSSignalHandler);
+    signal(SIGFPE, HSSignalHandler);
 }
 
 // Directory stats: file count + total bytes (recursive, follows no symlinks
@@ -435,6 +599,7 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
 @property (nonatomic, copy) NSString *expectedHost;
 @property (nonatomic, copy) NSString *guideToken;     // non-nil => guide page mode
 @property (nonatomic, copy) NSString *guideProfileName;
+@property (nonatomic, assign) BOOL guideHasSite; // exited-to-home with a site
 @property (nonatomic, assign) BOOL spaFallback;
 @property (nonatomic, assign) BOOL crossOriginIsolation;
 @end
@@ -599,13 +764,16 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
                                                     withString:name];
             html = [html stringByReplacingOccurrencesOfString:@"{{SHELL_TOKEN}}"
                                                     withString:self.guideToken];
-            // Guide page language: inject the bundle's preferred
-            // localization (zh-Hans/en); the page falls back to
-            // navigator.language when opened outside the app.
-            NSString *guideLang =
-                NSBundle.mainBundle.preferredLocalizations.firstObject ?: @"en";
+            // Guide page language: inject the policy language
+            // (en only for an en* system, zh-Hans otherwise); the page
+            // applies the same rule to navigator.language outside the app.
+            NSString *guideLang = HSAppLanguage();
             html = [html stringByReplacingOccurrencesOfString:@"{{SHELL_LANG}}"
                                                     withString:guideLang];
+            // v3.2: guide doubles as the exit-to-home page; tell it
+            // whether a site exists so it can offer "open current site".
+            html = [html stringByReplacingOccurrencesOfString:@"{{HAS_SITE}}"
+                                                    withString:self.guideHasSite ? @"1" : @"0"];
             [self respond:task url:url status:200 headers:@{
                 @"Content-Type": @"text/html; charset=utf-8",
                 @"Cache-Control": @"no-store",
@@ -931,7 +1099,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
         _dotView.userInteractionEnabled = NO;
         [self addSubview:_dotView];
         self.isAccessibilityElement = YES;
-        self.accessibilityLabel = NSLocalizedString(@"星星坞，点按展开按键，长按隐藏，可拖动", nil);
+        self.accessibilityLabel = NSLocalizedString(@"星坞，点按展开按键，长按隐藏，可拖动", nil);
         self.accessibilityTraits = UIAccessibilityTraitButton;
         _longPressEnabled = YES;
     }
@@ -1140,7 +1308,17 @@ typedef NS_ENUM(NSInteger, DockState) {
 - (void)saveProfiles;
 - (NSMutableDictionary *)createProfileWithName:(NSString *)name;
 - (void)switchToProfileID:(NSString *)pid;
+- (void)switchToProfileID:(NSString *)pid completion:(void (^)(void))completion;
+- (void)exitToHome;
+- (void)exitToHomeWithMessage:(NSString *)message;
+- (void)clearSavedPageStateForProfileID:(NSString *)pid;
+- (void)resumeCurrentSite;
+- (void)flushPageDataWithReason:(NSString *)reason
+            blurActiveElement:(BOOL)blur
+                   completion:(void (^)(void))completion;
 - (void)deleteProfile:(NSDictionary *)profile;
+- (void)deleteProfile:(NSDictionary *)profile
+           completion:(void (^)(void))completion;
 - (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name;
 - (void)duplicateProfile:(NSDictionary *)profile completion:(void (^)(BOOL ok))completion;
 - (void)exportProfile:(NSDictionary *)profile fromViewController:(UIViewController *)presenter;
@@ -1242,6 +1420,9 @@ static void HSRegisterDefaults(void) {
     NSString *_pickerPurpose;
     UIScrollView *_observedScrollView;
     BOOL _scrollFadeArmed;
+    BOOL _exitInProgress;
+    BOOL _flushInProgress;
+    NSMutableArray<void (^)(void)> *_flushWaiters;
 }
 
 #pragma mark Status bar / orientation
@@ -1291,6 +1472,11 @@ static void HSRegisterDefaults(void) {
     return [[self profilesDirectory] stringByAppendingPathComponent:@"profiles.json"];
 }
 - (NSString *)profileDirectoryForID:(NSString *)pid {
+    // Guard: appending a nil component raises NSInvalidArgumentException.
+    if (![pid isKindOfClass:NSString.class] || pid.length == 0) {
+        return [[self profilesDirectory]
+            stringByAppendingPathComponent:@".invalid-profile"];
+    }
     return [[self profilesDirectory] stringByAppendingPathComponent:pid];
 }
 - (NSString *)wwwDirectoryForProfileID:(NSString *)pid {
@@ -1323,6 +1509,7 @@ static void HSRegisterDefaults(void) {
            [[NSUUID alloc] initWithUUIDString:pid] != nil;
 }
 - (void)writeProfileMeta:(NSDictionary *)profile {
+    if (![profile[@"id"] isKindOfClass:NSString.class]) return;
     NSString *path = [[self profileDirectoryForID:profile[@"id"]]
         stringByAppendingPathComponent:@"profile.json"];
     NSMutableDictionary *meta = [NSMutableDictionary dictionary];
@@ -1390,6 +1577,17 @@ static void HSRegisterDefaults(void) {
     if (self.profiles.count == 0) {
         NSMutableDictionary *def = [self createProfileWithName:NSLocalizedString(@"默认", nil)];
         self.currentProfileID = def[@"id"];
+        if (!def) {
+            // Directory creation failed (e.g. disk full): keep an
+            // in-memory profile so launch cannot crash on nil ids;
+            // guide page still loads from the bundle.
+            HSLog(NSLocalizedString(@"默认配置目录创建失败，使用内存配置启动", nil));
+            NSMutableDictionary *fallback = [@{@"id": NSUUID.UUID.UUIDString,
+                @"name": NSLocalizedString(@"默认", nil),
+                @"created": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
+            [self.profiles addObject:fallback];
+            self.currentProfileID = fallback[@"id"];
+        }
     }
     BOOL currentExists = NO;
     for (NSDictionary *p in self.profiles) {
@@ -1430,18 +1628,35 @@ static void HSRegisterDefaults(void) {
             }
         }];
 }
+// Returns nil (and adds nothing) if the profile directory cannot be
+// created; callers must handle nil. Order matters (v3.2 audit):
+// directory on disk first, then index entry, then persist -- a
+// half-created profile in the list with no directory is how
+// switch/import later fail confusingly.
 - (NSMutableDictionary *)createProfileWithName:(NSString *)name {
+    if (!self.profiles) self.profiles = [NSMutableArray array];
     NSString *pid = NSUUID.UUID.UUIDString;
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSError *dirError = nil;
+    BOOL created = [NSFileManager.defaultManager
+        createDirectoryAtPath:www
+        withIntermediateDirectories:YES attributes:nil error:&dirError];
+    BOOL isDir = NO;
+    if (!created || ![NSFileManager.defaultManager fileExistsAtPath:www
+                                                         isDirectory:&isDir] || !isDir) {
+        HSLog(NSLocalizedString(@"新建配置失败：目录创建失败 %@ (%@)", nil),
+              www, dirError.localizedDescription ?: NSLocalizedString(@"未知错误", nil));
+        return nil;
+    }
     NSMutableDictionary *p = [@{@"id": pid,
         @"name": name.length ? name : NSLocalizedString(@"配置", nil),
         @"created": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
     [self.profiles addObject:p];
-    [NSFileManager.defaultManager
-        createDirectoryAtPath:[self wwwDirectoryForProfileID:pid]
-        withIntermediateDirectories:YES attributes:nil error:nil];
     [self writeProfileMeta:p];
     [self saveProfiles];
     [self updateDockBadge];
+    HSLog(NSLocalizedString(@"新建配置「%@」(%@)，共 %lu 个", nil),
+          p[@"name"], pid, (unsigned long)self.profiles.count);
     return p;
 }
 - (void)saveProfiles {
@@ -1476,18 +1691,31 @@ static void HSRegisterDefaults(void) {
     }
 }
 - (void)deleteProfile:(NSDictionary *)profile {
+    [self deleteProfile:profile completion:nil];
+}
+- (void)deleteProfile:(NSDictionary *)profile
+           completion:(void (^)(void))completion {
     NSString *pid = profile[@"id"];
+    if (!pid || ![self profileWithID:pid]) {
+        if (completion) completion();
+        return;
+    }
     if (self.profiles.count <= 1) {
         [self showAlertWithTitle:NSLocalizedString(@"不能删除", nil) message:NSLocalizedString(@"至少保留一个配置。", nil)];
+        if (completion) completion();
         return;
     }
     BOOL wasCurrent = [pid isEqualToString:self.currentProfileID];
     if (wasCurrent) {
-        // Switch away first so the live WebView never points at a deleted store.
+        // Switch away first (flushes page data, async) so the live
+        // WebView never points at a deleted store; delete afterwards.
         for (NSDictionary *p in self.profiles) {
             if (![p[@"id"] isEqualToString:pid]) {
-                [self switchToProfileID:p[@"id"]];
-                break;
+                NSString *targetID = p[@"id"];
+                [self switchToProfileID:targetID completion:^{
+                    [self deleteProfile:profile completion:completion];
+                }];
+                return;
             }
         }
     }
@@ -1511,6 +1739,7 @@ static void HSRegisterDefaults(void) {
     [self saveProfiles];
     [self updateDockBadge];
     HSLog(NSLocalizedString(@"删除配置 %@", nil), pid);
+    if (completion) completion();
 }
 - (NSDictionary *)directoryStatsForProfileID:(NSString *)pid {
     long long count = 0;
@@ -1563,6 +1792,7 @@ static void HSRegisterDefaults(void) {
                 [p removeObjectForKey:@"lastURL"];
             }
         }
+        [self clearSavedPageStateForProfileID:pid];
         [self saveProfiles];
         [self showToast:NSLocalizedString(@"已恢复上一版站点（再恢复一次可换回）", nil) success:YES];
         if ([pid isEqualToString:self.currentProfileID]) [self loadCurrentProfilePage];
@@ -1574,6 +1804,12 @@ static void HSRegisterDefaults(void) {
     NSString *srcWWW = [self wwwDirectoryForProfileID:profile[@"id"]];
     NSString *name = [NSString stringWithFormat:NSLocalizedString(@"%@ 副本", nil), profile[@"name"] ?: NSLocalizedString(@"配置", nil)];
     NSMutableDictionary *copy = [self createProfileWithName:name];
+    if (!copy) {
+        [self showAlertWithTitle:NSLocalizedString(@"复制失败", nil)
+                         message:NSLocalizedString(@"新建配置目录失败，请检查剩余空间后重试。", nil)];
+        if (completion) completion(NO);
+        return;
+    }
     NSString *dstWWW = [self wwwDirectoryForProfileID:copy[@"id"]];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSFileManager *fm = NSFileManager.defaultManager;
@@ -1685,6 +1921,17 @@ static void HSRegisterDefaults(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     HSRegisterDefaults();
+    {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        if ([defaults boolForKey:@"shell.sessionRunning"]) {
+            HSLog(NSLocalizedString(@"上次会话未正常结束（可能崩溃或被系统终止）；如有崩溃记录已置于日志顶部，请一键复制反馈", nil));
+        }
+        if (HSPreviousCrashText().length) {
+            HSLog(NSLocalizedString(@"检测到上次崩溃/异常记录，见「设置 → 操作日志」顶部", nil));
+        }
+        [defaults setBool:YES forKey:@"shell.sessionRunning"];
+        [defaults synchronize];
+    }
     self.view.backgroundColor = HSBgBase();
     HSApplyMaxContentSize(self.view);
     _toastQueue = [NSMutableArray array];
@@ -1705,6 +1952,10 @@ static void HSRegisterDefaults(void) {
                name:UIApplicationDidBecomeActiveNotification object:nil];
     [nc addObserver:self selector:@selector(appWillResignActive)
                name:UIApplicationWillResignActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(appDidEnterBackground)
+               name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(appWillTerminate)
+               name:UIApplicationWillTerminateNotification object:nil];
     [nc addObserver:self selector:@selector(keyboardWillChangeFrame:)
                name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(keyboardWillHide:)
@@ -1721,10 +1972,48 @@ static void HSRegisterDefaults(void) {
           self.currentProfile[@"name"]);
 }
 - (void)appWillResignActive {
-    [self saveInteractionState];
+    // v3.2 data safety: flush page data (save hook + localStorage
+    // verify + form snapshot) whenever we might lose the foreground.
+    // No blur here: resign-active also fires for Control Center etc.
+    [self flushPageDataWithReason:NSLocalizedString(@"切到后台", nil)
+              blurActiveElement:NO completion:nil];
     [_dockTimer invalidate];
 }
+- (void)appDidEnterBackground {
+    // Clean backgrounding: a later system kill is normal, not a crash.
+    [NSUserDefaults.standardUserDefaults setBool:NO
+                                          forKey:@"shell.sessionRunning"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    // Buy a little background time so the async JS flush can finish.
+    __block UIBackgroundTaskIdentifier bgTask =
+        [UIApplication.sharedApplication beginBackgroundTaskWithExpirationHandler:^{
+            if (bgTask != UIBackgroundTaskInvalid) {
+                [UIApplication.sharedApplication endBackgroundTask:bgTask];
+                bgTask = UIBackgroundTaskInvalid;
+            }
+        }];
+    [self flushPageDataWithReason:NSLocalizedString(@"切到后台", nil)
+              blurActiveElement:NO completion:^{
+        HSLog(NSLocalizedString(@"应用进后台：已保存当前配置、页面与表单快照", nil));
+        if (bgTask != UIBackgroundTaskInvalid) {
+            [UIApplication.sharedApplication endBackgroundTask:bgTask];
+            bgTask = UIBackgroundTaskInvalid;
+        }
+    }];
+}
+- (void)appWillTerminate {
+    // Best effort only: iOS often kills suspended apps without this
+    // notification, which is why every exit/switch/background flushes.
+    [self saveInteractionState];
+    [self saveProfiles];
+    [NSUserDefaults.standardUserDefaults setBool:NO
+                                          forKey:@"shell.sessionRunning"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    HSLog(NSLocalizedString(@"应用即将终止：已保存当前配置与页面", nil));
+}
 - (void)appDidBecomeActive {
+    [NSUserDefaults.standardUserDefaults setBool:YES
+                                          forKey:@"shell.sessionRunning"];
     [self dockWakeBright];
     if (self.importInProgress) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -1917,7 +2206,18 @@ static void HSRegisterDefaults(void) {
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
         NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:self.currentProfileID];
         if (uuid && [WKWebsiteDataStore respondsToSelector:@selector(dataStoreForIdentifier:)]) {
-            config.websiteDataStore = [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+            // New-profile cold store: never let store creation take
+            // the app down; fall back to the default persistent
+            // store and log it (data still persists, isolation is
+            // degraded for this session only).
+            @try {
+                WKWebsiteDataStore *store =
+                    [WKWebsiteDataStore dataStoreForIdentifier:uuid];
+                if (store) config.websiteDataStore = store;
+            } @catch (NSException *e) {
+                HSLog(NSLocalizedString(@"配置数据存储创建异常，已回退默认存储：%@", nil),
+                      e.reason ?: e.name);
+            }
         }
     }
     WeakScriptHandler *guideProxy = [[WeakScriptHandler alloc] init];
@@ -1989,6 +2289,22 @@ static void HSRegisterDefaults(void) {
     [self updateDockButtons];
     [self updateDockBadge];
 }
+- (NSString *)interactionStatePathForProfileID:(NSString *)pid {
+    return [[self profileDirectoryForID:pid]
+        stringByAppendingPathComponent:@"interaction-state.data"];
+}
+- (NSString *)formSnapshotPathForProfileID:(NSString *)pid {
+    return [[self profileDirectoryForID:pid]
+        stringByAppendingPathComponent:@"form-snapshot.json"];
+}
+// Drop persisted page state (history/scroll/form snapshot). Only for
+// explicit site replacement / restore / site-home reset -- never on
+// exit-to-home, profile switch or backgrounding (v3.2 data safety).
+- (void)clearSavedPageStateForProfileID:(NSString *)pid {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm removeItemAtPath:[self interactionStatePathForProfileID:pid] error:nil];
+    [fm removeItemAtPath:[self formSnapshotPathForProfileID:pid] error:nil];
+}
 - (void)saveInteractionState {
     if (!self.webView) return;
     NSMutableDictionary *profile = nil;
@@ -2002,10 +2318,179 @@ static void HSRegisterDefaults(void) {
                 ([url.scheme isEqualToString:@"app"] && !self.guideShowing))) {
         profile[@"lastURL"] = url.absoluteString;
         NSData *state = self.webView.interactionState;
-        if (state) profile[@"interactionState"] = state;
+        if (state) {
+            profile[@"interactionState"] = state;
+            // v3.2: persist to disk too (was memory-only, so a kill
+            // lost history/scroll). Atomic write, per profile.
+            [state writeToFile:[self interactionStatePathForProfileID:
+                                    self.currentProfileID]
+                    atomically:YES];
+        }
     }
     profile[@"lastUsed"] = @(NSDate.date.timeIntervalSince1970);
     [self saveProfiles];
+}
+// v3.2 data-loss hardening. Before exit-to-home / profile switch /
+// backgrounding, make the page persist what it holds:
+//   1. dispatch an "htmlshell:save" hook (pages may listen; harmless
+//      if they do not) and optionally blur the focused field so
+//      change/input save handlers run;
+//   2. synchronously write + read back + remove a localStorage marker
+//      (proves the storage engine accepted a write; WebKit then owns
+//      the actual disk commit timing -- no public fsync exists);
+//   3. snapshot form fields (never password/hidden/file) to a native
+//      per-profile file for restore on return;
+//   4. touch the cookie store (getAllCookies) so pending cookie
+//      writes are handed to WebKit's persistent store.
+// The website data store is always persistent (per-profile
+// dataStoreForIdentifier on iOS 17+, default store below); nothing
+// here clears website data. Completion always runs (2s timeout
+// guard) so exit/switch can never hang on a stuck page.
+- (void)flushPageDataWithReason:(NSString *)reason
+            blurActiveElement:(BOOL)blur
+                   completion:(void (^)(void))completion {
+    [self saveInteractionState];
+    [self saveProfiles];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    if (!self.webView || self.guideShowing) {
+        if (completion) completion();
+        return;
+    }
+    if (_flushInProgress) {
+        if (completion) [_flushWaiters addObject:[completion copy]];
+        return;
+    }
+    _flushInProgress = YES;
+    _flushWaiters = [NSMutableArray array];
+    if (completion) [_flushWaiters addObject:[completion copy]];
+    __block BOOL finished = NO;
+    __weak typeof(self) weakSelf = self;
+    void (^finish)(void) = ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) self2 = weakSelf;
+            if (!self2 || finished) return;
+            finished = YES;
+            self2->_flushInProgress = NO;
+            [self2 saveInteractionState];
+            NSArray<void (^)(void)> *waiters = [self2->_flushWaiters copy];
+            [self2->_flushWaiters removeAllObjects];
+            for (void (^waiter)(void) in waiters) waiter();
+        });
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!finished) {
+            HSLog(NSLocalizedString(@"数据落盘（%@）：页面未及时响应，已按超时继续（数据存储本身为持久化）", nil),
+                  reason ?: @"");
+        }
+        finish();
+    });
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){var r={ls:0,fields:[],url:location.href};"
+        @"try{window.dispatchEvent(new CustomEvent('htmlshell:save'));}catch(e){}"
+        @"try{document.dispatchEvent(new CustomEvent('htmlshell:save'));}catch(e){}"
+        @"%@"
+        @"try{var k='__htmlshell_flush__';var v=String(Date.now());"
+        @"localStorage.setItem(k,v);r.ls=(localStorage.getItem(k)===v)?1:0;"
+        @"localStorage.removeItem(k);}catch(e){}"
+        @"try{var els=document.querySelectorAll('input,textarea,select');var seen={};"
+        @"for(var i=0;i<els.length&&r.fields.length<200;i++){var el=els[i];"
+        @"var t=(el.type||'').toLowerCase();"
+        @"if(t==='password'||t==='hidden'||t==='file'||t==='submit'||"
+        @"t==='button'||t==='reset'||t==='image')continue;"
+        @"var key=el.name||el.id;if(!key)continue;"
+        @"seen[key]=(seen[key]||0)+1;if(seen[key]>1)key=key+'#'+seen[key];"
+        @"var val=(t==='checkbox'||t==='radio')?(el.checked?'1':'0')"
+        @":String(el.value==null?'':el.value);"
+        @"if(val.length>20000)val=val.slice(0,20000);"
+        @"r.fields.push({k:key,t:t,v:val});}}catch(e){}"
+        @"return JSON.stringify(r);})()",
+        blur ? @"try{var ae=document.activeElement;"
+               @"if(ae&&ae.blur&&/INPUT|TEXTAREA|SELECT/.test(ae.tagName))ae.blur();}catch(e){}"
+             : @""];
+    NSString *pid = self.currentProfileID;
+    [self.webView evaluateJavaScript:js
+                   completionHandler:^(id result, NSError *error) {
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) { finish(); return; }
+        NSInteger fieldCount = 0;
+        BOOL lsVerified = NO;
+        if ([result isKindOfClass:NSString.class]) {
+            NSDictionary *parsed = [NSJSONSerialization
+                JSONObjectWithData:[result dataUsingEncoding:NSUTF8StringEncoding]
+                           options:0 error:nil];
+            if ([parsed isKindOfClass:NSDictionary.class]) {
+                lsVerified = [parsed[@"ls"] boolValue];
+                NSArray *fields = parsed[@"fields"];
+                if ([fields isKindOfClass:NSArray.class]) {
+                    fieldCount = (NSInteger)fields.count;
+                    NSDictionary *snapshot = @{
+                        @"url": parsed[@"url"] ?: @"",
+                        @"savedAt": @(NSDate.date.timeIntervalSince1970),
+                        @"fields": fields,
+                    };
+                    NSData *data = [NSJSONSerialization
+                        dataWithJSONObject:snapshot options:0 error:nil];
+                    if (data.length && data.length < 1024 * 1024) {
+                        [data writeToFile:[self2 formSnapshotPathForProfileID:pid]
+                               atomically:YES];
+                    }
+                }
+            }
+        }
+        WKHTTPCookieStore *cookieStore =
+            self2.webView.configuration.websiteDataStore.httpCookieStore;
+        [cookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+            HSLog(NSLocalizedString(@"数据落盘（%@）：localStorage 写入验证 %@，表单快照 %ld 项，cookie %ld 个", nil),
+                  reason ?: @"",
+                  lsVerified ? NSLocalizedString(@"通过", nil)
+                             : NSLocalizedString(@"未通过（页面可能禁用了存储）", nil),
+                  (long)fieldCount, (long)cookies.count);
+            finish();
+        }];
+    }];
+}
+// Restore a form snapshot taken by flushPageData, only onto the exact
+// same URL, only into still-empty text fields (never overwrite what
+// the site itself restored), never password/hidden/file fields.
+- (void)restoreFormSnapshotIfNeeded {
+    if (!self.webView || self.guideShowing) return;
+    NSData *data = [NSData dataWithContentsOfFile:
+        [self formSnapshotPathForProfileID:self.currentProfileID]];
+    if (!data.length) return;
+    NSDictionary *snapshot = [NSJSONSerialization JSONObjectWithData:data
+                                                             options:0 error:nil];
+    if (![snapshot isKindOfClass:NSDictionary.class]) return;
+    if (![snapshot[@"url"] isEqualToString:self.webView.URL.absoluteString]) return;
+    NSTimeInterval savedAt = [snapshot[@"savedAt"] doubleValue];
+    if (savedAt > 0 && NSDate.date.timeIntervalSince1970 - savedAt > 7 * 24 * 3600) return;
+    NSArray *fields = snapshot[@"fields"];
+    if (![fields isKindOfClass:NSArray.class] || fields.count == 0) return;
+    NSData *fieldsData = [NSJSONSerialization dataWithJSONObject:fields
+                                                         options:0 error:nil];
+    NSString *fieldsJSON = [[NSString alloc] initWithData:fieldsData
+                                                 encoding:NSUTF8StringEncoding];
+    if (!fieldsJSON.length) return;
+    NSString *js = [NSString stringWithFormat:
+        @"(function(){try{var F=%@;var els=document.querySelectorAll('input,textarea,select');"
+        @"var seen={};var byKey={};"
+        @"for(var i=0;i<els.length;i++){var el=els[i];var key=el.name||el.id;if(!key)continue;"
+        @"seen[key]=(seen[key]||0)+1;if(seen[key]>1)key=key+'#'+seen[key];byKey[key]=el;}"
+        @"var n=0;for(var j=0;j<F.length;j++){var f=F[j];var e=byKey[f.k];if(!e)continue;"
+        @"var t=(e.type||'').toLowerCase();"
+        @"if(t==='password'||t==='hidden'||t==='file')continue;"
+        @"if(t==='checkbox'||t==='radio'){if(f.v==='1'&&!e.checked){e.checked=true;n++;}continue;}"
+        @"if(String(e.value==null?'':e.value)!=='')continue;"
+        @"e.value=f.v;n++;"
+        @"try{e.dispatchEvent(new Event('input',{bubbles:true}));"
+        @"e.dispatchEvent(new Event('change',{bubbles:true}));}catch(err){}}"
+        @"return n;}catch(e){return 0;}})()", fieldsJSON];
+    [self.webView evaluateJavaScript:js completionHandler:^(id result, NSError *error) {
+        if ([result isKindOfClass:NSNumber.class] && [result integerValue] > 0) {
+            HSLog(NSLocalizedString(@"已恢复表单快照 %ld 项", nil),
+                  (long)[result integerValue]);
+        }
+    }];
 }
 - (void)loadCurrentProfilePage {
     NSString *www = [self wwwDirectoryForProfileID:self.currentProfileID];
@@ -2016,10 +2501,16 @@ static void HSRegisterDefaults(void) {
         : [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"www"];
     self.schemeHandler.guideToken = hasSite ? nil : self.guideToken;
     self.schemeHandler.guideProfileName = self.currentProfile[@"name"];
+    self.schemeHandler.guideHasSite = hasSite;
     self.schemeHandler.expectedHost = [self hostForProfileID:self.currentProfileID];
     _wwwSignature = DirectorySignature(www);
     NSDictionary *profile = self.currentProfile;
     NSData *state = profile[@"interactionState"];
+    if (![state isKindOfClass:NSData.class]) {
+        // v3.2: relaunch restore from the persisted copy.
+        state = [NSData dataWithContentsOfFile:
+            [self interactionStatePathForProfileID:self.currentProfileID]];
+    }
     if (hasSite && state && [state isKindOfClass:NSData.class]) {
         self.webView.interactionState = state;
         if (self.webView.URL) {
@@ -2054,37 +2545,136 @@ static void HSRegisterDefaults(void) {
         [self dockWakeBright];
     }
 }
+// v3.2 exit semantics: leave the site for the App guide/profile home
+// page. Not a process kill, clears nothing: page data is flushed
+// first, lastURL + interactionState + form snapshot are kept, and
+// "open current site" (or Back on the home page) returns to the exact
+// page left. Imported site files are untouched.
+- (void)exitToHome {
+    [self exitToHomeWithMessage:
+        NSLocalizedString(@"已保存并回到主页，站点与数据都保留", nil)];
+}
+- (void)exitToHomeWithMessage:(NSString *)message {
+    if (_exitInProgress) return;
+    if (self.guideShowing) {
+        [self showToast:NSLocalizedString(@"已在主页，先导入站点即可开始", nil)];
+        [self updateDockButtons];
+        return;
+    }
+    _exitInProgress = YES;
+    HSLog(NSLocalizedString(@"退出到主页：先落盘再离开站点", nil));
+    __weak typeof(self) weakSelf = self;
+    [self flushPageDataWithReason:NSLocalizedString(@"退出到主页", nil)
+              blurActiveElement:YES completion:^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        self2->_exitInProgress = NO;
+        // Record last page BEFORE the guide flag flips, so the guide
+        // URL can never overwrite lastURL/interactionState.
+        [self2 saveInteractionState];
+        BOOL hasSite = [self2 profileHasSite:self2.currentProfileID];
+        self2.guideShowing = YES;
+        self2.schemeHandler.rootDirectory =
+            [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"www"];
+        self2.schemeHandler.guideToken = self2.guideToken;
+        self2.schemeHandler.guideProfileName = self2.currentProfile[@"name"];
+        self2.schemeHandler.guideHasSite = hasSite;
+        self2.schemeHandler.expectedHost =
+            [self2 hostForProfileID:self2.currentProfileID];
+        NSString *urlString = [NSString stringWithFormat:@"app://%@/index.html",
+                               [self2 hostForProfileID:self2.currentProfileID]];
+        [self2.webView loadRequest:[NSURLRequest
+            requestWithURL:[NSURL URLWithString:urlString]
+               cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+           timeoutInterval:30]];
+        [self2 setDockState:DockStateBright animated:YES];
+        [self2->_dockTimer invalidate];
+        [self2 updateDockButtons];
+        [self2 showToast:message success:YES];
+    }];
+}
+- (void)resumeCurrentSite {
+    if (![self profileHasSite:self.currentProfileID]) {
+        [self showToast:NSLocalizedString(@"还没有站点，先导入即可开始", nil)];
+        return;
+    }
+    HSLog(NSLocalizedString(@"从主页打开当前站点（恢复上次页面）", nil));
+    [self loadCurrentProfilePage];
+    [self showToast:NSLocalizedString(@"已回到上次页面", nil) success:YES];
+}
 - (void)switchToProfileID:(NSString *)profileID {
-    if (![self profileWithID:profileID]) return;
+    [self switchToProfileID:profileID completion:nil];
+}
+- (void)switchToProfileID:(NSString *)profileID
+               completion:(void (^)(void))completion {
+    if (![self profileWithID:profileID]) {
+        if (completion) completion();
+        return;
+    }
     if ([profileID isEqualToString:self.currentProfileID]) {
+        [self loadCurrentProfilePage];
+        if (completion) completion();
+        return;
+    }
+    // v3.2: flush the outgoing profile's page data before rebuilding
+    // the WebView on the incoming profile's persistent data store.
+    __weak typeof(self) weakSelf = self;
+    [self flushPageDataWithReason:NSLocalizedString(@"切换配置", nil)
+              blurActiveElement:YES completion:^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) {
+            if (completion) completion();
+            return;
+        }
+        [self2 saveInteractionState];
+        HSLog(NSLocalizedString(@"切换到配置「%@」(%@)，%@，重建 WebView", nil),
+              [self2 profileWithID:profileID][@"name"] ?: @"", profileID,
+              [self2 profileHasSite:profileID]
+                  ? NSLocalizedString(@"已有站点", nil)
+                  : NSLocalizedString(@"空配置，加载引导页", nil));
+        self2.previousProfileID = self2.currentProfileID;
+        self2.currentProfileID = profileID;
+        [self2 saveProfiles];
+        [self2 rebuildWebViewAndLoad];
+        [self2 showToast:[NSString stringWithFormat:NSLocalizedString(@"已切换到「%@」· 单独存储", nil),
+                         self2.currentProfile[@"name"]] success:YES];
+        if (completion) completion();
+    }];
+}
+- (void)reloadCurrentPage {
+    if (!self.webView.URL) {
         [self loadCurrentProfilePage];
         return;
     }
-    [self saveInteractionState];
-    self.previousProfileID = self.currentProfileID;
-    self.currentProfileID = profileID;
-    [self saveProfiles];
-    [self rebuildWebViewAndLoad];
-    [self showToast:[NSString stringWithFormat:NSLocalizedString(@"已切换到「%@」· 单独存储", nil),
-                     self.currentProfile[@"name"]] success:YES];
-}
-- (void)reloadCurrentPage {
-    if (self.webView.URL) [self.webView reload];
-    else [self loadCurrentProfilePage];
-}
-- (void)goHome {
-    for (NSMutableDictionary *p in self.profiles) {
-        if ([p[@"id"] isEqualToString:self.currentProfileID]) {
-            [p removeObjectForKey:@"interactionState"];
-            [p removeObjectForKey:@"lastURL"];
-        }
+    if (self.guideShowing) {
+        [self.webView reload];
+        return;
     }
-    [self saveProfiles];
-    NSString *urlString = [NSString stringWithFormat:@"app://%@/index.html",
-                           [self hostForProfileID:self.currentProfileID]];
-    [self.webView loadRequest:[NSURLRequest
-        requestWithURL:[NSURL URLWithString:urlString]
-           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:30]];
+    __weak typeof(self) weakSelf = self;
+    [self flushPageDataWithReason:NSLocalizedString(@"刷新", nil)
+              blurActiveElement:YES completion:^{
+        [weakSelf.webView reload];
+    }];
+}
+// Site home (tools / error card): flush first, then reset the restore
+// point to the site index. Website data (localStorage/cookie/IDB) and
+// site files are NOT cleared.
+- (void)goHome {
+    __weak typeof(self) weakSelf = self;
+    [self flushPageDataWithReason:NSLocalizedString(@"回站点首页", nil)
+              blurActiveElement:YES completion:^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        for (NSMutableDictionary *p in self2.profiles) {
+            if ([p[@"id"] isEqualToString:self2.currentProfileID]) {
+                [p removeObjectForKey:@"interactionState"];
+                [p removeObjectForKey:@"lastURL"];
+            }
+        }
+        [self2 clearSavedPageStateForProfileID:self2.currentProfileID];
+        [self2 saveProfiles];
+        [self2 loadCurrentProfilePage];
+    }];
 }
 - (void)applyPageZoom:(CGFloat)zoom {
     zoom = MAX(0.5, MIN(2.0, zoom));
@@ -2092,7 +2682,7 @@ static void HSRegisterDefaults(void) {
     self.webView.pageZoom = zoom;
 }
 
-#pragma mark Dock （星星坞）
+#pragma mark Dock （星坞）
 
 - (DockMode)dockMode {
     return (DockMode)[NSUserDefaults.standardUserDefaults integerForKey:kDockMode];
@@ -2147,9 +2737,15 @@ static void HSRegisterDefaults(void) {
                             UIViewAutoresizingFlexibleHeight;
     [blur.contentView addSubview:tint];
     [self.dockCapsule addSubview:blur];
+    // v3.2 seven keys. Navigation group (return / forward / reload /
+    // exit-to-home), separator, app group (import / profiles /
+    // settings). Return = web history back; Home = guide/profile
+    // home page. The old six had no home exit at all, and "back" was
+    // labelled with a less obvious word.
     NSArray<NSArray<NSString *> *> *keys = @[
-        @[@"chevron.left", NSLocalizedString(@"后退", nil)], @[@"chevron.right", NSLocalizedString(@"前进", nil)],
-        @[@"arrow.clockwise", NSLocalizedString(@"刷新", nil)], @[@"square.and.arrow.down", NSLocalizedString(@"导入", nil)],
+        @[@"chevron.left", NSLocalizedString(@"返回", nil)], @[@"chevron.right", NSLocalizedString(@"前进", nil)],
+        @[@"arrow.clockwise", NSLocalizedString(@"刷新", nil)], @[@"house.fill", NSLocalizedString(@"主页", nil)],
+        @[@"square.and.arrow.down", NSLocalizedString(@"导入", nil)],
         @[@"square.on.square", NSLocalizedString(@"多开", nil)], @[@"gearshape.fill", NSLocalizedString(@"设置", nil)],
     ];
     NSMutableArray<DockButton *> *buttons = [NSMutableArray array];
@@ -2158,10 +2754,13 @@ static void HSRegisterDefaults(void) {
         b.tag = i;
         [b setSymbol:keys[i][0]];
         b.label.text = keys[i][1];
-        b.accessibilityLabel = i == 4 ? NSLocalizedString(@"多开配置", nil) : keys[i][1];
+        b.accessibilityLabel = i == 0 ? NSLocalizedString(@"返回上一页", nil)
+                             : i == 3 ? NSLocalizedString(@"退出到主页", nil)
+                             : i == 5 ? NSLocalizedString(@"多开配置", nil)
+                             : keys[i][1];
         [b addTarget:self action:@selector(dockButtonTapped:)
             forControlEvents:UIControlEventTouchUpInside];
-        if (i == 4 || i == 5) {
+        if (i == 5 || i == 6) {
             UILongPressGestureRecognizer *lp = [[UILongPressGestureRecognizer alloc]
                 initWithTarget:self action:@selector(dockButtonLongPressed:)];
             lp.minimumPressDuration = 0.5;
@@ -2283,7 +2882,12 @@ static void HSRegisterDefaults(void) {
     // Capsule frame.
     CGFloat capsuleW = [self dockCapsuleWidth];
     CGFloat keyH = [self dockKeyHeight];
-    CGFloat capsuleH = 6 * keyH + 9 + 16;
+    // Seven keys must fit short screens / landscape: shrink key
+    // height (floor 40pt, pointInside still expands the hit area)
+    // rather than letting the capsule overflow the safe area.
+    CGFloat maxKeyH = (safe.size.height - 24 - 17) / 7.0;
+    keyH = MIN(keyH, MAX(40.0, maxKeyH));
+    CGFloat capsuleH = 7 * keyH + 17;
     CGFloat capsuleX = left ? safe.origin.x + 10
                             : safe.origin.x + safe.size.width - 10 - capsuleW;
     CGFloat capsuleY = centerY - capsuleH / 2;
@@ -2316,9 +2920,9 @@ static void HSRegisterDefaults(void) {
     blur.frame = CGRectMake(0, 0, capsuleW, capsuleH);
     blur.layer.cornerRadius = capsuleW / 2;
     UIView *separator = [self.dockCapsule viewWithTag:101];
-    CGFloat y = 8;
+    CGFloat y = 4;
     for (NSInteger i = 0; i < (NSInteger)self.dockButtons.count; i++) {
-        if (i == 3) {
+        if (i == 4) {
             separator.frame = CGRectMake(14, y + 4, capsuleW - 28, 1);
             y += 9;
         }
@@ -2433,21 +3037,26 @@ static void HSRegisterDefaults(void) {
         initWithStyle:UIImpactFeedbackStyleSoft] impactOccurred];
 }
 - (void)updateDockButtons {
-    if (self.dockButtons.count < 6) return;
-    // Always enabled (v3.1): tapping with no history gives a toast +
-    // log line instead of a dead key. Dimmed is only the look.
+    if (self.dockButtons.count < 7) return;
+    // Always enabled: no key is ever a dead key. Back with no web
+    // history exits to Home; Back on Home resumes the site; Home on
+    // Home explains itself. Dimmed is only the look.
     self.dockButtons[0].enabled = YES;
     self.dockButtons[1].enabled = YES;
-    self.dockButtons[0].dimmed = !self.webView.canGoBack;
+    self.dockButtons[3].enabled = YES;
+    BOOL backUseful = self.webView.canGoBack || !self.guideShowing ||
+                      [self profileHasSite:self.currentProfileID];
+    self.dockButtons[0].dimmed = !backUseful;
     self.dockButtons[1].dimmed = !self.webView.canGoForward;
+    self.dockButtons[3].dimmed = self.guideShowing;
     BOOL loading = self.webView.isLoading;
     [self.dockButtons[2] setSymbol:loading ? @"xmark" : @"arrow.clockwise"];
     self.dockButtons[2].label.text = loading ? NSLocalizedString(@"停止", nil) : NSLocalizedString(@"刷新", nil);
     self.dockButtons[2].accessibilityLabel = loading ? NSLocalizedString(@"停止加载", nil) : NSLocalizedString(@"刷新", nil);
 }
 - (void)updateDockBadge {
-    if (self.dockButtons.count >= 5) {
-        [self.dockButtons[4] setBadgeCount:(NSInteger)self.profiles.count];
+    if (self.dockButtons.count >= 6) {
+        [self.dockButtons[5] setBadgeCount:(NSInteger)self.profiles.count];
     }
 }
 - (void)applyDockSettings {
@@ -2470,8 +3079,14 @@ static void HSRegisterDefaults(void) {
 }
 - (void)markPendingTeachLight { _pendingTeachLight = YES; }
 - (void)applyDesktopUA {
-    [self rebuildWebViewAndLoad];
-    [self showToast:NSLocalizedString(@"已切换网页身份并重新加载", nil) success:YES];
+    __weak typeof(self) weakSelf = self;
+    [self flushPageDataWithReason:NSLocalizedString(@"切换网页身份", nil)
+              blurActiveElement:YES completion:^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        [self2 rebuildWebViewAndLoad];
+        [self2 showToast:NSLocalizedString(@"已切换网页身份并重新加载", nil) success:YES];
+    }];
 }
 - (void)applySchemeSettings {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -2518,7 +3133,7 @@ static void HSRegisterDefaults(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [self dockExpand];
-        [self showToast:NSLocalizedString(@"点星星展开按键，静置会自动淡出贴边", nil) success:YES];
+        [self showToast:NSLocalizedString(@"点星星展开「返回 / 主页」等按键，静置会自动淡出贴边", nil) success:YES];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             if (self.dockState == DockStateExpanded) [self dockCollapse];
@@ -2533,22 +3148,52 @@ static void HSRegisterDefaults(void) {
         // QA P1: this TouchUpInside is the tail of a long-press that
         // already ran its action; swallow it so only one action fires.
         self.dockLongPressSuppressTap = NO;
-        HSLog(NSLocalizedString(@"星星坞按键长按已触发，吞掉随后的点按", nil));
+        HSLog(NSLocalizedString(@"星坞按键长按已触发，吞掉随后的点按", nil));
         return;
     }
     [self hapticSoft];
     [self scheduleDockTimer]; // reset auto-collapse
-    NSArray<NSString *> *names = @[NSLocalizedString(@"后退", nil), NSLocalizedString(@"前进", nil), NSLocalizedString(@"刷新/停止", nil),
-                                   NSLocalizedString(@"导入", nil), NSLocalizedString(@"多开", nil), NSLocalizedString(@"设置", nil)];
-    HSLog(NSLocalizedString(@"星星坞按键：%@ (tag=%ld)", nil), names[MIN(button.tag, 5L)], (long)button.tag);
+    NSArray<NSString *> *names = @[NSLocalizedString(@"返回", nil), NSLocalizedString(@"前进", nil), NSLocalizedString(@"刷新/停止", nil),
+                                   NSLocalizedString(@"主页", nil), NSLocalizedString(@"导入", nil),
+                                   NSLocalizedString(@"多开", nil), NSLocalizedString(@"设置", nil)];
+    HSLog(NSLocalizedString(@"星坞按键：%@ (tag=%ld)", nil), names[MIN(button.tag, 6L)], (long)button.tag);
     switch (button.tag) {
         case 0:
-            if (self.webView.canGoBack) [self.webView goBack];
-            else [self showToast:NSLocalizedString(@"没有可后退的页面", nil)];
+            // Return = web history back. No history on a site: exit
+            // to Home (chosen over a dead-end toast, v3.2). On Home
+            // with a site: resume the exact page left.
+            if (self.guideShowing) {
+                if ([self profileHasSite:self.currentProfileID]) {
+                    HSLog(NSLocalizedString(@"返回键：主页上继续打开站点", nil));
+                    [self dockCollapse];
+                    [self resumeCurrentSite];
+                } else {
+                    [self showToast:NSLocalizedString(@"已在主页，先导入站点即可开始", nil)];
+                }
+            } else if (self.webView.canGoBack) {
+                HSLog(NSLocalizedString(@"返回键：网页历史后退", nil));
+                __weak typeof(self) weakSelf = self;
+                [self flushPageDataWithReason:NSLocalizedString(@"返回", nil)
+                          blurActiveElement:YES completion:^{
+                    if (weakSelf.webView.canGoBack) [weakSelf.webView goBack];
+                }];
+            } else {
+                HSLog(NSLocalizedString(@"返回键：没有上一页，回主页", nil));
+                [self dockCollapse];
+                [self exitToHomeWithMessage:
+                    NSLocalizedString(@"没有上一页，已保存并回到主页", nil)];
+            }
             break;
         case 1:
-            if (self.webView.canGoForward) [self.webView goForward];
-            else [self showToast:NSLocalizedString(@"没有可前进的页面", nil)];
+            if (self.webView.canGoForward) {
+                __weak typeof(self) weakSelf = self;
+                [self flushPageDataWithReason:NSLocalizedString(@"前进", nil)
+                          blurActiveElement:YES completion:^{
+                    if (weakSelf.webView.canGoForward) [weakSelf.webView goForward];
+                }];
+            } else {
+                [self showToast:NSLocalizedString(@"没有可前进的页面", nil)];
+            }
             break;
         case 2:
             if (self.webView.isLoading) {
@@ -2566,14 +3211,19 @@ static void HSRegisterDefaults(void) {
             }
             break;
         case 3:
+            // Exit to guide/profile home: flush + keep everything.
             [self dockCollapse];
-            [self presentImportSheet];
+            [self exitToHome];
             break;
         case 4:
             [self dockCollapse];
-            [self presentProfileManager];
+            [self presentImportSheet];
             break;
         case 5:
+            [self dockCollapse];
+            [self presentProfileManager];
+            break;
+        case 6:
             [self dockCollapse];
             [self presentSettings];
             break;
@@ -2599,9 +3249,9 @@ static void HSRegisterDefaults(void) {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
     self.dockLongPressSuppressTap = YES;
     self.dockLongPressGeneration++;
-    HSLog(NSLocalizedString(@"星星坞按键长按 tag=%ld", nil), (long)gesture.view.tag);
+    HSLog(NSLocalizedString(@"星坞按键长按 tag=%ld", nil), (long)gesture.view.tag);
     DockButton *button = (DockButton *)gesture.view;
-    if (button.tag == 4) {
+    if (button.tag == 5) {
         // Quick-switch to previous profile.
         if (self.previousProfileID &&
             [self profileWithID:self.previousProfileID]) {
@@ -2610,7 +3260,7 @@ static void HSRegisterDefaults(void) {
         } else {
             [self showToast:NSLocalizedString(@"还没有上一个配置可切换", nil)];
         }
-    } else if (button.tag == 5) {
+    } else if (button.tag == 6) {
         [self dockCollapse];
         [self presentTools];
     }
@@ -2620,7 +3270,7 @@ static void HSRegisterDefaults(void) {
     for (DockButton *b in self.dockButtons) {
         if (CGRectContainsPoint(b.frame, p)) return; // button handles it
     }
-    HSLog(NSLocalizedString(@"星星坞：点胶囊背景，收起", nil));
+    HSLog(NSLocalizedString(@"星坞：点胶囊背景，收起", nil));
     [self dockCollapse];
 }
 // Double insurance with cancelsTouchesInView=NO: the capsule tap must
@@ -2654,7 +3304,7 @@ static void HSRegisterDefaults(void) {
 }
 // DockHandleDelegate
 - (void)dockHandleTapped {
-    HSLog(NSLocalizedString(@"星星坞把手点按 state=%ld", nil), (long)self.dockState);
+    HSLog(NSLocalizedString(@"星坞把手点按 state=%ld", nil), (long)self.dockState);
     // v3.1: faded handle expands on the FIRST tap (was wake-only,
     // which read as "the handle does nothing").
     if (self.dockState == DockStateFaded ||
@@ -2666,7 +3316,7 @@ static void HSRegisterDefaults(void) {
     }
 }
 - (void)dockHandleLongPressed {
-    HSLog(NSLocalizedString(@"星星坞把手长按（1.2秒）隐藏", nil));
+    HSLog(NSLocalizedString(@"星坞把手长按（1.2秒）隐藏", nil));
     if (![NSUserDefaults.standardUserDefaults boolForKey:kDockLongPress]) return;
     self.dockTempHidden = YES;
     [self hapticLight];
@@ -2712,7 +3362,7 @@ static void HSRegisterDefaults(void) {
 // DockEdgeDelegate
 - (void)dockEdgeTapped {
     if (self.presentedViewController || self.videoFullscreen) return;
-    HSLog(NSLocalizedString(@"星星坞边缘点按 state=%ld", nil), (long)self.dockState);
+    HSLog(NSLocalizedString(@"星坞边缘点按 state=%ld", nil), (long)self.dockState);
     if (self.dockState == DockStateAllHidden ||
         self.dockState == DockStateFaded) [self dockExpand];
 }
@@ -3318,6 +3968,23 @@ static void HSRegisterDefaults(void) {
                 profileID = p[@"id"];
                 profileName = p[@"name"];
             });
+            if (!profileID) {
+                // Directory creation failed: fail the import cleanly
+                // instead of writing into a nil/invalid profile dir.
+                error = ShellError(NSLocalizedString(@"新建配置目录失败，请检查剩余空间后重试。", nil));
+                report[@"profileID"] = @"";
+                report[@"profileName"] = @"";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    self.importInProgress = NO;
+                    _activeImportJob = nil;
+                    if (bgTask != UIBackgroundTaskInvalid) {
+                        [UIApplication.sharedApplication endBackgroundTask:bgTask];
+                    }
+                    if (completion) completion(NO, report, error);
+                });
+                if (scoped) [url stopAccessingSecurityScopedResource];
+                return;
+            }
         } else {
             profileName = [self profileWithID:profileID][@"name"];
         }
@@ -3544,6 +4211,7 @@ static void HSRegisterDefaults(void) {
                         if (title) p[@"siteTitle"] = title;
                         [p removeObjectForKey:@"interactionState"];
                         [p removeObjectForKey:@"lastURL"];
+                        [self clearSavedPageStateForProfileID:profileID];
                         [self writeProfileMeta:p];
                     }
                 }
@@ -3811,6 +4479,10 @@ static void HSRegisterDefaults(void) {
     [self hideErrorCard];
     [self updateDockButtons];
 }
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    // Record the new URL early: a kill mid-load still restores here.
+    if (webView == self.webView) [self saveInteractionState];
+}
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     [self updateDockButtons];
     self.progressBar.alpha = 0;
@@ -3820,7 +4492,11 @@ static void HSRegisterDefaults(void) {
         [self showDomainPill:[NSString stringWithFormat:@"%@://%@",
                               url.scheme, url.host]];
     }
-    if (webView == self.webView) [self saveInteractionState];
+    if (webView == self.webView) {
+        [self saveInteractionState];
+        [self restoreFormSnapshotIfNeeded];
+        [self updateDockButtons];
+    }
 }
 - (void)handleNavigationError:(NSError *)error webView:(WKWebView *)webView {
     if (error.code == NSURLErrorCancelled) return;
@@ -4019,7 +4695,7 @@ static void HSRegisterDefaults(void) {
 - (NSString *)dialogTitleForFrame:(WKFrameInfo *)frame {
     NSURL *url = frame.request.URL;
     if ([url.scheme isEqualToString:@"app"]) {
-        return self.currentProfile[@"name"] ?: NSLocalizedString(@"HTML空壳", nil);
+        return self.currentProfile[@"name"] ?: NSLocalizedString(@"星坞", nil);
     }
     return url.host ?: NSLocalizedString(@"网页", nil);
 }
@@ -4224,7 +4900,7 @@ static void HSRegisterDefaults(void) {
     if (status == kCLAuthorizationStatusDenied ||
         status == kCLAuthorizationStatusRestricted) {
         decisionHandler(WKPermissionDecisionDeny);
-        [self showToast:NSLocalizedString(@"定位已被系统拒绝，可在系统设置里为 HTML空壳 开启", nil)];
+        [self showToast:NSLocalizedString(@"定位已被系统拒绝，可在系统设置里为 星坞 开启", nil)];
         return;
     }
     // Not determined: ask the system, answer when it responds.
@@ -4371,7 +5047,7 @@ static void HSRegisterDefaults(void) {
         UIPrintInteractionController.sharedPrintController;
     UIPrintInfo *info = [UIPrintInfo printInfo];
     info.outputType = UIPrintInfoOutputGeneral;
-    info.jobName = self.webView.title.length ? self.webView.title : NSLocalizedString(@"HTML空壳", nil);
+    info.jobName = self.webView.title.length ? self.webView.title : NSLocalizedString(@"星坞", nil);
     printer.printInfo = info;
     printer.printFormatter = [self.webView viewPrintFormatter];
     [printer presentAnimated:YES completionHandler:nil];
@@ -4429,6 +5105,8 @@ static void HSRegisterDefaults(void) {
             [action isEqualToString:@"importPaste"] ||
             [action isEqualToString:@"importClipboard"]) {
             [self presentImportSheetWithInitialAction:action];
+        } else if ([action isEqualToString:@"resume"]) {
+            [self resumeCurrentSite];
         } else if ([action isEqualToString:@"profiles"]) {
             [self presentProfileManager];
         } else if ([action isEqualToString:@"settings"]) {
@@ -4635,6 +5313,8 @@ static void HSRegisterDefaults(void) {
     [self presentImportSheetWithInitialAction:nil];
 }
 - (void)presentImportSheetWithInitialAction:(NSString *)action {
+    [self flushPageDataWithReason:NSLocalizedString(@"导入", nil)
+              blurActiveElement:NO completion:nil];
     HSLog(NSLocalizedString(@"打开导入页 initialAction=%@", nil), action ?: NSLocalizedString(@"(无)", nil));
     ImportViewController *importVC = [[ImportViewController alloc] init];
     importVC.shell = self;
@@ -4714,12 +5394,42 @@ static void HSRegisterDefaults(void) {
     self.title = title.length ? title : (host ?: NSLocalizedString(@"网页", nil));
 }
 - (void)closeTapped {
-    [self dismissViewControllerAnimated:YES completion:^{
-        [self.shell sheetDidDismiss];
-    }];
+    // Flush the popup page (save hook + localStorage marker) before
+    // dismissing; its data store is the profile's persistent store.
+    NSString *js = @"(function(){try{window.dispatchEvent("
+        @"new CustomEvent('htmlshell:save'));}catch(e){}"
+        @"try{var ae=document.activeElement;if(ae&&ae.blur)ae.blur();}catch(e){}"
+        @"try{var k='__htmlshell_flush__';localStorage.setItem(k,String(Date.now()));"
+        @"localStorage.removeItem(k);}catch(e){}return 1;})()";
+    __weak typeof(self) weakSelf = self;
+    __block BOOL dismissed = NO;
+    void (^dismiss)(void) = ^{
+        if (dismissed) return;
+        dismissed = YES;
+        [weakSelf dismissViewControllerAnimated:YES completion:^{
+            [weakSelf.shell sheetDidDismiss];
+        }];
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), dismiss);
+    [self.webView evaluateJavaScript:js
+                   completionHandler:^(id result, NSError *error) { dismiss(); }];
 }
-- (void)backTapped { [self.webView goBack]; }
-- (void)forwardTapped { [self.webView goForward]; }
+- (void)backTapped {
+    if (self.webView.canGoBack) [self.webView goBack];
+    else [self closeTapped]; // no history: Back exits the popup
+}
+- (void)forwardTapped {
+    if (self.webView.canGoForward) {
+        [self.webView goForward];
+    } else {
+        self.navigationItem.prompt = NSLocalizedString(@"没有可前进的页面", nil);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            self.navigationItem.prompt = nil;
+        });
+    }
+}
 - (void)reloadTapped { [self.webView reload]; }
 - (void)shareTapped {
     NSURL *url = self.webView.URL;
@@ -4994,6 +5704,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSMutableDictionary *stats = [NSMutableDictionary dictionary];
         for (NSDictionary *p in profiles) {
+            if (![p[@"id"] isKindOfClass:NSString.class]) continue;
             stats[p[@"id"]] = [self.shell directoryStatsForProfileID:p[@"id"]];
         }
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -5043,12 +5754,27 @@ static UILabel *HSSectionTitle(NSString *title) {
             stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
         NSMutableDictionary *p = [self.shell createProfileWithName:
                                   name.length ? name : suggested];
+        if (!p) {
+            [self.shell showAlertWithTitle:NSLocalizedString(@"新建配置失败", nil)
+                                   message:NSLocalizedString(@"配置目录创建失败，请检查剩余空间后重试。原有配置与数据未受影响。", nil)];
+            [self.tableView reloadData];
+            return;
+        }
         [self dismissViewControllerAnimated:YES completion:^{
             [self.shell switchToProfileID:p[@"id"]];
             [self.shell sheetDidDismiss];
         }];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+- (NSDictionary *)profileAtIndexPath:(NSIndexPath *)indexPath {
+    NSArray<NSDictionary *> *visible = [self visibleProfiles];
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)visible.count) {
+        HSLog(NSLocalizedString(@"配置列表行索引越界 row=%ld count=%lu，已忽略", nil),
+              (long)indexPath.row, (unsigned long)visible.count);
+        return nil;
+    }
+    return visible[indexPath.row];
 }
 - (NSInteger)tableView:(UITableView *)tableView
     numberOfRowsInSection:(NSInteger)section {
@@ -5062,7 +5788,8 @@ static UILabel *HSSectionTitle(NSString *title) {
         cell = [[ProfileCell alloc] initWithStyle:UITableViewCellStyleDefault
                                   reuseIdentifier:reuse];
     }
-    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    NSDictionary *p = [self profileAtIndexPath:indexPath];
+    if (!p) return cell;
     BOOL isCurrent = [p[@"id"] isEqualToString:self.shell.currentProfileID];
     static NSArray<UIColor *> *palette;
     static dispatch_once_t once;
@@ -5071,6 +5798,7 @@ static UILabel *HSSectionTitle(NSString *title) {
                     HSColor(@"A0D8FF"), HSColor(@"FFCDA5"), HSColor(@"8CE0C4")];
     });
     NSInteger index = (NSInteger)[self.shell.profiles indexOfObject:(NSMutableDictionary *)p];
+    if (index == NSNotFound || index < 0) index = indexPath.row;
     cell.avatar.backgroundColor = palette[index % (NSInteger)palette.count];
     NSString *name = p[@"name"] ?: NSLocalizedString(@"配置", nil);
     cell.avatarLabel.text = name.length ? [name substringToIndex:1] : NSLocalizedString(@"配", nil);
@@ -5107,7 +5835,8 @@ static UILabel *HSSectionTitle(NSString *title) {
 }
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    NSDictionary *p = [self profileAtIndexPath:indexPath];
+    if (!p) return;
     [self dismissViewControllerAnimated:YES completion:^{
         [self.shell switchToProfileID:p[@"id"]];
         [self.shell sheetDidDismiss];
@@ -5115,7 +5844,8 @@ static UILabel *HSSectionTitle(NSString *title) {
 }
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
     trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
-    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    NSDictionary *p = [self profileAtIndexPath:indexPath];
+    if (!p) return nil;
     UIContextualAction *rename = [UIContextualAction
         contextualActionWithStyle:UIContextualActionStyleNormal title:NSLocalizedString(@"重命名", nil)
         handler:^(UIContextualAction *action, UIView *sourceView,
@@ -5141,7 +5871,8 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
                                         point:(CGPoint)point {
-    NSDictionary *p = [self visibleProfiles][indexPath.row];
+    NSDictionary *p = [self profileAtIndexPath:indexPath];
+    if (!p) return nil;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
         previewProvider:nil
         actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
@@ -5227,8 +5958,10 @@ static UILabel *HSSectionTitle(NSString *title) {
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"删除", nil)
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *a) {
-        [self.shell deleteProfile:profile];
-        [self refreshStats];
+        [self.shell deleteProfile:profile completion:^{
+            [self refreshStats];
+            [self.tableView reloadData];
+        }];
         [self.tableView reloadData];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -5994,9 +6727,9 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.previewCapsule.layer.borderColor =
         HSGlassBorder().CGColor;
     NSArray<NSString *> *previewIcons = @[@"chevron.left", @"chevron.right",
-        @"arrow.clockwise", @"square.and.arrow.down", @"square.on.square",
-        @"gearshape.fill"];
-    for (NSInteger i = 0; i < 6; i++) {
+        @"arrow.clockwise", @"house.fill", @"square.and.arrow.down",
+        @"square.on.square", @"gearshape.fill"];
+    for (NSInteger i = 0; i < 7; i++) {
         UIImageView *icon = [[UIImageView alloc] initWithImage:
             HSSymbol(previewIcons[i], 13, HSTextPrimary())];
         icon.tag = 400 + i;
@@ -6243,7 +6976,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     [content addSubview:card5];
     NSString *version = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
     UILabel *about = HSLabel([NSString stringWithFormat:
-        NSLocalizedString(@"HTML空壳 %@ · 当前配置「%@」\n空壳不预打包，导入即全解析；多开配置单独存储。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app", nil),
+        NSLocalizedString(@"星坞 %@ · HTML 运行空壳\n当前配置「%@」\n星坞不预打包，导入即全解析；多开配置单独存储。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app", nil),
         version, self.shell.currentProfile[@"name"]],
         13, UIFontWeightRegular, HSTextSecondary());
     CGSize aboutSize = [about sizeThatFits:CGSizeMake(w - 32, CGFLOAT_MAX)];
@@ -6295,15 +7028,15 @@ static UILabel *HSSectionTitle(NSString *title) {
         : (mode == 2 ? 0.18 : (mode == 1 ? [defaults doubleForKey:kDockIdleOpacity] : 1));
     self.previewHandle.hidden = self.previewExpanded;
     CGFloat capsuleW = size == 0 ? 38 : (size == 2 ? 48 : 43);
-    CGFloat capsuleH = 108;
+    CGFloat capsuleH = 112;
     CGFloat capsuleX = left ? 8 : frameW - 8 - capsuleW;
     CGFloat capsuleY = MAX(6, MIN(frameH - 6 - capsuleH, centerY - capsuleH / 2));
     self.previewCapsule.frame = CGRectMake(capsuleX, capsuleY, capsuleW, capsuleH);
     self.previewCapsule.layer.cornerRadius = capsuleW / 2;
     self.previewCapsule.hidden = !self.previewExpanded;
-    for (NSInteger i = 0; i < 6; i++) {
+    for (NSInteger i = 0; i < 7; i++) {
         UIView *icon = [self.previewCapsule viewWithTag:400 + i];
-        icon.frame = CGRectMake(0, 4 + i * 17, capsuleW, 16);
+        icon.frame = CGRectMake(0, 3 + i * 15, capsuleW, 15);
     }
 }
 - (void)previewTapped {
@@ -6488,7 +7221,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)refresh {
     NSString *version = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
     _textView.text = [NSString stringWithFormat:
-        NSLocalizedString(@"HTML空壳 %@ 操作日志（最近在最下面）\n%@", nil),
+        NSLocalizedString(@"星坞 %@ 操作日志（最近在最下面）\n%@", nil),
         version ?: @"?", HSRecentLogText()];
     [_textView scrollRangeToVisible:NSMakeRange(_textView.text.length, 0)];
 }
@@ -6730,6 +7463,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 @end
 
 int main(int argc, char *argv[]) {
+    HSInstallCrashHandlers();
     @autoreleasepool {
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(AppDelegate.class));
     }

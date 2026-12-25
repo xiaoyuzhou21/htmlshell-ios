@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Localization self-check for HTML Shell (no Xcode needed).
+"""Localization self-check for 星坞 StarDock (no Xcode needed).
 
 Verifies, for zh-Hans + en:
   * every NSLocalizedString key in main.m exists in both
@@ -72,8 +72,24 @@ for lang in ('zh-Hans', 'en'):
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 check(info.get('CFBundleLocalizations') == ['zh-Hans', 'en'],
       'Info.plist: CFBundleLocalizations = [zh-Hans, en]')
-check(info.get('CFBundleDevelopmentRegion') == 'en',
-      'Info.plist: CFBundleDevelopmentRegion = en (fallback language)')
+check(info.get('CFBundleDevelopmentRegion') == 'zh-Hans',
+      'Info.plist: CFBundleDevelopmentRegion = zh-Hans (Chinese default/fallback)')
+check(info.get('CFBundleShortVersionString') == '3.2.3'
+      and info.get('CFBundleVersion') == '323',
+      'Info.plist: version 3.2.3 (323)')
+check(info.get('CFBundleDisplayName') == '星坞'
+      and info.get('CFBundleName') == '星坞'
+      and info.get('CFBundleIdentifier') == 'com.mystar.htmlshell',
+      'Info.plist: base display/bundle name 星坞 (Chinese), Bundle ID unchanged')
+# Chinese-default policy must be enforced in native code, not only by
+# bundle fallback (a ja-primary/en-secondary device must get Chinese).
+check('HSAppLanguage' in main
+      and '[primary.lowercaseString hasPrefix:@"en"]' in main
+      and '? @"en" : @"zh-Hans"' in main,
+      'main.m: HSAppLanguage en* -> en, everything else -> zh-Hans')
+check('NSString *guideLang = HSAppLanguage();' in main
+      and 'preferredLocalizations.firstObject' not in main,
+      'main.m: guide language injected from HSAppLanguage')
 usage = sorted(k for k in info if k.endswith('UsageDescription'))
 info_tables = {lang: parse_strings(ROOT / f'{lang}.lproj' / 'InfoPlist.strings')
                for lang in ('zh-Hans', 'en')}
@@ -82,6 +98,18 @@ check(set(info_tables['zh-Hans']) == set(info_tables['en']),
 for lang, table in info_tables.items():
     check(all(k in table for k in usage) and 'CFBundleDisplayName' in table,
           f'{lang} InfoPlist.strings: display name + all {len(usage)} usage descriptions')
+check(info_tables['zh-Hans'].get('CFBundleDisplayName') == '星坞'
+      and info_tables['zh-Hans'].get('CFBundleName') == '星坞',
+      'zh-Hans InfoPlist.strings: CFBundleDisplayName/CFBundleName = 星坞')
+check(info_tables['en'].get('CFBundleDisplayName') == 'StarDock'
+      and info_tables['en'].get('CFBundleName') == 'StarDock',
+      'en InfoPlist.strings: CFBundleDisplayName/CFBundleName = StarDock')
+zh_loc = tables['zh-Hans']; en_loc = tables['en']
+check(zh_loc.get('星坞') == '星坞' and en_loc.get('星坞') == 'StarDock',
+      'Localizable.strings: app name 星坞 / StarDock')
+check(any('HTML 运行空壳' in k for k in zh_loc)
+      and any('HTML runner shell' in v for v in en_loc.values()),
+      'About subtitle: HTML 运行空壳 / HTML runner shell')
 
 guide = (ROOT / 'www' / 'index.html').read_text(encoding='utf-8')
 used = set(re.findall(r'data-i18n(?:-html|-aria)?="(\w+)"', guide))
@@ -97,6 +125,13 @@ check(used <= tables_js['zh'],
       f'(missing={sorted(used - tables_js["zh"])})')
 check('{{SHELL_LANG}}' in guide and 'navigator.language' in guide,
       'guide page: native language injection + navigator.language fallback')
+check("appName: '星坞'" in guide and "appName: 'StarDock'" in guide
+      and "tagline: 'HTML 运行空壳'" in guide
+      and "tagline: 'HTML runner shell'" in guide,
+      'guide page: title 星坞/StarDock + tagline HTML 运行空壳/HTML runner shell')
+check("navigator.language || 'zh-CN'" in guide
+      and 'var T = /^en/i.test(lang) ? STRINGS.en : STRINGS.zh;' in guide,
+      'guide page: en* -> English, everything else -> Chinese (default)')
 
 print('\nALL LOCALIZATION CHECKS OK' if not failures
       else f'\n{len(failures)} FAILURE(S)')

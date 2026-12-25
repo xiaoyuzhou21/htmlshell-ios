@@ -1,5 +1,7 @@
-/* HTML Shell — Info.plist 简体中文。__DISPLAY_NAME_ZH__ 由 build.sh 替换。 */
-"CFBundleDisplayName" = "__DISPLAY_NAME_ZH__";
+/* 星坞 StarDock — Info.plist 简体中文（默认/回退语言）。
+   桌面显示名「星坞」；分身构建时 build.sh 把「星坞」替换为带序号名。 */
+"CFBundleDisplayName" = "星坞";
+"CFBundleName" = "星坞";
 "NSCameraUsageDescription" = "网页请求使用摄像头时申请权限（例如扫码、拍照上传）";
 "NSLocalNetworkUsageDescription" = "网页请求访问局域网设备或本地开发服务器时申请权限";
 "NSLocationWhenInUseUsageDescription" = "网页请求定位时申请权限（例如地图、打卡）。只在你允许后、网页使用期间提供";
@@ -7,7 +9,7 @@
 "NSMotionUsageDescription" = "网页请求动作与方向传感器时申请权限（例如体感、水平仪类页面）";
 "NSPhotoLibraryAddUsageDescription" = "网页请求把图片保存到相册时申请权限";
 "NSPhotoLibraryUsageDescription" = "网页请求从相册选图/选文件时申请权限（例如上传头像）";
-"HTML Document" = "HTML 文档";
-"ZIP Archive" = "ZIP 压缩包";
-"Folder" = "文件夹";
-"HTML空壳配置备份包" = "HTML空壳配置备份包";
+"HTML 文档" = "HTML 文档";
+"ZIP 压缩包" = "ZIP 压缩包";
+"文件夹" = "文件夹";
+"星坞配置备份包" = "星坞配置备份包";

@@ -28,4 +28,6 @@ if [ -n "$FIXTURES" ] && [ -d "$FIXTURES" ]; then
   fi
 fi
 python3 tools/check_localizations.py
+python3 tests/test_language_policy.py
+python3 tools/check_dock_and_data.py
 echo "ALL TESTS OK"

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title data-i18n="appName">HTML空壳</title>
+<title data-i18n="appName">星坞</title>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html,body { min-height:100%; }
@@ -20,6 +20,7 @@
   @keyframes floaty { from { transform:translateY(-4px);} to { transform:translateY(4px);} }
   @media (prefers-reduced-motion: reduce) { .star { animation:none; } }
   h1 { font-size:30px; font-weight:700; line-height:36px; margin-top:18px; letter-spacing:.04em; }
+  .tagline { color:#8ce0c4; font-size:14px; font-weight:600; letter-spacing:.14em; margin-top:6px; }
   .sub { color:#b9c0d8; font-size:15px; line-height:21px; text-align:center; margin-top:8px; }
   .pill {
     margin-top:16px; height:30px; padding:0 14px; border-radius:15px; cursor:pointer;
@@ -36,6 +37,7 @@
     display:flex; align-items:center; justify-content:center; gap:8px;
   }
   .big:active { transform:scale(.985); }
+  #importBtn { margin-top:12px; }
   .big svg { width:20px; height:20px; }
   .row { display:flex; gap:12px; width:100%; margin-top:12px; }
   .ghost {
@@ -110,8 +112,9 @@
       <rect x="33" y="64" width="34" height="8" rx="4" fill="#8ce0c4"/>
       <polygon points="58,70 70,70 74,88 62,89" fill="#70cdb0"/>
     </svg>
-    <h1 data-i18n="appName">HTML空壳</h1>
-    <p class="sub" data-i18n-html="sub">空壳默认是空的，不用预先打包。<br>导入你的 HTML，立即全解析加载。</p>
+    <h1 data-i18n="appName">星坞</h1>
+    <p class="tagline" data-i18n="tagline">HTML 运行空壳</p>
+    <p class="sub" data-i18n-html="sub">星坞默认是空的，不用预先打包。<br>导入你的 HTML，立即全解析加载。</p>
     <button class="pill" onclick="shell('profiles')" aria-label="当前配置，点按打开配置列表" data-i18n-aria="pillAria">
       <svg viewBox="0 0 24 24" fill="none" stroke="#8ce0c4" stroke-width="2">
         <rect x="8" y="8" width="12" height="12" rx="2.5"/>
@@ -121,7 +124,14 @@
     </button>
   </div>
   <div class="right">
-    <button class="big" onclick="shell('importFile')">
+    <button class="big" id="resumeBtn" style="display:none" onclick="shell('resume')">
+      <svg viewBox="0 0 24 24" fill="none" stroke="#4a3503" stroke-width="2.2"
+           stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 12l7-7 7 7"/><path d="M7 10v9h10v-9"/>
+      </svg>
+      <span data-i18n="resume">打开当前站点（回到上次页面）</span>
+    </button>
+    <button class="big" id="importBtn" onclick="shell('importFile')">
       <svg viewBox="0 0 24 24" fill="none" stroke="#4a3503" stroke-width="2.2"
            stroke-linecap="round" stroke-linejoin="round">
         <path d="M12 3v11"/><path d="M7 10l5 5 5-5"/>
@@ -165,28 +175,31 @@
         <h2 data-i18n="card2Title">多开 · 单独存储</h2>
         <ul>
           <li data-i18n-html="card2Li1">每个配置<b>单独存储</b>：独立目录、独立 localStorage / cookie / 缓存，互不串数据。</li>
-          <li data-i18n-html="card2Li2">点侧边<b>星星把手</b>展开后退 / 前进 / 刷新 / 导入 / 多开 / 设置；静置会自动淡出贴边，轻点边缘唤出。</li>
+          <li data-i18n-html="card2Li2">点侧边<b>星星把手</b>展开返回 / 前进 / 刷新 / 主页 / 导入 / 多开 / 设置；「返回」是网页后退，「主页」退出到本页且不丢数据；静置会自动淡出贴边，轻点边缘唤出。</li>
           <li data-i18n-html="card2Li3">也能从其他 App 分享 .html/.zip 进来，或在「文件」App 把站点拖进 Documents。</li>
         </ul>
       </div>
     </div>
-    <p class="hint" data-i18n="hint">按键太挡？在星星坞的「设置」里可调大小、透明度、停靠位置与显隐模式。</p>
+    <p class="hint" data-i18n="hint">按键太挡？在星坞的「设置」里可调大小、透明度、停靠位置与显隐模式。</p>
   </div>
 </div>
 <script>
 var SHELL_TOKEN="{{SHELL_TOKEN}}";
 var SHELL_LANG="{{SHELL_LANG}}";
-  // Bilingual guide page (zh-Hans / English). Native injects the bundle's
-  // preferred localization as SHELL_LANG; outside the app (placeholder
-  // unreplaced) fall back to navigator.language. Chinese -> Chinese,
-  // everything else -> English, matching the native side.
+  // Bilingual guide page (zh-Hans / English), Chinese by default.
+  // Native injects the policy language as SHELL_LANG; outside the app
+  // (placeholder unreplaced) fall back to navigator.language.
+  // English only for en*, everything else -> Chinese, matching native.
   var STRINGS = {
     zh: {
-      appName: 'HTML空壳',
-      sub: '空壳默认是空的，不用预先打包。<br>导入你的 HTML，立即全解析加载。',
+      appName: '星坞',
+      tagline: 'HTML 运行空壳',
+      sub: '星坞默认是空的，不用预先打包。<br>导入你的 HTML，立即全解析加载。',
       pillAria: '当前配置，点按打开配置列表',
       currentPrefix: '当前配置：',
       storageSuffix: ' · 单独存储',
+      resume: '打开当前站点（回到上次页面）',
+      subHome: '已回到主页。站点与数据都保留，点下面继续，或导入新站点。',
       importBig: '导入 HTML / ZIP',
       importFolder: '导入文件夹',
       profiles: '多开配置',
@@ -199,17 +212,20 @@ var SHELL_LANG="{{SHELL_LANG}}";
       card1Li3: '<b>单个 HTML / 链接 / 剪贴板</b>：不用电脑也能换站点；导入前会确认覆盖，并保留上一版可恢复。',
       card2Title: '多开 · 单独存储',
       card2Li1: '每个配置<b>单独存储</b>：独立目录、独立 localStorage / cookie / 缓存，互不串数据。',
-      card2Li2: '点侧边<b>星星把手</b>展开后退 / 前进 / 刷新 / 导入 / 多开 / 设置；静置会自动淡出贴边，轻点边缘唤出。',
+      card2Li2: '点侧边<b>星星把手</b>展开返回 / 前进 / 刷新 / 主页 / 导入 / 多开 / 设置；「返回」是网页后退，「主页」退出到本页且不丢数据；静置会自动淡出贴边，轻点边缘唤出。',
       card2Li3: '也能从其他 App 分享 .html/.zip 进来，或在「文件」App 把站点拖进 Documents。',
-      hint: '按键太挡？在星星坞的「设置」里可调大小、透明度、停靠位置与显隐模式。',
-      alertOutside: '请在 HTML空壳 App 内点导入'
+      hint: '按键太挡？在星坞的「设置」里可调大小、透明度、停靠位置与显隐模式。',
+      alertOutside: '请在 星坞 App 内点导入'
     },
     en: {
-      appName: 'HTML Shell',
-      sub: 'The shell starts empty — nothing to pre-pack.<br>Import your HTML and it loads fully parsed, right away.',
+      appName: 'StarDock',
+      tagline: 'HTML runner shell',
+      sub: 'StarDock starts empty — nothing to pre-pack.<br>Import your HTML and it loads fully parsed, right away.',
       pillAria: 'Current profile. Tap to open the profiles list',
       currentPrefix: 'Current profile: ',
       storageSuffix: ' · separate storage',
+      resume: 'Open Current Site (Back to Last Page)',
+      subHome: 'You are back Home. Your site and data are kept — continue below, or import a new site.',
       importBig: 'Import HTML / ZIP',
       importFolder: 'Import Folder',
       profiles: 'Profiles',
@@ -222,15 +238,15 @@ var SHELL_LANG="{{SHELL_LANG}}";
       card1Li3: '<b>Single HTML / link / clipboard</b>: swap sites without a computer; overwrites ask first and keep the previous version for restore.',
       card2Title: 'Profiles · Separate Storage',
       card2Li1: 'Each profile has <b>separate storage</b>: its own folder, localStorage, cookies and cache — no data leaks between profiles.',
-      card2Li2: 'Tap the <b>star handle</b> at the edge to expand Back / Forward / Reload / Import / Profiles / Settings; it fades to the edge when idle — tap the edge to wake it.',
+      card2Li2: 'Tap the <b>star handle</b> at the edge to expand Back / Forward / Reload / Home / Import / Profiles / Settings; Back goes back in web history, Home exits to this page without losing data; it fades to the edge when idle — tap the edge to wake it.',
       card2Li3: 'You can also share .html/.zip in from other apps, or drop a site into Documents in the Files app.',
-      hint: 'Keys in the way? Adjust size, opacity, dock position and visibility mode in Star Dock Settings.',
-      alertOutside: 'Please tap Import inside the HTML Shell app'
+      hint: 'Keys in the way? Adjust size, opacity, dock position and visibility mode in StarDock Settings.',
+      alertOutside: 'Please tap Import inside the StarDock app'
     }
   };
   var lang = (SHELL_LANG && SHELL_LANG.indexOf('{{') !== 0)
-    ? SHELL_LANG : (navigator.language || 'en');
-  var T = /^zh/i.test(lang) ? STRINGS.zh : STRINGS.en;
+    ? SHELL_LANG : (navigator.language || 'zh-CN');
+  var T = /^en/i.test(lang) ? STRINGS.en : STRINGS.zh;
   document.documentElement.lang = (T === STRINGS.zh) ? 'zh-CN' : 'en';
   document.title = T.appName;
   function applyI18n() {
@@ -248,6 +264,13 @@ var SHELL_LANG="{{SHELL_LANG}}";
         nodes[i].setAttribute('aria-label', T[nodes[i].getAttribute('data-i18n-aria')]);
   }
   applyI18n();
+  // Exited-to-home with an existing site: offer resume, swap the sub.
+  var SHELL_HAS_SITE = "{{HAS_SITE}}";
+  if (SHELL_HAS_SITE === '1') {
+    document.getElementById('resumeBtn').style.display = 'flex';
+    var sub = document.querySelector('.sub');
+    if (sub) sub.textContent = T.subHome;
+  }
   function shell(action) {
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.shell) {
       window.webkit.messageHandlers.shell.postMessage({action: action, token: SHELL_TOKEN});
