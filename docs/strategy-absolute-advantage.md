@@ -18,7 +18,6 @@ Noncommercial 1.0.0），商业使用须书面授权。
 - 第 2 条兼容可靠先于第 3 条能力扩充，但 API 格式骨架同步冻结。
 - 第 5 条 AI 闭环是供给侧发动机；第 4 条联机是护城河与留存，
   不是增长引擎（要求同场两人，天然低频）。
-- 第 7 条换证不可逆，等触发条件与用户拍板；预备动作现在做。
 
 ## 第 1 条 分享零门槛（已落地 v3.15.0）
 
@@ -85,17 +84,13 @@ Vite/React/Vue/Three 真实构建产物、大包低内存断网后台崩溃恢�
 
 先做 10 个旗舰（5 多人派对 + 3 高频工具 + 2 原生能力展示），
 不追求数量；联邦式目录任何人托管精选源、用户订阅，官方只做
-审核推荐安全标记；创作者分成/悬赏/数据反馈等触发条件；
+审核推荐安全标记；
 加密水印不压过传播意愿。指标：旗舰转发率 ≥5%、新用户首日
 旗舰占比 >50%。详见 [flagship-federation.md](flagship-federation.md)。
 
-## 第 7 条 许可证为成为标准服务（待用户拍板，先不改）
+## 第 7 条 许可证
 
-现行 PolyForm Noncommercial 不变。方案对比（维持非商业 /
-运行时格式 SDK 开放+品牌服务保留 / 双轨分阶段）与不可逆点、
-拍板问题见 [license-strategy.md](license-strategy.md)。
-专家推荐双轨分阶段（格式+SDK 宽松许可、App 本体非商业），
-**仅为推荐，用户拍板前不动 LICENSE/Topics/文案**。
+现行 PolyForm Noncommercial 不变。
 
 ## 决策门
 
@@ -111,6 +106,5 @@ standard (landed); (6) ten flagship apps + federated catalogs;
 test set; (3) versioned StarDock API with auditable per-app
 permissions; (4) LAN multiplayer as social network effect;
 (5) AI creation loop via Skill/MCP/CLI making .stardock the
-default delivery format; (7) licensing options for becoming a
-standard — decision reserved to the author, current PolyForm
-Noncommercial unchanged.
+default delivery format; (7) current PolyForm
+Noncommercial license unchanged.

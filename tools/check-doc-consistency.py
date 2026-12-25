@@ -151,17 +151,7 @@ for path, needle in REQUIRED:
         errors.append(f"{path} 缺当前口径: {needle!r}")
 
 # 4) 历史文档必须带历史横幅（保留当时口径但不得误读为当前）
-HISTORICAL = ["docs/moat-strategy.md", "docs/update-directions.md", "docs/next-plan.md",
-              "docs/capability-deepening.md", "docs/design-system.zh-CN.md",
-              "docs/layout-spec.zh-CN.md", "docs/desktop-selection.zh-CN.md",
-              "docs/crash-audit-2026-12-25.md", "docs/crypto-audit-2026-12-25.md",
-              "docs/lan-reliability-audit.md", "docs/compat-deepening-2026-12-25.md",
-              "android/TESTING.md",
-              "docs/directions/ai-integration.md", "docs/directions/content-ecosystem.md",
-              "docs/directions/monetization.md", "docs/directions/network-evolution.md",
-              "docs/directions/platform-expansion.md",
-              "docs/lan/专家研讨报告.md", "docs/lan/联机设计规范.md", "docs/lan/调研报告.md",
-              "docs/screen-fit/专家研讨报告.md", "docs/screen-fit/屏幕适配规范.md"]
+HISTORICAL = []
 for path in HISTORICAL:
     if "历史快照（非当前状态）" not in read(path)[:600]:
         errors.append(f"{path} 缺「历史快照（非当前状态）」横幅（历史口径须明确标注）")

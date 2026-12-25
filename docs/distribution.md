@@ -38,9 +38,5 @@ Keystore 与口令须多处离线备份：丢失将无法发布同签名更新�
 | F-Droid 官方 | 需完全自由软件构建链（fastlane 元数据、无专有依赖），审核周期长 | 待办（先 IzzyOnDroid） |
 | Homebrew tap（Mac） | 建 `homebrew-stardock` 仓库写 cask，指向 Release DMG | 待办（电脑版稳定后） |
 | Scoop（Windows） | 建 bucket 仓库写 manifest，指向 Release EXE | 待办（电脑版稳定后） |
-| App Store | Apple 开发者账号 $99/年 | 远期，收入覆盖后再考虑 |
 
-## 传播与收入顺序（建议）
 
-打赏（GitHub Sponsors / 爱发电）→ 内容包（示例站/模板）→ 赚够 $99 再考虑上架。
-先把免费渠道与口碑做起来，不急于收费墙。

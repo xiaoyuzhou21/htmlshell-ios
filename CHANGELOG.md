@@ -4,7 +4,7 @@
 
 - 分享零门槛：分享链接「立即玩（免安装）」浏览器内下载解包沙箱运行（镜像优先、加密包引导装 App、联机件单人试玩标注、用时显示），装了星坞深链导入保存进度；PWA `?id=/?url=` 打开即玩，60 秒标准实测见 docs/share-card.md
 - 战略七条路线图入仓 docs/strategy-absolute-advantage.md；兼容公开测试集 81 项/12 类目、StarDock API 版本化规范与权限审计设计、LAN 社交路线与邀请协议、AI 创作闭环 CLI+MCP 雏形、旗舰 10 名单与联邦目录协议
-- 许可证只做方案对比（docs/license-strategy.md），现行 PolyForm Noncommercial 不变，变更待用户拍板
+- 现行 PolyForm Noncommercial 不变
 - 未验证：真机微信/Safari 分享试玩手感待实测
 
 ## v3.14.2 — 权限缺口与文档清漂移 (iOS 3.14.2 + Android 1.12.2 + 桌面 1.6.1)

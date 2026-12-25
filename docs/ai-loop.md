@@ -73,7 +73,7 @@
 
 单独生成 manifest 用 `stardock-cli manifest <路径> [--write]`。
 源文件夹不被修改（`--write` 除外）。普通包默认不加密、不设限；
-加密仅官方精选/付费场景，见 [package-encryption.md](package-encryption.md)。
+加密仅官方精选场景，见 [package-encryption.md](package-encryption.md)。
 
 ## ⑤ 二维码手机预览：真机验收不可跳过
 

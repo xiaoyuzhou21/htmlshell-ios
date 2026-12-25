@@ -5,10 +5,10 @@
 
 ## 口径 / Scope
 
-**只有上架官方精选的包才启用加密**（作者自愿的付费分发同理）。
+**只有上架官方精选的包才启用加密**（作者自愿的加密分发同理）。
 普通自用/分享包**默认不加密、不设限**：工具默认打包明文，
 裸 HTML / 普通 ZIP 照常导入运行，行为与加密功能出现前完全一致。
-加密是给精选/付费内容提高盗用成本、让泄露可溯源的工具，
+加密是给精选内容提高盗用成本、让泄露可溯源的工具，
 不是给普通分享加的锁。
 
 **Encryption is only for packages listed in the official curated
@@ -134,7 +134,7 @@ licenseSecret（32B 随机）只存在于单独交付的 .key 文件，永不进
 # 普通包（默认，不加密）：自用/分享走这条
 tools/pack-stardock my-app -o my-app.stardock --provenance author=小明
 
-# 官方精选/付费：每位接收者单独打包一份（唯一指纹+水印+钥匙）
+# 官方精选：每位接收者单独打包一份（唯一指纹+水印+钥匙）
 tools/pack-stardock my-app -o my-app-张三.stardock --encrypt \
     --key-out my-app-张三.key --provenance author=小明
 # 绑定接收者设备（指纹由星坞 App 提供给用户转交作者）
