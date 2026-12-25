@@ -1,0 +1,37 @@
+# Build the unsigned IPA on GitHub Actions (no Mac needed).
+# Signing is intentionally NOT done here — sign locally / on-device
+# with your own certificate. Never put signing material in the repo.
+name: Build iOS unsigned IPA
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/build-ios.yml'
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld zip python3-pip zlib1g-dev
+          pip3 install --break-system-packages Pillow || pip3 install Pillow
+          # ld64.lld is the Mach-O flavour of lld; provide the name if absent
+          command -v ld64.lld || sudo ln -s "$(command -v ld.lld)" /usr/local/bin/ld64.lld
+      - name: Fetch iPhoneOS SDK (theos sdks, sparse)
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/theos/sdks.git /tmp/theos-sdks
+          cd /tmp/theos-sdks && git sparse-checkout set iPhoneOS16.5.sdk
+      - name: Run iOS unit tests
+        working-directory: ios
+        run: ./tests/run_tests.sh
+      - name: Build unsigned IPA
+        working-directory: ios
+        run: SDK=/tmp/theos-sdks/iPhoneOS16.5.sdk ./build.sh HTMLShell-3.1-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HTMLShell-3.1-unsigned
+          path: ios/HTMLShell-3.1-unsigned.ipa
