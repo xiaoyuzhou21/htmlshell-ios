@@ -21,6 +21,7 @@ Run from the source root:
     python3 tools/check_lan.py
 """
 import plistlib
+import os
 import re
 import shutil
 import subprocess
@@ -337,17 +338,17 @@ int main(void) {
     phex("hkdf1", okm, 42);
     uint8_t key[32] = {0}, nonce[12] = {0}, pt[16] = {0};
     uint8_t ct[16], tag[16], back[16];
-    int ok = hslan_aes256_gcm(key, nonce, pt, 16, NULL, 0,
+    int ok = hs_gcm_aes256_gcm(key, nonce, pt, 16, NULL, 0,
                               ct, tag, 1);
     printf("gcm0ok=%d\n", ok);
     phex("gcm0ct", ct, 16);
     phex("gcm0tag", tag, 16);
-    ok = hslan_aes256_gcm(key, nonce, ct, 16, NULL, 0,
+    ok = hs_gcm_aes256_gcm(key, nonce, ct, 16, NULL, 0,
                           back, tag, 0);
     printf("gcm0open=%d zero=%d\n", ok,
            memcmp(back, pt, 16) == 0);
     tag[0] ^= 1;
-    ok = hslan_aes256_gcm(key, nonce, ct, 16, NULL, 0,
+    ok = hs_gcm_aes256_gcm(key, nonce, ct, 16, NULL, 0,
                           back, tag, 0);
     printf("gcm0tamper_rejected=%d\n", !ok);
     uint8_t k2[32], n2[12], p2[64], aad[20], c2[64], t2[16];
@@ -358,7 +359,7 @@ int main(void) {
                      "534f7da2e4c303d8a318a721c3c0c95956809532"
                      "fcf0e2449a6b525b16aedf5aa0de657ba637b39", p2);
     unhex("feedfacedeadbeeffeedfacedeadbeefabaddad2", aad);
-    ok = hslan_aes256_gcm(k2, n2, p2, plen, aad, 20, c2, t2, 1);
+    ok = hs_gcm_aes256_gcm(k2, n2, p2, plen, aad, 20, c2, t2, 1);
     printf("gcmAADok=%d plen=%d\n", ok, plen);
     phex("gcmAADct", c2, plen);
     phex("gcmAADtag", t2, 16);
@@ -381,7 +382,7 @@ int main(void) {
     for (int i = 0; i < 12; i++) fnonce[i] = (uint8_t)i;
     const char *fpt = "{\"t\":\"msg\",\"data\":\"hi\"}";
     uint8_t fct[64], ftag[16];
-    ok = hslan_aes256_gcm(c2h, fnonce, (const uint8_t *)fpt,
+    ok = hs_gcm_aes256_gcm(c2h, fnonce, (const uint8_t *)fpt,
                           strlen(fpt),
                           (const uint8_t *)"stardock-lan-v2", 15,
                           fct, ftag, 1);
@@ -430,7 +431,14 @@ int main(void) {
     with tempfile.TemporaryDirectory() as tmp:
         src_path = Path(tmp) / 'kat.c'
         bin_path = Path(tmp) / 'kat'
-        src_path.write_text(shim + core_match.group(1) + kat_main)
+        gcm_h = (Path(__file__).resolve().parent.parent
+                 / 'HSGCMCore.h').read_text(encoding='utf-8')
+        gcm_match = re.search(
+            r'// HSGCM-CORE-BEGIN(.*?)// HSGCM-CORE-END', gcm_h, re.S)
+        check(bool(gcm_match), 'HSGCMCore.h markers present')
+        src_path.write_text(shim + core_match.group(1)
+                            + (gcm_match.group(1) if gcm_match else '')
+                            + kat_main)
         build = subprocess.run(
             [cc, '-O2', '-w', '-o', str(bin_path), str(src_path),
              '-lcrypto'], capture_output=True, text=True, timeout=60)
@@ -447,6 +455,8 @@ int main(void) {
                       f'crypto KAT {key_name}')
 else:
     print('SKIP crypto KAT execution (no clang/OpenSSL headers)')
+    if os.environ.get('CI'):
+        check(False, 'crypto KAT must run in CI (install libssl-dev)')
 
 # --- JS bridge contract, executed for real under Node -------------
 node = shutil.which('node')

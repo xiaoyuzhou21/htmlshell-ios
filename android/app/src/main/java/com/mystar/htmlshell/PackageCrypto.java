@@ -321,8 +321,9 @@ final class PackageCrypto {
         try {
             byte[] salt = decodeSalt(manifest.encSalt);
             if (salt == null || salt.length < 8) return null;
-            int iterations = manifest.encIterations > 0
-                    ? manifest.encIterations : 210_000;
+            // Floor: a manifest claiming 1 iteration must not
+            // weaken passphrase derivation below the default.
+            int iterations = Math.max(manifest.encIterations, 210_000);
             PBEKeySpec spec = new PBEKeySpec(
                     passphrase.toCharArray(), salt, iterations,
                     KEY_BYTES * 8);
@@ -372,6 +373,11 @@ final class PackageCrypto {
 
         GcmStream(byte[] key, byte[] nonce, byte[] aad)
                 throws IOException {
+            if (key == null || key.length != KEY_BYTES
+                    || nonce == null
+                    || nonce.length != NONCE_BYTES) {
+                throw new IOException(ERR_KEY_INVALID);
+            }
             try {
                 ecb = Cipher.getInstance("AES/ECB/NoPadding");
                 ecb.init(Cipher.ENCRYPT_MODE,

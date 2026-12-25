@@ -1,0 +1,39 @@
+# 三端 AES-256-GCM 互验：同一向量文件 docs/crypto-test-vectors.json
+# 在 iOS 手写核心 / 安卓手写流式 GCM / 桌面 Node / tools 双后端执行，
+# 含篡改/截断/错 nonce 必须失败。SKIP 在此 job 视为失败。
+name: Crypto vectors cross-check
+on:
+  push:
+    paths:
+      - 'ios/HSLAN.m'
+      - 'ios/HSGCMCore.h'
+      - 'ios/HSPackageCrypto.m'
+      - 'android/app/src/main/java/com/mystar/htmlshell/LanProtocol.java'
+      - 'android/app/src/main/java/com/mystar/htmlshell/PackageCrypto.java'
+      - 'android/tests/CryptoVectorsTest.java'
+      - 'desktop/lan.js'
+      - 'desktop/crypto-package.js'
+      - 'desktop/test/crypto-vectors-test.js'
+      - 'tools/stardock_pkg.py'
+      - 'tools/crypto-crosscheck.py'
+      - 'docs/crypto-test-vectors.json'
+      - '.github/workflows/crypto-vectors.yml'
+  workflow_dispatch:
+jobs:
+  crosscheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libssl-dev
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run cross-platform GCM vectors (no SKIP allowed)
+        run: python3 tools/crypto-crosscheck.py --require-android

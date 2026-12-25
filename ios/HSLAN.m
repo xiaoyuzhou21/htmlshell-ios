@@ -30,6 +30,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <Security/Security.h>
 #include <CommonCrypto/CommonCryptor.h>
+#import "HSGCMCore.h"
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
 #import <CoreImage/CoreImage.h>
@@ -269,129 +270,6 @@ static void hslan_derive_keys(const uint8_t shared[32],
                       h2cKey, 32);
     memset(ikm, 0, sizeof(ikm));
 }
-// AES-256 block encryption of `blocks` 16-byte blocks (ECB).
-static int hslan_aes256_ecb_encrypt(const uint8_t key[32],
-                                    const uint8_t *in, uint8_t *out,
-                                    size_t blocks) {
-    size_t moved = 0;
-    CCCryptorStatus st = CCCrypt(kCCEncrypt, kCCAlgorithmAES,
-        kCCOptionECBMode, key, 32, NULL, in, blocks * 16,
-        out, blocks * 16, &moved);
-    return st == kCCSuccess && moved == blocks * 16;
-}
-// GHASH multiplication in GF(2^128), SP 800-38D Algorithm 1
-// (bit-reflected convention, R = 11100001 || 0^120).
-static void hslan_gf128_mul(const uint8_t x[16], const uint8_t y[16],
-                            uint8_t out[16]) {
-    uint8_t z[16] = {0};
-    uint8_t v[16];
-    memcpy(v, y, 16);
-    for (int i = 0; i < 16; i++) {
-        for (int bit = 7; bit >= 0; bit--) {
-            if ((x[i] >> bit) & 1) {
-                for (int j = 0; j < 16; j++) z[j] ^= v[j];
-            }
-            int lsb = v[15] & 1;
-            for (int j = 15; j > 0; j--)
-                v[j] = (uint8_t)((v[j] >> 1) | ((v[j - 1] & 1) << 7));
-            v[0] >>= 1;
-            if (lsb) v[0] ^= 0xe1;
-        }
-    }
-    memcpy(out, z, 16);
-}
-static void hslan_ghash(const uint8_t h[16], const uint8_t *aad,
-                        size_t aadLen, const uint8_t *ct,
-                        size_t ctLen, uint8_t out[16]) {
-    uint8_t y[16] = {0};
-    const uint8_t *parts[2] = {aad, ct};
-    size_t lens[2] = {aadLen, ctLen};
-    for (int part = 0; part < 2; part++) {
-        size_t off = 0;
-        while (off < lens[part]) {
-            size_t take = lens[part] - off < 16
-                ? lens[part] - off : 16;
-            for (size_t i = 0; i < take; i++)
-                y[i] ^= parts[part][off + i];
-            hslan_gf128_mul(y, h, y);
-            off += take;
-        }
-    }
-    uint8_t lenBlock[16] = {0};
-    uint64_t aadBits = (uint64_t)aadLen * 8;
-    uint64_t ctBits = (uint64_t)ctLen * 8;
-    for (int i = 0; i < 8; i++) {
-        lenBlock[7 - i] = (uint8_t)(aadBits >> (8 * i));
-        lenBlock[15 - i] = (uint8_t)(ctBits >> (8 * i));
-    }
-    for (int i = 0; i < 16; i++) y[i] ^= lenBlock[i];
-    hslan_gf128_mul(y, h, y);
-    memcpy(out, y, 16);
-}
-// AES-256-GCM seal/open, 12-byte nonce, 16-byte tag.
-// ct may alias pt. Returns 1 on success (open: tag verified in
-// constant time before any plaintext is released).
-static int hslan_aes256_gcm(const uint8_t key[32],
-                            const uint8_t nonce[12],
-                            const uint8_t *in, size_t len,
-                            const uint8_t *aad, size_t aadLen,
-                            uint8_t *out, uint8_t tag[16],
-                            int encrypt) {
-    size_t blocks = (len + 15) / 16;
-    // Counter blocks: J0 = nonce||1 (tag mask), data counters
-    // start at nonce||2 (inc32). One ECB batch for all of them.
-    uint8_t *counters = malloc((blocks + 1) * 16);
-    uint8_t *stream = malloc((blocks + 1) * 16);
-    if (!counters || !stream) {
-        free(counters); free(stream);
-        return 0;
-    }
-    for (size_t i = 0; i <= blocks; i++) {
-        memcpy(counters + i * 16, nonce, 12);
-        uint32_t ctr = (uint32_t)(i + 1);
-        counters[i * 16 + 12] = (uint8_t)(ctr >> 24);
-        counters[i * 16 + 13] = (uint8_t)(ctr >> 16);
-        counters[i * 16 + 14] = (uint8_t)(ctr >> 8);
-        counters[i * 16 + 15] = (uint8_t)ctr;
-    }
-    int ok = hslan_aes256_ecb_encrypt(key, counters, stream,
-                                      blocks + 1);
-    if (!ok) { free(counters); free(stream); return 0; }
-    const uint8_t *ctForTag = encrypt ? out : in;
-    if (!encrypt) {
-        // Verify first: GHASH over the received ciphertext.
-        uint8_t h[16] = {0};
-        uint8_t hEnc[16];
-        if (!hslan_aes256_ecb_encrypt(key, h, hEnc, 1)) {
-            free(counters); free(stream);
-            return 0;
-        }
-        uint8_t s[16], expect[16];
-        hslan_ghash(hEnc, aad, aadLen, in, len, s);
-        for (int i = 0; i < 16; i++)
-            expect[i] = (uint8_t)(s[i] ^ stream[i]);
-        uint8_t diff = 0;
-        for (int i = 0; i < 16; i++) diff |= expect[i] ^ tag[i];
-        if (diff != 0) { free(counters); free(stream); return 0; }
-    }
-    for (size_t i = 0; i < len; i++)
-        out[i] = (uint8_t)(in[i] ^ stream[16 + i]);
-    if (encrypt) {
-        uint8_t h[16] = {0};
-        uint8_t hEnc[16];
-        if (!hslan_aes256_ecb_encrypt(key, h, hEnc, 1)) {
-            free(counters); free(stream);
-            return 0;
-        }
-        uint8_t s[16];
-        hslan_ghash(hEnc, aad, aadLen, ctForTag, len, s);
-        for (int i = 0; i < 16; i++)
-            tag[i] = (uint8_t)(s[i] ^ stream[i]);
-    }
-    free(counters);
-    free(stream);
-    return 1;
-}
 // P-256 on-curve check for a peer ephemeral public key
 // (invalid-curve defence; SecKey alone does not guarantee it).
 // 8x32-bit limbs, schoolbook multiply + bit-wise reduction:
@@ -629,17 +507,28 @@ static BOOL HSLANDeriveSessionKeys(NSData *shared, NSData *psk,
     return YES;
 }
 static NSString * const kLANEncAAD = @"stardock-lan-v2";
+// Deterministic GCM nonce per docs/lan-protocol.md: 4 zero
+// bytes || counter big-endian 8 bytes, counter from 1. The
+// receiver re-derives and compares, which authenticates the
+// counter (a renumbered replay frame fails before decrypt).
+static void HSLANEncNonce(uint64_t counter, uint8_t nonce[12]) {
+    memset(nonce, 0, 12);
+    for (int i = 0; i < 8; i++)
+        nonce[11 - i] = (uint8_t)(counter >> (8 * i));
+}
 // Seal one packet JSON into an enc frame dict, or nil.
 static NSDictionary *HSLANSealFrame(NSData *key, uint64_t counter,
                                     NSData *plaintext) {
-    if (key.length != 32 || !plaintext) return nil;
-    NSData *nonce = HSLANRandomData(12);
+    if (key.length != 32 || !plaintext || counter == 0) return nil;
+    uint8_t nonceBytes[12];
+    HSLANEncNonce(counter, nonceBytes);
+    NSData *nonce = [NSData dataWithBytes:nonceBytes length:12];
     NSMutableData *sealed = [NSMutableData
         dataWithLength:12 + plaintext.length + 16];
     uint8_t *out = sealed.mutableBytes;
     memcpy(out, nonce.bytes, 12);
     NSData *aad = [kLANEncAAD dataUsingEncoding:NSUTF8StringEncoding];
-    if (!hslan_aes256_gcm(key.bytes, nonce.bytes, plaintext.bytes,
+    if (!hs_gcm_aes256_gcm(key.bytes, nonce.bytes, plaintext.bytes,
                           plaintext.length, aad.bytes, aad.length,
                           out + 12, out + 12 + plaintext.length, 1))
         return nil;
@@ -648,19 +537,23 @@ static NSDictionary *HSLANSealFrame(NSData *key, uint64_t counter,
 }
 // Open an enc frame's d payload; nil on any malformation or tag
 // failure (caller treats nil as fatal for the connection).
-static NSData *HSLANOpenFrame(NSData *key, NSString *encoded) {
+static NSData *HSLANOpenFrame(NSData *key, uint64_t counter,
+                              NSString *encoded) {
     if (key.length != 32 ||
         ![encoded isKindOfClass:NSString.class] ||
         encoded.length > 512 * 1024)
         return nil;
     NSData *sealed = [[NSData alloc]
         initWithBase64EncodedString:encoded options:0];
-    if (sealed.length < 12 + 16) return nil;
+    if (sealed.length < 12 + 16 || counter == 0) return nil;
+    uint8_t expectNonce[12];
+    HSLANEncNonce(counter, expectNonce);
+    if (memcmp(sealed.bytes, expectNonce, 12) != 0) return nil;
     NSUInteger plainLen = sealed.length - 12 - 16;
     NSMutableData *plain = [NSMutableData dataWithLength:plainLen];
     const uint8_t *bytes = sealed.bytes;
     NSData *aad = [kLANEncAAD dataUsingEncoding:NSUTF8StringEncoding];
-    if (!hslan_aes256_gcm(key.bytes, bytes, bytes + 12, plainLen,
+    if (!hs_gcm_aes256_gcm(key.bytes, bytes, bytes + 12, plainLen,
                           aad.bytes, aad.length,
                           plain.mutableBytes,
                           (uint8_t *)bytes + 12 + plainLen, 0))
@@ -881,7 +774,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         _msgLastRefill = _lastSeen;
         _pingTokens = 4;
         _pingLastRefill = _lastSeen;
-        _recvCounter = -1;
+        _recvCounter = 0;
         _chunkAssemblies = [NSMutableDictionary dictionary];
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -985,7 +878,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _sendKey = [sendKey copy];
     _recvKey = [recvKey copy];
     _sendCounter = 0;
-    _recvCounter = -1;
+    _recvCounter = 0;
     _encActive = YES;
     _authLevel = [auth copy];
     [_lock unlock];
@@ -1009,7 +902,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     int64_t last = _recvCounter;
     [_lock unlock];
     if (!active || !key || (int64_t)counter <= last) return nil;
-    NSData *plain = HSLANOpenFrame(key, packet[@"d"]);
+    NSData *plain = HSLANOpenFrame(key, counter, packet[@"d"]);
     if (!plain || !HSLANJSONDepthOK(plain, 100)) return nil;
     id inner = [NSJSONSerialization JSONObjectWithData:plain
                                                options:0 error:nil];
@@ -1162,7 +1055,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             return NO;
         }
         NSDictionary *frame = HSLANSealFrame(_sendKey,
-                                             _sendCounter, json);
+                                             _sendCounter + 1, json);
         NSData *line = frame ? HSLANJSONLine(frame) : nil;
         if (!line) {
             [_lock unlock];

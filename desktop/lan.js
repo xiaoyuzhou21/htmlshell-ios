@@ -280,7 +280,8 @@ function encNonce(counter) {
 /** 密封一帧：{"t":"enc","n":counter,"d":base64(nonce12||ciphertext||tag16)}。 */
 function encSeal(key, counter, plaintext) {
   const nonce = encNonce(counter);
-  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce,
+    { authTagLength: 16 });
   cipher.setAAD(Buffer.from(ENC_INFO, 'utf8'));
   const body = Buffer.concat([
     cipher.update(plaintext), cipher.final(), cipher.getAuthTag(),
@@ -290,7 +291,8 @@ function encSeal(key, counter, plaintext) {
 
 /**
  * 解封一帧，成功返回明文字节，失败返回 null（调用方区分重放/解密失败）。
- * nonce 取自 d 前 12B（容忍对端随机 nonce，防重放靠 counter 严格递增校验）。
+ * nonce 必须等于 encNonce(frame.n)（确定性构造，见协议规范）：
+ * 校验它即认证 counter，改号重放帧在解密前被拒。
  */
 function encOpen(key, frame) {
   if (!frame || !Number.isSafeInteger(frame.n) || frame.n < 1 ||
@@ -299,10 +301,12 @@ function encOpen(key, frame) {
   try { raw = Buffer.from(frame.d, 'base64'); } catch (_) { return null; }
   if (raw.length < 12 + 16) return null;
   const nonce = raw.subarray(0, 12);
+  if (!nonce.equals(encNonce(frame.n))) return null;
   const tag = raw.subarray(raw.length - 16);
   const ct = raw.subarray(12, raw.length - 16);
   try {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, nonce,
+      { authTagLength: 16 });
     decipher.setAAD(Buffer.from(ENC_INFO, 'utf8'));
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ct), decipher.final()]);

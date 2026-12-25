@@ -1,0 +1,88 @@
+{
+  "algorithm": "AES-256-GCM",
+  "nonceBytes": 12,
+  "tagBytes": 16,
+  "note": "ct excludes tag; seal output compared as ct||tag. Negative cases derived by harness: flip ct/tag/aad/nonce/key, truncate tag/ct — all must fail.",
+  "cases": [
+    {
+      "id": "nist-zero-empty",
+      "source": "McGrew-Viega/NIST GCM spec, AES-256 zero key/IV, empty PT",
+      "key": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonce": "000000000000000000000000",
+      "pt": "",
+      "aad": "",
+      "ct": "",
+      "tag": "530f8afbc74536b9a963b4f1c4cb738b"
+    },
+    {
+      "id": "nist-zero-16",
+      "source": "McGrew-Viega/NIST, AES-256 zero key/IV/PT16",
+      "key": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonce": "000000000000000000000000",
+      "pt": "00000000000000000000000000000000",
+      "aad": "",
+      "ct": "cea7403d4d606b6e074ec5d3baf39d18",
+      "tag": "d0d1c8a799996bf0265b98b5d48ab919"
+    },
+    {
+      "id": "mcgrew-aad-60",
+      "source": "McGrew-Viega Test Case (256-bit, AAD)",
+      "key": "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308",
+      "nonce": "cafebabefacedbaddecaf888",
+      "pt": "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39",
+      "aad": "feedfacedeadbeeffeedfacedeadbeefabaddad2",
+      "ct": "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662",
+      "tag": "76fc6ece0f4e1768cddf8853bb2d551b"
+    },
+    {
+      "id": "partial-1",
+      "source": "reference-generated (OpenSSL via Node), partial block",
+      "key": "0101010101010101010101010101010101010101010101010101010101010101",
+      "nonce": "020202020202020202020202",
+      "pt": "aa",
+      "aad": "",
+      "ct": "ad",
+      "tag": "7c69d70916d3261d8eaf30047fca4387"
+    },
+    {
+      "id": "partial-15-aad17",
+      "source": "reference-generated, PT/AAD non-multiple of 16",
+      "key": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "nonce": "0f0e0d0c0b0a090807060504",
+      "pt": "00112233445566778899aabbccddee",
+      "aad": "73746172646f636b2d6c616e2d763200ff",
+      "ct": "cea9750b87c7ec30914c229a13763e",
+      "tag": "b0d1e6fbaeb752ca976c2d053a0a3a2a"
+    },
+    {
+      "id": "partial-17",
+      "source": "reference-generated, PT 17B crosses block",
+      "key": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+      "nonce": "010101010101010101010101",
+      "pt": "1010101010101010101010101010101010",
+      "aad": "00",
+      "ct": "6dd264544401d114c82ff98dab9b1617bd",
+      "tag": "56351ff40ddc892b43fa3a73cd47025f"
+    },
+    {
+      "id": "lan-frame-shape",
+      "source": "reference-generated, LAN v2 AAD shape",
+      "key": "a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5",
+      "nonce": "5a5a5a5a5a5a5a5a5a5a5a5a",
+      "pt": "7b2274223a226d7367222c2264617461223a2268656c6c6f2073746172646f636b227d",
+      "aad": "73746172646f636b2d6c616e2d7632",
+      "ct": "d3a87133c50578a45352f7d7f93a6562c9baf544ed558075b024b691770d7c55236d89",
+      "tag": "befc905b285fa0e1d19c26c9b2fa1ffd"
+    },
+    {
+      "id": "pkg-chunk-shape",
+      "source": "reference-generated, package chunk AAD shape",
+      "key": "3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c",
+      "nonce": "c3c3c3c3c3c3c3c3c3c3c3c3",
+      "pt": "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e",
+      "aad": "73746172646f636b2d706b67006469737400696e6465782e68746d6c000000000000000000",
+      "ct": "12751b70dc2f6094597e23508d4187e70ddb308c369872202d7a71065c3e733b16f0d2ad362dac34825b0582a65bc6e73315ab1b90cc65cceadec97d05277e3a84e0895e27dbc5552cece3d10d7417b590e83e1d553b2f57fe299f7f36cec5c0da8dd6bd3a02efc9c313d3558d268f0fa41a6e7898db7aaa4f04cbc981837149f3bffad69a0847762f8d98ad536228d4a9f1a05c07cf5008e3706fe85beddb3eec45974a78d2f68718100336f7a924c3cad605c1a210c271e39d4e6bad138ad3292a325f6f725c4f30743ffca17da0ce2c6c0170a677cdc384973ada6a215fd623e21a02ecbec3f06f4c7d51a14dfc233211f29688636f066e9fca4c5f1c43c0e0bc99d8fe4275939f8ee2ecdc03e60068cad39ec9554b4a4798f4255f37d49ec05d4631c2e13c2daee422f858669248d050f72ec4ae09db047530100d7fc1005fbed6eea775bd6f3950df76d2136bbf4c6ac6fba02c88bea279e242d42db675a894f93b61ac61107d5e0d7d774589b535c14b3063681cdf3a43cb449d5c7aceeb9b3e9bbbd21f59d87b1c5f31b88d1109f672a5eb71a8806e30e9f1e3e56b9e5040fc08d28e5a72b294bc94e45dae43c3972a0f20ddd352e74ca1b8136a18f8ce3c2a214fcc728613c6b8170fecbb4f60b6d65b643e0020f3ba5de61460627af307b0b67fac1771c11f9ea2803dd25b01f1bff7d0a3e0c4d9746e15fe489b596139e5f453693437c6ed4060c4e4d5cb9d7adf3bfaa6c9dcf3580562da0857677490147ce9f1862b921cce6551adbcd146f856647ccd12fd8b74fdf5556999060a2f5f3b68acbf250f67a2ca9b9aca85c1389838485358c0bdf9472e9f8669712c07bd2c1c7634398dcf35ab4a2493e1a65f533c72bdf7b1a0db11a77c09ea2aed70844d2bd78c2e48d1897066de6e94f2214e7b4961b2d397f12eddee79bf17e3a83c383c6fa245d564ecd61f31722727d275d279ff77e4b88cdd924c981fc9bd1fad2b5b2ca4cc3f32ce2dc5735cfe62f150788ada6bf046e5e4617bc3d1d7506c5e12572eb3ec3d814a31511ac92169020ae8ca6dbbeadca752bfc9375faf15bb602562a6f9190a7565354cdd12a29cae446584dfe26226ae297ccfdef5993d3a0d4764b5e1a149745eee3bf87af0fc0ed04fa9d1921e884cab4ef3157230cf1309386083afce1fe4426d70b9265c3947ec2f60481cff48624f7ad0f32a01687501fba0c0ea329ccca5bd32a669696a34a29d56b45a59ffa6567a8468986a0c6ad1c2e40e7ae2a944404247fc81bad547cdd5b53937405c9f4bc3590d4587980f2b1d8a9f757bbf995a309dbf9e4ffbf3841ef3d095ed5a59c1e862998af7f959453d1e2f38949bd2f84c59794d11b401995d1833761af115536bc647db9aa23f8610cdc4919ad3473fe186a46ae749d934f202f2811627a80935e95ffcc7",
+      "tag": "64df5e75d0bb7dda8d37d616bdd0ced5"
+    }
+  ]
+}

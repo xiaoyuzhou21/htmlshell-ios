@@ -979,9 +979,19 @@ final class LanProtocol {
         }
 
         synchronized EncFrame seal(String plaintext) throws Exception {
+            // Deterministic nonce per docs/lan-protocol.md:
+            // 4 zero bytes || counter BE64, counter from 1.
+            // Receiver re-derives it, authenticating the counter.
+            return sealWithNonce(plaintext,
+                    encNonce(sendCounter + 1));
+        }
+
+        static byte[] encNonce(long counter) {
             byte[] nonce = new byte[ENC_GCM_NONCE_BYTES];
-            random.nextBytes(nonce);
-            return sealWithNonce(plaintext, nonce);
+            for (int i = 0; i < 8; i++) {
+                nonce[11 - i] = (byte) (counter >>> (8 * i));
+            }
+            return nonce;
         }
 
         /** Fixed-nonce seal, for test vectors only. */
@@ -1017,6 +1027,10 @@ final class LanProtocol {
             }
             byte[] nonce = java.util.Arrays.copyOfRange(
                     raw, 0, ENC_GCM_NONCE_BYTES);
+            if (!java.util.Arrays.equals(nonce, encNonce(counter))) {
+                throw new IllegalArgumentException(
+                        "enc nonce/counter mismatch");
+            }
             javax.crypto.Cipher cipher = javax.crypto.Cipher
                     .getInstance("AES/GCM/NoPadding");
             cipher.init(javax.crypto.Cipher.DECRYPT_MODE, recvKey,
