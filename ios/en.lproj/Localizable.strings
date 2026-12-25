@@ -768,3 +768,6 @@
 "粘贴给你的 AI 助手即可。" = "Paste it to your AI assistant.";
 "要复制它的安装指令，还是分享？不会静默安装。" = "Copy its install instruction, or share it? Nothing installs silently.";
 "请帮我安装%@（%@）：打开 %@ ，把内容保存为名为 %@ 的 Skill（SKILL.md），之后我提到%@时按它执行。深链：%@" = "Please install the %@ (%@) for me: open %@ , save its contents as a skill named %@ (SKILL.md), and follow it whenever I mention %@. Deep link: %@";
+
+"来源：%@ · 分享者：%@ · %@ · 哈希 %@" = "Source: %@ · Shared by: %@ · %@ · Hash %@";
+"来源：未知（旧包，无溯源信息）" = "Source: unknown (legacy package, no provenance)";
