@@ -276,6 +276,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private TextView lanAddressText, lanPeersTitle;
     private TextView lanSecurityText;
     private CheckBox lanEncOnlyCheck;
+    private CheckBox lanApproveCheck;
     private LinearLayout lanPeersBox, lanDiscoveredBox;
     private LinearLayout lanInputsBox, lanActionBox;
     private Button lanDiscoverBtn, lanDisconnectBtn;
@@ -6193,6 +6194,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 new SheetItem("↗", getString(R.string.share_card),
                         getString(R.string.share_card_desc),
                         false, () -> shareProfileCard(p)),
+                new SheetItem("◷", "版本快照 / 回滚",
+                        "保存当前版本、回滚到旧版（回滚可再回滚）",
+                        false, () -> showSnapshotPanel(p)),
+                new SheetItem("⇪", "导出数据",
+                        "站点文件打包 ZIP 分享（Web 存储不含，包内如实标注）",
+                        false, () -> exportProfile(p)),
                 new SheetItem("✎", getString(R.string.profile_rename), null,
                         false, () -> renameProfile(p)),
                 new SheetItem("✕", getString(R.string.profile_delete), null,
@@ -6365,6 +6372,155 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         builder().setView(scroll)
                 .setPositiveButton(R.string.ok, null)
                 .show();
+    }
+
+
+    /** 版本快照面板：打快照 / 回滚（交换语义）/ 删除。文件操作
+     *  走后台线程；回滚当前配置后重载页面。 */
+    private void showSnapshotPanel(final Profiles.Profile p) {
+        if (p == null) return;
+        final File profileDir = profiles.profileDir(p.id);
+        bgExecute(() -> {
+            java.util.List<ProfileSnapshots.Meta> snaps =
+                    ProfileSnapshots.list(profileDir);
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                java.util.List<SheetItem> rows = new ArrayList<>();
+                rows.add(new SheetItem("＋", "保存当前版本快照",
+                        "最多保留 " + ProfileSnapshots.MAX_SNAPSHOTS
+                                + " 个，超限删最旧",
+                        false, () -> bgExecute(() -> {
+                            try {
+                                ProfileSnapshots.snapshot(profileDir,
+                                        p.entry, "手动快照");
+                                runOnUiThread(() -> {
+                                    Toast.makeText(this, "快照已保存",
+                                            Toast.LENGTH_SHORT).show();
+                                    showSnapshotPanel(p);
+                                });
+                            } catch (Exception e) {
+                                runOnUiThread(() -> Toast.makeText(this,
+                                        "快照失败：" + e.getMessage(),
+                                        Toast.LENGTH_LONG).show());
+                            }
+                        })));
+                java.text.SimpleDateFormat fmt =
+                        new java.text.SimpleDateFormat(
+                                "MM-dd HH:mm", java.util.Locale.ROOT);
+                for (ProfileSnapshots.Meta m : snaps) {
+                    final ProfileSnapshots.Meta meta = m;
+                    rows.add(new SheetItem("◷",
+                            fmt.format(new java.util.Date(m.createdAt))
+                                    + " · " + (m.label == null
+                                            ? "" : m.label),
+                            m.files + " 文件 · "
+                                    + (m.bytes / 1024) + "KB · 点按回滚",
+                            false, () -> builder()
+                                    .setTitle("回滚到此版本？")
+                                    .setMessage("当前版本会先自动存为"
+                                            + "新快照，回滚本身可再回滚。")
+                                    .setPositiveButton("回滚", (d, i) ->
+                                            bgExecute(() -> {
+                                                try {
+                                                    ProfileSnapshots
+                                                            .rollback(
+                                                                    profileDir,
+                                                                    meta.id,
+                                                                    p.entry);
+                                                    runOnUiThread(() -> {
+                                                        Toast.makeText(this,
+                                                                "已回滚",
+                                                                Toast.LENGTH_SHORT)
+                                                                .show();
+                                                        if (p.id != null
+                                                                && p.id.equals(
+                                                                        current.id)
+                                                                && web != null) {
+                                                            web.reload();
+                                                        }
+                                                        showSnapshotPanel(p);
+                                                    });
+                                                } catch (Exception e) {
+                                                    runOnUiThread(() ->
+                                                            Toast.makeText(
+                                                                    this,
+                                                                    "回滚失败："
+                                                                            + e.getMessage(),
+                                                                    Toast.LENGTH_LONG)
+                                                                    .show());
+                                                }
+                                            }))
+                                    .setNeutralButton("删除快照", (d, i) ->
+                                            bgExecute(() -> {
+                                                ProfileSnapshots.delete(
+                                                        profileDir, meta.id);
+                                                runOnUiThread(() ->
+                                                        showSnapshotPanel(p));
+                                            }))
+                                    .setNegativeButton(R.string.cancel, null)
+                                    .show()));
+                }
+                if (snaps.isEmpty()) {
+                    rows.add(new SheetItem("○", "暂无快照",
+                            "导入新版前先存一个，出问题可回滚",
+                            false, () -> showSnapshotPanel(p)));
+                }
+                showSheet("版本快照 · " + displayName(p),
+                        "站点文件快照；localStorage/IndexedDB 不在快照内",
+                        rows.toArray(new SheetItem[0]));
+            });
+        });
+    }
+
+    /** 数据导出：站点 ZIP 经系统分享面板发出。Web 存储本体在
+     *  WebView 数据目录、无可移植格式，profile.json 如实标注。 */
+    private void exportProfile(final Profiles.Profile p) {
+        if (p == null) return;
+        final File profileDir = profiles.profileDir(p.id);
+        bgExecute(() -> {
+            File out = null;
+            try {
+                File dir = new File(getCacheDir(), "export");
+                dir.mkdirs();
+                String safe = displayName(p).replaceAll(
+                        "[^\\p{L}\\p{N}_-]+", "-");
+                if (safe.length() > 40) safe = safe.substring(0, 40);
+                out = new File(dir, "stardock-" + safe + "-"
+                        + System.currentTimeMillis() + ".zip");
+                ProfileSnapshots.exportZip(profileDir, out,
+                        displayName(p), p.entry,
+                        p.pkg == null ? null : p.pkg.toJson());
+            } catch (Exception e) {
+                out = null;
+            }
+            final File ready = out;
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                if (ready == null) {
+                    Toast.makeText(this, "导出失败",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                Uri uri = new Uri.Builder().scheme("content")
+                        .authority(CaptureProvider.AUTHORITY)
+                        .appendPath("export")
+                        .appendPath(ready.getName()).build();
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("application/zip");
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.putExtra(Intent.EXTRA_TEXT,
+                        "星坞应用数据导出：" + displayName(p)
+                                + "（站点文件；Web 存储未包含，见包内说明）");
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    startActivity(Intent.createChooser(send,
+                            getString(R.string.share_chooser)));
+                } catch (Exception e) {
+                    Toast.makeText(this, "导出失败",
+                            Toast.LENGTH_LONG).show();
+                }
+            });
+        });
     }
 
     private void renameProfile(final Profiles.Profile p) {
@@ -11980,8 +12136,53 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 dispatchLanErrorToPage(error);
                 refreshLanPanel();
             }
+
+            @Override
+            public void onLanJoinRequest(String requestId, String peerId,
+                                         String peerName, String role,
+                                         String fingerprint) {
+                // 房主批准弹窗（原生 UI）：附近一键申请，无配对码。
+                // 超时由 LanManager 侧 latch 兜底拒绝；弹窗关闭
+                // （返回键）视为拒绝，不留悬空申请。
+                if (destroyed || lan == null) {
+                    if (lan != null) lan.denyJoin(requestId);
+                    return;
+                }
+                String roleLabel = "spectator".equals(role)
+                        ? "观战" : "display".equals(role)
+                        ? "大屏" : "gamepad".equals(role)
+                        ? "手柄" : "玩家";
+                builder()
+                        .setTitle("附近设备申请加入")
+                        .setMessage((peerName == null || peerName.isEmpty()
+                                ? "未命名设备" : peerName)
+                                + " 想以「" + roleLabel + "」身份加入你的房间。\n"
+                                + "设备指纹：" + (fingerprint == null
+                                ? "未知" : fingerprint.substring(0,
+                                        Math.min(12, fingerprint.length())))
+                                + "…\n不认识就拒绝；信任后该设备下次免批准。")
+                        .setPositiveButton("批准", (d, i) -> {
+                            lan.approveJoin(requestId, false);
+                            refreshLanPanel();
+                        })
+                        .setNeutralButton("批准并信任", (d, i) -> {
+                            lan.approveJoin(requestId, true);
+                            prefs.edit().putStringSet(
+                                    "lan_trusted_devices",
+                                    lan.trustedDevices()).apply();
+                            refreshLanPanel();
+                        })
+                        .setNegativeButton("拒绝", (d, i) -> {
+                            lan.denyJoin(requestId);
+                        })
+                        .setOnCancelListener(d -> lan.denyJoin(requestId))
+                        .show();
+            }
         }, id, name);
         lan.setEncOnly(prefBool("lan_enc_only", false));
+        lan.setAllowApprove(prefBool("lan_allow_approve", false));
+        lan.setTrustedDevices(prefStringSet("lan_trusted_devices"));
+        lan.setBlockedDevices(prefStringSet("lan_blocked_devices"));
     }
 
     // ShellBridge.Host LAN methods. Sending is local-site only:
@@ -12153,6 +12354,19 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             refreshLanPanel();
         });
         statusCard.addView(lanEncOnlyCheck,
+                matchWrap(0, dp(4), 0, 0));
+        lanApproveCheck = new CheckBox(this);
+        lanApproveCheck.setText(R.string.lan_allow_approve);
+        lanApproveCheck.setTextColor(ink());
+        lanApproveCheck.setMinHeight(dp(48));
+        lanApproveCheck.setChecked(
+                prefBool("lan_allow_approve", false));
+        lanApproveCheck.setOnCheckedChangeListener((v, on) -> {
+            prefs.edit().putBoolean("lan_allow_approve", on).apply();
+            if (lan != null) lan.setAllowApprove(on);
+            refreshLanPanel();
+        });
+        statusCard.addView(lanApproveCheck,
                 matchWrap(0, dp(4), 0, 0));
         lanCodeLabel = text(getString(R.string.lan_code_label), 12,
                 ink2());

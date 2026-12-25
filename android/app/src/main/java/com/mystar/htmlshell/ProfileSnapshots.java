@@ -1,0 +1,301 @@
+/*
+ * Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ */
+package com.mystar.htmlshell;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * 每应用版本快照 / 回滚 / 数据导出（Android，与桌面
+ * desktop/profile-snapshots.js 同语义）。
+ *
+ * 布局（profileDir 下，与 www/ 平级）：
+ *   versions/<snapshotId>/www/...   快照站点副本
+ *   versions/<snapshotId>/meta.txt  id/createdAt/label/entry/files/bytes
+ *
+ * 可靠性：快照先写 .tmp-<id>，入口校验后 rename 落位，崩溃只留
+ * 临时目录（list 时清理）；回滚是交换——当前 www 先存为新快照，
+ * 再换入目标快照，回滚本身可再回滚；保留上限 5，超限删最旧；
+ * 符号链接不跟随。导出为标准 ZIP：profile.json + www/。
+ * Web 存储（localStorage/IndexedDB）本体在 WebView 数据目录内，
+ * 无可移植导出格式——profile.json 如实标注 storageExported=false，
+ * 不假装导出。纯文件逻辑，桌面 JVM 可测（tests/ProfileSnapshotsTest）。
+ */
+final class ProfileSnapshots {
+    static final int MAX_SNAPSHOTS = 5;
+    static final int MAX_FILES = 20000;
+    static final long MAX_BYTES = 1024L * 1024 * 1024;
+
+    static final class Meta {
+        String id;
+        long createdAt;
+        String label;
+        String entry;
+        int files;
+        long bytes;
+    }
+
+    private ProfileSnapshots() {}
+
+    private static File versionsDir(File profileDir) {
+        return new File(profileDir, "versions");
+    }
+
+    private static String newId(long now) {
+        return String.format("%013d-%s", now,
+                Long.toString((long) (Math.random() * 0xffffff), 36));
+    }
+
+    private static boolean validId(String id) {
+        return id != null && id.matches("[0-9]{13}-[a-z0-9]{4,8}");
+    }
+
+    private static long[] copyTree(File src, File dst) throws IOException {
+        long[] count = {0, 0};
+        copyTree(src, dst, count);
+        return count;
+    }
+
+    private static void copyTree(File src, File dst, long[] count)
+            throws IOException {
+        if (!dst.mkdirs() && !dst.isDirectory()) {
+            throw new IOException("cannot create " + dst);
+        }
+        File[] kids = src.listFiles();
+        if (kids == null) return;
+        for (File kid : kids) {
+            if (Files.isSymbolicLink(kid.toPath())) continue;
+            File out = new File(dst, kid.getName());
+            if (kid.isDirectory()) {
+                copyTree(kid, out, count);
+            } else if (kid.isFile()) {
+                count[0]++;
+                count[1] += kid.length();
+                if (count[0] > MAX_FILES) {
+                    throw new IOException("站点文件数超过快照上限 "
+                            + MAX_FILES);
+                }
+                if (count[1] > MAX_BYTES) {
+                    throw new IOException("站点体积超过快照上限 1024MB");
+                }
+                try (InputStream in = new FileInputStream(kid);
+                     FileOutputStream fos = new FileOutputStream(out)) {
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+                }
+            }
+        }
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory() && !Files.isSymbolicLink(f.toPath())) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteTree(k);
+        }
+        f.delete();
+    }
+
+    private static void writeMeta(File dir, Meta m) throws IOException {
+        String text = "id=" + m.id + "\ncreatedAt=" + m.createdAt
+                + "\nlabel=" + (m.label == null ? "" : m.label
+                        .replace("\n", " "))
+                + "\nentry=" + (m.entry == null ? "" : m.entry)
+                + "\nfiles=" + m.files + "\nbytes=" + m.bytes + "\n";
+        Files.write(new File(dir, "meta.txt").toPath(),
+                text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static Meta readMeta(File dir) {
+        try {
+            String text = new String(Files.readAllBytes(
+                    new File(dir, "meta.txt").toPath()),
+                    StandardCharsets.UTF_8);
+            Meta m = new Meta();
+            for (String line : text.split("\n")) {
+                int eq = line.indexOf('=');
+                if (eq < 0) continue;
+                String k = line.substring(0, eq);
+                String v = line.substring(eq + 1);
+                switch (k) {
+                    case "id": m.id = v; break;
+                    case "createdAt": m.createdAt = Long.parseLong(v); break;
+                    case "label": m.label = v; break;
+                    case "entry": m.entry = v.isEmpty() ? null : v; break;
+                    case "files": m.files = Integer.parseInt(v); break;
+                    case "bytes": m.bytes = Long.parseLong(v); break;
+                    default: break;
+                }
+            }
+            return validId(m.id) ? m : null;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 列出快照（新→旧），顺带清理崩溃残留临时目录。 */
+    static List<Meta> list(File profileDir) {
+        List<Meta> out = new ArrayList<>();
+        File vd = versionsDir(profileDir);
+        File[] kids = vd.listFiles();
+        if (kids == null) return out;
+        for (File kid : kids) {
+            String name = kid.getName();
+            if (name.startsWith(".tmp-") || name.startsWith(".rollback-")) {
+                deleteTree(kid);
+                continue;
+            }
+            if (!validId(name)) continue;
+            Meta m = readMeta(kid);
+            if (m != null && new File(kid, "www").isDirectory()) out.add(m);
+        }
+        out.sort(Comparator.comparingLong((Meta m) -> m.createdAt).reversed());
+        return out;
+    }
+
+    private static void prune(File profileDir) {
+        List<Meta> all = list(profileDir);
+        for (int i = MAX_SNAPSHOTS; i < all.size(); i++) {
+            deleteTree(new File(versionsDir(profileDir), all.get(i).id));
+        }
+    }
+
+    /** 给当前 www 打快照；入口文件不存在时拒绝（不存空站）。 */
+    static Meta snapshot(File profileDir, String entry, String label)
+            throws IOException {
+        File www = new File(profileDir, "www");
+        if (!www.isDirectory()) throw new IOException("站点目录不存在");
+        if (entry != null && !new File(www, entry).isFile()) {
+            throw new IOException("入口文件不存在: " + entry);
+        }
+        long now = System.currentTimeMillis();
+        Meta m = new Meta();
+        m.id = newId(now);
+        m.createdAt = now;
+        m.label = label;
+        m.entry = entry;
+        File vd = versionsDir(profileDir);
+        vd.mkdirs();
+        File tmp = new File(vd, ".tmp-" + m.id);
+        deleteTree(tmp);
+        try {
+            long[] count = copyTree(www, new File(tmp, "www"));
+            m.files = (int) count[0];
+            m.bytes = count[1];
+            writeMeta(tmp, m);
+            File dst = new File(vd, m.id);
+            if (!tmp.renameTo(dst)) {
+                throw new IOException("快照落位失败");
+            }
+        } catch (IOException e) {
+            deleteTree(tmp);
+            throw e;
+        }
+        prune(profileDir);
+        return m;
+    }
+
+    /**
+     * 回滚到指定快照（交换语义）：当前 www 先存为新快照，
+     * 再把目标快照换入 www。任一步失败尽量恢复原站。
+     */
+    static Meta rollback(File profileDir, String snapshotId, String entry)
+            throws IOException {
+        if (!validId(snapshotId)) throw new IOException("快照 id 无效");
+        File snapWww = new File(new File(versionsDir(profileDir),
+                snapshotId), "www");
+        if (!snapWww.isDirectory()) throw new IOException("快照不存在");
+        Meta backup = snapshot(profileDir, entry, "回滚前自动快照");
+        File www = new File(profileDir, "www");
+        File staging = new File(profileDir, ".rollback-staging");
+        deleteTree(staging);
+        copyTree(snapWww, staging);
+        File old = new File(profileDir, ".rollback-old");
+        deleteTree(old);
+        if (www.exists() && !www.renameTo(old)) {
+            deleteTree(staging);
+            throw new IOException("回滚失败：当前站点无法挪开");
+        }
+        if (!staging.renameTo(www)) {
+            old.renameTo(www);  // 恢复原站，不留无站状态
+            throw new IOException("回滚失败：快照无法换入");
+        }
+        deleteTree(old);
+        return backup;
+    }
+
+    static boolean delete(File profileDir, String snapshotId) {
+        if (!validId(snapshotId)) return false;
+        File dir = new File(versionsDir(profileDir), snapshotId);
+        if (!dir.isDirectory()) return false;
+        deleteTree(dir);
+        return !dir.exists();
+    }
+
+    /**
+     * 导出 ZIP：profile.json（元数据+如实标注 Web 存储未导出）
+     * + www/ 当前站点。返回写出的文件。
+     */
+    static File exportZip(File profileDir, File outFile, String name,
+                          String entry, String manifestJson)
+            throws IOException {
+        File www = new File(profileDir, "www");
+        if (!www.isDirectory()) throw new IOException("站点目录不存在");
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\n  \"name\": ").append(jsonString(name))
+          .append(",\n  \"entry\": ").append(jsonString(entry))
+          .append(",\n  \"exportedAt\": ").append(System.currentTimeMillis())
+          .append(",\n  \"storageExported\": false")
+          .append(",\n  \"storageNote\": \"localStorage/IndexedDB 本体在 "
+                  + "WebView 数据目录内，无可移植导出格式，未包含在本包\"")
+          .append(",\n  \"snapshots\": ").append(list(profileDir).size())
+          .append(",\n  \"manifest\": ")
+          .append(manifestJson == null || manifestJson.isEmpty()
+                  ? "null" : manifestJson)
+          .append("\n}\n");
+        try (ZipOutputStream zip = new ZipOutputStream(
+                new FileOutputStream(outFile))) {
+            zip.putNextEntry(new ZipEntry("profile.json"));
+            zip.write(sb.toString().getBytes(StandardCharsets.UTF_8));
+            zip.closeEntry();
+            zipTree(zip, www, "www");
+        }
+        return outFile;
+    }
+
+    private static void zipTree(ZipOutputStream zip, File dir, String prefix)
+            throws IOException {
+        File[] kids = dir.listFiles();
+        if (kids == null) return;
+        for (File kid : kids) {
+            if (Files.isSymbolicLink(kid.toPath())) continue;
+            String path = prefix + "/" + kid.getName();
+            if (kid.isDirectory()) {
+                zipTree(zip, kid, path);
+            } else if (kid.isFile()) {
+                zip.putNextEntry(new ZipEntry(path));
+                Files.copy(kid.toPath(), zip);
+                zip.closeEntry();
+            }
+        }
+    }
+
+    private static String jsonString(String s) {
+        if (s == null) return "null";
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\n", "\\n") + "\"";
+    }
+}

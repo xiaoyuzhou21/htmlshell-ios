@@ -40,15 +40,20 @@ public class CaptureProvider extends ContentProvider {
         String name = uri.getLastPathSegment();
         if (!isSafeCaptureName(name)) return null;
         // content://…/sharecard/<name>.png -> cache/sharecard/;
+        // content://…/export/<name>.zip -> cache/export/ (profile
+        // snapshot/data export, read-only);
         // content://…/<name> -> cache/capture/ (camera uploads).
         java.util.List<String> seg = uri.getPathSegments();
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
         boolean shareCard = seg.size() == 2
                 && "sharecard".equals(seg.get(0))
-                && name.toLowerCase(java.util.Locale.ROOT)
-                        .endsWith(".png");
-        if (seg.size() > 1 && !shareCard) return null;
+                && lower.endsWith(".png");
+        boolean export = seg.size() == 2
+                && "export".equals(seg.get(0))
+                && lower.endsWith(".zip");
+        if (seg.size() > 1 && !shareCard && !export) return null;
         File dir = new File(getContext().getCacheDir(),
-                shareCard ? "sharecard" : "capture");
+                shareCard ? "sharecard" : export ? "export" : "capture");
         return new File(dir, name);
     }
 
@@ -56,6 +61,12 @@ public class CaptureProvider extends ContentProvider {
         if (uri == null) return false;
         java.util.List<String> seg = uri.getPathSegments();
         return seg.size() == 2 && "sharecard".equals(seg.get(0));
+    }
+
+    static boolean isExportUri(Uri uri) {
+        if (uri == null) return false;
+        java.util.List<String> seg = uri.getPathSegments();
+        return seg.size() == 2 && "export".equals(seg.get(0));
     }
 
     /** Pure name check (unit-tested): a single generated file name,
@@ -70,7 +81,8 @@ public class CaptureProvider extends ContentProvider {
         }
         String lower = name.toLowerCase(java.util.Locale.ROOT);
         return lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-                || lower.endsWith(".png") || lower.endsWith(".mp4");
+                || lower.endsWith(".png") || lower.endsWith(".mp4")
+                || lower.endsWith(".zip");
     }
 
     @Override
@@ -78,8 +90,8 @@ public class CaptureProvider extends ContentProvider {
             throws FileNotFoundException {
         File file = fileFor(uri);
         if (file == null) throw new FileNotFoundException("bad uri");
-        // Share-card posters are read-only for other apps.
-        if (isShareCardUri(uri) && mode != null
+        // Share-card posters and exports are read-only for others.
+        if ((isShareCardUri(uri) || isExportUri(uri)) && mode != null
                 && !"r".equals(mode)) {
             throw new FileNotFoundException("read only");
         }
@@ -97,6 +109,7 @@ public class CaptureProvider extends ContentProvider {
         String name = uri == null ? null : uri.getLastPathSegment();
         if (name == null) return null;
         String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".zip")) return "application/zip";
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".mp4")) return "video/mp4";
         return "image/jpeg";

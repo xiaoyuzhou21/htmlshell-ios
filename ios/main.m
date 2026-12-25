@@ -2501,8 +2501,244 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)deleteProfile:(NSDictionary *)profile
            completion:(void (^)(void))completion;
 - (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name;
+
+// 房主批准弹窗（原生 UI）：附近一键申请，无配对码。超时由
+// HSLANManager 侧兜底拒绝；点拒绝/信任与 Android 同语义。
+- (void)presentLANJoinRequest:(NSDictionary *)event {
+    NSString *requestId = event[@"requestId"];
+    if (!requestId.length) return;
+    NSString *name = event[@"name"];
+    NSString *role = event[@"role"];
+    NSString *roleLabel = [role isEqualToString:@"spectator"]
+        ? NSLocalizedString(@"观战", nil)
+        : [role isEqualToString:@"display"]
+        ? NSLocalizedString(@"大屏", nil)
+        : [role isEqualToString:@"gamepad"]
+        ? NSLocalizedString(@"手柄", nil)
+        : NSLocalizedString(@"玩家", nil);
+    NSString *fingerprint = event[@"fingerprint"] ?: @"";
+    if (fingerprint.length > 12)
+        fingerprint = [fingerprint substringToIndex:12];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:NSLocalizedString(@"附近设备申请加入", nil)
+        message:[NSString stringWithFormat:
+            NSLocalizedString(@"%@ 想以「%@」身份加入你的房间。\n设备指纹：%@…\n不认识就拒绝；信任后该设备下次免批准。", nil),
+            name.length ? name : NSLocalizedString(@"未命名设备", nil),
+            roleLabel, fingerprint]
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"批准", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(__kindof UIAlertAction *a) {
+            [HSLANManager.sharedManager approveJoinRequest:requestId
+                                                     trust:NO];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"批准并信任", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(__kindof UIAlertAction *a) {
+            [HSLANManager.sharedManager approveJoinRequest:requestId
+                                                     trust:YES];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"拒绝", nil)
+        style:UIAlertActionStyleCancel
+        handler:^(__kindof UIAlertAction *a) {
+            [HSLANManager.sharedManager denyJoinRequest:requestId];
+        }]];
+    [[self topmostViewController] presentViewController:alert
+                                               animated:YES
+                                             completion:nil];
+}
+
+// 多版本快照（与 Android/桌面同语义）：versions/<id>/www +
+// meta.json；先写 .tmp-<id> 再 rename 落位；回滚是交换（当前
+// 先存新快照），保留上限 5。Web 存储（WKWebsiteDataStore）
+// 不在快照内，面板文案如实标注。
+- (NSString *)snapshotsDirectoryForProfileID:(NSString *)pid {
+    return [[self profileDirectoryForID:pid]
+        stringByAppendingPathComponent:@"versions"];
+}
+- (NSArray<NSDictionary *> *)snapshotsForProfileID:(NSString *)pid {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *dir = [self snapshotsDirectoryForProfileID:pid];
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *name in [fm contentsOfDirectoryAtPath:dir
+                                                   error:nil]) {
+        NSString *full = [dir stringByAppendingPathComponent:name];
+        if ([name hasPrefix:@".tmp-"] ||
+            [name hasPrefix:@".rollback-"]) {
+            [fm removeItemAtPath:full error:nil];
+            continue;
+        }
+        NSData *data = [NSData dataWithContentsOfFile:
+            [full stringByAppendingPathComponent:@"meta.json"]];
+        NSDictionary *meta = data
+            ? [NSJSONSerialization JSONObjectWithData:data
+                                              options:0 error:nil]
+            : nil;
+        if ([meta isKindOfClass:NSDictionary.class] &&
+            [fm fileExistsAtPath:
+                [full stringByAppendingPathComponent:@"www"]]) {
+            [out addObject:meta];
+        }
+    }
+    [out sortUsingComparator:^NSComparisonResult(NSDictionary *a,
+                                                 NSDictionary *b) {
+        return [b[@"createdAt"] compare:a[@"createdAt"]];
+    }];
+    return out;
+}
+- (BOOL)createSnapshotForProfile:(NSDictionary *)profile
+                           label:(NSString *)label {
+    NSString *pid = profile[@"id"];
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:www]) return NO;
+    long long nowMs = (long long)(NSDate.date.timeIntervalSince1970
+                                  * 1000);
+    NSString *sid = [NSString stringWithFormat:@"%013lld-%@",
+        nowMs, [NSUUID.UUID.UUIDString.lowercaseString
+                    substringToIndex:6]];
+    NSString *dir = [self snapshotsDirectoryForProfileID:pid];
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES
+                   attributes:nil error:nil];
+    NSString *tmp = [dir stringByAppendingPathComponent:
+        [@".tmp-" stringByAppendingString:sid]];
+    [fm removeItemAtPath:tmp error:nil];
+    [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES
+                   attributes:nil error:nil];
+    if (![fm copyItemAtPath:www
+                     toPath:[tmp stringByAppendingPathComponent:@"www"]
+                      error:nil]) {
+        [fm removeItemAtPath:tmp error:nil];
+        return NO;
+    }
+    NSDictionary *meta = @{@"id": sid, @"createdAt": @(nowMs),
+                           @"label": label ?: @""};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:meta
+                                                   options:0
+                                                     error:nil];
+    [data writeToFile:[tmp stringByAppendingPathComponent:@"meta.json"]
+           atomically:YES];
+    if (![fm moveItemAtPath:tmp
+                     toPath:[dir stringByAppendingPathComponent:sid]
+                      error:nil]) {
+        [fm removeItemAtPath:tmp error:nil];
+        return NO;
+    }
+    NSArray *all = [self snapshotsForProfileID:pid];
+    for (NSUInteger i = 5; i < all.count; i++) {
+        [fm removeItemAtPath:[dir stringByAppendingPathComponent:
+                                  all[i][@"id"]]
+                       error:nil];
+    }
+    return YES;
+}
+- (BOOL)rollbackProfile:(NSDictionary *)profile
+           toSnapshotID:(NSString *)sid {
+    NSString *pid = profile[@"id"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *snapWWW = [[[self snapshotsDirectoryForProfileID:pid]
+        stringByAppendingPathComponent:sid]
+        stringByAppendingPathComponent:@"www"];
+    if (![fm fileExistsAtPath:snapWWW]) return NO;
+    if (![self createSnapshotForProfile:profile
+                                   label:NSLocalizedString(
+                                       @"回滚前自动快照", nil)])
+        return NO;
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSString *profileDir = [self profileDirectoryForID:pid];
+    NSString *staging = [profileDir stringByAppendingPathComponent:
+                             @".rollback-staging"];
+    NSString *old = [profileDir stringByAppendingPathComponent:
+                         @".rollback-old"];
+    [fm removeItemAtPath:staging error:nil];
+    [fm removeItemAtPath:old error:nil];
+    if (![fm copyItemAtPath:snapWWW toPath:staging error:nil])
+        return NO;
+    BOOL hadWWW = [fm fileExistsAtPath:www];
+    if (hadWWW && ![fm moveItemAtPath:www toPath:old error:nil]) {
+        [fm removeItemAtPath:staging error:nil];
+        return NO;
+    }
+    if (![fm moveItemAtPath:staging toPath:www error:nil]) {
+        if (hadWWW) [fm moveItemAtPath:old toPath:www error:nil];
+        return NO;
+    }
+    [fm removeItemAtPath:old error:nil];
+    if ([pid isEqualToString:self.currentProfileID])
+        [self loadCurrentProfilePage];
+    return YES;
+}
+- (void)presentSnapshotsForProfile:(NSDictionary *)profile
+                fromViewController:(UIViewController *)presenter {
+    NSString *pid = profile[@"id"];
+    NSArray<NSDictionary *> *snaps = [self snapshotsForProfileID:pid];
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"版本快照 · %@", nil),
+            profile[@"name"] ?: @""]
+        message:NSLocalizedString(
+            @"站点文件快照（最多 5 个）；登录数据/localStorage 不在快照内。点快照回滚，回滚前自动存当前版。",
+            nil)
+        preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"保存当前版本快照", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(__kindof UIAlertAction *a) {
+            dispatch_async(dispatch_get_global_queue(
+                               QOS_CLASS_USER_INITIATED, 0), ^{
+                BOOL ok = [weakSelf createSnapshotForProfile:profile
+                    label:NSLocalizedString(@"手动快照", nil)];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf showToast:ok
+                        ? NSLocalizedString(@"快照已保存", nil)
+                        : NSLocalizedString(@"快照失败", nil)
+                                success:ok];
+                });
+            });
+        }]];
+    NSDateFormatter *fmt = [[NSDateFormatter alloc] init];
+    fmt.dateFormat = @"MM-dd HH:mm";
+    for (NSDictionary *meta in snaps) {
+        NSDate *date = [NSDate dateWithTimeIntervalSince1970:
+            [meta[@"createdAt"] doubleValue] / 1000.0];
+        NSString *title = [NSString stringWithFormat:@"%@ · %@",
+            [fmt stringFromDate:date], meta[@"label"] ?: @""];
+        [sheet addAction:[UIAlertAction
+            actionWithTitle:title
+            style:UIAlertActionStyleDefault
+            handler:^(__kindof UIAlertAction *a) {
+                dispatch_async(dispatch_get_global_queue(
+                                   QOS_CLASS_USER_INITIATED, 0), ^{
+                    BOOL ok = [weakSelf rollbackProfile:profile
+                                         toSnapshotID:meta[@"id"]];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf showToast:ok
+                            ? NSLocalizedString(@"已回滚", nil)
+                            : NSLocalizedString(@"回滚失败", nil)
+                                    success:ok];
+                    });
+                });
+            }]];
+    }
+    [sheet addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = presenter.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(presenter.view.bounds.size.width / 2,
+                   presenter.view.bounds.size.height / 2, 1, 1);
+    [presenter presentViewController:sheet animated:YES completion:nil];
+}
+
 - (void)duplicateProfile:(NSDictionary *)profile completion:(void (^)(BOOL ok))completion;
 - (void)exportProfile:(NSDictionary *)profile fromViewController:(UIViewController *)presenter;
+- (void)presentLANJoinRequest:(NSDictionary *)event;
+- (void)presentSnapshotsForProfile:(NSDictionary *)profile
+                fromViewController:(UIViewController *)presenter;
 - (void)clearCacheForProfile:(NSDictionary *)profile allData:(BOOL)allData
                   completion:(void (^)(void))completion;
 - (BOOL)profileHasBackup:(NSString *)pid;
@@ -4348,6 +4584,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         HSLANManager.sharedManager.onEvent =
             ^(NSDictionary *event) {
                 [weakSelf pushLANEventToPage:event];
+                if ([event[@"kind"] isEqualToString:@"join-request"]) {
+                    [weakSelf presentLANJoinRequest:event];
+                }
             };
         [self updateLANPill];
     }
@@ -9327,6 +9566,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 @"importedAt": @(HSDoubleValue(profile[@"importedAt"], 0)),
                 @"siteTitle": HSSanitizedDisplayString(profile[@"siteTitle"], 120),
                 @"exportedAt": @(NSDate.date.timeIntervalSince1970),
+                @"storageExported": @NO,
+                @"storageNote": @"localStorage/IndexedDB/cookie 本体在 WKWebsiteDataStore 内，无可移植导出格式，未包含在本包",
                 @"format": @"htmlshell-backup-v1"};
             NSData *metaData = [NSJSONSerialization dataWithJSONObject:meta
                                                                options:0 error:nil];
@@ -13402,6 +13643,13 @@ static UILabel *HSSectionTitle(NSString *title) {
                         [self refreshStats];
                         [self.tableView reloadData];
                     }];
+                }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"版本快照 / 回滚", nil)
+                image:HSSymbol(@"clock.arrow.circlepath", 16, nil)
+                identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell presentSnapshotsForProfile:p
+                                        fromViewController:self];
                 }]];
             [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"导出备份包", nil)
                 image:HSSymbol(@"square.and.arrow.up", 16, nil) identifier:nil

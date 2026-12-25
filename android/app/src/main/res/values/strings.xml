@@ -373,6 +373,7 @@
 
     <!-- LAN v2 加密 / 安全标识 -->
     <string name="lan_enc_only">仅加密（房主拒绝明文 / 旧版加入）</string>
+    <string name="lan_allow_approve">允许附近一键申请（房主弹窗批准，无需配对码）</string>
     <string name="lan_sec_host_enc_only">🔒 仅加密已开：明文与旧版加入会被拒绝 · 加密成员 %1$d 人</string>
     <string name="lan_sec_host_mixed">🔒 加密成员 %1$d 人 · ⚠ 明文成员 %2$d 人（旧版/未加密）</string>
     <string name="lan_sec_host_waiting">🔒 新成员默认加密连接；扫配对链接加入为已验证，输配对码为加密未验证</string>

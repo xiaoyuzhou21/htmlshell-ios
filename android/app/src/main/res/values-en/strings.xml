@@ -373,6 +373,7 @@
 
     <!-- LAN v2 encryption / security labels -->
     <string name="lan_enc_only">Encryption only (host refuses plaintext / legacy joins)</string>
+    <string name="lan_allow_approve">Allow nearby one-tap requests (host approves by dialog, no pairing code)</string>
     <string name="lan_sec_host_enc_only">🔒 Encryption only: plaintext and legacy joins are refused · %1$d encrypted member(s)</string>
     <string name="lan_sec_host_mixed">🔒 %1$d encrypted · ⚠ %2$d plaintext member(s) (legacy/unencrypted)</string>
     <string name="lan_sec_host_waiting">🔒 New members connect encrypted; pairing-link joins are verified, code joins are encrypted but unverified</string>

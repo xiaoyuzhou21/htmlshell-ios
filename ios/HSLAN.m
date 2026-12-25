@@ -1455,9 +1455,14 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                                           forKey:@"lan.encryptionOnly"];
     [self notifyState];
 }
-- (BOOL)allowApprove { return _allowApprove; }
+- (BOOL)allowApprove {
+    return [NSUserDefaults.standardUserDefaults
+        boolForKey:@"lan.allowApprove"];
+}
 - (void)setAllowApprove:(BOOL)allowApprove {
     _allowApprove = allowApprove;
+    [NSUserDefaults.standardUserDefaults setBool:allowApprove
+                                          forKey:@"lan.allowApprove"];
     if (!allowApprove) {
         for (NSString *rid in [_pendingApprovals.allKeys copy])
             [self denyJoinRequest:rid];
@@ -1614,7 +1619,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     dict[@"caps"] = HSLANCaps();
     dict[@"selfRole"] = self.selfRole;
     dict[@"template"] = _roomTemplate ?: [NSNull null];
-    dict[@"allowApprove"] = @(_allowApprove);
+    dict[@"allowApprove"] = @(self.allowApprove);
     return dict;
 }
 - (void)notifyState {
@@ -1768,7 +1773,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     NSMutableDictionary *txtMut = [txt mutableCopy];
     if (_roomTemplate.length)
         txtMut[@"tpl"] = HSLANTXTData(_roomTemplate);
-    if (_allowApprove) txtMut[@"approve"] = HSLANTXTData(@"1");
+    if (self.allowApprove) txtMut[@"approve"] = HSLANTXTData(@"1");
     txt = txtMut;
     [_publishedService setTXTRecordData:
         [NSNetService dataFromTXTRecordDictionary:txt]];
@@ -3164,7 +3169,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                 HSLANBoolValue(packet[@"approve"]) &&
                 [caps containsObject:@"approve"];
             if (approveReq) {
-                if (!_allowApprove) {
+                if (!self.allowApprove) {
                     [self rejectClient:conn
                                 reason:@"approve_disabled"];
                     return;
@@ -4419,7 +4424,31 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
     encOnlyHint.frame = CGRectMake(16, switchY + 32, width - 32,
                                    encOnlyHintSize.height);
     [hostCard addSubview:encOnlyHint];
-    CGFloat hostCardHeight = switchY + 32 + encOnlyHintSize.height + 14;
+    CGFloat approveY = switchY + 32 + encOnlyHintSize.height + 12;
+    UILabel *approveLabel = HSLANLabel(
+        L(@"允许附近一键申请（弹窗批准）"), 15,
+        UIFontWeightSemibold, HSLANText());
+    approveLabel.frame = CGRectMake(16, approveY, width - 100, 28);
+    [hostCard addSubview:approveLabel];
+    UISwitch *approveSwitch = [[UISwitch alloc] init];
+    approveSwitch.on = manager.allowApprove;
+    approveSwitch.frame = CGRectMake(width - 16 - 52, approveY - 2,
+                                     52, 32);
+    approveSwitch.accessibilityLabel =
+        L(@"允许附近一键申请（弹窗批准）");
+    [approveSwitch addTarget:self
+                      action:@selector(allowApproveChanged:)
+            forControlEvents:UIControlEventValueChanged];
+    [hostCard addSubview:approveSwitch];
+    UILabel *approveHint = HSLANLabel(
+        L(@"打开后，附近设备可免配对码申请加入，你在弹窗里批准或拒绝；默认关，防骚扰。"),
+        13, UIFontWeightRegular, HSLANSecondary());
+    CGSize approveHintSize = [approveHint sizeThatFits:
+        CGSizeMake(width - 32, CGFLOAT_MAX)];
+    approveHint.frame = CGRectMake(16, approveY + 32, width - 32,
+                                   approveHintSize.height);
+    [hostCard addSubview:approveHint];
+    CGFloat hostCardHeight = approveY + 32 + approveHintSize.height + 14;
     hostCard.frame = CGRectMake(0, y, width, hostCardHeight);
     y += hostCardHeight + 22;
 
@@ -4548,6 +4577,9 @@ static UIImage *HSLANQRImage(NSString *text, CGFloat side) {
 }
 - (void)encryptionOnlyChanged:(UISwitch *)sender {
     HSLANManager.sharedManager.encryptionOnly = sender.on;
+}
+- (void)allowApproveChanged:(UISwitch *)sender {
+    HSLANManager.sharedManager.allowApprove = sender.on;
 }
 - (void)disconnectTapped {
     [HSLANManager.sharedManager disconnect];
