@@ -113,6 +113,7 @@
 #import "unzip_min.h"
 #import "HSLAN.h"
 #import "HSDevPush.h"
+#import "HSSkillCenter.h"
 #import "zip_min.h"
 
 #pragma mark - Language policy (Chinese default, v3.2.1)
@@ -8918,6 +8919,11 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     [self presentSheet:importVC];
 }
 - (void)presentImportSheetWithExternalURL:(NSURL *)url {
+    if ([HSSkillCenter isSkillPackageURL:url]) {
+        [HSSkillCenter presentSkillPackageAtURL:url
+                           fromViewController:self];
+        return;
+    }
     ImportViewController *importVC = [[ImportViewController alloc] init];
     importVC.shell = self;
     importVC.externalURL = url;
@@ -8944,13 +8950,17 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     NSString *host = url.host.lowercaseString ?: @"";
     // Log the action only: query values may carry tokens or code.
     HSLog(NSLocalizedString(@"收到深链 stardock://%@", nil), host);
+    if ([host isEqualToString:@"skill"]) {
+        return [HSSkillCenter handleSkillDeepLinkURL:url
+                                fromViewController:self];
+    }
     if ([host isEqualToString:@"join"]) {
         [self handleJoinDeepLinkURL:url];
         return YES;
     }
     if (![host isEqualToString:@"import"]) {
         [self showAlertWithTitle:NSLocalizedString(@"这个深链不支持", nil)
-            message:NSLocalizedString(@"星坞深链只有两种：stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间。", nil)];
+            message:NSLocalizedString(@"星坞深链有三种：stardock://import?url=下载链接（或 text=HTML代码）导入站点，stardock://join?... 加入联机房间，stardock://skill/stardock-mobile 打开 Skill 中心。", nil)];
         return YES;
     }
     NSURLComponents *components =
@@ -10368,6 +10378,11 @@ static UILabel *HSSectionTitle(NSString *title) {
     NSString *ext = url.pathExtension.lowercaseString;
     HSLog(NSLocalizedString(@"文件选择器选中 kind=%@ 文件=%@ 扩展名=.%@", nil),
           self.pendingKind ?: @"file", url.lastPathComponent, ext);
+    if ([HSSkillCenter isSkillPackageURL:url]) {
+        [HSSkillCenter presentSkillPackageAtURL:url
+                           fromViewController:self];
+        return;
+    }
     if ([self.pendingKind isEqualToString:@"folder"]) {
         [self startImportWithURL:url];
         return;
@@ -11363,6 +11378,8 @@ static UILabel *HSSectionTitle(NSString *title) {
           @"doc.on.doc", @"copyInstallSourceTapped"],
         @[NSLocalizedString(@"安装页", nil),
           @"safari", @"installPageTapped"],
+        @[NSLocalizedString(@"Skill 中心", nil),
+          @"sparkles", @"skillCenterTapped"],
     ];
     for (NSArray<NSString *> *link in linkButtons) {
         UIButton *b = HSGhostButton(link[0], link[1]);
@@ -11858,6 +11875,9 @@ static UILabel *HSSectionTitle(NSString *title) {
 }
 - (void)githubIssuesTapped { [self openSettingsLink:kHSGitHubIssuesURL]; }
 - (void)installPageTapped { [self openSettingsLink:kHSInstallPageURL]; }
+- (void)skillCenterTapped {
+    [HSSkillCenter presentFromViewController:self highlightSkillID:nil];
+}
 - (void)copyInstallSourceTapped {
     UIPasteboard.generalPasteboard.string = kHSInstallSourceURL;
     HSLog(@"install source URL copied");

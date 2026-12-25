@@ -689,6 +689,11 @@
         const filePath = api.pathForFile(file);
         if (!filePath) continue;
         try {
+          if (window.StarDockSkill && window.StarDockSkill.isSkillFileName(filePath)) {
+            const pkg = await api.invoke('skill:import-path', filePath);
+            if (pkg) confirmSkillPackage(pkg);
+            continue;
+          }
           const created = await api.invoke('profiles:import-path', filePath);
           await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);
         } catch (err) { fail(err); }
@@ -797,6 +802,118 @@
     });
   }
 
+
+  /* ---------------- Skill 中心 ---------------- */
+  const SK = window.StarDockSkill;
+  let skillHighlightId = '';
+  let skillImported = null; // {manifest, markdown}
+  function renderSkillList() {
+    if (!SK) return;
+    const list = $('skill-list');
+    list.innerHTML = SK.BUILTIN.map((sk) => {
+      const name = state.lang === 'en' ? sk.nameEn : sk.nameZh;
+      const desc = state.lang === 'en' ? sk.descEn : sk.descZh;
+      const hl = sk.id === skillHighlightId;
+      return '<article class="profile-card glass-soft' + (hl ? ' active' : '') +
+        '" data-skill="' + sk.id + '">' +
+        '<div class="p-name">' + esc(name) +
+        '<span class="status-pill docked">' + esc(SK.platformLabel(sk.platform, state.lang)) + '</span></div>' +
+        '<div class="p-meta">' + esc(sk.id) + ' · ' + esc(desc) + '<br>' +
+        esc(SK.deepLink(sk.id)) + '</div>' +
+        '<div class="p-actions">' +
+        '<button class="btn btn-primary btn-sm" data-skill-act="copy">' + t('skillCopyInstall') + '</button>' +
+        '<button class="btn btn-glass btn-sm" data-skill-act="share">' + t('skillShare') + '</button>' +
+        '<button class="btn btn-glass btn-sm" data-skill-act="repo">' + t('skillOpenRepo') + '</button>' +
+        '</div></article>';
+    }).join('');
+    list.querySelectorAll('[data-skill]').forEach((card) => {
+      const sk = SK.builtinById(card.dataset.skill);
+      card.querySelectorAll('button[data-skill-act]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            if (btn.dataset.skillAct === 'copy') {
+              await api.invoke('skill:copy', SK.installText(sk, state.lang));
+              toast(t('skillCopied'));
+            } else if (btn.dataset.skillAct === 'share') {
+              await api.invoke('skill:copy', SK.shareText(sk, state.lang));
+              toast(t('skillShareCopied'));
+            } else {
+              await api.invoke('skill:open-repo', sk.id);
+            }
+          } catch (err) { fail(err); }
+        });
+      });
+    });
+  }
+  function openSkillCenter(highlightId, confirm) {
+    skillHighlightId = highlightId || '';
+    renderSkillList();
+    const banner = $('skill-confirm');
+    if (confirm && SK.builtinById(skillHighlightId)) {
+      const sk = SK.builtinById(skillHighlightId);
+      banner.textContent = (state.lang === 'en' ? sk.nameEn : sk.nameZh) +
+        ' — ' + t('skillDeepConfirm');
+      banner.hidden = false;
+    } else if (confirm && skillHighlightId) {
+      banner.textContent = t('skillUnknown');
+      banner.hidden = false;
+    } else {
+      banner.hidden = true;
+    }
+    $('skill-modal').hidden = false;
+  }
+  function showImportedSkill(pkg) {
+    skillImported = pkg;
+    const m = pkg.manifest;
+    $('skill-imported-title').textContent = t('skillImportedTitle') + '：' + m.name;
+    $('skill-imported-meta').textContent =
+      [m.id, m.version ? 'v' + m.version : '', SK.platformLabel(m.platform, state.lang),
+       m.author, m.description].filter(Boolean).join(' · ');
+    $('skill-imported-md').value = pkg.markdown;
+    $('skill-imported').hidden = false;
+    openSkillCenter('', false);
+  }
+  function confirmSkillPackage(pkg) {
+    const m = pkg.manifest;
+    const meta = [m.name, m.version ? 'v' + m.version : '',
+      SK.platformLabel(m.platform, state.lang)].filter(Boolean).join(' · ');
+    if (confirm(t('skillConfirmTitle') + '\n' + meta + '\n' + t('skillConfirmBody'))) {
+      showImportedSkill(pkg);
+    }
+  }
+  function bindSkillCenter() {
+    if (!SK) return;
+    $('btn-skill-center').addEventListener('click', () => {
+      $('settings-modal').hidden = true;
+      openSkillCenter('', false);
+    });
+    $('btn-skill-close').addEventListener('click', () => {
+      $('skill-modal').hidden = true;
+    });
+    $('btn-skill-import').addEventListener('click', async () => {
+      try {
+        const pkg = await api.invoke('skill:import-dialog');
+        if (pkg) confirmSkillPackage(pkg);
+      } catch (err) { fail(err); }
+    });
+    $('btn-skill-copy-md').addEventListener('click', async () => {
+      if (!skillImported) return;
+      await api.invoke('skill:copy', skillImported.markdown);
+      toast(t('skillCopied'));
+    });
+    $('btn-skill-share-md').addEventListener('click', async () => {
+      if (!skillImported) return;
+      const m = skillImported.manifest;
+      await api.invoke('skill:copy',
+        m.name + (m.version ? ' v' + m.version : '') + '\n\n' + skillImported.markdown);
+      toast(t('skillShareCopied'));
+    });
+    if (api.on) {
+      api.on('evt:skill-open', (ev) => openSkillCenter(ev && ev.id, true));
+      api.on('evt:skill-package', (pkg) => { if (pkg) confirmSkillPackage(pkg); });
+    }
+  }
+
   /* ---------------- 冷启动：默认主界面，不自动打开配置 ---------------- */
   async function init() {
     state.info = await api.invoke('app:info');
@@ -806,10 +923,16 @@
     applyTheme();
     bind();
     bindDevPush();
+    bindSkillCenter();
     state.lan = await api.invoke('lan:snapshot');
     await refreshProfiles();
     applyI18n();
     $('stage-empty').hidden = false;
+    try {
+      const pending = await api.invoke('skill:pending');
+      if (pending && pending.kind === 'open') openSkillCenter(pending.id, true);
+      else if (pending && pending.kind === 'package') confirmSkillPackage(pending.pkg);
+    } catch (e) {}
     if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {});
   }
   init().catch(fail);

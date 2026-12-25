@@ -15,9 +15,10 @@ const INVOKE_CHANNELS = new Set([
   'screenshot:save',
   'update:check', 'shell:open-github', 'shell:open-url',
   'lan:snapshot', 'lan:host', 'lan:discover', 'lan:join', 'lan:leave', 'lan:send',
-  'devpush:pick', 'devpush:discover', 'devpush:send', 'devpush:qr', 'devpush:hot', 'devpush:state'
+  'devpush:pick', 'devpush:discover', 'devpush:send', 'devpush:qr', 'devpush:hot', 'devpush:state',
+  'skill:copy', 'skill:open-repo', 'skill:import-dialog', 'skill:import-path', 'skill:pending'
 ]);
-const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan', 'quick-imported', 'quick-join']);
+const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:lan', 'evt:devpush', 'quick-imported', 'quick-join', 'evt:skill-open', 'evt:skill-package']);
 
 contextBridge.exposeInMainWorld('stardock', {
   invoke(channel, arg) {

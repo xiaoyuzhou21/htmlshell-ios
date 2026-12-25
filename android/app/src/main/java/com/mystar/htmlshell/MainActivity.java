@@ -4114,6 +4114,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private void importUri(final Uri uri) {
         String name = queryDisplayName(uri);
+        if (SkillCenter.isSkillFileName(name)) {
+            handleSkillFileUri(uri);
+            return;
+        }
         final String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
         String mime = null;
         try {
@@ -4262,6 +4266,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             handleDevPushScan(uri);
             return;
         }
+        if (SkillCenter.isSkillFileName(name)) {
+            handleSkillFileUri(uri);
+            return;
+        }
         final Uri target = uri;
         builder()
                 .setMessage(getString(R.string.incoming_file_prompt,
@@ -4317,6 +4325,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void handleDeepLinkText(String raw) {
+        String skillId = SkillCenter.parseSkillDeepLink(raw);
+        if (skillId != null) {
+            log("incoming skill deep link id=" + skillId);
+            handleSkillDeepLink(skillId);
+            return;
+        }
         QuickConnect.DeepLink link = QuickConnect.parseDeepLink(raw);
         if (link == null) {
             log("incoming deep link invalid");
@@ -4693,6 +4707,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 new SheetItem("★", getString(R.string.settings_about),
                         getString(R.string.settings_about_desc), false,
                         this::showAbout),
+                new SheetItem("✦", getString(R.string.skill_center),
+                        getString(R.string.skill_center_desc), false,
+                        () -> showSkillCenter("")),
                 new SheetItem("☰", getString(R.string.settings_log),
                         getString(R.string.settings_log_desc), false,
                         this::showLog),
@@ -5357,6 +5374,272 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 r == null ? 0 : r.cssBottomDp);
     }
 
+    // ----------------------------------------------------- Skill 中心
+
+    private boolean skillEnglish() {
+        java.util.Locale locale = getResources().getConfiguration()
+                .getLocales().get(0);
+        return locale != null && "en".equals(locale.getLanguage());
+    }
+
+    /** Skill 中心 list; highlightId (from a deep link) is marked. */
+    private void showSkillCenter(String highlightId) {
+        boolean english = skillEnglish();
+        LinearLayout col = sheetColumn();
+        TextView title = text(getString(R.string.skill_center), 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        col.addView(title, matchWrap(0, 0, 0, dp(4)));
+        TextView hint = text(getString(R.string.skill_center_hint),
+                13, ink2());
+        hint.setLineSpacing(0, 1.25f);
+        col.addView(hint, matchWrap(0, 0, 0, dp(16)));
+        for (SkillCenter.Skill skill : SkillCenter.BUILTIN) {
+            boolean highlighted = skill.id.equals(highlightId);
+            TextView name = text((highlighted ? "★ " : "")
+                    + skill.name(english) + " · "
+                    + SkillCenter.platformLabel(skill.platform, english),
+                    16, ink());
+            name.setTypeface(Typeface.create("sans-serif-medium",
+                    Typeface.NORMAL));
+            col.addView(name, matchWrap(0, dp(8), 0, dp(2)));
+            TextView desc = text(skill.id + " · " + skill.desc(english)
+                    + "\n" + SkillCenter.deepLink(skill.id), 13, ink2());
+            desc.setLineSpacing(0, 1.25f);
+            col.addView(desc, matchWrap(0, 0, 0, dp(8)));
+            Button copy = bigButton(
+                    getString(R.string.skill_copy_install), highlighted);
+            copy.setOnClickListener(v -> copySkillText(
+                    skill.name(english),
+                    SkillCenter.installText(skill, english),
+                    R.string.skill_copied));
+            col.addView(copy, matchWrap(0, 0, 0, dp(8)));
+            Button share = bigButton(getString(R.string.skill_share),
+                    false);
+            share.setOnClickListener(v -> shareSkillText(
+                    skill.name(english),
+                    SkillCenter.shareText(skill, english)));
+            col.addView(share, matchWrap(0, 0, 0, dp(8)));
+            Button repo = bigButton(
+                    getString(R.string.skill_open_repo), false);
+            repo.setOnClickListener(v -> openExternalUrl(
+                    SkillCenter.repoSkillUrl(skill.id)));
+            col.addView(repo, matchWrap(0, 0, 0, dp(12)));
+        }
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        builder().setView(scroll)
+                .setPositiveButton(R.string.ok, null)
+                .show();
+        log("skill center open highlight=" + highlightId);
+    }
+
+    /** Deep link: land on the item in Skill 中心, then ask. */
+    private void handleSkillDeepLink(String id) {
+        SkillCenter.Skill skill = SkillCenter.builtinById(id);
+        showSkillCenter(skill == null ? "" : skill.id);
+        if (skill == null) {
+            Toast.makeText(this, R.string.skill_unknown,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        boolean english = skillEnglish();
+        builder()
+                .setMessage(getString(R.string.skill_deep_confirm,
+                        skill.name(english)))
+                .setPositiveButton(R.string.skill_copy_install,
+                        (d, i) -> copySkillText(skill.name(english),
+                                SkillCenter.installText(skill, english),
+                                R.string.skill_copied))
+                .setNeutralButton(R.string.skill_share,
+                        (d, i) -> shareSkillText(skill.name(english),
+                                SkillCenter.shareText(skill, english)))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void copySkillText(String label, String text, int toastRes) {
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null) throw new IllegalStateException("no clipboard");
+            cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            Toast.makeText(this, toastRes, Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, R.string.link_copy_failed,
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void shareSkillText(String title, String text) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_SEND);
+            intent.setType("text/plain");
+            intent.putExtra(Intent.EXTRA_SUBJECT, title);
+            intent.putExtra(Intent.EXTRA_TEXT, text);
+            startActivity(Intent.createChooser(intent, title));
+        } catch (Exception e) {
+            copySkillText(title, text, R.string.skill_copied);
+        }
+    }
+
+    /**
+     * .stardock-skill import: parse manifest.json + SKILL.md from the
+     * ZIP (size-capped, nothing executed), confirm name/version/
+     * platform, then show the markdown with copy/share.
+     */
+    private void handleSkillFileUri(final Uri uri) {
+        new Thread(() -> {
+            String manifestJson = null;
+            String markdown = null;
+            String manifestDir = null;
+            String markdownDir = null;
+            String error = null;
+            try (InputStream in = getContentResolver()
+                    .openInputStream(uri)) {
+                if (in == null) throw new Exception("Cannot open file");
+                java.util.zip.ZipInputStream zip =
+                        new java.util.zip.ZipInputStream(in);
+                java.util.zip.ZipEntry entry;
+                int entries = 0;
+                long total = 0;
+                byte[] buf = new byte[8192];
+                while ((entry = zip.getNextEntry()) != null) {
+                    if (++entries > SkillCenter.MAX_ENTRIES) {
+                        throw new Exception("Skill 包条目过多");
+                    }
+                    if (entry.isDirectory()) continue;
+                    String name = entry.getName();
+                    String[] parts = name.split("/");
+                    String base = parts[parts.length - 1];
+                    String dir = parts.length > 1 ? parts[0] : "";
+                    boolean wantManifest = parts.length <= 2
+                            && "manifest.json".equals(base)
+                            && manifestJson == null;
+                    boolean wantMarkdown = parts.length <= 2
+                            && "SKILL.md".equals(base) && markdown == null;
+                    int cap = wantManifest
+                            ? SkillCenter.MAX_MANIFEST_BYTES
+                            : wantMarkdown
+                            ? SkillCenter.MAX_MARKDOWN_BYTES : 0;
+                    ByteArrayOutputStream out = cap > 0
+                            ? new ByteArrayOutputStream() : null;
+                    int n;
+                    while ((n = zip.read(buf)) > 0) {
+                        total += n;
+                        if (total > SkillCenter.MAX_TOTAL_BYTES) {
+                            throw new Exception("Skill 包解压总量过大（>10MB）");
+                        }
+                        if (out != null) {
+                            if (out.size() + n > cap) {
+                                throw new Exception(base + " 太大");
+                            }
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    if (wantManifest) {
+                        manifestJson = out.toString(
+                                StandardCharsets.UTF_8.name());
+                        manifestDir = dir;
+                    } else if (wantMarkdown) {
+                        markdown = out.toString(
+                                StandardCharsets.UTF_8.name());
+                        markdownDir = dir;
+                    }
+                }
+                if (manifestJson == null) {
+                    throw new Exception("Skill 包里没有 manifest.json");
+                }
+                if (markdown == null || markdown.trim().isEmpty()) {
+                    throw new Exception("Skill 包里没有 SKILL.md");
+                }
+                if (!String.valueOf(manifestDir)
+                        .equals(String.valueOf(markdownDir))) {
+                    throw new Exception(
+                            "manifest.json 与 SKILL.md 不在同一目录");
+                }
+            } catch (Exception e) {
+                error = e.getMessage();
+            }
+            final String fManifest = manifestJson;
+            final String fMarkdown = markdown;
+            final String fError = error;
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                if (fError != null) {
+                    Toast.makeText(this, getString(
+                            R.string.skill_import_failed, fError),
+                            Toast.LENGTH_LONG).show();
+                    log("skill import failed " + fError);
+                    return;
+                }
+                SkillCenter.Manifest manifest;
+                try {
+                    manifest = SkillCenter.parseManifest(fManifest);
+                } catch (IllegalArgumentException e) {
+                    Toast.makeText(this, getString(
+                            R.string.skill_import_failed, e.getMessage()),
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                confirmSkillPackage(manifest, fMarkdown);
+            });
+        }, "stardock-skill-import").start();
+    }
+
+    private void confirmSkillPackage(SkillCenter.Manifest manifest,
+                                     String markdown) {
+        boolean english = skillEnglish();
+        String meta = manifest.name
+                + (manifest.version.isEmpty() ? ""
+                        : " · v" + manifest.version)
+                + " · " + SkillCenter.platformLabel(manifest.platform,
+                        english)
+                + (manifest.author.isEmpty() ? ""
+                        : " · " + manifest.author)
+                + (manifest.description.isEmpty() ? ""
+                        : "\n" + manifest.description);
+        builder()
+                .setTitle(R.string.skill_confirm_title)
+                .setMessage(getString(R.string.skill_confirm_body, meta))
+                .setPositiveButton(R.string.skill_view,
+                        (d, i) -> showImportedSkill(manifest, markdown))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void showImportedSkill(SkillCenter.Manifest manifest,
+                                   String markdown) {
+        LinearLayout col = sheetColumn();
+        TextView title = text(manifest.name, 20, ink());
+        title.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
+        col.addView(title, matchWrap(0, 0, 0, dp(4)));
+        TextView meta = text((manifest.version.isEmpty() ? ""
+                : "v" + manifest.version + " · ")
+                + SkillCenter.platformLabel(manifest.platform,
+                        skillEnglish()), 13, accentText());
+        col.addView(meta, matchWrap(0, 0, 0, dp(12)));
+        TextView body = text(markdown, 14, ink2());
+        body.setTextIsSelectable(true);
+        body.setLineSpacing(0, 1.3f);
+        col.addView(body, matchWrap(0, 0, 0, dp(16)));
+        Button copy = bigButton(getString(R.string.skill_copy_md), true);
+        copy.setOnClickListener(v -> copySkillText(manifest.name,
+                markdown, R.string.skill_md_copied));
+        col.addView(copy, matchWrap(0, 0, 0, dp(8)));
+        Button share = bigButton(getString(R.string.skill_share), false);
+        share.setOnClickListener(v -> shareSkillText(manifest.name,
+                manifest.name
+                        + (manifest.version.isEmpty() ? ""
+                                : " v" + manifest.version)
+                        + "\n\n" + markdown));
+        col.addView(share, matchWrap(0, 0, 0, dp(8)));
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(col);
+        builder().setView(scroll)
+                .setPositiveButton(R.string.ok, null)
+                .show();
+    }
+
     private void showAbout() {
         LinearLayout col = sheetColumn();
         ImageView star = new ImageView(this);
@@ -5413,6 +5696,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         col.addView(aboutLinkRow("↗", R.string.link_install_page,
                 R.string.link_install_page_desc,
                 () -> openExternalUrl(UpdateCheck.INSTALL_PAGE_URL)),
+                matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("✦", R.string.skill_center,
+                R.string.skill_center_desc,
+                () -> showSkillCenter("")),
                 matchWrap(0, 0, 0, dp(16)));
         // Copyright + license (1.6): always shown on the About
         // page, never behind a toggle.
@@ -5733,7 +6020,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     confirmLanJoin(link.host, link.port, link.code,
                             link.room, QuickConnect.METHOD_SCAN);
                 } else if (QuickConnect.parseDeepLink(scanned)
-                        != null) {
+                        != null
+                        || SkillCenter.parseSkillDeepLink(scanned)
+                                != null) {
                     handleDeepLinkText(scanned.trim());
                 } else {
                     Toast.makeText(this, R.string.lan_scan_invalid,

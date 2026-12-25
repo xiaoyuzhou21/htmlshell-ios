@@ -148,6 +148,7 @@
       <button class="btn" data-github="issues" data-i18n="githubIssues">反馈 Issues</button>
       <button class="btn" data-github="source" data-i18n="githubSource">源码下载（安装源）</button>
       <button class="btn" id="btn-check-update" data-i18n="checkUpdate">检查更新</button>
+      <button class="btn" id="btn-skill-center" data-i18n="skillCenter">Skill 中心</button>
     </div>
     <p class="about" id="update-status"></p>
     <p class="about" id="about-line"></p>
@@ -247,6 +248,29 @@
     <div class="modal-actions"><button id="btn-dp-close" class="btn btn-primary" data-i18n="ok">确定</button></div>
   </div>
 </div>
+<!-- Skill 中心弹窗 -->
+<div id="skill-modal" class="modal-backdrop" hidden>
+  <div class="modal glass-strong modal-wide">
+    <div class="eyebrow">SKILL CENTER</div>
+    <h2 data-i18n="skillCenter">Skill 中心</h2>
+    <p class="hint" data-i18n="skillCenterHint">给 AI 助手用的 Skill：一键复制安装指令粘贴给助手，或分享、打开仓库 Skill 页。不会静默安装。</p>
+    <p class="warn" id="skill-confirm" hidden></p>
+    <div id="skill-list"></div>
+    <div id="skill-imported" hidden>
+      <h3 id="skill-imported-title"></h3>
+      <p class="hint" id="skill-imported-meta"></p>
+      <textarea id="skill-imported-md" class="textarea" rows="12" readonly spellcheck="false"></textarea>
+      <div class="lan-manual-row">
+        <button id="btn-skill-copy-md" class="btn btn-primary" data-i18n="skillCopyMd">复制 SKILL.md</button>
+        <button id="btn-skill-share-md" class="btn btn-glass" data-i18n="skillShare">复制分享文案</button>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button id="btn-skill-import" class="btn btn-glass" data-i18n="skillImportFile">导入 .stardock-skill 文件</button>
+      <button id="btn-skill-close" class="btn btn-primary" data-i18n="ok">确定</button>
+    </div>
+  </div>
+</div>
 <div id="toast" hidden></div>
 <div id="update-banner" class="glass-strong" hidden>
   <span id="update-banner-text"></span>
@@ -256,6 +280,7 @@
 <div id="drop-overlay" hidden><span data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</span></div>
 
 <script src="../shared.js"></script>
+<script src="../skill.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

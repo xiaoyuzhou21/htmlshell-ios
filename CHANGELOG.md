@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — Skill 中心（iOS 3.9.2 / Android 1.7.2 / 桌面 1.2.2，待发版）
+
+- 三端 App 内「Skill 中心」（设置/关于）：内置手机/电脑 Skill 列表，一键复制安装指令、分享、打开仓库 Skill 页；中文默认双语
+- 深链 `stardock://skill/stardock-mobile|stardock-desktop` 直达对应项并弹确认，不静默安装
+- `.stardock-skill` 文件导入：解析 manifest 显示名称/版本/平台确认，确认后展示 SKILL.md 并提供复制/分享，不执行代码（规范见 `docs/skill-center.md`）
+- 发版时由主协调统一更新 README / apps.json / 安装页版本号与 Release 链接（当前仍指向 v3.9.1 已发布版）
+
 ## v3.9.1 — LAN 方言收敛（iOS 3.9.1 / Android 1.7.1 / 桌面 1.2.1）
 
 - 修复桌面建房 + Android 加入必失败（welcome 缺 v）、lan-party.html 移动端发不出消息（state 形状不一致）

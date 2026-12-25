@@ -19,6 +19,7 @@ const { extractZip } = require('./zip.js');
 const shared = require('./shared.js');
 const updates = require('./updates.js');
 const devpush = require('./devpush.js');
+const skillCenter = require('./skill.js');
 
 /* LAN 模块由另一条线实现；不存在时优雅降级（UI 明确提示，不静默失败） */
 let createLan = null;
@@ -468,6 +469,39 @@ const handlers = {
     if (typeof inst.broadcast === 'function') return inst.broadcast(data);
     return false;
   },
+  /* ---- Skill 中心 ---- */
+  'skill:copy': (text) => {
+    const t = String(text || '');
+    if (!t || t.length > 600 * 1024) throw new Error('复制内容为空或过长');
+    clipboard.writeText(t);
+    return true;
+  },
+  'skill:open-repo': (id) => {
+    const sk = skillCenter.builtinById(String(id || ''));
+    if (!sk) return false;
+    shell.openExternal(skillCenter.repoSkillUrl(sk.id));
+    return true;
+  },
+  'skill:import-dialog': async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      properties: ['openFile'],
+      filters: [{ name: 'StarDock Skill', extensions: ['stardock-skill'] }]
+    });
+    if (res.canceled || !res.filePaths.length) return null;
+    return skillCenter.parseSkillPackageBuffer(
+      fs.readFileSync(res.filePaths[0]));
+  },
+  'skill:import-path': (filePath) => {
+    if (typeof filePath !== 'string' ||
+        !skillCenter.isSkillFileName(filePath) ||
+        !fs.existsSync(filePath)) throw new Error('不是 .stardock-skill 文件');
+    return skillCenter.parseSkillPackageBuffer(fs.readFileSync(filePath));
+  },
+  'skill:pending': () => {
+    const pending = pendingSkillEvent;
+    pendingSkillEvent = null;
+    return pending;
+  },
   /* ---- DevPush 一条龙 ---- */
   'devpush:state': () => ({ projectPath: dpProjectPath || settings.lastProjectPath || '',
     lastPhone: settings.lastPhone, hot: !!settings.devPushHot }),
@@ -514,21 +548,51 @@ function registerIpc() {
 }
 
 
+/* Skill 中心事件：窗口未就绪（冷启动深链/打开方式）时先排队，
+ * 渲染层 init 后用 skill:pending 拉取。 */
+let pendingSkillEvent = null;
+function emitSkillEvent(channel, payload) {
+  // Always queue as pending too: if the renderer has not finished
+  // init (listener not yet bound) it pulls this via skill:pending;
+  // after init nothing pulls again, so no replay within a session.
+  pendingSkillEvent = channel === 'evt:skill-open'
+    ? { kind: 'open', id: payload.id }
+    : { kind: 'package', pkg: payload };
+  if (mainWindow && !mainWindow.isDestroyed() &&
+      !mainWindow.webContents.isLoading()) {
+    mainWindow.webContents.send(channel, payload);
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+}
+function handleSkillFile(filePath) {
+  try {
+    const pkg = skillCenter.parseSkillPackageBuffer(
+      fs.readFileSync(filePath));
+    emitSkillEvent('evt:skill-package', pkg);
+  } catch (e) {
+    dialog.showErrorBox('Skill 包无法导入', String(e.message || e));
+  }
+}
+
 /* 快捷导入：深链/打开方式/全局快捷键，导入前确认，不静默安装 */
 async function confirmImportPath(filePath){
   if(!filePath||!fs.existsSync(filePath)) return;
+  if(skillCenter.isSkillFileName(filePath)){ handleSkillFile(filePath); return; }
   const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入到星坞？',detail:String(filePath)});
   if(r.response!==0) return;
   try{ const prof=handlers['profiles:import-path'](filePath); if(mainWindow) mainWindow.webContents.send('quick-imported',prof); }catch(e){ dialog.showErrorBox('导入失败',String(e.message||e)); }
 }
 async function handleDeepLink(raw){
   try{ const u=new URL(String(raw)); if(u.protocol!=='stardock:') return;
+    const sk=skillCenter.parseSkillDeepLink(String(raw));
+    if(sk){ emitSkillEvent('evt:skill-open',{id:sk.id}); return; }
     const text=u.searchParams.get('text')||u.searchParams.get('html');
     if(u.hostname==='import'&&text){ const r=await dialog.showMessageBox(mainWindow,{type:'question',buttons:['导入并打开','取消'],defaultId:0,cancelId:1,message:'导入深链中的 HTML？'}); if(r.response===0){ const prof=handlers['profiles:import-code']({name:u.searchParams.get('name')||'快捷导入',code:text}); if(mainWindow) mainWindow.webContents.send('quick-imported',prof);} return; }
     if(u.hostname==='join'&&mainWindow) mainWindow.webContents.send('quick-join',{host:u.searchParams.get('host')||'',port:u.searchParams.get('port')||'',code:u.searchParams.get('code')||'',room:u.searchParams.get('room')||''});
   }catch(e){}
 }
-function scanArgv(argv){ for(const a of argv||[]){ if(/^stardock:\/\//i.test(a)) handleDeepLink(a); else if(/\.(stardock|zip|html?)$/i.test(a)&&fs.existsSync(a)) confirmImportPath(a); } }
+function scanArgv(argv){ for(const a of argv||[]){ if(/^stardock:\/\//i.test(a)) handleDeepLink(a); else if(/\.(stardock-skill|stardock|zip|html?)$/i.test(a)&&fs.existsSync(a)) confirmImportPath(a); } }
 
 /* ---------------- 生命周期 ---------------- */
 const gotLock = app.requestSingleInstanceLock();
