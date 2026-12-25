@@ -61,6 +61,15 @@ const sd = sandbox.StarDock;
 check(sd && sd.available === true, 'StarDock.available');
 check(sd.version === '1.9.0', 'StarDock.version from bridge');
 check(sd.platform === 'android', 'StarDock.platform');
+check(sd.appVersion === '1.9.0', 'StarDock.appVersion from bridge');
+check(typeof sd.capabilities === 'function'
+  && sd.capabilities().haptics === true
+  && sd.capabilities().vibrate === true
+  && sd.capabilities().keepAwake === true
+  && sd.capabilities().share === true
+  && sd.capabilities().openExternal === true
+  && sd.capabilities().device === true,
+  'capabilities() aligns with capability-api.md v1 list');
 check(sd.haptics('heavy') === true
   && calls.some((c) => c[0] === 'haptics' && c[1] === 'heavy'),
   'haptics forwards style');

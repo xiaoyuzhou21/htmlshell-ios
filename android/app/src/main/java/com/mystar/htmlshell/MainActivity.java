@@ -11910,7 +11910,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // Sync boolean returns; share resolves a Promise.
             // Native side gates to the local site + rate-limits.
             + "try{if(!window.StarDock){var sdVersion='';try{sdVersion=String(bridge().appVersion()||'');}catch(e){}"
-            + "window.StarDock={available:true,version:sdVersion,platform:'android',"
+            + "window.StarDock={available:true,version:sdVersion,appVersion:sdVersion,platform:'android',"
+            + "capabilities:function(){return{haptics:true,vibrate:true,keepAwake:true,share:true,openExternal:true,device:true};},"
             + "haptics:function(style){try{return !!bridge().haptics(String(style||'light'));}catch(e){return false;}},"
             + "vibrate:function(p){try{var a=Array.isArray(p)?p:[p];var csv=a.map(function(v){return Math.max(0,Math.round(Number(v)||0));}).join(',');return !!bridge().vibrate(csv);}catch(e){return false;}},"
             + "keepAwake:function(on){try{return !!bridge().keepAwake(!!on);}catch(e){return false;}},"
