@@ -8498,6 +8498,20 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     NSURL *url = navigationAction.request.URL;
     NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if (webView != self.webView) {
+        // Catalog sheet web view: bundled page + https catalog/icons;
+        // import taps route into confirm-first deep-link import.
+        if ([scheme isEqualToString:@"stardock"]) {
+            decisionHandler(WKNavigationActionPolicyCancel);
+            [[self topmostViewController]
+                dismissViewControllerAnimated:YES completion:^{
+                    [self handleDeepLinkURL:url];
+                }];
+            return;
+        }
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if (navigationAction.shouldPerformDownload) {
         // v3.7: package must declare downloads.
@@ -9343,6 +9357,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             [self resumeCurrentSite];
         } else if ([action isEqualToString:@"profiles"]) {
             [self presentProfileManager];
+        } else if ([action isEqualToString:@"catalog"]) {
+            [self presentCatalog];
         } else if ([action isEqualToString:@"settings"]) {
             [self presentSettings];
         }
@@ -10176,6 +10192,39 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         NSLocalizedString(@"%@，点按打开局域网联机面板", nil), title];
     [self layoutChrome];
     [self bringChromeToFront];
+}
+- (void)presentCatalog {
+    // In-app curated catalog (bundled catalog.html): mirror-first
+    // catalog fetch, offline cache, search/filter/detail in page;
+    // import taps navigate to stardock://import which is routed
+    // back into the confirm-first deep-link import flow.
+    UIViewController *vc = [[UIViewController alloc] init];
+    vc.title = NSLocalizedString(@"星坞精选", nil);
+    WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:vc.view.bounds
+                                       configuration:cfg];
+    wv.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+        UIViewAutoresizingFlexibleHeight;
+    wv.navigationDelegate = (id<WKNavigationDelegate>)self;
+    [vc.view addSubview:wv];
+    vc.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:
+            UIBarButtonSystemItemDone target:self
+            action:@selector(catalogDoneTapped)];
+    UINavigationController *nav =
+        [[UINavigationController alloc] initWithRootViewController:vc];
+    [[self topmostViewController] presentViewController:nav
+                                               animated:YES completion:nil];
+    NSString *path = [NSBundle.mainBundle pathForResource:@"catalog"
+                                                   ofType:@"html"
+                                              inDirectory:@"www"];
+    if (path) [wv loadFileURL:[NSURL fileURLWithPath:path]
+        allowingReadAccessToURL:[NSURL fileURLWithPath:
+            path.stringByDeletingLastPathComponent]];
+}
+- (void)catalogDoneTapped {
+    [[self topmostViewController] dismissViewControllerAnimated:YES
+                                                     completion:nil];
 }
 - (void)presentImportSheet {
     [self presentImportSheetWithInitialAction:nil];
@@ -12685,6 +12734,8 @@ static UILabel *HSSectionTitle(NSString *title) {
           @"safari", @"installPageTapped"],
         @[NSLocalizedString(@"Skill 中心", nil),
           @"sparkles", @"skillCenterTapped"],
+        @[NSLocalizedString(@"星坞精选", nil),
+          @"star.fill", @"catalogTapped"],
     ];
     for (NSArray<NSString *> *link in linkButtons) {
         UIButton *b = HSGhostButton(link[0], link[1]);
@@ -13183,6 +13234,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)skillCenterTapped {
     [HSSkillCenter presentFromViewController:self highlightSkillID:nil];
 }
+- (void)catalogTapped { [self.shell presentCatalog]; }
 - (void)copyInstallSourceTapped {
     UIPasteboard.generalPasteboard.string = kHSInstallSourceURL;
     HSLog(@"install source URL copied");

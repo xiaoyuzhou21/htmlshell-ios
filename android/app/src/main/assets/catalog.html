@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>星坞精选</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:linear-gradient(160deg,#0b1e3a,#123a5e 55%,#0d2b45);color:#fff;min-height:100vh;padding:20px 16px 40px}
+h1{font-size:28px;margin:6px 0 4px}.sub{opacity:.75;font-size:13px;margin-bottom:16px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+input[type=search]{flex:1;min-width:160px;padding:12px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.14);color:#fff;font-size:15px;outline:none;backdrop-filter:blur(14px)}
+input::placeholder{color:rgba(255,255,255,.6)}
+.chip{padding:10px 16px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(255,255,255,.12);color:#fff;font-size:14px;cursor:pointer;backdrop-filter:blur(14px)}
+.chip.on{background:#ffe9a8;color:#5b4300;border-color:#ffe9a8;font-weight:700}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.card{background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.32);border-radius:24px;padding:18px;backdrop-filter:blur(18px) saturate(1.6);box-shadow:0 12px 32px rgba(0,0,0,.28),inset 0 1px 0 rgba(255,255,255,.45)}
+.card h2{font-size:19px;margin:10px 0 4px}.meta{font-size:12px;opacity:.75}.desc{font-size:14px;line-height:1.55;opacity:.92;min-height:44px}
+.icon{width:56px;height:56px;border-radius:16px;background:rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-size:26px;overflow:hidden}
+.icon img{width:100%;height:100%;object-fit:cover}
+.tags{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}.tag{font-size:11px;padding:4px 9px;border-radius:999px;background:rgba(160,255,220,.2);border:1px solid rgba(160,255,220,.45)}
+.tag.lan{background:rgba(255,233,168,.25);border-color:rgba(255,233,168,.6)}
+.btn{width:100%;padding:13px;border:0;border-radius:16px;background:#ffe9a8;color:#5b4300;font-size:15px;font-weight:700;cursor:pointer}
+.btn:disabled{opacity:.55}.btn.ghost{background:rgba(255,255,255,.16);color:#fff;border:1px solid rgba(255,255,255,.4);margin-top:8px}
+.state{text-align:center;padding:48px 16px;opacity:.85;line-height:1.7}
+dialog{border:1px solid rgba(255,255,255,.4);border-radius:24px;background:#14365a;color:#fff;max-width:min(92vw,480px);padding:22px}
+dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
+.hash{word-break:break-all;font-size:11px;opacity:.65}
+</style></head><body>
+<h1 id="t">⭐ 星坞精选</h1><div class="sub" id="sub">官方精选内容包 · 一键导入 · 镜像优先</div>
+<div class="bar"><input type="search" id="q" placeholder="搜索名称 / 作者 / 简介">
+<button class="chip on" data-f="all">全部</button><button class="chip" data-f="lan">联机</button>
+<button class="chip" data-f="solo">单机</button><button class="chip" id="refresh">↻ 刷新</button></div>
+<div id="list" class="grid"></div><div id="state" class="state">正在加载精选目录…</div>
+<dialog id="dlg"></dialog>
+<script>
+const MIRROR='https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json';
+const RAW='https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json';
+const EN=(navigator.language||'').toLowerCase().startsWith('en');
+if(EN){document.getElementById('t').textContent='⭐ StarDock Picks';document.getElementById('sub').textContent='Official picks · one-tap import · mirror first';document.getElementById('q').placeholder='Search name / author';}
+let apps=[],filter='all';
+const installed=JSON.parse(localStorage.getItem('sd-installed')||'{}');
+const $=id=>document.getElementById(id);
+function mirrorURL(u){return u.replace('https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');}
+async function fetchJSON(url){const r=await fetch(url,{cache:'no-store'});if(!r.ok)throw new Error(r.status);return r.json();}
+async function load(){
+ $('state').style.display='block';$('state').textContent=EN?'Loading…':'正在加载精选目录…';
+ let data=null,src='';
+ for(const [u,n] of [[MIRROR,'镜像'],[RAW,'源站']]){try{data=await fetchJSON(u);src=n;break;}catch(e){}}
+ if(data){localStorage.setItem('sd-catalog-cache',JSON.stringify(data));}
+ else{try{data=JSON.parse(localStorage.getItem('sd-catalog-cache'));src='离线缓存';}catch(e){}}
+ if(!data||!Array.isArray(data.apps)){$('state').innerHTML=(EN?'Failed to load. ':'加载失败，网络恢复后重试。')+'<br><button class="chip" onclick="load()">重试</button>';return;}
+ apps=data.apps;$('sub').textContent=(EN?'Official picks · one-tap import · ':'官方精选内容包 · 一键导入 · ')+src+' · '+apps.length+(EN?' picks':' 个');
+ render();
+}
+function esc(s){return String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function newer(a,b){const pa=String(a).split('.').map(Number),pb=String(b).split('.').map(Number);for(let i=0;i<3;i++){if((pa[i]||0)>(pb[i]||0))return true;if((pa[i]||0)<(pb[i]||0))return false;}return false;}
+function render(){
+ const q=$('q').value.trim().toLowerCase();
+ const rows=apps.filter(a=>{
+   if(filter==='lan'&&!(a.lan&&a.lan.supported))return false;
+   if(filter==='solo'&&a.lan&&a.lan.supported)return false;
+   return !q||(a.name+' '+a.author+' '+a.description).toLowerCase().includes(q);
+ });
+ $('state').style.display=rows.length?'none':'block';
+ if(!rows.length)$('state').textContent=EN?'No matches':'没有匹配的精选内容';
+ $('list').innerHTML=rows.map((a,i)=>{
+  const inst=installed[a.id],upd=inst&&newer(a.version,inst);
+  return `<article class="card"><div class="icon">${a.icon?`<img src="${esc(mirrorURL(a.icon))}" onerror="this.parentNode.textContent='⭐'">`:'⭐'}</div>
+  <h2>${esc(a.name)}</h2><div class="meta">${esc(a.author)} · v${esc(a.version)} · ${Math.round((a.size||0)/1024)} KB</div>
+  <p class="desc">${esc(a.description)}</p>
+  <div class="tags">${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':'<span class="tag">单机</span>'}
+  ${(a.permissions||[]).map(p=>`<span class="tag">权限 ${esc(p)}</span>`).join('')}
+  ${inst?`<span class="tag">${upd?'有更新 v'+esc(a.version):'已导入 v'+esc(inst)}</span>`:''}</div>
+  <button class="btn" onclick="detail(${apps.indexOf(a)})">${upd?'更新导入':inst?'重新导入':'一键导入'}</button></article>`;
+ }).join('');
+}
+function detail(i){
+ const a=apps[i],d=$('dlg');
+ d.innerHTML=`<h2>${esc(a.name)}</h2><p class="meta">${esc(a.author)} · v${esc(a.version)}</p><p>${esc(a.description)}</p>
+ <div class="tags">${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':''}${(a.permissions||[]).map(p=>`<span class="tag">权限 ${esc(p)}</span>`).join('')}</div>
+ <p class="hash">SHA256 ${esc(a.sha256||'')}</p>
+ <button class="btn" id="go">确认导入</button><button class="btn ghost" onclick="document.getElementById('dlg').close()">取消</button>`;
+ d.showModal();
+ $('go').onclick=async()=>{
+  const b=$('go');b.disabled=true;b.textContent='下载校验中…';
+  try{
+   let buf=null,used='';
+   for(const u of [mirrorURL(a.downloadURL),a.downloadURL]){
+     try{const r=await fetch(u);if(!r.ok)continue;buf=await r.arrayBuffer();used=u;break;}catch(e){}
+   }
+   if(!buf)throw new Error('download');
+   if(a.sha256&&crypto.subtle){
+     const h=await crypto.subtle.digest('SHA-256',buf);
+     const hex=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('');
+     if(hex!==a.sha256.toLowerCase())throw new Error('hash');
+   }
+   installed[a.id]=a.version;localStorage.setItem('sd-installed',JSON.stringify(installed));
+   const link='stardock://import?url='+encodeURIComponent(used)+'&name='+encodeURIComponent(a.name);
+   if(window.parent!==window)window.parent.postMessage({type:'stardock-catalog-import',url:used,name:a.name,sha256:a.sha256},'*');
+   else location.href=link;
+   b.textContent='已交给星坞确认导入';setTimeout(()=>{d.close();render();},900);
+  }catch(e){b.disabled=false;b.textContent=e.message==='hash'?'校验失败，点重试':'下载失败，点重试';}
+ };
+}
+document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{document.querySelectorAll('[data-f]').forEach(x=>x.classList.remove('on'));b.classList.add('on');filter=b.dataset.f;render();});
+$('q').oninput=render;$('refresh').onclick=load;load();
+</script></body></html>

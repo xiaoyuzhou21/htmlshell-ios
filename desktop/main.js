@@ -1115,6 +1115,35 @@ const handlers = {
   }
 };
 
+handlers['catalog:import'] = async (arg) => {
+  const url = String((arg && arg.url) || '');
+  const u = new URL(url);
+  const okHost = (u.hostname === 'cdn.jsdelivr.net' &&
+      u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games@')) ||
+    (u.hostname === 'raw.githubusercontent.com' &&
+      u.pathname.startsWith('/xiaoyuzhou21/stardock-games/'));
+  if (u.protocol !== 'https:' || !okHost) throw new Error('精选下载地址不在白名单');
+  const name = String((arg && arg.name) || '星坞精选').slice(0, 80);
+  const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'],
+    defaultId: 0, cancelId: 1, message: '导入精选「' + name + '」？',
+    detail: '将下载 .stardock 包并校验 SHA256，导入前仍会确认权限。' });
+  if (r.response !== 0) return null;
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('下载失败 ' + res.status);
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length > 64 * 1024 * 1024) throw new Error('精选包过大');
+  const sha = String((arg && arg.sha256) || '').toLowerCase();
+  if (sha) {
+    const got = crypto.createHash('sha256').update(buf).digest('hex');
+    if (got !== sha) throw new Error('SHA256 校验失败，已取消导入');
+  }
+  const tmp = path.join(app.getPath('temp'),
+    'stardock-catalog-' + Date.now() + '.stardock');
+  fs.writeFileSync(tmp, buf);
+  try { return await handlers['profiles:import-path'](tmp); }
+  finally { try { fs.rmSync(tmp, { force: true }); } catch (e) {} }
+};
+
 function registerIpc() {
   for (const [channel, fn] of Object.entries(handlers)) {
     ipcMain.handle(channel, async (event, arg) => {

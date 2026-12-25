@@ -935,6 +935,20 @@
     });
     state.runUpdateCheck = runUpdateCheck;
 
+    /* Curated catalog in-app */
+    $('btn-catalog').addEventListener('click', () => { $('catalog-modal').hidden = false; });
+    $('btn-catalog-close').addEventListener('click', () => { $('catalog-modal').hidden = true; });
+    window.addEventListener('message', async (e) => {
+      const d = e.data || {};
+      if (d.type !== 'stardock-catalog-import') return;
+      $('catalog-modal').hidden = true;
+      try {
+        const prof = await api.invoke('catalog:import', { url: d.url, name: d.name, sha256: d.sha256 });
+        await refreshProfiles();
+        if (prof && prof.id) openProfile(prof.id);
+      } catch (err) { status(String(err.message || err)); }
+    });
+
     /* LAN */
     $('btn-lan').addEventListener('click', async () => {
       $('lan-room-name').value = state.settings.deviceName + (state.lang === 'en' ? "'s StarDock" : ' 的星坞');

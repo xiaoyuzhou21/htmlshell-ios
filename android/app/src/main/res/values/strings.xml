@@ -457,4 +457,6 @@
     <string name="pkg_encryption_invalid">这个包的加密信息无效，无法导入。</string>
     <string name="pkg_device_mismatch">此授权是发给另一台设备的，复制到本机无效。需作者按本机设备指纹重新签发。</string>
     <string name="pkg_device_fingerprint">本机设备指纹（发给作者签发授权用）：%1$s</string>
+    <string name="catalog_title">星坞精选</string>
+    <string name="catalog_close">关闭</string>
 </resources>

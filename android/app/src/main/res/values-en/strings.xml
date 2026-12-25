@@ -457,4 +457,6 @@
     <string name="pkg_encryption_invalid">This package\'s encryption metadata is invalid and it cannot be imported.</string>
     <string name="pkg_device_mismatch">This licence was issued for a different device and does not work here. Ask the author to re-issue it for this device\'s fingerprint.</string>
     <string name="pkg_device_fingerprint">This device fingerprint (give it to the author for licensing): %1$s</string>
+    <string name="catalog_title">StarDock Picks</string>
+    <string name="catalog_close">Close</string>
 </resources>

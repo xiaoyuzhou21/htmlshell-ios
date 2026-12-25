@@ -1984,6 +1984,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         pasteBtn.setOnClickListener(v -> showPasteDialog());
         col.addView(pasteBtn, matchWrap(0, 0, 0, dp(12)));
 
+        // Curated catalog in-app (mirror-first, offline cache).
+        Button catalogBtn = bigButton("⭐  "
+                + getString(R.string.catalog_title), false);
+        catalogBtn.setContentDescription(
+                getString(R.string.catalog_title));
+        catalogBtn.setOnClickListener(v -> showCatalog());
+        col.addView(catalogBtn, matchWrap(0, 0, 0, dp(12)));
+
         // 1.5 experimental LAN multiplayer entry (also in Settings).
         Button lanBtn = bigButton("◎  "
                 + getString(R.string.lan_settings), false);
@@ -11124,6 +11132,41 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * Call sites keep the plain Builder API; show() routes through
      * create() so no dialog can slip past with the fallback.
      */
+    /** In-app curated catalog: bundled catalog.html in a dialog
+     *  WebView; import taps (stardock://import) route into the
+     *  confirm-first deep-link import flow. */
+    private void showCatalog() {
+        WebView wv = new WebView(this);
+        wv.getSettings().setJavaScriptEnabled(true);
+        wv.getSettings().setDomStorageEnabled(true);
+        final AlertDialog[] holder = new AlertDialog[1];
+        wv.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(
+                    WebView view, WebResourceRequest req) {
+                String u = String.valueOf(req.getUrl());
+                if (u.startsWith("stardock://")) {
+                    if (holder[0] != null) holder[0].dismiss();
+                    handleDeepLinkText(u);
+                    return true;
+                }
+                return false;
+            }
+        });
+        wv.loadUrl("file:///android_asset/catalog.html");
+        holder[0] = builder()
+                .setTitle(R.string.catalog_title)
+                .setView(wv)
+                .setPositiveButton(R.string.catalog_close, null)
+                .create();
+        holder[0].show();
+        if (holder[0].getWindow() != null) {
+            holder[0].getWindow().setLayout(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    (int) (getResources().getDisplayMetrics()
+                            .heightPixels * 0.92));
+        }
+    }
+
     private AlertDialog.Builder builder() {
         return new AlertDialog.Builder(this, R.style.StarDockDialog) {
             /** Caller's builder-level dismiss listener, captured

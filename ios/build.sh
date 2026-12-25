@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.10.1 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.11.0 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.10.1-unsigned.ipa}"
+OUT="${1:-StarDock-3.11.0-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -76,6 +76,7 @@ if suffix:
 plistlib.dump(d, open(os.path.join(os.environ['APP'],'Info.plist'),'wb'))
 PY
 cp www/index.html "$APP/www/index.html"
+cp www/catalog.html "$APP/www/catalog.html"
 cp PrivacyInfo.xcprivacy "$APP/PrivacyInfo.xcprivacy"
 # Localization: bundle zh-Hans/en .lproj (Localizable.strings +
 # InfoPlist.strings). Source tables carry the real names (zh 星坞 /
