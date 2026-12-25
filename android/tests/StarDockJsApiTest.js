@@ -86,8 +86,9 @@ check(typeof sd.capabilities === 'function'
   && sd.capabilities().device === true
   && sd.capabilities().notifications === true
   && sd.capabilities().secureStore === true
-  && sd.capabilities().widget === false,
-  'capabilities() v2 list, widget honest false');
+  && sd.capabilities().widget === true
+  && sd.capabilities().backgroundSync === true,
+  'capabilities() v2 list, widget AppWidget host');
 check(sd.haptics('heavy') === true
   && calls.some((c) => c[0] === 'haptics' && c[1] === 'heavy'),
   'haptics forwards style');

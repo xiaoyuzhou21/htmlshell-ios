@@ -500,4 +500,8 @@
     <string name="ssl_continue">Continue</string>
     <string name="auth_user">Username</string>
     <string name="auth_pass">Password</string>
+    <string name="widget_name">StarDock Widget</string>
+    <string name="widget_description">Shows the title and text pushed by StarDock content pages; tap to open that profile</string>
+    <string name="widget_default_title">StarDock</string>
+    <string name="widget_default_text">Open StarDock; this updates when a content page pushes</string>
 </resources>

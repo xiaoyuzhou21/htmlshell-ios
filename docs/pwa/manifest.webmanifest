@@ -1,1 +1,75 @@
-{"background_color":"#0b2a4a","description":"导入并运行本地 HTML 的轻量版，离线可用。","display":"standalone","icons":[{"purpose":"any","sizes":"1024x1024","src":"icon.png","type":"image/png"}],"lang":"zh-CN","name":"星坞 StarDock","scope":".","short_name":"星坞","start_url":".","theme_color":"#0b2a4a"}
+{
+  "background_color": "#0b2a4a",
+  "description": "导入并运行本地 HTML 的轻量版，离线可用。",
+  "display": "standalone",
+  "icons": [
+    {
+      "purpose": "any",
+      "sizes": "1024x1024",
+      "src": "icon.png",
+      "type": "image/png"
+    }
+  ],
+  "lang": "zh-CN",
+  "name": "星坞 StarDock",
+  "scope": ".",
+  "short_name": "星坞",
+  "start_url": ".",
+  "theme_color": "#0b2a4a",
+  "id": "./",
+  "shortcuts": [
+    {
+      "name": "打开星坞",
+      "short_name": "星坞",
+      "url": "./",
+      "icons": [
+        {
+          "src": "icon.png",
+          "sizes": "1024x1024",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "导入 HTML",
+      "short_name": "导入",
+      "description": "打开星坞并导入 HTML / .stardock / .zip",
+      "url": "./?action=import",
+      "icons": [
+        {
+          "src": "icon.png",
+          "sizes": "1024x1024",
+          "type": "image/png"
+        }
+      ]
+    }
+  ],
+  "widgets": [
+    {
+      "name": "星坞小组件",
+      "short_name": "星坞",
+      "description": "显示星坞内容页推送的标题与文字",
+      "tag": "stardock-widget",
+      "template": "stardock-widget",
+      "ms_ac_template": "widget-template.json",
+      "data": "widget-data.json",
+      "type": "application/json",
+      "screenshots": [
+        {
+          "src": "icon.png",
+          "sizes": "1024x1024",
+          "label": "星坞小组件"
+        }
+      ],
+      "icons": [
+        {
+          "src": "icon.png",
+          "sizes": "1024x1024",
+          "type": "image/png"
+        }
+      ],
+      "auth": false,
+      "update": 86400
+    }
+  ]
+}

@@ -419,13 +419,24 @@
       const title = clip(opts.title, 60);
       if (!title) return false;
       const viaHost = await hostCall('shortcut', 'addShortcut',
-        { title, url: isHttpUrl(opts.url) ? clip(opts.url, 2048) : '' });
+        { title, url: isHttpUrl(opts.url) ? clip(opts.url, 2048) : '',
+          guide: opts.guide !== false });
       return viaHost === undefined ? false : !!viaHost;
     });
+    /* 小组件：宿主真实现才为 true（Android AppWidget / 桌面小窗 /
+     * PWA widgets / 带 WidgetKit 扩展与 App Group 的 iOS 构建）；
+     * url 为点击落点（http(s)，空=打开当前配置），pin=true 时
+     * Android 另请求系统把小组件钉到主屏幕（系统弹窗，用户决定）。 */
     const updateWidget = guard('widget', async (opts) => {
       opts = opts || {};
+      const title = clip(opts.title, 60);
+      const text = clip(opts.text, 200);
+      if (!title && !text) return false;
+      if (opts.url && !isHttpUrl(opts.url)) return false;
       const viaHost = await hostCall('widget', 'updateWidget',
-        { title: clip(opts.title, 60), text: clip(opts.text, 200) });
+        { title, text,
+          url: opts.url ? clip(opts.url, 2048) : '',
+          pin: !!opts.pin });
       return viaHost === undefined ? false : !!viaHost;
     });
 
@@ -640,19 +651,126 @@
       })
     };
 
-    /* ---------- 后台同步 ---------- */
+    /* ---------- 后台同步 ----------
+     * register(tag, opts) / register({tag, ...opts})：
+     *   minIntervalMinutes  期望周期（15–1440，默认 60；系统只保证
+     *                       不早于它、且可能晚很多，iOS 尤其如此）
+     *   requiresNetwork     默认 true
+     *   requiresCharging    默认 false
+     *   url                 可选 https 端点：系统唤醒宿主时由宿主
+     *                       发 GET（页面 JS 不在后台运行）；须过
+     *                       配置的 network 权限与域名白名单
+     *   runAtLogin          仅桌面：同时设为登录时隐藏启动
+     * 唤醒后宿主把 {tag, firedAt, source, status} 排队，页面
+     * onSync(cb) 订阅时先拉取排队事件、之后收实时事件（窗口
+     * 'stardock-sync' CustomEvent 同形）。 */
+    function cleanSyncTag(tag) {
+      return clip(tag || 'stardock-sync', 64)
+        .replace(/[^\w-]/g, '-') || 'stardock-sync';
+    }
+    function syncOpts(tag, opts) {
+      const o = (tag && typeof tag === 'object') ? tag : (opts || {});
+      const clean = cleanSyncTag(
+        (tag && typeof tag === 'object') ? tag.tag : tag);
+      let url = '';
+      if (o.url) {
+        try {
+          const u = new URL(String(o.url));
+          if (u.protocol !== 'https:') return null;
+          url = clip(u.href, 2048);
+        } catch (e) { return null; }
+      }
+      const mins = Number(o.minIntervalMinutes);
+      return {
+        tag: clean, url,
+        minIntervalMinutes: Number.isFinite(mins)
+          ? Math.min(1440, Math.max(15, Math.round(mins))) : 60,
+        requiresNetwork: o.requiresNetwork !== false,
+        requiresCharging: !!o.requiresCharging,
+        runAtLogin: !!o.runAtLogin
+      };
+    }
     const backgroundSync = {
-      register: guard('backgroundSync', async (tag) => {
-        const clean = clip(tag || 'stardock-sync', 64)
-          .replace(/[^\w-]/g, '-') || 'stardock-sync';
+      register: guard('backgroundSync', async (tag, opts) => {
+        const payload = syncOpts(tag, opts);
+        if (!payload) return false;
         const viaHost = await hostCall('backgroundSync',
-          'backgroundSyncRegister', { tag: clean });
+          'backgroundSyncRegister', payload);
         if (viaHost !== undefined) return !!viaHost;
         const reg = await nav.serviceWorker.ready;
+        if (reg.periodicSync && reg.periodicSync.register) {
+          try {
+            await reg.periodicSync.register(payload.tag,
+              { minInterval: payload.minIntervalMinutes * 60000 });
+            return true;
+          } catch (e) { /* 未授权周期同步：退回一次性 sync */ }
+        }
         if (!reg.sync) return false;
-        await reg.sync.register(clean);
+        await reg.sync.register(payload.tag);
         return true;
-      })
+      }),
+      unregister: guard('backgroundSync', async (tag) => {
+        const clean = cleanSyncTag(tag);
+        const viaHost = await hostCall('backgroundSync',
+          'backgroundSyncUnregister', { tag: clean });
+        if (viaHost !== undefined) return !!viaHost;
+        /* 一次性 SyncManager 没有注销 API；只有周期同步能注销，
+         * 两者都没有时如实 false，不假装已取消。 */
+        const reg = await nav.serviceWorker.ready;
+        if (reg.periodicSync && reg.periodicSync.unregister) {
+          await reg.periodicSync.unregister(clean);
+          return true;
+        }
+        return false;
+      }),
+      list: guard('backgroundSync', async () => {
+        const viaHost = await hostCall('backgroundSync',
+          'backgroundSyncList', {});
+        if (viaHost !== undefined) {
+          return Array.isArray(viaHost) ? viaHost : false;
+        }
+        const reg = await nav.serviceWorker.ready;
+        const tags = new Set();
+        if (reg.sync && reg.sync.getTags) {
+          for (const t of await reg.sync.getTags()) tags.add(t);
+        }
+        if (reg.periodicSync && reg.periodicSync.getTags) {
+          for (const t of await reg.periodicSync.getTags()) tags.add(t);
+        }
+        return Array.from(tags).map((tag) => ({ tag }));
+      }),
+      onSync(cb) {
+        if (typeof cb !== 'function' || !capabilities().backgroundSync) {
+          return () => {};
+        }
+        let stopped = false;
+        const handler = (e) => {
+          if (!stopped && e && e.detail) {
+            try { cb(e.detail); } catch (err) {}
+          }
+        };
+        if (env.addEventListener) {
+          env.addEventListener('stardock-sync', handler);
+        }
+        /* 拉取系统唤醒时排队的事件（页面当时没在运行）。 */
+        authorize('backgroundSync').then(async (ok) => {
+          if (!ok || stopped) return;
+          const pending = await hostCall('backgroundSync',
+            'backgroundSyncPending', {});
+          if (Array.isArray(pending)) {
+            for (const item of pending) {
+              if (stopped) break;
+              try { cb(item); } catch (err) {}
+            }
+          }
+        }).catch(() => {});
+        return () => {
+          stopped = true;
+          if (env.removeEventListener) {
+            env.removeEventListener('stardock-sync', handler);
+          }
+        };
+      }
     };
 
     /* ---------- 权限状态/申请 ---------- */

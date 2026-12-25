@@ -85,6 +85,11 @@
 - **主屏幕快捷方式直达配置** — 配置菜单「添加到主屏幕」一键固定
   快捷方式（包图标+配置名），点开直达该配置；桌面不支持固定时
   降级动态快捷方式引导拖出，删配置自动失效对应图标。
+- **小组件与系统级后台同步（API v2）** — `updateWidget` 推送真
+  AppWidget（可请求钉到主屏幕）；`backgroundSync` 走平台
+  JobScheduler 周期任务（持久化、重启重排、进程被杀可唤醒；
+  构建链无 AndroidX，WorkManager 同一系统服务），见
+  `docs/capability-api.md`。
 
 ## 安装
 

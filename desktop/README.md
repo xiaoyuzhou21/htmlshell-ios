@@ -14,6 +14,9 @@ SHA256 校验、权限确认）；官方精选包加密+水印溯源，普通包
 深链 `stardock://import?url=` 承接导入（来源明示+权限确认，绝不静默
 安装）；手机端分享/打开导入默认新建配置、主屏幕快捷方式直达配置
 为手机端功能（见 `docs/quick-import.md`），桌面端以深链/拖放导入为主。
+StarDock API v2：`updateWidget` 为置顶小窗，`backgroundSync` 为
+主进程常驻调度 + 托盘（关主窗口继续跑，可选登录启动，托盘退出
+即停），见 `docs/capability-api.md` 与 `background-sync.js`。
 
 局域网联机（试验性，LAN v2 加密分级：扫码已验证 / 手动码未验证 /
 旧端明文标注，房主可开「仅加密」；对齐 `docs/lan-protocol.md`）：建房显示 4 位配对码、

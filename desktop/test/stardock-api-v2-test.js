@@ -178,6 +178,73 @@ function fakeEnv(extra) {
     'web share');
   ok(await web.share({ url: 'ftp://x' }) === false, 'share scheme gate');
 
+
+  /* 小组件/后台同步宿主形态：payload 归一化与校验 */
+  const sdCalls = [];
+  const listeners = {};
+  const sdHost = api.createStarDock({
+    platform: 'android', appVersion: '9.9',
+    permissions: ['network', 'storage', 'backgroundSync'],
+    hostCaps: { widget: true, shortcut: true, backgroundSync: true },
+    env: fakeEnv({
+      addEventListener(name, fn) { listeners[name] = fn; },
+      removeEventListener(name) { delete listeners[name]; }
+    }),
+    authorize: async () => true,
+    call: async (action, payload) => {
+      sdCalls.push([action, payload]);
+      if (action === 'backgroundSyncList') return [{ tag: 'a' }];
+      if (action === 'backgroundSyncPending') {
+        return [{ tag: 'a', firedAt: 1, source: 'test' }];
+      }
+      return true;
+    }
+  });
+  ok(sdHost.capabilities().widget === true &&
+     sdHost.capabilities().backgroundSync === true,
+    'widget/backgroundSync host caps');
+  ok(await sdHost.updateWidget({ title: 'T', text: 'x',
+       url: 'https://example.com', pin: true }) === true &&
+     sdCalls.some((c) => c[0] === 'updateWidget' && c[1].pin === true &&
+       c[1].url === 'https://example.com'),
+    'updateWidget payload');
+  ok(await sdHost.updateWidget({}) === false, 'updateWidget empty false');
+  ok(await sdHost.updateWidget({ title: 'T', url: 'ftp://x' }) === false,
+    'updateWidget url scheme gate');
+  ok(await sdHost.backgroundSync.register('my tag!',
+       { minIntervalMinutes: 5, url: 'https://api.example.com/sync' })
+       === true &&
+     sdCalls.some((c) => c[0] === 'backgroundSyncRegister' &&
+       c[1].tag === 'my-tag-' && c[1].minIntervalMinutes === 15 &&
+       c[1].requiresNetwork === true),
+    'backgroundSync register opts clamped');
+  ok(await sdHost.backgroundSync.register({ tag: 'b',
+       minIntervalMinutes: 99999, requiresCharging: true }) === true &&
+     sdCalls.some((c) => c[0] === 'backgroundSyncRegister' &&
+       c[1].tag === 'b' && c[1].minIntervalMinutes === 1440 &&
+       c[1].requiresCharging === true),
+    'backgroundSync register object form');
+  ok(await sdHost.backgroundSync.register('c',
+       { url: 'http://api.example.com/' }) === false,
+    'backgroundSync url https only');
+  ok(await sdHost.backgroundSync.unregister('a') === true &&
+     sdCalls.some((c) => c[0] === 'backgroundSyncUnregister'),
+    'backgroundSync unregister');
+  const listed = await sdHost.backgroundSync.list();
+  ok(Array.isArray(listed) && listed[0].tag === 'a',
+    'backgroundSync list');
+  const syncEvents = [];
+  const offSync = sdHost.backgroundSync.onSync(
+    (d) => syncEvents.push(d));
+  await new Promise((r) => setImmediate(r));
+  ok(syncEvents.length === 1 && syncEvents[0].tag === 'a',
+    'onSync pulls pending');
+  listeners['stardock-sync']({ detail: { tag: 'live' } });
+  ok(syncEvents.length === 2 && syncEvents[1].tag === 'live',
+    'onSync live event');
+  offSync();
+  ok(!listeners['stardock-sync'], 'onSync unsubscribe');
+
   /* 四端副本与真源哈希一致（sync-stardock-api.py 维护） */
   const root = path.join(__dirname, '..', '..');
   const hash = (p) => crypto.createHash('sha256')

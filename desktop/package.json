@@ -28,7 +28,8 @@
       "provenance.js",
       "devpush.js",
       "crypto-package.js",
-      "profile-snapshots.js"
+      "profile-snapshots.js",
+      "background-sync.js"
     ],
     "mac": {
       "category": "public.app-category.developer-tools",

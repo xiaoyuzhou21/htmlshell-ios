@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — API v2 残余补齐：小组件四端 / iOS 快捷方式与 NFC / 系统级后台同步
+
+- 小组件：Android 真 AppWidget（推送刷新、点按直达、pin 请求）、桌面置顶小窗、PWA manifest widgets（Edge/Windows）、iOS WidgetKit 扩展源码 + macOS 条件构建（需 App Group，Linux 包如实 false）
+- iOS 快捷方式：动态长按菜单 + NSUserActivity 捐赠 + 快捷指令引导；App Intents 源码待 Xcode target。iOS NFC：CoreNFC 真实现，签名带 NFC entitlement 才报告可用
+- 后台同步系统级：iOS BGTaskScheduler、Android JobScheduler 周期任务（无 AndroidX 链，WorkManager 同一系统服务）、桌面主进程常驻+托盘+可选登录启动、PWA SW sync/periodic；`register(tag, opts)` 支持周期/约束/https 端点，新增 `unregister/list/onSync`
+- 未验证：真机小组件放置手感、BGTask/Job 实际唤醒时机（系统决定）、带 entitlement 签名的 NFC/WidgetKit 实机
+
 ## v3.16.1 — 发布口径调整 (iOS 3.16.1 + Android 1.14.1 + 桌面 1.8.1)
 
 - 出于安全原因，公开上传与投稿审核通道关闭展示：精选页/安装页/README/App 内精选页隐藏投稿与订阅第三方源入口并标注暂停，精选内容仅通过官方渠道发布

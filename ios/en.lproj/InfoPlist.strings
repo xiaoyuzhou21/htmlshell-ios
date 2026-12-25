@@ -17,3 +17,4 @@
 "星坞 Skill 包" = "StarDock Skill Package";
 "星坞包" = "StarDock Package";
 "NSHumanReadableCopyright" = "Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock. PolyForm Noncommercial License 1.0.0; commercial use requires written permission from the author.";
+"NFCReaderUsageDescription" = "Asked after content declares the NFC permission and you confirm, to read and write NFC tags.";
