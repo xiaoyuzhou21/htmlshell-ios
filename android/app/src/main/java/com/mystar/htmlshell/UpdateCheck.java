@@ -23,6 +23,14 @@ import java.util.regex.Pattern;
  * fallback, from an explicit "Android 版 X.Y.Z" mention in the
  * release notes. If neither is present the answer is "unknown"
  * (null) — never a guess from the tag.
+ *
+ * Mirror fallback: api.github.com is unreachable or rate-limited
+ * for some users, so when the API yields no Android version the
+ * check falls back to version.json on the repo's main branch —
+ * first via the jsDelivr CDN mirror, then raw.githubusercontent.
+ * version.json carries an explicit per-platform field
+ * ({"tag":"v3.9.4","ios":"3.9.4","android":"1.7.4",...}); only
+ * its "android" field is ever compared, never "tag" or "ios".
  */
 final class UpdateCheck {
 
@@ -39,6 +47,22 @@ final class UpdateCheck {
             "https://xiaoyuzhou21.github.io/htmlshell-ios/";
     static final String LATEST_RELEASE_API_URL =
             "https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest";
+    /** version.json mirrors, tried in this order when the GitHub
+     *  API fails or yields no Android version: jsDelivr CDN first
+     *  (reachable where api.github.com is not), then raw. */
+    static final String VERSION_JSON_JSDELIVR_URL =
+            "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+    static final String VERSION_JSON_RAW_URL =
+            "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json";
+
+    /** Update-check sources in fallback order. The first source
+     *  that yields a determinate Android version wins; the check
+     *  only fails when every source fails. */
+    static final String[] UPDATE_SOURCE_URLS = {
+            LATEST_RELEASE_API_URL,
+            VERSION_JSON_JSDELIVR_URL,
+            VERSION_JSON_RAW_URL,
+    };
 
     /** StarDock-android-1.6.0-debug.apk (also matches the same name
      *  inside browser_download_url). Two to four numeric components;
@@ -63,6 +87,20 @@ final class UpdateCheck {
 
     private static final Pattern TAG_NAME = Pattern.compile(
             "\"tag_name\"\\s*:\\s*\"([^\"]*)\"");
+
+    /** version.json fields. The quoted key names are exact, so
+     *  "tag" never matches the API's "tag_name" and the "android"
+     *  value is read as a whole string, then validated as a
+     *  version — the neighbouring "ios"/"desktop" fields and the
+     *  repo "tag" can never leak into the comparison. */
+    private static final Pattern VERSION_JSON_ANDROID = Pattern.compile(
+            "\"android\"\\s*:\\s*\"([^\"]*)\"");
+
+    private static final Pattern VERSION_JSON_TAG = Pattern.compile(
+            "\"tag\"\\s*:\\s*\"([^\"]*)\"");
+
+    private static final Pattern VERSION_JSON_RELEASE_URL =
+            Pattern.compile("\"releaseUrl\"\\s*:\\s*\"([^\"]+)\"");
 
     /**
      * Parse "1.5.1" / "v1.5" / "1.5.1-debug" into numeric
@@ -150,10 +188,13 @@ final class UpdateCheck {
     }
 
     /** Repo-level tag (e.g. "v3.7.0") for logging only — never
-     *  compared against the Android version. Null when absent. */
-    static String extractTagName(String releaseJson) {
-        if (releaseJson == null) return null;
-        Matcher m = TAG_NAME.matcher(releaseJson);
+     *  compared against the Android version. Reads the API's
+     *  "tag_name" or version.json's "tag". Null when absent. */
+    static String extractTagName(String json) {
+        if (json == null) return null;
+        Matcher m = TAG_NAME.matcher(json);
+        if (m.find()) return m.group(1);
+        m = VERSION_JSON_TAG.matcher(json);
         return m.find() ? m.group(1) : null;
     }
 
@@ -172,6 +213,90 @@ final class UpdateCheck {
             }
         }
         return RELEASES_LATEST_URL;
+    }
+
+    /**
+     * The Android version from a version.json body
+     * ({"tag":"v3.9.4","ios":"3.9.4","android":"1.7.4",...}), or
+     * null when the field is missing or not a version. A dotted
+     * value is required so a stray "14" (an OS level, a build
+     * number) can never pose as the app version; a leading "v"
+     * is stripped for display. Only this field is read — "tag"
+     * and "ios" are repo/iOS versions and comparing either
+     * against the Android versionName would phantom-prompt.
+     */
+    static String extractAndroidVersionFromVersionJson(String json) {
+        if (json == null || json.isEmpty()) return null;
+        Matcher m = VERSION_JSON_ANDROID.matcher(json);
+        if (!m.find()) return null;
+        String version = m.group(1).trim();
+        if (version.startsWith("v") || version.startsWith("V")) {
+            version = version.substring(1);
+        }
+        if (!version.contains(".")) return null;
+        return parseVersion(version) != null ? version : null;
+    }
+
+    /**
+     * Download page from a version.json "releaseUrl", validated
+     * the same way as the API's html_url: only this repo's own
+     * release pages are honoured (a mirror must not be able to
+     * send the download button somewhere else), otherwise the
+     * stable /releases/latest URL.
+     */
+    static String extractVersionJsonReleaseUrl(String json) {
+        if (json != null) {
+            Matcher m = VERSION_JSON_RELEASE_URL.matcher(json);
+            if (m.find()) {
+                String url = m.group(1).replace("\\/", "/");
+                if (url.startsWith(REPO_URL + "/releases/")) return url;
+            }
+        }
+        return RELEASES_LATEST_URL;
+    }
+
+    /** What one update source said. androidVersion is null when
+     *  the source was fetched but the Android version could not
+     *  be determined from it (the caller then tries the next
+     *  source, keeping this only for its release-page pointer).
+     *  releaseUrl is never null; tag is logging-only. */
+    static final class UpdateInfo {
+        final String androidVersion;
+        final String releaseUrl;
+        final String tag;
+
+        UpdateInfo(String androidVersion, String releaseUrl,
+                   String tag) {
+            this.androidVersion = androidVersion;
+            this.releaseUrl = releaseUrl;
+            this.tag = tag;
+        }
+    }
+
+    /** Parse a GitHub latest-release API body; null only for a
+     *  null/empty body. */
+    static UpdateInfo parseLatestReleaseJson(String json) {
+        if (json == null || json.isEmpty()) return null;
+        return new UpdateInfo(extractAndroidVersion(json),
+                extractReleaseUrl(json), extractTagName(json));
+    }
+
+    /** Parse a version.json mirror body; null only for a
+     *  null/empty body. */
+    static UpdateInfo parseVersionJson(String json) {
+        if (json == null || json.isEmpty()) return null;
+        return new UpdateInfo(
+                extractAndroidVersionFromVersionJson(json),
+                extractVersionJsonReleaseUrl(json),
+                extractTagName(json));
+    }
+
+    /** Parse one UPDATE_SOURCE_URLS response with the parser for
+     *  that source's format (API release JSON vs version.json). */
+    static UpdateInfo parseUpdateSource(String url, String body) {
+        return LATEST_RELEASE_API_URL.equals(url)
+                ? parseLatestReleaseJson(body)
+                : parseVersionJson(body);
     }
 
     /**

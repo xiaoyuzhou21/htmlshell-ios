@@ -69,7 +69,7 @@ jobs:
           else
             git config user.name "xiaoyuzhou21"
             git config user.email "220328176+xiaoyuzhou21@users.noreply.github.com"
-            git add apps.json README.md README.en.md docs/index.html
+            git add apps.json version.json README.md README.en.md docs/index.html
             git commit -m "chore: 自动更新 AltStore 源与全站版本号"
             git push origin main
           fi

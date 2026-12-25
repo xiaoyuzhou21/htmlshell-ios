@@ -65,3 +65,11 @@ speed in mainland China is not measured or guaranteed. Release assets
 (especially the ~80–100MB desktop DMG/EXE) are not mirrored — retry on a
 better network and verify SHA256. Cloudflare Pages is a documented fallback
 pending the author's account setup.
+
+## 版本检查与内容下载兜底链（v3.9.4 起）
+
+- 三端更新自检：GitHub API → jsDelivr 镜像 `version.json` → raw `version.json`，全部失败才报失败；无网静默、不误报。
+- `version.json` 随每次发版由 Actions 自动同步（`tools/sync-versions.py`），镜像地址：
+  `https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json`
+- 精选库/内容包下载：镜像优先（jsDelivr `stardock-games`），失败回源 GitHub。
+- 安装包本体在 Release 资产，国内下载慢时换时段/网络并核对 SHA256。

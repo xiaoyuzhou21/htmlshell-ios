@@ -1,0 +1,16 @@
+{
+  "tag": "v3.9.5",
+  "ios": "3.9.5",
+  "android": "1.7.5",
+  "desktop": "1.2.5",
+  "releaseUrl": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.9.5",
+  "mirrors": {
+    "version": [
+      "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
+      "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json"
+    ],
+    "appsSource": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json",
+    "catalog": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json",
+    "packages": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/"
+  }
+}

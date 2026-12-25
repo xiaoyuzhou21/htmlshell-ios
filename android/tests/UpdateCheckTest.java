@@ -8,9 +8,11 @@ package com.mystar.htmlshell;
  * Desktop-JVM tests for the 1.5.1 update self-check pure logic:
  * version parsing/comparison, Android-version extraction from a
  * GitHub latest-release JSON (asset name first, release notes as
- * fallback, repo tag NEVER used), release-URL validation and the
- * prompt/ignore decision. The HTTP fetch and dialogs in
- * MainActivity are covered by the TESTING.md checklist.
+ * fallback, repo tag NEVER used), the version.json mirror
+ * fallback (jsDelivr, then raw; only its "android" field is
+ * compared), release-URL validation and the prompt/ignore
+ * decision. The HTTP fetch and dialogs in MainActivity are
+ * covered by the TESTING.md checklist.
  *
  * Run: javac -encoding UTF-8 -d /tmp/t \
  *        app/src/main/java/com/mystar/htmlshell/UpdateCheck.java \
@@ -59,6 +61,24 @@ public class UpdateCheckTest {
         checkEq(UpdateCheck.LATEST_RELEASE_API_URL,
                 "https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest",
                 "api url");
+        checkEq(UpdateCheck.VERSION_JSON_JSDELIVR_URL,
+                "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
+                "version.json jsdelivr url");
+        checkEq(UpdateCheck.VERSION_JSON_RAW_URL,
+                "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json",
+                "version.json raw url");
+        // Fallback chain order: API, then jsDelivr, then raw.
+        check(UpdateCheck.UPDATE_SOURCE_URLS.length == 3,
+                "three update sources");
+        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[0],
+                UpdateCheck.LATEST_RELEASE_API_URL,
+                "source 1 is github api");
+        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[1],
+                UpdateCheck.VERSION_JSON_JSDELIVR_URL,
+                "source 2 is jsdelivr mirror");
+        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[2],
+                UpdateCheck.VERSION_JSON_RAW_URL,
+                "source 3 is raw mirror");
 
         // Version parsing / comparison.
         check(UpdateCheck.parseVersion("1.5.1") != null, "parse 1.5.1");
@@ -164,6 +184,104 @@ public class UpdateCheckTest {
                 "null json version null");
         checkEq(UpdateCheck.extractTagName("{}"), null,
                 "missing tag null");
+
+        // version.json mirror parsing: only the "android" field
+        // counts — tag v3.9.4 and ios 3.9.4 must never leak into
+        // the Android comparison (the same phantom-update trap
+        // as the API tag).
+        String versionJson = "{\"tag\":\"v3.9.4\",\"ios\":\"3.9.4\","
+                + "\"android\":\"1.7.4\",\"desktop\":\"1.2.4\","
+                + "\"releaseUrl\":\"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.9.4\"}";
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        versionJson),
+                "1.7.4", "version.json android field, not tag/ios");
+        checkEq(UpdateCheck.extractTagName(versionJson), "v3.9.4",
+                "version.json tag for logging");
+        checkEq(UpdateCheck.extractVersionJsonReleaseUrl(versionJson),
+                "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.9.4",
+                "version.json releaseUrl");
+        // Field order / whitespace / v-prefix shapes.
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        "{ \"android\" : \"v1.8.0\" , \"tag\" : \"v3.10.0\" }"),
+                "1.8.0", "version.json spacing and v prefix stripped");
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        "{\"android\":\"1.8\"}"),
+                "1.8", "version.json two-component android");
+        // Missing / invalid android field is unknown, never a
+        // guess from tag or ios.
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        "{\"tag\":\"v3.9.4\",\"ios\":\"3.9.4\"}"),
+                null, "version.json without android is unknown");
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        "{\"android\":\"\"}"),
+                null, "version.json empty android unknown");
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        "{\"android\":\"abc\"}"),
+                null, "version.json garbage android unknown");
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        "{\"android\":\"14\"}"),
+                null, "version.json bare number android unknown");
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(null),
+                null, "version.json null unknown");
+        checkEq(UpdateCheck.extractAndroidVersionFromVersionJson(
+                        "<html>captive portal</html>"),
+                null, "version.json non-json unknown");
+        // releaseUrl validation mirrors the API html_url rules.
+        checkEq(UpdateCheck.extractVersionJsonReleaseUrl(
+                        "{\"android\":\"1.7.4\"}"),
+                UpdateCheck.RELEASES_LATEST_URL,
+                "version.json missing releaseUrl fallback");
+        checkEq(UpdateCheck.extractVersionJsonReleaseUrl(
+                        "{\"releaseUrl\":\"https://evil.example/releases/tag/v9\"}"),
+                UpdateCheck.RELEASES_LATEST_URL,
+                "version.json foreign releaseUrl rejected");
+        checkEq(UpdateCheck.extractVersionJsonReleaseUrl(
+                        "{\"releaseUrl\":\"https:\\/\\/github.com\\/xiaoyuzhou21\\/htmlshell-ios\\/releases\\/latest\"}"),
+                "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/latest",
+                "version.json escaped-slash releaseUrl");
+
+        // Per-source dispatch: API body via the API URL,
+        // version.json via either mirror URL.
+        UpdateCheck.UpdateInfo fromApi = UpdateCheck.parseUpdateSource(
+                UpdateCheck.LATEST_RELEASE_API_URL, withAsset);
+        checkEq(fromApi.androidVersion, "1.6.0",
+                "dispatch api source");
+        checkEq(fromApi.releaseUrl,
+                "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.7.0",
+                "dispatch api release url");
+        checkEq(fromApi.tag, "v3.7.0", "dispatch api tag");
+        UpdateCheck.UpdateInfo fromJsdelivr =
+                UpdateCheck.parseUpdateSource(
+                        UpdateCheck.VERSION_JSON_JSDELIVR_URL,
+                        versionJson);
+        checkEq(fromJsdelivr.androidVersion, "1.7.4",
+                "dispatch jsdelivr mirror");
+        UpdateCheck.UpdateInfo fromRaw = UpdateCheck.parseUpdateSource(
+                UpdateCheck.VERSION_JSON_RAW_URL, versionJson);
+        checkEq(fromRaw.androidVersion, "1.7.4",
+                "dispatch raw mirror");
+        checkEq(fromRaw.tag, "v3.9.4", "dispatch mirror tag");
+        // Fetched-but-unknown keeps a release-page pointer so a
+        // manual check can still send the user somewhere real;
+        // only a null/empty body parses to null.
+        UpdateCheck.UpdateInfo unknownApi =
+                UpdateCheck.parseLatestReleaseJson(tagOnly);
+        checkEq(unknownApi.androidVersion, null,
+                "tag-only api info version unknown");
+        checkEq(unknownApi.releaseUrl,
+                "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.7.0",
+                "tag-only api info keeps release url");
+        check(UpdateCheck.parseVersionJson("") == null,
+                "empty mirror body parses null");
+        check(UpdateCheck.parseLatestReleaseJson(null) == null,
+                "null api body parses null");
+        // A mirror version drives the same prompt decision.
+        check(UpdateCheck.shouldPrompt("1.7.3",
+                        fromJsdelivr.androidVersion, null, false),
+                "mirror newer version prompts");
+        check(!UpdateCheck.shouldPrompt("1.7.4",
+                        fromJsdelivr.androidVersion, null, false),
+                "mirror same version quiet");
 
         // Prompt decision: ignore respected silently, manual
         // always reports, up-to-date never prompts.

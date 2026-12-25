@@ -1,9 +1,13 @@
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
 // PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
-/* updates.js — GitHub Release 更新自检（零依赖）
- * 查仓库最新 Release，从桌面安装包资产名提取电脑版版本号与当前版本对比。
- * 只访问 api.github.com 公开接口，不带任何令牌。 */
+/* updates.js — 更新自检（零依赖，带镜像兜底）
+ * 兜底链依次尝试，任一拿到可用的电脑版版本号即停：
+ *   ① GitHub API 最新 Release，从桌面安装包资产名提取版本号
+ *   ② jsDelivr 镜像仓库根 version.json，解析 desktop 字段
+ *   ③ raw.githubusercontent.com 同路径 version.json
+ * 全部失败才抛错（调用方据此提示检查失败）；无网时 hasUpdate 恒为
+ * false，绝不误报有更新。只访问公开接口，不带任何令牌。 */
 const https = require('https');
 
 const REPO = 'xiaoyuzhou21/htmlshell-ios';
@@ -13,8 +17,12 @@ const LINKS = {
   issues: 'https://github.com/' + REPO + '/issues',
   source: 'https://github.com/' + REPO + '/archive/refs/heads/main.zip'
 };
-const MAX_RESPONSE_BYTES = 1048576;
-const DEFAULT_TIMEOUT_MS = 15000; // 绝对截止：慢滴漏也不能挂死检查
+/* version.json 格式：{"tag":"v3.9.4","ios":"3.9.4","android":"1.7.4","desktop":"1.2.4","releaseUrl":"..."} */
+const UPDATE_SOURCES = [
+  { id: 'github-api', url: 'https://api.github.com/repos/' + REPO + '/releases/latest' },
+  { id: 'jsdelivr', url: 'https://cdn.jsdelivr.net/gh/' + REPO + '@main/version.json' },
+  { id: 'raw', url: 'https://raw.githubusercontent.com/' + REPO + '/main/version.json' }
+];
 
 function parseVersion(v) {
   const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
@@ -28,9 +36,8 @@ function compareVersions(a, b) {
 }
 /* 从 Release JSON 提取电脑版版本：优先桌面资产名 StarDock-X.Y.Z-...，无桌面资产返回 null */
 function desktopVersionFromRelease(release) {
-  const assets = release && Array.isArray(release.assets) ? release.assets : [];
+  const assets = (release && release.assets) || [];
   for (const a of assets) {
-    if (!a || typeof a !== 'object') continue;
     const m = String(a.name || '').match(/^StarDock-(\d+\.\d+\.\d+)-.*\.(dmg|exe)$/i);
     if (m) return m[1];
   }
@@ -38,76 +45,96 @@ function desktopVersionFromRelease(release) {
 }
 function evaluateUpdate(currentVersion, release) {
   const latest = desktopVersionFromRelease(release);
-  const htmlUrl = release && typeof release.html_url === 'string' ? release.html_url : '';
   return {
     current: currentVersion,
     latest: latest,
-    tag: (release && typeof release.tag_name === 'string' && release.tag_name) || '',
-    url: htmlUrl || LINKS.releases,
+    tag: (release && release.tag_name) || '',
+    url: (release && release.html_url) || LINKS.releases,
     hasUpdate: !!latest && compareVersions(latest, currentVersion) > 0
   };
 }
-/* getFn 仅供单测注入（默认 https.get）。 */
-function fetchLatestRelease(timeoutMs, getFn) {
-  const limit = timeoutMs || DEFAULT_TIMEOUT_MS;
-  const doGet = getFn || https.get;
+/* 从 version.json 提取电脑版版本：desktop 字段须可解析，否则返回 null（视为该源不可用） */
+function desktopVersionFromManifest(manifest) {
+  const v = manifest && typeof manifest.desktop === 'string' ? manifest.desktop.trim().replace(/^v/i, '') : '';
+  return parseVersion(v) ? v : null;
+}
+function evaluateManifest(currentVersion, manifest) {
+  const latest = desktopVersionFromManifest(manifest);
+  /* releaseUrl 只接受本仓库的 https 链接，其余回退到 Releases 页（与主进程 open-url 白名单一致） */
+  const releaseUrl = manifest && typeof manifest.releaseUrl === 'string' ? manifest.releaseUrl : '';
+  const url = new RegExp('^https://github\\.com/' + REPO.replace('/', '\\/') + '(/|$)').test(releaseUrl)
+    ? releaseUrl : LINKS.releases;
+  return {
+    current: currentVersion,
+    latest: latest,
+    tag: (manifest && typeof manifest.tag === 'string' && manifest.tag) || '',
+    url: url,
+    hasUpdate: !!latest && compareVersions(latest, currentVersion) > 0
+  };
+}
+function fetchJson(url, timeoutMs, redirectsLeft) {
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const done = (fn, v) => { if (!settled) { settled = true; clearTimeout(deadline); fn(v); } };
-    const deadline = setTimeout(() => {
-      try { req.destroy(new Error('timeout')); } catch (_) {}
-      done(reject, new Error('timeout'));
-    }, limit);
-    if (deadline.unref) deadline.unref();
-    let req;
-    try {
-      req = doGet({
-        host: 'api.github.com',
-        path: '/repos/' + REPO + '/releases/latest',
-        headers: { 'User-Agent': 'StarDock-Desktop', Accept: 'application/vnd.github+json' },
-        timeout: limit
-      }, (res) => {
-        const chunks = [];
-        let received = 0;
-        res.on('data', (c) => {
-          received += c.length;
-          if (received > MAX_RESPONSE_BYTES) {
-            try { req.destroy(new Error('response too large')); } catch (_) {}
-            done(reject, new Error('response too large'));
-            return;
-          }
-          chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
-        });
-        // 响应流 error/aborted 必须接住，否则主进程未捕获异常
-        res.on('error', (e) => done(reject, e));
-        res.on('aborted', () => done(reject, new Error('response aborted')));
-        res.on('end', () => {
-          if (res.statusCode !== 200) return done(reject, new Error('GitHub API ' + res.statusCode));
-          try { done(resolve, JSON.parse(Buffer.concat(chunks).toString('utf8'))); }
-          catch (e) { done(reject, e); }
-        });
+    const req = https.get(url, {
+      headers: { 'User-Agent': 'StarDock-Desktop', Accept: 'application/json' },
+      timeout: timeoutMs || 6000
+    }, (res) => {
+      if ([301, 302, 307, 308].includes(res.statusCode) && res.headers.location) {
+        res.resume();
+        if ((redirectsLeft == null ? 3 : redirectsLeft) <= 0) return reject(new Error('too many redirects'));
+        let next;
+        try { next = new URL(res.headers.location, url); } catch (e) { return reject(e); }
+        if (next.protocol !== 'https:') return reject(new Error('redirect to non-https'));
+        return resolve(fetchJson(next.href, timeoutMs, (redirectsLeft == null ? 3 : redirectsLeft) - 1));
+      }
+      let body = '';
+      res.on('data', (c) => { body += c; if (body.length > 1048576) req.destroy(new Error('response too large')); });
+      res.on('end', () => {
+        if (res.statusCode !== 200) return reject(new Error('HTTP ' + res.statusCode + ' from ' + new URL(url).host));
+        try { resolve(JSON.parse(body)); } catch (e) { reject(e); }
       });
-    } catch (e) {
-      return done(reject, e);
-    }
-    req.on('timeout', () => {
-      try { req.destroy(new Error('timeout')); } catch (_) {}
-      done(reject, new Error('timeout'));
     });
-    req.on('error', (e) => done(reject, e));
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.on('error', reject);
   });
 }
-
-/* 单飞：并发检查共用同一个在途请求，避免重复打 GitHub 限额。 */
+/* 依次尝试兜底链：拿到可用桌面版本号即返回；某源可达但无桌面版本信息
+ * （如纯移动端 Release 无桌面资产）则继续问下一源，全都问不到时回退到
+ * 该可达结果（latest=null、不误报）；全部不可达/不可用才抛错。
+ * opts.fetchJson / opts.timeoutMs 仅供测试注入。 */
+async function checkForUpdateOnce(currentVersion, opts) {
+  const fetch = (opts && opts.fetchJson) || ((url) => fetchJson(url, opts && opts.timeoutMs));
+  const errors = [];
+  let reachableFallback = null;
+  for (const source of UPDATE_SOURCES) {
+    let result;
+    try {
+      const data = await fetch(source.url);
+      result = source.id === 'github-api'
+        ? evaluateUpdate(currentVersion, data)
+        : evaluateManifest(currentVersion, data);
+    } catch (e) {
+      errors.push(source.id + ': ' + String((e && e.message) || e));
+      continue;
+    }
+    result.source = source.id;
+    if (result.latest) return result;
+    if (!reachableFallback) reachableFallback = result;
+    errors.push(source.id + ': no desktop version');
+  }
+  if (reachableFallback) return reachableFallback;
+  throw new Error('update check failed (' + errors.join('; ') + ')');
+}
+/* 单飞：并发检查共用在途请求，避免重复打限额（轮审修复保留）。 */
 let inFlight = null;
-function checkForUpdate(currentVersion, fetchFn) {
+function checkForUpdate(currentVersion, opts) {
   if (inFlight) return inFlight;
-  const fetchRelease = fetchFn || fetchLatestRelease;
-  inFlight = Promise.resolve()
-    .then(() => fetchRelease())
-    .then((release) => evaluateUpdate(currentVersion, release))
-    .finally(() => { inFlight = null; });
+  inFlight = checkForUpdateOnce(currentVersion, opts).finally(() => { inFlight = null; });
   return inFlight;
 }
-module.exports = { LINKS, REPO, parseVersion, compareVersions, desktopVersionFromRelease, evaluateUpdate, checkForUpdate,
-  _internals: { fetchLatestRelease, MAX_RESPONSE_BYTES } };
+module.exports = {
+  LINKS, REPO, UPDATE_SOURCES,
+  parseVersion, compareVersions,
+  desktopVersionFromRelease, evaluateUpdate,
+  desktopVersionFromManifest, evaluateManifest,
+  checkForUpdate
+};

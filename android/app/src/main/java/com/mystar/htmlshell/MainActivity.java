@@ -6470,14 +6470,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // ------------------------------------- 1.5.1 update self-check
 
     /**
-     * Check GitHub for a newer Android build. Manual (About →
-     * 检查更新） always reports back: new version dialog, 已是
-     * 最新， unknown-version pointer to the Release page, or a
-     * failure toast. Silent (startup) only ever shows the
-     * new-version dialog — offline, unknown and up-to-date are
-     * all quiet. The repo tag (v3.x) is never compared against
-     * the Android version; UpdateCheck reads the Android version
-     * from the release asset name / notes instead.
+     * Check for a newer Android build, walking the fallback
+     * chain in UpdateCheck.UPDATE_SOURCE_URLS: GitHub API first,
+     * then the version.json mirrors (jsDelivr, then raw) for
+     * networks where api.github.com is unreachable. A source
+     * that fails to fetch or yields no Android version falls
+     * through to the next; the check only fails when every
+     * source fails. Manual (About → 检查更新） always reports
+     * back: new version dialog, 已是最新， unknown-version
+     * pointer to the Release page, or a failure toast. Silent
+     * (startup) only ever shows the new-version dialog —
+     * offline, unknown and up-to-date are all quiet, so no
+     * network never turns into a false "update available" (or
+     * a failure nag). The repo tag (v3.x) is never compared
+     * against the Android version; UpdateCheck reads the
+     * Android version from the release asset name / notes, or
+     * version.json's "android" field, instead.
      */
     private void checkForUpdate(final boolean manual) {
         if (updateCheckInFlight) {
@@ -6497,15 +6505,39 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // Dedicated thread, not bgExecutor: a slow network must
         // not queue suspended-preview snapshots behind it.
         Thread thread = new Thread(() -> {
-            String json = null;
+            UpdateCheck.UpdateInfo info = null;
+            String sourceUsed = null;
             String error = null;
-            try {
-                json = fetchLatestReleaseJson(current);
-            } catch (Exception e) {
-                error = String.valueOf(e);
+            boolean fetchedAny = false;
+            for (String url : UpdateCheck.UPDATE_SOURCE_URLS) {
+                try {
+                    String body = fetchUpdateSource(url, current);
+                    fetchedAny = true;
+                    UpdateCheck.UpdateInfo parsed =
+                            UpdateCheck.parseUpdateSource(url, body);
+                    if (parsed != null
+                            && parsed.androidVersion != null) {
+                        info = parsed;
+                        sourceUsed = url;
+                        break;
+                    }
+                    // Fetched but no Android version in it: keep
+                    // the first such answer (its release-page
+                    // pointer serves the manual "unknown" dialog
+                    // if nothing better turns up) and fall
+                    // through to the next source.
+                    if (info == null) info = parsed;
+                    log("update check source gave no android"
+                            + " version " + url);
+                } catch (Exception e) {
+                    error = url + " " + e;
+                    log("update check source failed " + error);
+                }
             }
-            final String resultJson = json;
+            final UpdateCheck.UpdateInfo resultInfo = info;
+            final String resultSource = sourceUsed;
             final String resultError = error;
+            final boolean resultFetchedAny = fetchedAny;
             runOnUiThread(() -> {
                 updateCheckInFlight = false;
                 boolean effectiveManual = manual
@@ -6513,21 +6545,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 updateCheckManualPending = false;
                 if (destroyed || isFinishing()) return;
                 onUpdateCheckResult(effectiveManual, current,
-                        resultJson, resultError);
+                        resultInfo, resultSource,
+                        resultFetchedAny, resultError);
             });
         }, "stardock-update-check");
         thread.setDaemon(true);
         thread.start();
     }
 
-    /** Latest-release JSON from the GitHub API, 8s timeouts,
-     *  body capped at 512KB (a release payload is far smaller;
-     *  the cap only guards against a pathological response). */
-    private String fetchLatestReleaseJson(String current)
+    /** One update source's body, 8s timeouts, capped at 512KB
+     *  (a release payload is far smaller and version.json is a
+     *  few hundred bytes; the cap only guards against a
+     *  pathological response). Throws on any non-2xx so the
+     *  caller falls through to the next source. */
+    private String fetchUpdateSource(String url, String current)
             throws Exception {
         HttpURLConnection conn = (HttpURLConnection)
-                new URL(UpdateCheck.LATEST_RELEASE_API_URL)
-                        .openConnection();
+                new URL(url).openConnection();
         conn.setConnectTimeout(8000);
         conn.setReadTimeout(8000);
         conn.setInstanceFollowRedirects(true);
@@ -6535,7 +6569,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 "StarDock-Android/" + current
                         + " (+" + UpdateCheck.REPO_URL + ")");
         conn.setRequestProperty("Accept",
-                "application/vnd.github+json");
+                UpdateCheck.LATEST_RELEASE_API_URL.equals(url)
+                        ? "application/vnd.github+json"
+                        : "application/json");
         try {
             int code = conn.getResponseCode();
             if (code < 200 || code >= 300) {
@@ -6557,26 +6593,36 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private void onUpdateCheckResult(boolean manual, String current,
-                                     String json, String error) {
-        if (json == null) {
-            log("update check failed manual=" + manual + " " + error);
+                                     UpdateCheck.UpdateInfo info,
+                                     String sourceUsed,
+                                     boolean fetchedAny,
+                                     String error) {
+        if (!fetchedAny) {
+            // Every source failed (offline, blocked, HTTP
+            // errors). Silent stays silent — no network is not
+            // an update and must not nag; manual gets the
+            // failure toast.
+            log("update check failed manual=" + manual
+                    + " all sources " + error);
             if (manual) {
                 Toast.makeText(this, R.string.update_check_failed,
                         Toast.LENGTH_LONG).show();
             }
             return;
         }
-        String latest = UpdateCheck.extractAndroidVersion(json);
+        String latest = info == null ? null : info.androidVersion;
         log("update check manual=" + manual + " current=" + current
                 + " latestAndroid=" + latest
-                + " tag=" + UpdateCheck.extractTagName(json));
+                + " tag=" + (info == null ? null : info.tag)
+                + " source=" + sourceUsed);
         if (latest == null
                 || UpdateCheck.parseVersion(current) == null) {
             // Cannot tell — never guess from the repo tag. Silent
             // stays silent; manual points at the Release page.
             if (manual) {
-                final String releaseUrl =
-                        UpdateCheck.extractReleaseUrl(json);
+                final String releaseUrl = info != null
+                        ? info.releaseUrl
+                        : UpdateCheck.RELEASES_LATEST_URL;
                 builder().setTitle(R.string.update_check)
                         .setMessage(R.string.update_unknown)
                         .setPositiveButton(R.string.update_view_release,
@@ -6589,8 +6635,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         String ignored = prefString(
                 KEY_IGNORED_UPDATE_VERSION, null);
         if (UpdateCheck.shouldPrompt(current, latest, ignored, manual)) {
-            showUpdateDialog(current, latest,
-                    UpdateCheck.extractReleaseUrl(json));
+            showUpdateDialog(current, latest, info.releaseUrl);
         } else if (manual) {
             Toast.makeText(this,
                     getString(R.string.update_up_to_date, current),

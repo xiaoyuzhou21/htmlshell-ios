@@ -2252,6 +2252,15 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 // v3.6.1 update self-check (manual=NO is the silent launch check)
 - (void)checkForUpdateManual:(BOOL)manual
                   completion:(void (^)(void))completion;
+// Mirror fallback chain: fetch source N, finish (or fall through
+// to source N+1 on failure) in finishUpdateCheckWithData:.
+- (void)fetchUpdateCheckSource:(NSUInteger)sourceIndex
+                currentVersion:(NSString *)currentVersion;
+- (void)finishUpdateCheckWithData:(NSData *)data
+                         response:(NSURLResponse *)response
+                            error:(NSError *)error
+                      sourceIndex:(NSUInteger)sourceIndex
+                   currentVersion:(NSString *)currentVersion;
 - (void)applyDockSettings;
 // v3.5 screen adaptation: per profile x orientation (spec §4).
 // Flat dict: mode/allowIntrusion/dockAutoFade (per profile) +
@@ -2492,10 +2501,37 @@ static NSString * const kHSInstallPageURL =
     @"https://xiaoyuzhou21.github.io/htmlshell-ios/";
 static NSString * const kHSGitHubLatestReleaseAPIURL =
     @"https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest";
+// Mirror copies of the repo-root version.json ({"tag","ios",
+// "android","desktop","releaseUrl",...}), tried in order when the
+// GitHub API is unreachable / unparseable (e.g. api.github.com
+// blocked or rate-limited while a CDN still answers). jsDelivr
+// first (CDN, usually reachable where GitHub is not), then raw.
+static NSString * const kHSVersionJSONJSDelivrURL =
+    @"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+static NSString * const kHSVersionJSONRawURL =
+    @"https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json";
 // Tag the user chose "don't remind me about this version" for; the
 // silent launch check stays quiet for exactly that tag (a manual
 // check still shows it, and a newer tag reminds again).
 static NSString * const kUpdateIgnoredTag = @"update.ignoredTag";
+
+// Update-check fallback chain, in order. The first source that
+// returns a valid payload wins; a source is only skipped past on
+// failure (network error, non-2xx, unparseable payload) -- never
+// because it reported "no update". GitHub API stays primary
+// because the mirrors can lag (CDN cache on @main): a stale
+// mirror must not override a live answer, it only rescues a
+// check that would otherwise fail outright.
+static NSArray<NSDictionary *> *HSUpdateCheckSources(void) {
+    return @[
+        @{@"name": @"github-api",
+          @"url": kHSGitHubLatestReleaseAPIURL, @"kind": @"github"},
+        @{@"name": @"jsdelivr",
+          @"url": kHSVersionJSONJSDelivrURL, @"kind": @"version"},
+        @{@"name": @"raw",
+          @"url": kHSVersionJSONRawURL, @"kind": @"version"},
+    ];
+}
 
 static void HSOpenExternalURLString(NSString *urlString,
                                     void (^completion)(BOOL ok)) {
@@ -2857,6 +2893,61 @@ static NSMutableDictionary *HSSanitizedProfile(NSDictionary *raw,
 
 static char HSMainKVOContext;
 static char HSPopupKVOContext;
+
+// Strict parse of a mirror version.json payload into
+// {tag, candidate, releaseURL}, or nil when anything required is
+// missing / mistyped / malformed (caller then tries the next
+// source; a captive-portal HTML page or truncated JSON landing
+// here must never become a version). Only "ios" (the version
+// compared against current) and "tag" (reminder identity /
+// ignore key) are required; android/desktop/mirrors are other
+// platforms' business and are not validated. "releaseUrl" is
+// honoured only under this repo's own Releases prefix -- a
+// mirror payload must never steer the download button to an
+// arbitrary URL; anything else falls back to the canonical
+// latest-Release page.
+static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
+    if (!data.length || data.length > 64 * 1024) return nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data
+                                              options:0 error:nil];
+    if (![json isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *raw = (NSDictionary *)json;
+    id tagValue = raw[@"tag"];
+    id iosValue = raw[@"ios"];
+    if (![tagValue isKindOfClass:NSString.class] ||
+        ![iosValue isKindOfClass:NSString.class]) return nil;
+    NSString *tag = (NSString *)tagValue;
+    NSString *ios = (NSString *)iosValue;
+    // ios: bare numeric version only ("3.9.4"; no v prefix, no
+    // suffix, no whitespace, no empty segment).
+    NSCharacterSet *notVersion = [[NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789."] invertedSet];
+    if (!ios.length || ios.length > 32 ||
+        [ios rangeOfCharacterFromSet:notVersion].location != NSNotFound ||
+        !HSVersionComponents(ios)) return nil;
+    // tag: "v3.9.4" form -- bounded, no whitespace/control
+    // characters, numeric core parseable. Not required to equal
+    // the ios version (a desktop/Android-only release bumps the
+    // repo tag while ios stays put; candidate above decides).
+    if (!tag.length || tag.length > 64) return nil;
+    NSMutableCharacterSet *badTagChars = [NSCharacterSet
+        whitespaceAndNewlineCharacterSet].mutableCopy;
+    [badTagChars formUnionWithCharacterSet:
+        NSCharacterSet.controlCharacterSet];
+    if ([tag rangeOfCharacterFromSet:badTagChars].location
+            != NSNotFound) return nil;
+    NSString *stripped = ([tag hasPrefix:@"v"] || [tag hasPrefix:@"V"])
+        ? [tag substringFromIndex:1] : tag;
+    if (!HSVersionComponents(stripped)) return nil;
+    NSString *releaseURL = kHSGitHubLatestReleaseURL;
+    id urlValue = raw[@"releaseUrl"];
+    if ([urlValue isKindOfClass:NSString.class] &&
+        [(NSString *)urlValue hasPrefix:
+            @"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/"])
+        releaseURL = (NSString *)urlValue;
+    return @{@"tag": tag, @"candidate": ios,
+             @"releaseURL": releaseURL};
+}
 
 @implementation ShellViewController {
     NSString *_v1SyncSignature;
@@ -6748,16 +6839,75 @@ static char HSPopupKVOContext;
 
 #pragma mark Update self-check (v3.6.1)
 
-// Finish one GitHub latest-Release check for every waiter (the
-// silent launch check and/or a manual Settings check share a single
-// in-flight request). Silent: only a newer, not-ignored version
-// pops a reminder; failure/parse errors stay quiet. Manual: also
-// reports "already latest" / "check failed", and shows the update
-// even for a tag the user previously chose to ignore.
+// Handle one source's result in the fallback chain (see
+// HSUpdateCheckSources). A failed source with sources remaining
+// just fetches the next one -- waiters stay queued, completions
+// do not fire, no UI. Only a valid payload, or failure of the
+// last source, finishes the check for every waiter (the silent
+// launch check and/or a manual Settings check share a single
+// in-flight chain). Silent: only a newer, not-ignored version
+// pops a reminder; failure/parse errors stay quiet, so no
+// network never false-alarms. Manual: also reports "already
+// latest" / "check failed", and shows the update even for a tag
+// the user previously chose to ignore.
 - (void)finishUpdateCheckWithData:(NSData *)data
                          response:(NSURLResponse *)response
                             error:(NSError *)error
+                      sourceIndex:(NSUInteger)sourceIndex
                    currentVersion:(NSString *)currentVersion {
+    NSArray<NSDictionary *> *sources = HSUpdateCheckSources();
+    NSDictionary *source = sourceIndex < sources.count
+        ? sources[sourceIndex] : nil;
+    // Parse per source kind, all type-checked.
+    NSString *tag = nil;
+    NSString *candidate = nil; // version compared against current
+    NSString *releaseURL = kHSGitHubLatestReleaseURL;
+    BOOL parsed = NO;
+    NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
+        ? ((NSHTTPURLResponse *)response).statusCode : 0;
+    if (!error && data.length && data.length <= 1024 * 1024 && status >= 200 && status < 300) {
+        if ([source[@"kind"] isEqualToString:@"version"]) {
+            // Mirror version.json: ios field is the candidate,
+            // tag is the reminder identity (strict parse).
+            NSDictionary *info = HSUpdateInfoFromVersionJSONData(data);
+            if (info) {
+                tag = info[@"tag"];
+                candidate = info[@"candidate"];
+                releaseURL = info[@"releaseURL"];
+                parsed = YES;
+            }
+        } else {
+            // GitHub API: tag_name + assets + html_url.
+            id json = HSParseJSONData(data);
+            if ([json isKindOfClass:NSDictionary.class]) {
+                NSDictionary *release = (NSDictionary *)json;
+                tag = HSStringValue(release[@"tag_name"], 64);
+                // Prefer the iOS asset version; fall back to the
+                // repo-level tag only when no iOS asset is present.
+                candidate = HSIOSVersionFromReleaseAssets(release[@"assets"]);
+                if (!candidate && tag) {
+                    NSString *stripped = ([tag hasPrefix:@"v"] ||
+                                          [tag hasPrefix:@"V"])
+                        ? [tag substringFromIndex:1] : tag;
+                    if (HSVersionComponents(stripped)) candidate = stripped;
+                }
+                NSString *htmlURL = HSStringValue(release[@"html_url"], 512);
+                if ([htmlURL hasPrefix:@"https://github.com/"])
+                    releaseURL = htmlURL;
+                parsed = tag.length > 0 && candidate.length > 0;
+            }
+        }
+    }
+    if (!parsed && sourceIndex + 1 < sources.count) {
+        HSLog(@"update check source %@ failed (status %ld, error %@), "
+              @"trying %@",
+              source[@"name"] ?: @"?", (long)status,
+              error.localizedDescription ?: @"parse",
+              sources[sourceIndex + 1][@"name"]);
+        [self fetchUpdateCheckSource:sourceIndex + 1
+                      currentVersion:currentVersion];
+        return;
+    }
     NSArray<NSDictionary *> *waiters = [_updateCheckWaiters copy];
     [_updateCheckWaiters removeAllObjects];
     _updateCheckInProgress = NO;
@@ -6768,38 +6918,14 @@ static char HSPopupKVOContext;
         if (completion && completion != NSNull.null)
             ((void (^)(void))completion)();
     }
-    // Parse: tag_name + assets + html_url, all type-checked.
-    NSString *tag = nil;
-    NSString *candidate = nil; // version compared against current
-    NSString *releaseURL = kHSGitHubLatestReleaseURL;
-    BOOL ok = NO;
-    NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
-        ? ((NSHTTPURLResponse *)response).statusCode : 0;
-    if (!error && data.length && data.length <= 1024 * 1024 &&
-        status >= 200 && status < 300) {
-        id json = HSParseJSONData(data);
-        if ([json isKindOfClass:NSDictionary.class]) {
-            NSDictionary *release = (NSDictionary *)json;
-            tag = HSStringValue(release[@"tag_name"], 64);
-            // Prefer the iOS asset version; fall back to the
-            // repo-level tag only when no iOS asset is present.
-            candidate = HSIOSVersionFromReleaseAssets(release[@"assets"]);
-            if (!candidate && tag) {
-                NSString *stripped = ([tag hasPrefix:@"v"] ||
-                                      [tag hasPrefix:@"V"])
-                    ? [tag substringFromIndex:1] : tag;
-                if (HSVersionComponents(stripped)) candidate = stripped;
-            }
-            NSString *htmlURL = HSStringValue(release[@"html_url"], 512);
-            if ([htmlURL hasPrefix:@"https://github.com/"])
-                releaseURL = htmlURL;
-            ok = tag.length > 0 && candidate.length > 0 &&
-                 HSVersionComponents(currentVersion) != nil;
-        }
-    }
+    // A valid payload with an unparseable local version is a
+    // failure, not a reason to try more sources.
+    BOOL ok = parsed && HSVersionComponents(currentVersion) != nil;
     if (!ok) {
-        HSLog(@"update check failed (status %ld, error %@)",
-              (long)status, error.localizedDescription ?: @"parse");
+        HSLog(@"update check failed on all sources (last %@, "
+              @"status %ld, error %@)",
+              source[@"name"] ?: @"?", (long)status,
+              error.localizedDescription ?: @"parse");
         if (anyManual) {
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:NSLocalizedString(@"检查更新", nil)
@@ -6814,8 +6940,8 @@ static char HSPopupKVOContext;
     }
     BOOL hasUpdate = HSCompareVersions(candidate, currentVersion)
         == NSOrderedDescending;
-    HSLog(@"update check: current %@, latest %@ (tag %@)%@",
-          currentVersion, candidate, tag,
+    HSLog(@"update check: current %@, latest %@ (tag %@, via %@)%@",
+          currentVersion, candidate, tag, source[@"name"] ?: @"?",
           hasUpdate ? @" -- update available" : @"");
     if (!hasUpdate) {
         if (anyManual) {
@@ -6869,29 +6995,24 @@ static char HSPopupKVOContext;
     [self presentAlertQueued:alert];
 }
 
-// One shared in-flight request: concurrent callers (silent launch
-// check + manual tap) join as waiters instead of double-fetching
-// or double-alerting. 8s timeout; no network / bad payload is a
-// quiet no-op for the silent path.
-- (void)checkForUpdateManual:(BOOL)manual
-                  completion:(void (^)(void))completion {
-    if (!_updateCheckWaiters) _updateCheckWaiters = [NSMutableArray array];
-    [_updateCheckWaiters addObject:@{
-        @"manual": @(manual),
-        @"completion": completion ? (id)[completion copy] : (id)NSNull.null,
-    }];
-    if (_updateCheckInProgress) return;
-    _updateCheckInProgress = YES;
-    NSString *current = NSBundle.mainBundle
-        .infoDictionary[@"CFBundleShortVersionString"] ?: @"";
+// Fetch one chain source (8s timeout each, so a manual check on
+// a dead network waits out all three before reporting failure).
+// Result handling / fallthrough to the next source lives in
+// finishUpdateCheckWithData:.
+- (void)fetchUpdateCheckSource:(NSUInteger)sourceIndex
+                currentVersion:(NSString *)currentVersion {
+    NSArray<NSDictionary *> *sources = HSUpdateCheckSources();
+    if (sourceIndex >= sources.count) return;
+    NSDictionary *source = sources[sourceIndex];
     NSMutableURLRequest *request = [NSMutableURLRequest
-        requestWithURL:[NSURL URLWithString:kHSGitHubLatestReleaseAPIURL]
+        requestWithURL:[NSURL URLWithString:source[@"url"]]
            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
        timeoutInterval:8];
     [request setValue:[NSString stringWithFormat:@"StarDock/%@ (iOS)",
-                        current.length ? current : @"?"]
+                        currentVersion.length ? currentVersion : @"?"]
         forHTTPHeaderField:@"User-Agent"];
-    [request setValue:@"application/vnd.github+json"
+    [request setValue:[source[@"kind"] isEqualToString:@"github"]
+            ? @"application/vnd.github+json" : @"application/json"
         forHTTPHeaderField:@"Accept"];
     __weak typeof(self) weakSelf = self;
     NSURLSessionDataTask *task = [NSURLSession.sharedSession
@@ -6903,10 +7024,30 @@ static char HSPopupKVOContext;
             if (!self2) return;
             [self2 finishUpdateCheckWithData:data response:response
                                        error:error
-                              currentVersion:current];
+                                 sourceIndex:sourceIndex
+                              currentVersion:currentVersion];
         });
     }];
     [task resume];
+}
+
+// One shared in-flight chain: concurrent callers (silent launch
+// check + manual tap) join as waiters instead of double-fetching
+// or double-alerting, including while a fallback source is being
+// tried; completions fire once, when the chain settles. Failure
+// on every source is a quiet no-op for the silent path.
+- (void)checkForUpdateManual:(BOOL)manual
+                  completion:(void (^)(void))completion {
+    if (!_updateCheckWaiters) _updateCheckWaiters = [NSMutableArray array];
+    [_updateCheckWaiters addObject:@{
+        @"manual": @(manual),
+        @"completion": completion ? (id)[completion copy] : (id)NSNull.null,
+    }];
+    if (_updateCheckInProgress) return;
+    _updateCheckInProgress = YES;
+    NSString *current = NSBundle.mainBundle
+        .infoDictionary[@"CFBundleShortVersionString"] ?: @"";
+    [self fetchUpdateCheckSource:0 currentVersion:current];
 }
 
 #pragma mark KVO

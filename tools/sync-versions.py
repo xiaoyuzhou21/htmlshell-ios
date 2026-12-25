@@ -25,4 +25,5 @@ sub("docs/index.html", [
      f"去 Releases 下载最新版 {tag}（iOS {ios} / Android {android} / 电脑版 {desktop}）"),
     (r"Download latest release v[\d.]+ \(iOS [\d.]+ / Android [\d.]+ / Desktop [\d.]+\)",
      f"Download latest release {tag} (iOS {ios} / Android {android} / Desktop {desktop})")])
+pathlib.Path("version.json").write_text(json.dumps({"tag":tag,"ios":ios,"android":android,"desktop":desktop,"releaseUrl":f"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/{tag}","mirrors":{"version":["https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json","https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json"],"appsSource":"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json","catalog":"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json","packages":"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/"}},ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
 print(f"versions synced: {tag} iOS {ios} Android {android} Desktop {desktop}")
