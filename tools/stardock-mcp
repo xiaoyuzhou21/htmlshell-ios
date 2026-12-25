@@ -26,7 +26,7 @@ import sys
 import time
 
 SERVER_NAME = "stardock-mcp"
-SERVER_VERSION = "0.1.0"
+SERVER_VERSION = "0.2.0"
 DEFAULT_PROTOCOL = "2025-03-26"
 
 _here = os.path.dirname(os.path.realpath(__file__))
@@ -131,6 +131,72 @@ TOOLS = [
                                            "minimum": 30, "maximum": 1800}}},
         "annotations": {"readOnlyHint": False, "openWorldHint": True},
     },
+    {
+        "name": "stardock_screenshot_infer",
+        "description": "真机截图推断：尺寸/方向/主色板/themeColor 候选/明暗与"
+                       "安全区贴边风险（PNG 像素统计，JPEG 仅尺寸，本地不上传）。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_compat_api",
+        "description": "不兼容 API 专项检测：容器（WKWebView/Android WebView）"
+                       "不存在或行为不同的 API（WebUSB、File System Access、"
+                       "裸 import、Node 内置等）及替代方案。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_import",
+        "description": "导入本地 Vite/React/静态目录（已有 dist）打包为 .stardock；"
+                       "未构建源码拒绝并给出构建指引。GitHub URL 与 --build "
+                       "只走 CLI（MCP 不联网、不执行仓库脚本）。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "out": {"type": "string"},
+            "name": {"type": "string"}, "author": {"type": "string"}}},
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "stardock_fork",
+        "description": "Fork/Remix：解包父 .stardock 到空工作目录并写来源链"
+                       "元数据，之后 pack 自动带 parentSha256/forkedFrom*。",
+        "inputSchema": {"type": "object",
+                        "required": ["path", "workdir"], "properties": {
+                            "path": {"type": "string"},
+                            "workdir": {"type": "string"}}},
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "stardock_lineage",
+        "description": "查看 .stardock 的 provenance 来源链（父包/Fork 原作/分享）。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_feedback",
+        "description": "反馈包：检查报告+不兼容 API+日志+截图（含截图推断）+"
+                       "给 AI 的修复提示打成 zip，用户发回 AI 整份修复。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "out": {"type": "string"},
+            "logs": {"type": "array", "items": {"type": "string"}},
+            "screenshots": {"type": "array", "items": {"type": "string"}},
+            "note": {"type": "string"}}},
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "stardock_loop",
+        "description": "一条龙：check（含不兼容 API）→pack→share 链接；"
+                       "有 error 停在 check 并返回修复清单。预览另调 "
+                       "stardock_preview（须确认局域网暴露）。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "out": {"type": "string"},
+            "name": {"type": "string"}, "author": {"type": "string"},
+            "url": {"type": "string"}, "forkOf": {"type": "string"}}},
+        "annotations": {"readOnlyHint": False},
+    },
 ]
 
 
@@ -201,6 +267,41 @@ def call_tool(name, args):
                 "expiresAt": int(server.expires_at),
                 "warning": "局域网明文传输，仅可信 Wi-Fi；链接一次性，"
                            "下载或过期即失效；手机扫码后仍须在星坞内确认导入"}
+
+    if name == "stardock_screenshot_infer":
+        return cli.infer_screenshot(guard_path(args["path"]))
+    if name == "stardock_compat_api":
+        return {"findings": cli.compat_api_scan(
+            cli.load_project(guard_path(args["path"])))}
+    if name == "stardock_import":
+        out = guard_path(args["out"], must_exist=False) \
+            if args.get("out") else None
+        return cli.import_project(guard_path(args["path"]), out=out,
+                                  name=args.get("name"),
+                                  author=args.get("author"))
+    if name == "stardock_fork":
+        return cli.fork_package(guard_path(args["path"]),
+                                guard_path(args["workdir"],
+                                           must_exist=False))
+    if name == "stardock_lineage":
+        return cli.package_lineage(guard_path(args["path"]))
+    if name == "stardock_feedback":
+        out = guard_path(args["out"], must_exist=False) \
+            if args.get("out") else None
+        return cli.make_feedback_bundle(
+            guard_path(args["path"]), out=out,
+            logs=[guard_path(p) for p in args.get("logs") or []],
+            screenshots=[guard_path(p)
+                         for p in args.get("screenshots") or []],
+            note=args.get("note"))
+    if name == "stardock_loop":
+        out = guard_path(args["out"], must_exist=False) \
+            if args.get("out") else None
+        fork_of = guard_path(args["forkOf"]) if args.get("forkOf") else None
+        return cli.run_loop(guard_path(args["path"]), out=out,
+                            name=args.get("name"),
+                            author=args.get("author"),
+                            share_url=args.get("url"), fork_of=fork_of)
     raise ValueError(f"未知工具: {name}")
 
 
@@ -228,7 +329,12 @@ def handle(msg):
     if method == "tools/call":
         params = msg.get("params") or {}
         try:
-            result = call_tool(params.get("name"), params.get("arguments") or {})
+            # CLI 层会 print 进度；MCP stdout 是协议通道，必须隔离，
+            # 否则 JSON-RPC 流被污染（pack/loop/import 都会打印）。
+            import contextlib
+            with contextlib.redirect_stdout(sys.stderr):
+                result = call_tool(params.get("name"),
+                                   params.get("arguments") or {})
             return {"jsonrpc": "2.0", "id": msg_id, "result": {
                 "content": [{"type": "text",
                              "text": json.dumps(result, ensure_ascii=False)}],

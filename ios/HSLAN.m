@@ -1554,7 +1554,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     _joinRole = HSLANNormalizeRole(role);
     _selfRole = _joinRole;
     [self joinHost:host port:port code:@"0000" roomName:roomName
-secret: <redacted>
+           secret:nil];
 }
 // Weakest-link auth level of the live session (see HSLAN.h).
 - (NSString *)encAuth {

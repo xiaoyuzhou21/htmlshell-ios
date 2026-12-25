@@ -100,7 +100,7 @@ var REGISTRY = [
 ['NET-09','F','断网 fetch 失败不崩','manual','断网后本地页可用、远程请求明确失败可重试'],
 ['NET-10','F','fetch 流式读取','core','response.body.getReader 分块读完本地文件'],
 ['NET-11','F','FormData/上传体构造','core','FormData+File 构造并经 data URL fetch 往返'],
-['MED-01','G','视频格式 canPlayType 矩阵','core','MP4/H.264 至少 probably/maybe'],
+['MED-01','G','视频格式 canPlayType 矩阵','core','MP4/H.264 优先；无 H.264 编解码的测试浏览器以 WebM 可播降级 ⚠️，全不可播才 ❌'],
 ['MED-02','G','音频格式 canPlayType 矩阵','core','MP3 或 M4A 至少 maybe'],
 ['MED-03','G','AudioContext 创建','core','上下文可建；suspended 须手势 resume 提示'],
 ['MED-04','G','MediaSource / ManagedMediaSource','opt','MSE 存在或可检测降级原生播放'],
@@ -331,7 +331,7 @@ var RUN = {
   var m={mp4:v.canPlayType('video/mp4; codecs="avc1.42E01E"'),webm:v.canPlayType('video/webm; codecs="vp9"'),
          hls:v.canPlayType('application/vnd.apple.mpegurl')};
   var d='mp4='+(m.mp4||'no')+' webm='+(m.webm||'no')+' hls='+(m.hls||'no');
-  return m.mp4?pass(d):fail('MP4/H.264 不可播 '+d);},
+  return m.mp4?pass(d):(m.webm?warn('MP4/H.264 不可播（多为开源 Chromium 无专有编解码，iOS/Android/桌面正式版支持 H.264）'+d):fail('主流视频格式均不可播 '+d));},
 'MED-02':function(){var a=document.createElement('audio');
   var m={mp3:a.canPlayType('audio/mpeg'),m4a:a.canPlayType('audio/mp4'),ogg:a.canPlayType('audio/ogg; codecs="opus"')};
   var d='mp3='+(m.mp3||'no')+' m4a='+(m.m4a||'no')+' ogg='+(m.ogg||'no');

@@ -18,6 +18,13 @@ MCP 客户端）完成，本工具负责推断、检查、打包、预览与分�
                         # 局域网一次性下载 + 终端二维码，手机扫码预览
   stardock-cli share    [包.stardock] [--url https直链] [--id 精选id] [--qr]
   stardock-cli qr       <文本> [--svg 输出.svg]
+  stardock-cli screenshot <截图.png>        # 主色/themeColor/方向推断
+  stardock-cli compat-api <路径>            # 不兼容 API 专项检测
+  stardock-cli import   <github URL|目录> [--build]  # Vite/React/静态导入
+  stardock-cli fork     <父包.stardock> <工作目录>   # Remix 来源链
+  stardock-cli lineage  <包.stardock>       # 查看来源链
+  stardock-cli feedback <路径> [--log 日志] [--screenshot 截图] [--note 现象]
+  stardock-cli loop     <路径> [--preview]  # check→pack→share 一条龙
 
 设计: docs/ai-loop.md（闭环）/ docs/mcp.md（MCP 方案）/
       docs/stardock-package.md（包格式与权限模型）。
@@ -42,7 +49,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-CLI_VERSION = "0.1.0"
+CLI_VERSION = "0.2.0"
 PERMISSIONS = ["network", "lan", "storage", "camera", "microphone",
                "location", "clipboard", "downloads", "notifications"]
 PERMISSION_LABELS = {
@@ -514,7 +521,7 @@ def check_project(proj, effective_manifest=None):
     if entry_text and not encrypted:
         if not re.search(r"<meta[^>]+charset", entry_text, re.I):
             add("warn", "compat-charset", "入口缺 <meta charset>，中文可能乱码", entry)
-        vp = re.search(r"<meta[^>]+name=[\"']viewport[\"'][^>]*>", entry_text, re.I)
+        vp = re.search(r"<meta[^>]+name=[\"']?viewport[\"']?[^>]*>", entry_text, re.I)
         if not vp:
             add("error", "compat-viewport",
                 "入口缺 viewport meta，手机上会按桌面宽度缩放", entry)
@@ -626,6 +633,10 @@ def check_project(proj, effective_manifest=None):
                             f"{label} 与内容哈希不一致，内容可能被篡改或改后未重新打包")
             except (OSError, zipfile.BadZipFile) as e:
                 add("error", "package-unreadable", f"包读取失败: {e}")
+
+    # --- 不兼容 API 专项（容器不存在/行为不同的 API） ---
+    if not encrypted:
+        findings.extend(compat_api_scan(proj))
 
     counts = {lv: sum(1 for f in findings if f["level"] == lv)
               for lv in ("error", "warn", "info")}
@@ -758,7 +769,7 @@ def build_manifest(proj, name=None, author=None, description=None,
 
 def pack_project(source, out=None, name=None, author=None, description=None,
                  version=None, app_id=None, provenance_source="cli",
-                 force=False, exact_permissions=False):
+                 force=False, exact_permissions=False, fork_of=None):
     """检查 → 生成 manifest → 调 tools/pack-stardock 打包（含 provenance）。
     返回 (out_path, report)。源文件夹不被修改。"""
     proj = load_project(source)
@@ -803,10 +814,37 @@ def pack_project(source, out=None, name=None, author=None, description=None,
         with open(os.path.join(stage, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
             f.write("\n")
-        cmd = [sys.executable, pack_tool, stage, "-o", out_abs,
-               "--provenance", f"source={provenance_source}"]
+        prov = {"source": provenance_source}
         if author:
-            cmd += ["--provenance", f"author={author}"]
+            prov["author"] = author
+        # Fork/Remix 来源链：显式 --fork-of（父包或 fork 元数据 json）
+        # 或源文件夹里的 .stardock-fork.json（fork 命令写入）。
+        fork_meta = None
+        if fork_of:
+            if fork_of.lower().endswith(".stardock"):
+                lin = package_lineage(fork_of)
+                fork_meta = {"forkedFromName": lin["name"],
+                             "forkedFromAuthor": lin["author"],
+                             "forkedFromSha256": lin["packageSha256"],
+                             "parentSha256": lin["packageSha256"]}
+            else:
+                with open(fork_of, encoding="utf-8") as f:
+                    fork_meta = json.load(f)
+        elif proj.kind == "folder":
+            cand = os.path.join(source, ".stardock-fork.json")
+            if os.path.isfile(cand):
+                with open(cand, encoding="utf-8") as f:
+                    fork_meta = json.load(f)
+        if fork_meta:
+            for k in ("forkedFromName", "forkedFromAuthor",
+                      "forkedFromSha256", "parentSha256",
+                      "forkedFromAt", "forkNote"):
+                if fork_meta.get(k):
+                    prov[k] = fork_meta[k]
+            if not prov.get("parentSha256"):
+                prov["parentSha256"] = prov.get("forkedFromSha256")
+        cmd = [sys.executable, pack_tool, stage, "-o", out_abs,
+               "--provenance", json.dumps(prov, ensure_ascii=False)]
         proc = subprocess.run(cmd, capture_output=True, text=True)
         sys.stdout.write(proc.stdout)
         sys.stderr.write(proc.stderr)
@@ -1181,6 +1219,564 @@ def build_share_link(name=None, author=None, desc=None, url=None,
                      "本地内容预览卡：链接不含文件本身，须另行发送 .stardock 包")}
 
 
+# ---------------------------------------------------------------- 截图推断
+# 从真机截图推断 manifest/布局建议：纯本地像素统计（PNG 零依赖解码，
+# JPEG 只读尺寸），不内置模型、不上传。推断是建议，须人工/AI 确认。
+
+def _png_pixels(raw):
+    """最小 PNG 解码（8bit，非隔行，color type 0/2/3/4/6）。
+    返回 (w, h, [(r,g,b),...] 采样) 或 None（不支持的变体如实返回）。"""
+    import struct
+    import zlib
+    if raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos, idat, plte = 8, b"", None
+    w = h = bit_depth = color_type = interlace = None
+    while pos + 8 <= len(raw):
+        length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        data = raw[pos + 8:pos + 8 + length]
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, _c, _f, interlace = \
+                struct.unpack(">IIBBBBB", data[:13])
+        elif ctype == b"PLTE":
+            plte = [tuple(data[i:i + 3]) for i in range(0, len(data) - 2, 3)]
+        elif ctype == b"IDAT":
+            idat += data
+        elif ctype == b"IEND":
+            break
+        pos += 12 + length
+    if not w or bit_depth != 8 or interlace != 0:
+        return None
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if not channels:
+        return None
+    try:
+        scan = zlib.decompress(idat)
+    except zlib.error:
+        return None
+    stride = w * channels
+    if len(scan) < h * (stride + 1):
+        return None
+    step = max(1, (w * h) // 20000)          # 采样上限约 2 万像素
+    samples, prev = [], bytearray(stride)
+    for y in range(h):
+        row = bytearray(scan[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        filt = scan[y * (stride + 1)]
+        for x in range(stride):
+            a = row[x - channels] if x >= channels else 0
+            b = prev[x]
+            c = prev[x - channels] if x >= channels else 0
+            if filt == 1:
+                row[x] = (row[x] + a) & 0xff
+            elif filt == 2:
+                row[x] = (row[x] + b) & 0xff
+            elif filt == 3:
+                row[x] = (row[x] + (a + b) // 2) & 0xff
+            elif filt == 4:
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                row[x] = (row[x] + (a if pa <= pb and pa <= pc
+                                    else b if pb <= pc else c)) & 0xff
+        prev = row
+        if y % max(1, int(step ** 0.5)) and y not in (0, h - 1):
+            continue
+        for x in range(0, w, max(1, int(step ** 0.5))):
+            i = x * channels
+            if color_type == 3 and plte and row[i] < len(plte):
+                samples.append(plte[row[i]])
+            elif channels >= 3:
+                samples.append((row[i], row[i + 1], row[i + 2]))
+            else:
+                samples.append((row[i], row[i], row[i]))
+    return w, h, samples
+
+
+def _jpeg_size(raw):
+    import struct
+    if raw[:2] != b"\xff\xd8":
+        return None
+    pos = 2
+    while pos + 4 <= len(raw):
+        if raw[pos] != 0xff:
+            return None
+        marker = raw[pos + 1]
+        length = struct.unpack(">H", raw[pos + 2:pos + 4])[0]
+        if marker in (0xc0, 0xc1, 0xc2):
+            h, w = struct.unpack(">HH", raw[pos + 5:pos + 9])
+            return w, h
+        pos += 2 + length
+    return None
+
+
+def infer_screenshot(path):
+    """截图 → 尺寸/方向/主色/明暗/安全区风险建议（themeColor 候选）。"""
+    with open(path, "rb") as f:
+        raw = f.read(32 * 1024 * 1024)
+    decoded = _png_pixels(raw)
+    fmt, w, h, samples = "png", None, None, []
+    if decoded:
+        w, h, samples = decoded
+    else:
+        size = _jpeg_size(raw)
+        if size:
+            fmt, (w, h) = "jpeg", size
+        else:
+            raise ValueError("只支持 PNG（像素推断）/ JPEG（仅尺寸）截图")
+    result = {"source": path, "format": fmt, "width": w, "height": h,
+              "aspectRatio": round(w / h, 4) if h else None,
+              "orientation": "portrait" if h > w else
+              "landscape" if w > h else "square",
+              "suggestions": []}
+    # 常见真机逻辑分辨率提示（物理像素近似匹配，仅供参考）
+    result["suggestions"].append(
+        "方向 " + result["orientation"] + "：manifest 无方向字段，"
+        "页面用 100dvh + safe-area-inset 自适应，勿写死像素高")
+    if samples:
+        buckets = {}
+        for r, g, b in samples:
+            key = (r >> 4, g >> 4, b >> 4)
+            buckets.setdefault(key, []).append((r, g, b))
+        top = sorted(buckets.values(), key=len, reverse=True)[:5]
+        palette = []
+        for group in top:
+            n = len(group)
+            avg = tuple(sum(c[i] for c in group) // n for i in range(3))
+            palette.append({"hex": "#%02X%02X%02X" % avg,
+                            "share": round(n / len(samples), 3)})
+        result["palette"] = palette
+        lum = sum(0.2126 * r + 0.7152 * g + 0.0722 * b
+                  for r, g, b in samples) / len(samples)
+        result["meanLuminance"] = round(lum, 1)
+        result["appearance"] = "dark" if lum < 110 else \
+            "light" if lum > 170 else "mixed"
+        # themeColor 候选：占比最高的非近白/近黑主色
+        cand = next((p["hex"] for p in palette
+                     if p["hex"] not in ("#FFFFFF", "#000000")
+                     and not (p["share"] > 0.6)), palette[0]["hex"])
+        result["themeColorCandidate"] = cand
+        result["suggestions"].append(
+            f"themeColor 候选 {cand}（主色板 {palette}）；"
+            f"整体{result['appearance']}，状态栏文字对比度须真机复核")
+        edge = samples[:max(1, len(samples) // 20)]
+        edge_lum = sum(0.2126 * r + 0.7152 * g + 0.0722 * b
+                       for r, g, b in edge) / len(edge)
+        if abs(edge_lum - lum) > 60:
+            result["suggestions"].append(
+                "顶部区域与整体明暗差大：疑似状态栏/刘海区内容贴边，"
+                "检查 safe-area-inset-top 兜底")
+    else:
+        result["suggestions"].append(
+            "JPEG 仅推断尺寸；要主色/themeColor 请用 PNG 截图")
+    return result
+
+
+# ------------------------------------------------------- 不兼容 API 专项检测
+# 星坞容器 = iOS WKWebView / Android WebView / 桌面 Chromium 本地站点。
+# 下列 API 在至少一端不存在或行为不同：warn=须降级，error=必然失效。
+
+INCOMPATIBLE_APIS = [
+    ("api-file-system-access", "warn",
+     r"show(?:Open|Save)FilePicker|showDirectoryPicker",
+     "File System Access API 在 WKWebView/Android WebView 不存在",
+     "改 <input type=file> 读、blob 下载/a[download] 写（声明 downloads）"),
+    ("api-web-usb-bluetooth", "error",
+     r"navigator\.(?:usb|bluetooth|serial|hid)\b",
+     "WebUSB/WebBluetooth/WebSerial/WebHID 在移动 WebView 不存在",
+     "移除或做能力检测后隐藏入口；联机走 StarDockLAN"),
+    ("api-payment-request", "warn",
+     r"new\s+PaymentRequest\b",
+     "PaymentRequest 在 WKWebView 不可用、Android WebView 行为不一",
+     "改普通表单/外链支付页（network 权限 + 域名确认）"),
+    ("api-credentials", "warn",
+     r"navigator\.credentials\b",
+     "Credential Management 在移动 WebView 不可靠",
+     "改应用内账号表单 + storage 本地保存（勿存明文密码）"),
+    ("api-service-worker", "warn",
+     r"navigator\.serviceWorker\.register",
+     "本地站点上下文 Service Worker 注册多半失败（非 https 源）",
+     "星坞本身即离线容器：删 SW，资源随包分发"),
+    ("api-shared-array-buffer", "error",
+     r"\bSharedArrayBuffer\b",
+     "SharedArrayBuffer 需 COOP/COEP 跨源隔离，容器内不可用",
+     "改普通 ArrayBuffer + postMessage 拷贝/Transferable"),
+    ("api-webgpu", "warn",
+     r"navigator\.gpu\b",
+     "WebGPU 在 WKWebView/Android WebView 覆盖不全",
+     "能力检测后降级 WebGL2/Canvas2D"),
+    ("api-speech-recognition", "warn",
+     r"(?:webkit)?SpeechRecognition\b",
+     "语音识别在移动 WebView 基本不存在",
+     "改录音上传识别（microphone+network）或隐藏入口"),
+    ("api-window-open-blank", "warn",
+     r"window\.open\s*\([^)]*['\"]_blank['\"]",
+     "window.open(_blank) 在容器内可能被拦截或顶掉当前页",
+     "外链用普通 <a>（容器弹确认）；应用内跳转用 location"),
+    ("api-beforeinstallprompt", "info",
+     r"beforeinstallprompt|getInstalledRelatedApps",
+     "PWA 安装提示 API 在星坞内无意义（已是容器）",
+     "删除安装引导，或改为分享链接引导"),
+    ("api-broadcast-channel", "info",
+     r"new\s+BroadcastChannel\b",
+     "BroadcastChannel 在旧 iOS WKWebView 不存在（16.4+ 才有）",
+     "能力检测，降级 storage 事件/StarDockLAN"),
+    ("api-node-builtin", "error",
+     r"(?:from\s+|require\s*\(\s*)['\"](?:node:)?(?:fs|path|os|child_process|net|http)['\"]",
+     "Node 内置模块在浏览器容器不存在（未打包的源码）",
+     "先用 Vite/Webpack 打包为静态产物再导入（见 import 命令）"),
+    ("api-bare-import", "error",
+     r"(?:from\s+|import\s+)['\"](?![./#]|https?:|data:)[a-z@][^'\"]*['\"]",
+     "裸模块 import（react/vue 等）浏览器无法解析（未打包源码）",
+     "先构建（npm run build）或改 CDN ESM + 能力降级；优先随包分发"),
+    ("api-jsx-babel", "error",
+     r"type\s*=\s*['\"]text/babel['\"]",
+     "浏览器内 Babel 转 JSX 慢且常被 CSP/离线拦截",
+     "构建期编译 JSX，产物为普通 JS"),
+    ("api-rtc", "warn",
+     r"new\s+RTCPeerConnection\b",
+     "WebRTC 在 WKWebView 需系统版本与权限配合、信令须自备",
+     "同 Wi-Fi 实时通信优先 StarDockLAN；跨网再评估 WebRTC"),
+    ("api-notification-direct", "info",
+     r"new\s+Notification\s*\(",
+     "页面直建 Notification 在移动 WebView 多半被拒",
+     "声明 notifications 权限走星坞桥；无权限时应用内提示降级"),
+]
+
+
+def compat_api_scan(proj):
+    """专项扫描不兼容 API，返回 findings（与 check 同形）。"""
+    findings = []
+    for path, text in sorted(proj.texts.items()):
+        if os.path.splitext(path)[1].lower() not in CODE_EXTS:
+            continue
+        for code, level, pattern, why, fix in INCOMPATIBLE_APIS:
+            for m in re.finditer(pattern, text):
+                findings.append({
+                    "level": level, "code": code,
+                    "message": f"{why}。替代：{fix}",
+                    "file": path, "line": _line_of(text, m.start())})
+                break  # 每文件每规则只报首处，避免刷屏
+    return findings
+
+
+# ------------------------------------------------- GitHub / Vite / React 导入
+
+def detect_web_project(root):
+    """识别目录形态：stardock 包 / 静态站 / Vite / React(CRA) / 未知。"""
+    info = {"root": root, "kind": "unknown", "framework": None,
+            "buildCommand": None, "distDir": None, "notes": []}
+    pkg_path = os.path.join(root, "package.json")
+    pkg = {}
+    if os.path.isfile(pkg_path):
+        try:
+            with open(pkg_path, encoding="utf-8") as f:
+                pkg = json.load(f)
+        except (OSError, ValueError):
+            info["notes"].append("package.json 无法解析")
+    deps = {}
+    for k in ("dependencies", "devDependencies"):
+        if isinstance(pkg.get(k), dict):
+            deps.update(pkg[k])
+    scripts = pkg.get("scripts") if isinstance(pkg.get("scripts"), dict) else {}
+    if "vite" in deps or any(os.path.isfile(os.path.join(root, n))
+                             for n in ("vite.config.js", "vite.config.ts",
+                                       "vite.config.mjs")):
+        info.update(kind="vite", framework="react" if "react" in deps
+                    else "vue" if "vue" in deps else "vite",
+                    buildCommand="npm run build", distDir="dist")
+    elif "react-scripts" in deps:
+        info.update(kind="cra", framework="react",
+                    buildCommand="npm run build", distDir="build")
+    elif "next" in deps:
+        info.update(kind="next", framework="react",
+                    buildCommand="npm run build（须 output:'export' 静态导出）",
+                    distDir="out")
+        info["notes"].append("Next.js 须静态导出（output export），"
+                             "SSR/API Routes 在星坞内无服务器可跑")
+    elif os.path.isfile(os.path.join(root, "manifest.json")):
+        info["kind"] = "stardock-or-static"
+    elif os.path.isfile(os.path.join(root, "index.html")):
+        info["kind"] = "static"
+    if info["distDir"] and os.path.isdir(os.path.join(root, info["distDir"])):
+        info["distExists"] = True
+    if scripts.get("build") and info["kind"] in ("vite", "cra", "next"):
+        info["buildScript"] = scripts["build"]
+    return info
+
+
+def _rewrite_absolute_refs(root):
+    """构建产物绝对路径 /assets/... → 相对 ./assets/...（配置隔离目录
+    下绝对路径易失效）。只改 index.html 的 src/href，返回改动数。"""
+    index = os.path.join(root, "index.html")
+    if not os.path.isfile(index):
+        return 0
+    with open(index, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    new, n = re.subn(r'((?:src|href)\s*=\s*["\'])/(?!/)', r"\1./", text)
+    if n:
+        with open(index, "w", encoding="utf-8") as f:
+            f.write(new)
+    return n
+
+
+def import_project(source, out=None, build=False, name=None, author=None):
+    """导入 GitHub 仓库 URL / 本地 Vite-React-静态目录 → .stardock。
+    GitHub 只走 https codeload 官方归档；构建须显式 --build（会执行
+    仓库的 npm 脚本，只对可信仓库用）。不构建且无 dist 时如实报错
+    并给出构建指引，绝不把未打包源码塞进包里假装可用。"""
+    tmp = None
+    root = source
+    origin = None
+    m = re.match(r"https://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?"
+                 r"(?:/tree/([\w./-]+))?/?$", source)
+    if m:
+        owner, repo, ref = m.group(1), m.group(2), m.group(3) or "HEAD"
+        origin = f"github:{owner}/{repo}@{ref}"
+        tmp = tempfile.mkdtemp(prefix="stardock-import-")
+        archive = os.path.join(tmp, "repo.zip")
+        import urllib.request
+        url = (f"https://codeload.github.com/{owner}/{repo}"
+               f"/zip/{ref}")
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "stardock-cli"})
+        with urllib.request.urlopen(req, timeout=60) as resp, \
+                open(archive, "wb") as f:
+            shutil.copyfileobj(resp, f, 1024 * 256)
+        with zipfile.ZipFile(archive) as z:
+            for entry in z.infolist():
+                if _is_unsafe_path(entry.filename):
+                    raise ValueError(f"仓库归档含非法路径: {entry.filename}")
+            z.extractall(tmp)
+        tops = [d for d in os.listdir(tmp)
+                if os.path.isdir(os.path.join(tmp, d))]
+        if len(tops) != 1:
+            raise ValueError("仓库归档结构异常（顶层目录不唯一）")
+        root = os.path.join(tmp, tops[0])
+    elif source.startswith(("http://", "https://")):
+        raise ValueError("只支持 github.com 仓库 URL；"
+                         "其他直链请下载后用本地路径导入")
+    if not os.path.isdir(root):
+        raise ValueError(f"导入源不是目录: {source}")
+    try:
+        info = detect_web_project(root)
+        notes = list(info["notes"])
+        pack_root = root
+        if info["kind"] in ("vite", "cra", "next"):
+            dist = os.path.join(root, info["distDir"])
+            if build:
+                if not shutil.which("npm"):
+                    raise ValueError("--build 需要本机 npm，未找到")
+                print(f"⚠ 执行仓库构建脚本（{info['buildCommand']}），"
+                      "只对可信仓库这样做", file=sys.stderr)
+                subprocess.run(["npm", "install", "--no-audit",
+                                "--no-fund"], cwd=root, check=True)
+                subprocess.run(["npm", "run", "build"], cwd=root,
+                               check=True)
+            if not os.path.isdir(dist):
+                raise ValueError(
+                    f"{info['framework'] or info['kind']} 项目未构建："
+                    f"先在仓库跑 {info['buildCommand']} 生成 "
+                    f"{info['distDir']}/，或加 --build（可信仓库）；"
+                    "未打包源码含裸 import/JSX，星坞内必然白屏")
+            pack_root = dist
+            fixed = _rewrite_absolute_refs(dist)
+            if fixed:
+                notes.append(f"已把 index.html {fixed} 处绝对路径"
+                             "改相对（隔离目录兼容）；根治请设 "
+                             "vite base:'./' 后重构建")
+            notes.append("SPA 深链刷新须 hash 路由或入口回退，"
+                         "见 docs/compatibility.md")
+        out_path, report = pack_project(
+            pack_root, out=out, name=name, author=author,
+            provenance_source="cli")
+        return {"out": out_path, "origin": origin, "project": info,
+                "notes": notes, "score": report["score"]}
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------- Fork / Remix 来源链
+
+def package_lineage(path):
+    """读 .stardock 的 provenance 来源链（本包→父包→Fork 原作）。"""
+    proj = load_project(path)
+    manifest = proj.manifest or {}
+    prov = manifest.get("provenance") or {}
+    return {
+        "name": manifest.get("name"), "version": manifest.get("version"),
+        "author": manifest.get("author") or prov.get("author"),
+        "packageSha256": prov.get("packageSha256") or manifest.get("sha256"),
+        "parentSha256": prov.get("parentSha256"),
+        "forkedFrom": {
+            "name": prov.get("forkedFromName"),
+            "author": prov.get("forkedFromAuthor"),
+            "sha256": prov.get("forkedFromSha256")
+            or prov.get("parentSha256"),
+            "at": prov.get("forkedFromAt"),
+            "note": prov.get("forkNote"),
+        } if (prov.get("forkedFromName") or prov.get("parentSha256"))
+        else None,
+        "source": prov.get("source"), "createdAt": prov.get("createdAt"),
+        "sharedBy": prov.get("sharedBy"), "sharedAt": prov.get("sharedAt"),
+    }
+
+
+def fork_package(parent_path, workdir):
+    """Fork/Remix：解包父包到工作目录并写 .stardock-fork.json 来源链，
+    之后 pack --fork-of 自动把 parentSha256/forkedFrom* 写进 provenance。
+    加密包拒绝（无授权不解）。"""
+    proj = load_project(parent_path)
+    if proj.kind != "stardock":
+        raise ValueError("fork 源必须是 .stardock 包")
+    manifest = proj.manifest or {}
+    if "encryption" in manifest:
+        raise ValueError("加密包不能 Fork（须原作者授权的未加密包）")
+    lineage = package_lineage(parent_path)
+    if not lineage["packageSha256"]:
+        raise ValueError("父包无 provenance.packageSha256，"
+                         "无法建立可核对的来源链（先让原包带 provenance 重打包）")
+    os.makedirs(workdir, exist_ok=True)
+    if os.listdir(workdir):
+        raise ValueError(f"工作目录非空，拒绝覆盖: {workdir}")
+    with zipfile.ZipFile(parent_path) as z:
+        for entry in z.infolist():
+            if _is_unsafe_path(entry.filename):
+                raise ValueError(f"包内非法路径: {entry.filename}")
+        z.extractall(workdir)
+    import datetime
+    fork_meta = {
+        "forkedFromName": lineage["name"],
+        "forkedFromAuthor": lineage["author"],
+        "forkedFromSha256": lineage["packageSha256"],
+        "parentSha256": lineage["packageSha256"],
+        "forkedFromAt": datetime.datetime.now(
+            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    with open(os.path.join(workdir, ".stardock-fork.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(fork_meta, f, ensure_ascii=False, indent=2)
+    return fork_meta
+
+
+# ------------------------------------------- feedback bundle（日志+截图回传 AI）
+
+def make_feedback_bundle(source, out=None, logs=(), screenshots=(),
+                         note=None):
+    """把检查报告 + 不兼容 API + 日志 + 截图 + 给 AI 的修复提示
+    打成一个 zip，用户发回给 AI 即可整份修复重发（闭环回路）。"""
+    proj = load_project(source)
+    report = check_project(proj)
+    api_findings = compat_api_scan(proj)
+    out = out or "stardock-feedback.zip"
+    prompt_lines = [
+        "# 星坞反馈包：请 AI 整份修复后重发",
+        "",
+        f"应用: {(proj.manifest or {}).get('name') or source}",
+        f"检查评分: {report['score']}（{report['grade']}）"
+        f" 错误 {report['counts']['error']} / 警告 {report['counts']['warn']}",
+        "",
+        "## 用户描述", note or "（未填写：请结合截图与日志判断）",
+        "", "## 必须修复（error）",
+    ]
+    for f in report["findings"]:
+        if f["level"] == "error":
+            prompt_lines.append(f"- [{f['code']}] {f['message']}")
+    prompt_lines += ["", "## 建议修复（warn）"]
+    for f in report["findings"]:
+        if f["level"] == "warn":
+            prompt_lines.append(f"- [{f['code']}] {f['message']}")
+    prompt_lines += [
+        "", "## 修复要求",
+        "整份重发完整 HTML/项目（不要只发片段），版本号递增；"
+        "交付前跑 stardock-cli check 清零 error；"
+        "截图见 screenshots/，日志见 logs/（已按原样附带，"
+        "发送前请用户确认不含隐私）。"]
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("PROMPT-FOR-AI.md", "\n".join(prompt_lines) + "\n")
+        z.writestr("check-report.json",
+                   json.dumps(report, ensure_ascii=False, indent=2))
+        z.writestr("compat-api.json",
+                   json.dumps(api_findings, ensure_ascii=False, indent=2))
+        if proj.manifest:
+            z.writestr("manifest.json", json.dumps(
+                proj.manifest, ensure_ascii=False, indent=2))
+        for i, log in enumerate(logs):
+            with open(log, "rb") as f:
+                z.writestr(f"logs/{i}-{os.path.basename(log)}", f.read())
+        for i, shot in enumerate(screenshots):
+            with open(shot, "rb") as f:
+                z.writestr(f"screenshots/{i}-{os.path.basename(shot)}",
+                           f.read())
+            try:
+                z.writestr(f"screenshots/{i}-inference.json", json.dumps(
+                    infer_screenshot(shot), ensure_ascii=False, indent=2))
+            except (OSError, ValueError):
+                pass
+    return {"out": os.path.abspath(out), "score": report["score"],
+            "errors": report["counts"]["error"],
+            "apiErrors": sum(1 for f in api_findings
+                             if f["level"] == "error")}
+
+
+# ------------------------------------------------------------ loop 一条龙
+
+def run_loop(source, out=None, name=None, author=None, share_url=None,
+             do_preview=False, preview_ttl=600, fork_of=None):
+    """一条龙：check（含不兼容 API）→ pack → share 链接 →（可选）预览。
+    任一步 error 即停并返回结构化结果，供 AI 修复后重跑。"""
+    proj = load_project(source)
+    # 按将要生成的 manifest 预检（同 pack）：权限自动声明不算 error，
+    # 真问题（不兼容 API/结构/安全）才停。
+    try:
+        effective, _notes = build_manifest(proj, name, author)
+    except ValueError:
+        effective = None
+    report = check_project(proj, effective_manifest=effective)
+    result = {"source": source, "score": report["score"],
+              "grade": report["grade"], "ok": False,
+              "errors": [f for f in report["findings"]
+                         if f["level"] == "error"],
+              "warnings": [f for f in report["findings"]
+                           if f["level"] == "warn"]}
+    if result["errors"]:
+        result["stage"] = "check"
+        result["next"] = ("把 errors 发回 AI 整份修复后重跑 loop；"
+                          "或 feedback 打反馈包")
+        return result
+    out_path, _ = pack_project(source, out=out, name=name, author=author,
+                               fork_of=fork_of)
+    result["package"] = out_path
+    manifest = load_project(out_path).manifest or {}
+    result["share"] = build_share_link(
+        manifest.get("name"), manifest.get("author"),
+        manifest.get("description"), url=share_url)
+    result["lineage"] = package_lineage(out_path)
+    result["ok"] = True
+    result["stage"] = "packed"
+    result["next"] = ("preview 扫码真机验收（首屏/点按/安全区），"
+                      "通过后 share 发布")
+    if do_preview:
+        data, pkg_name = load_package_bytes(out_path)
+        server = PreviewServer(data, pkg_name, ttl=preview_ttl).start()
+        result["preview"] = {"deepLink": server.qr_text,
+                             "expiresInSec": preview_ttl}
+        print(qr_terminal(server.qr_text), flush=True)
+        print(f"深链: {server.qr_text}（{preview_ttl} 秒内扫码，"
+              "下载一次失效）", flush=True)
+        try:
+            while not server.downloaded.wait(timeout=1):
+                if time.time() > server.expires_at:
+                    result["preview"]["expired"] = True
+                    break
+            else:
+                result["preview"]["downloaded"] = True
+        except KeyboardInterrupt:
+            result["preview"]["cancelled"] = True
+        server.shutdown()
+    return result
+
+
 # ---------------------------------------------------------------- CLI
 
 def _add_common(p):
@@ -1226,6 +1822,9 @@ def main(argv=None):
                    help="provenance.source（AI 经 Skill 打包填 ai-skill）")
     p.add_argument("--exact-permissions", action="store_true")
     p.add_argument("--force", action="store_true", help="检查有错误也强行打包")
+    p.add_argument("--fork-of", dest="fork_of",
+                   help="Fork 来源：父 .stardock 包或 .stardock-fork.json，"
+                        "来源链写进 provenance")
 
     p = sub.add_parser("preview", help="局域网一次性二维码，手机扫码预览")
     p.add_argument("path")
@@ -1241,6 +1840,47 @@ def main(argv=None):
     p.add_argument("--id", dest="pick_id", help="精选内容 id")
     p.add_argument("--lang")
     p.add_argument("--qr", action="store_true", help="同时打印终端二维码")
+    _add_common(p)
+
+    p = sub.add_parser("screenshot", help="截图推断尺寸/主色/themeColor 候选")
+    p.add_argument("path"); _add_common(p)
+
+    p = sub.add_parser("compat-api", help="不兼容 API 专项检测（容器不存在的 API）")
+    p.add_argument("path"); _add_common(p)
+
+    p = sub.add_parser("import", help="导入 GitHub 仓库 / Vite / React / 静态目录 → .stardock")
+    p.add_argument("source", help="github.com 仓库 URL 或本地目录")
+    p.add_argument("-o", "--out"); p.add_argument("--name")
+    p.add_argument("--author")
+    p.add_argument("--build", action="store_true",
+                   help="执行 npm install+build（只对可信仓库）")
+    _add_common(p)
+
+    p = sub.add_parser("fork", help="Fork/Remix：解包父包并记录来源链")
+    p.add_argument("path", help="父 .stardock 包")
+    p.add_argument("workdir", help="工作目录（须为空/不存在）")
+    _add_common(p)
+
+    p = sub.add_parser("lineage", help="查看包的 provenance 来源链")
+    p.add_argument("path"); _add_common(p)
+
+    p = sub.add_parser("feedback", help="日志+截图+检查报告打成回传 AI 的反馈包")
+    p.add_argument("path")
+    p.add_argument("-o", "--out")
+    p.add_argument("--log", action="append", default=[])
+    p.add_argument("--screenshot", action="append", default=[])
+    p.add_argument("--note", help="用户描述的现象")
+    _add_common(p)
+
+    p = sub.add_parser("loop", help="一条龙：check→pack→share（可选 preview）")
+    p.add_argument("path")
+    p.add_argument("-o", "--out"); p.add_argument("--name")
+    p.add_argument("--author"); p.add_argument("--url",
+                   help="托管直链（生成可导入分享链接）")
+    p.add_argument("--preview", action="store_true",
+                   help="打包后起扫码预览并等手机下载")
+    p.add_argument("--ttl", type=int, default=600)
+    p.add_argument("--fork-of", dest="fork_of")
     _add_common(p)
 
     p = sub.add_parser("qr", help="文本转终端二维码 / SVG")
@@ -1300,7 +1940,8 @@ def main(argv=None):
                 args.path, out=args.out, name=args.name, author=args.author,
                 description=args.description, version=args.version,
                 app_id=args.app_id, provenance_source=args.source,
-                force=args.force, exact_permissions=args.exact_permissions)
+                force=args.force, exact_permissions=args.exact_permissions,
+                fork_of=args.fork_of)
             print(f"✓ 闭环打包完成: {clean(out)}"
                   f"（检查评分 {report['score']} {report['grade']}）")
             print("下一步: stardock-cli preview <包> 扫码手机预览；"
@@ -1357,6 +1998,106 @@ def main(argv=None):
             if args.qr:
                 print(qr_terminal(result["shareUrl"]))
             return 0
+
+        if args.cmd == "screenshot":
+            result = infer_screenshot(args.path)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(f"{result['width']}x{result['height']} "
+                      f"{result['orientation']} {result['format']}")
+                for s in result["suggestions"]:
+                    print(f"ℹ {clean(s)}")
+            return 0
+
+        if args.cmd == "compat-api":
+            findings = compat_api_scan(load_project(args.path))
+            if args.json:
+                print(json.dumps(findings, ensure_ascii=False, indent=2))
+            elif not findings:
+                print("✓ 未发现不兼容 API")
+            else:
+                icons = {"error": "✗", "warn": "⚠", "info": "ℹ"}
+                for f in findings:
+                    print(f"{icons[f['level']]} [{f['code']}] "
+                          f"{clean(f['message'])} "
+                          f"[{clean(f.get('file',''))}:{f.get('line','')}]")
+            return 1 if any(f["level"] == "error" for f in findings) else 0
+
+        if args.cmd == "import":
+            result = import_project(args.source, out=args.out,
+                                    build=args.build, name=args.name,
+                                    author=args.author)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(f"✓ 导入打包完成: {clean(result['out'])}"
+                      f"（{result['project']['kind']}"
+                      f"{'/' + result['project']['framework'] if result['project']['framework'] else ''}，"
+                      f"评分 {result['score']}）")
+                for note in result["notes"]:
+                    print(f"ℹ {clean(note)}")
+            return 0
+
+        if args.cmd == "fork":
+            meta = fork_package(args.path, args.workdir)
+            if args.json:
+                print(json.dumps(meta, ensure_ascii=False, indent=2))
+            else:
+                print(f"✓ 已 Fork「{clean(meta['forkedFromName'] or '')}」"
+                      f"到 {clean(args.workdir)}，改完运行 "
+                      f"stardock-cli pack {clean(args.workdir)} "
+                      "自动带来源链")
+            return 0
+
+        if args.cmd == "lineage":
+            lin = package_lineage(args.path)
+            if args.json:
+                print(json.dumps(lin, ensure_ascii=False, indent=2))
+            else:
+                print(f"{clean(lin['name'] or '未命名')} v{lin['version']}"
+                      f" 作者 {clean(lin['author'] or '未知')}")
+                print(f"packageSha256: {lin['packageSha256'] or '无'}")
+                if lin["forkedFrom"]:
+                    ff = lin["forkedFrom"]
+                    print(f"Fork 自: {clean(ff['name'] or '')}"
+                          f"（{clean(ff['author'] or '未知')}）"
+                          f" {ff['sha256'] or ''}")
+                else:
+                    print("无 Fork/父包来源链（原创或未记录）")
+            return 0
+
+        if args.cmd == "feedback":
+            result = make_feedback_bundle(
+                args.path, out=args.out, logs=args.log,
+                screenshots=args.screenshot, note=args.note)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(f"✓ 反馈包: {clean(result['out'])}"
+                      f"（评分 {result['score']}，error {result['errors']}）"
+                      "，把整个 zip 发回给 AI 即可")
+            return 0
+
+        if args.cmd == "loop":
+            result = run_loop(args.path, out=args.out, name=args.name,
+                              author=args.author, share_url=args.url,
+                              do_preview=args.preview,
+                              preview_ttl=args.ttl, fork_of=args.fork_of)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif result["ok"]:
+                print(f"✓ 一条龙完成: {clean(result['package'])}"
+                      f"（评分 {result['score']} {result['grade']}）")
+                print(f"分享链接: {result['share']['shareUrl']}")
+                print(f"下一步: {result['next']}")
+            else:
+                print(f"✗ 停在 {result['stage']}："
+                      f"{len(result['errors'])} 个 error")
+                for f in result["errors"]:
+                    print(f"✗ [{f['code']}] {clean(f['message'])}")
+                print(result["next"])
+            return 0 if result["ok"] else 1
 
         if args.cmd == "qr":
             print(qr_terminal(args.text))

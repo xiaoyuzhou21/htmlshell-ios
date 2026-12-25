@@ -459,16 +459,18 @@ public class LanProtocolTest {
                 .concat("52c42ee37058ba7d").equals(hex(keysNoPsk[0])),
                 "HKDF c2h vector (no psk)");
 
-        // ---- v2 AES-256-GCM frame vector (c2h qr key, nonce
-        // 000102...0b, AAD stardock-lan-v2)
+        // ---- v2 AES-256-GCM frame vector (c2h qr key, counter 1
+        // => nonce 4 zero bytes || BE64(1), AAD stardock-lan-v2).
+        // seal() derives the nonce from the counter and open()
+        // re-derives it; a fixed-nonce sealWithNonce frame can
+        // never open, so the vector must go through seal().
         LanProtocol.EncSession sealer = new LanProtocol.EncSession(
                 keysQr[0], keysQr[1], rnd);
-        LanProtocol.EncFrame sealed = sealer.sealWithNonce(
-                "{\"t\":\"msg\",\"data\":\"hi\",\"seq\":7}",
-                hex("000102030405060708090a0b"));
+        LanProtocol.EncFrame sealed = sealer.seal(
+                "{\"t\":\"msg\",\"data\":\"hi\",\"seq\":7}");
         check(sealed.counter == 1, "enc counter starts at 1");
-        check("AAECAwQFBgcICQoL8em/yaXVwtW1xz+ZEODsrY0BTx7rZQIdbh"
-                .concat("hm2T5nrLSvzSLIbvXYW+YIqt38cfk=")
+        check("AAAAAAAAAAAAAAABhKaAvG5h61TebKLgfirnKH5qYN3i7LTOtx+"
+                .concat("QdKI+VFD7HJSk1F36mZiExITxSYw=")
                 .equals(sealed.data), "AES-GCM frame vector");
         LanProtocol.EncSession opener = new LanProtocol.EncSession(
                 keysQr[1], keysQr[0], rnd);

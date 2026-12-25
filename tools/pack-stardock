@@ -46,7 +46,9 @@ PROVENANCE_SOURCES = {"app", "stardock-desktop", "stardock-ios",
                       "stardock-android", "ai-skill", "website", "cli",
                       "manual", "unknown"}
 PROVENANCE_FIELDS = {"author", "source", "createdAt", "sharedBy", "sharedAt",
-                     "packageSha256", "parentSha256", "distributionId", "officialSource"}
+                     "packageSha256", "parentSha256", "distributionId", "officialSource",
+                     "forkedFromName", "forkedFromAuthor", "forkedFromSha256",
+                     "forkedFromAt", "forkNote"}
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
@@ -65,7 +67,7 @@ def validate_provenance(prov):
     for k in prov:
         if k not in PROVENANCE_FIELDS:
             warnings.append(f"provenance 未知字段将被忽略: {k}")
-    for k in ("author", "sharedBy"):
+    for k in ("author", "sharedBy", "forkedFromName", "forkedFromAuthor"):
         v = prov.get(k)
         if v is not None and (not isinstance(v, str) or len(v) > 60):
             errors.append(f"provenance.{k} 必须是 ≤60 字符的字符串")
@@ -75,7 +77,7 @@ def validate_provenance(prov):
             errors.append("provenance.source 必须是字符串")
         elif src not in PROVENANCE_SOURCES:
             warnings.append(f"provenance.source 未知取值（接收方按原文显示）: {src}")
-    for k in ("createdAt", "sharedAt"):
+    for k in ("createdAt", "sharedAt", "forkedFromAt"):
         v = prov.get(k)
         if v is not None:
             if not isinstance(v, str):
@@ -86,13 +88,16 @@ def validate_provenance(prov):
                     errors.append(f"provenance.{k} 不是合法 ISO 8601 时间: {v}")
                 elif not has_tz:
                     warnings.append(f"provenance.{k} 缺时区，建议用 UTC 如 2026-12-25T06:48:00Z")
-    for k in ("packageSha256", "parentSha256"):
+    for k in ("packageSha256", "parentSha256", "forkedFromSha256"):
         v = prov.get(k)
         if v is not None:
             if not isinstance(v, str) or not HEX64.match(v):
                 errors.append(f"provenance.{k} 必须是 64 位十六进制 SHA-256")
             elif v != v.lower():
                 warnings.append(f"provenance.{k} 应为小写十六进制")
+    note = prov.get("forkNote")
+    if note is not None and (not isinstance(note, str) or len(note) > 200):
+        errors.append("provenance.forkNote 必须是 ≤200 字符的字符串")
     dist = prov.get("distributionId")
     if dist is not None and (not isinstance(dist, str)
                              or not re.match(r"^[0-9a-f]{32}$", dist)):

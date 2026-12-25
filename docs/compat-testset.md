@@ -129,7 +129,7 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `NET-09` | 断网 fetch 失败不崩 | 手工 | 断网后本地页可用、远程请求明确失败可重试 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `NET-10` | fetch 流式读取 | 核心 | response.body.getReader 分块读完本地文件 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `NET-11` | FormData/上传体构造 | 核心 | FormData+File 构造并经 data URL fetch 往返 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
-| `MED-01` | 视频格式 canPlayType 矩阵 | 核心 | MP4/H.264 至少 probably/maybe | ✅ | ✅ | ✅ | ⚠️ |
+| `MED-01` | 视频格式 canPlayType 矩阵 | 核心 | MP4/H.264 优先；无 H.264 编解码的测试浏览器以 WebM 可播降级 ⚠️，全不可播才 ❌ | ✅ | ✅ | ✅ | ⚠️ |
 | `MED-02` | 音频格式 canPlayType 矩阵 | 核心 | MP3 或 M4A 至少 maybe | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `MED-03` | AudioContext 创建 | 核心 | 上下文可建；suspended 须手势 resume 提示 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `MED-04` | MediaSource / ManagedMediaSource | 可选 | MSE 存在或可检测降级原生播放 | ⚠️🔍 | ✅ | ✅ | ⚠️ |

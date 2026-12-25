@@ -387,12 +387,111 @@ class McpTest(unittest.TestCase):
             self.assertEqual(replies[0]["result"]["serverInfo"]["name"],
                              "stardock-mcp")
             tool_names = {t["name"] for t in replies[1]["result"]["tools"]}
-            self.assertEqual(len(tool_names), 6)
+            self.assertEqual(len(tool_names), 13)
             self.assertFalse(replies[2]["result"]["isError"])
             self.assertIn("score", replies[2]["result"]["structuredContent"])
             # 路径白名单外拒绝；preview 未显式确认局域网暴露拒绝
             self.assertTrue(replies[3]["result"]["isError"])
             self.assertTrue(replies[4]["result"]["isError"])
+
+
+
+class AiLoopClosureTest(unittest.TestCase):
+    """第 5 条补齐：截图推断/不兼容 API/import/fork/feedback/loop。"""
+
+    def test_screenshot_infer_png(self):
+        import struct
+        import zlib
+        with tempfile.TemporaryDirectory() as tmp:
+            w, h = 100, 200
+            rows = b"".join(b"\x00" + bytes([20, 60, 120]) * w
+                            for _ in range(h))
+
+            def chunk(typ, data):
+                return (struct.pack(">I", len(data)) + typ + data
+                        + struct.pack(">I", zlib.crc32(typ + data)
+                                      & 0xffffffff))
+            png = (b"\x89PNG\r\n\x1a\n"
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2,
+                                                 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(rows))
+                   + chunk(b"IEND", b""))
+            shot = os.path.join(tmp, "shot.png")
+            with open(shot, "wb") as f:
+                f.write(png)
+            result = cli.infer_screenshot(shot)
+            self.assertEqual((result["width"], result["height"]), (100, 200))
+            self.assertEqual(result["orientation"], "portrait")
+            self.assertEqual(result["themeColorCandidate"], "#143C78")
+
+    def test_compat_api_scan(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(
+                tmp, html=GOOD_HTML.replace(
+                    "</script>",
+                    "navigator.usb.requestDevice({});"
+                    "showOpenFilePicker();</script>"))
+            findings = cli.compat_api_scan(cli.load_project(folder))
+            codes = {f["code"] for f in findings}
+            self.assertIn("api-web-usb-bluetooth", codes)
+            self.assertIn("api-file-system-access", codes)
+            report = cli.check_project(cli.load_project(folder))
+            self.assertFalse(report["ok"])  # error 级并入 check
+
+    def test_import_vite_dist_and_unbuilt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = os.path.join(tmp, "viteapp")
+            os.makedirs(os.path.join(app, "dist", "assets"))
+            with open(os.path.join(app, "package.json"), "w") as f:
+                json.dump({"scripts": {"build": "vite build"},
+                           "dependencies": {"react": "^18"},
+                           "devDependencies": {"vite": "^5"}}, f)
+            with open(os.path.join(app, "dist", "index.html"), "w") as f:
+                f.write(GOOD_HTML.replace(
+                    "</body>",
+                    '<script type="module" src="/assets/i.js">'
+                    "</script></body>"))
+            with open(os.path.join(app, "dist", "assets", "i.js"),
+                      "w") as f:
+                f.write("console.log(1)")
+            result = cli.import_project(
+                app, out=os.path.join(tmp, "v.stardock"))
+            self.assertEqual(result["project"]["framework"], "react")
+            with open(os.path.join(app, "dist", "index.html")) as f:
+                self.assertIn('src="./assets/i.js"', f.read())
+            bare = os.path.join(tmp, "bare")
+            os.makedirs(bare)
+            with open(os.path.join(bare, "package.json"), "w") as f:
+                json.dump({"dependencies": {"react": "^18"},
+                           "devDependencies": {"vite": "^5"}}, f)
+            with self.assertRaises(ValueError):
+                cli.import_project(bare)
+
+    def test_fork_lineage_feedback_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            out = os.path.join(tmp, "a.stardock")
+            loop = cli.run_loop(folder, out=out, author="原作者")
+            self.assertTrue(loop["ok"])
+            self.assertIn("shareUrl", loop["share"])
+            workdir = os.path.join(tmp, "remix")
+            meta = cli.fork_package(out, workdir)
+            self.assertEqual(meta["forkedFromAuthor"], "原作者")
+            remix = os.path.join(tmp, "remix.stardock")
+            cli.pack_project(workdir, out=remix, author="二创者")
+            lin = cli.package_lineage(remix)
+            self.assertEqual(lin["forkedFrom"]["author"], "原作者")
+            self.assertEqual(lin["parentSha256"],
+                             loop["lineage"]["packageSha256"])
+            log = os.path.join(tmp, "app.log")
+            with open(log, "w") as f:
+                f.write("boom")
+            fb = cli.make_feedback_bundle(
+                folder, out=os.path.join(tmp, "fb.zip"), logs=[log],
+                note="白屏")
+            with zipfile.ZipFile(fb["out"]) as z:
+                self.assertIn("PROMPT-FOR-AI.md", z.namelist())
+                self.assertIn("logs/0-app.log", z.namelist())
 
 
 if __name__ == "__main__":
