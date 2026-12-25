@@ -1,12 +1,12 @@
 # HTMLShell for Android — run local HTML on your phone
 
-> ⚠️ **EXPERIMENTAL BUILD — not yet verified on a real Android device.**
-> The author cannot test the Android version, so **community testing is
-> warmly invited**. Please report issues (device model / Android version /
+> ⚠️ **EXPERIMENTAL BUILD — only lightly verified on an emulator (plus
+> limited real-device feedback); potential issues may exist.
+> Community real-device testing is warmly invited.** Please report issues (device model / Android version /
 > what happened) on GitHub: https://github.com/xiaoyuzhou21/htmlshell-ios
 >
-> ⚠️ **实验版 — 尚未经真机验证。** 作者无法测试 Android 版，
-> **诚邀社区共同测试**。请在 GitHub 反馈问题
+> ⚠️ **实验版 — 仅经模拟器轻度验证（及少量真机反馈），可能存在潜在
+> 问题。诚邀社区真机测试反馈。**请在 GitHub 反馈问题
 > （机型 / Android 版本 / 问题描述）：
 > https://github.com/xiaoyuzhou21/htmlshell-ios
 
@@ -92,8 +92,10 @@ the debug APK in the cloud and uploads it as an artifact.
 
 ## Known limitations / 已知限制
 
-- Not verified on a real device yet — see `TESTING.md` for the community
-  test checklist. / 尚未真机验证，社区测试清单见 `TESTING.md`。
+- Only lightly verified on an emulator (plus limited real-device
+  feedback); potential issues may exist — see `TESTING.md` for the
+  community test checklist. / 仅经模拟器轻度验证（及少量真机反馈），
+  可能存在潜在问题，社区测试清单见 `TESTING.md`。
 - Deleting a profile removes its files; its WebView data directory is
   reclaimed when app data is cleared (no framework API to delete another
   profile's data directory). / 删除配置会删其文件；其 WebView 数据目录需

@@ -6,8 +6,8 @@
 在 **App 内导入**，不用电脑、不用重新打包。导入单个 `.html` 或整站 `.zip`
 （含 css/js/图片），全解析直接打开。
 
-> ⚠️ **Android 版为实验版 — 尚未经真机验证。** 作者无法测试 Android，
-> **诚邀社区共同测试**。请按
+> ⚠️ **Android 版为实验版 — 仅经模拟器轻度验证（及少量真机反馈），
+> 可能存在潜在问题。诚邀社区真机测试反馈。**请按
 > [docs/testing-android.md](docs/testing-android.md) 的清单试一遍，
 > 通过 [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
 > 反馈（机型 / Android 版本 / 问题描述）。
@@ -32,7 +32,7 @@
 | 平台 | 文件 | 安装方式 |
 | --- | --- | --- |
 | iOS 15+ | `HTMLShell-3.1-unsigned.ipa` | 未签名，需自签，见[自签指南](docs/signing-guide.zh-CN.md) |
-| Android 9+（API 28+） | `HTMLShell-android-1.0-debug.apk` | debug 签名可直接安装。**实验版，邀请社区测试** |
+| Android 9+（API 28+） | `HTMLShell-android-1.0-debug.apk` | debug 签名可直接安装。**实验版，仅经模拟器轻度验证，邀请社区真机测试** |
 
 ### iOS：未签名 IPA 怎么自签
 

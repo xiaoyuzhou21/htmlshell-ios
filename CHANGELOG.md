@@ -23,6 +23,9 @@ First public open-source release. iOS app version 3.1, Android app version 1.0.
 
 - Feature-aligned Android counterpart: in-app import, full parsing,
   multi-open profiles with separate storage, glass dock, bilingual UI.
-- **Not yet verified on a real device — community testing invited**
+- **Only lightly verified on an emulator (plus limited real-device
+  feedback); potential issues may exist — community real-device testing
+  invited / 仅经模拟器轻度验证（及少量真机反馈），可能存在潜在问题，
+  邀请社区真机测试反馈**
   (see `docs/testing-android.md`).
 - Debug-signed APK for direct install testing.

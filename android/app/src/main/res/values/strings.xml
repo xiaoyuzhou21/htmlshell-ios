@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HTMLShell</string>
-    <string name="experimental_banner">EXPERIMENTAL — not yet verified on a real device. Community testing welcome!</string>
+    <string name="experimental_banner">EXPERIMENTAL — only lightly verified on an emulator; potential issues may exist. Community real-device testing welcome!</string>
     <string name="guide_title">Run your HTML on this phone</string>
     <string name="guide_subtitle">The shell starts empty. Import an HTML file or a ZIP site bundle right inside the app — no computer, no repackaging.</string>
     <string name="import_file">Import HTML / ZIP</string>
@@ -54,7 +54,7 @@
     <string name="settings_clear_data">Clear all web data for this profile</string>
     <string name="cleared">Cleared.</string>
     <string name="about_title">About HTMLShell (Android)</string>
-    <string name="about_body">EXPERIMENTAL BUILD — not yet verified on a real Android device. The author cannot test the Android version, so community testing is warmly invited.\n\nPlease report issues (device model / Android version / what happened) on GitHub:\nhttps://github.com/xiaoyuzhou21/htmlshell-ios\n\nOpen source under the MIT License. Interface language follows your system language (Simplified Chinese / English; other languages fall back to English).</string>
+    <string name="about_body">EXPERIMENTAL BUILD — only lightly verified on an emulator (plus limited real-device feedback); potential issues may exist. Community real-device testing is warmly invited.\n\nPlease report issues (device model / Android version / what happened) on GitHub:\nhttps://github.com/xiaoyuzhou21/htmlshell-ios\n\nOpen source under the MIT License. Interface language follows your system language (Simplified Chinese / English; other languages fall back to English).</string>
     <string name="log_title">Self-check log (recent actions)</string>
     <string name="log_empty">No actions recorded yet.</string>
     <string name="download_started">Download started: %1$s</string>

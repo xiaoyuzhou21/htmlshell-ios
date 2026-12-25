@@ -1,14 +1,14 @@
 # Community testing / 社区测试说明
 
-> ⚠️ **EXPERIMENTAL — this Android build has NOT been verified on a real
-> device.** The author cannot test Android, so your test reports are how
-> this gets fixed. Please file issues at
+> ⚠️ **EXPERIMENTAL — this Android build has only been lightly verified
+> on an emulator (plus limited real-device feedback); potential issues
+> may exist.** Your real-device test reports are how this gets fixed. Please file issues at
 > https://github.com/xiaoyuzhou21/htmlshell-ios with your **device model,
 > Android version**, the step that failed, and a screenshot of
 > Settings → Self-check log if possible.
 >
-> ⚠️ **实验版 — 本 Android 版尚未经真机验证。** 作者无法测试 Android，
-> 需要靠大家的测试反馈来修复。请在
+> ⚠️ **实验版 — 本 Android 版仅经模拟器轻度验证（及少量真机反馈），
+> 可能存在潜在问题。** 需要靠大家的真机测试反馈来修复。请在
 > https://github.com/xiaoyuzhou21/htmlshell-ios 提 Issue，
 > 写明**机型、Android 版本**、出问题的步骤，
 > 尽量附「设置 → 自检日志」截图。

@@ -7,8 +7,9 @@ phone. It starts empty — you import HTML **inside the app**, no computer and
 no repackaging needed. Import a single `.html` file or a whole-site `.zip`
 (css/js/images included), and it is parsed and loaded in full.
 
-> ⚠️ **Android build is EXPERIMENTAL — not yet verified on a real device.**
-> The author cannot test Android, so **community testing is warmly invited**.
+> ⚠️ **Android build is EXPERIMENTAL — only lightly verified on an
+> emulator (plus limited real-device feedback); potential issues may
+> exist. Community real-device testing is warmly invited.**
 > Please try the checklist in [docs/testing-android.md](docs/testing-android.md)
 > and report results via [Issues](https://github.com/xiaoyuzhou21/htmlshell-ios/issues)
 > (device model / Android version / what happened).

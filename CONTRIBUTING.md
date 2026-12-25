@@ -14,10 +14,12 @@ Settings → Self-check log if possible.
 
 ## Android testing / Android 测试
 
-The Android build is experimental and not yet verified on a real device.
+The Android build is experimental: only lightly verified on an emulator
+(plus limited real-device feedback), potential issues may exist.
 Please run through `docs/testing-android.md` and file an
 "Android test report" issue with your results.
-Android 版为实验版、未经真机验证。请按 `docs/testing-android.md` 逐项测试，
+Android 版为实验版：仅经模拟器轻度验证（及少量真机反馈），
+可能存在潜在问题，邀请社区真机测试反馈。请按 `docs/testing-android.md` 逐项测试，
 用「Android 测试反馈」模板提交结果。
 
 ## Pull requests

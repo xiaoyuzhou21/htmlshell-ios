@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">HTML空壳</string>
-    <string name="experimental_banner">实验版 — 尚未经真机验证，欢迎社区共同测试！</string>
+    <string name="experimental_banner">实验版 — 仅经模拟器轻度验证，可能存在潜在问题，欢迎社区真机测试反馈！</string>
     <string name="guide_title">在手机上运行你的 HTML</string>
     <string name="guide_subtitle">空壳默认是空的。在 App 内直接导入 HTML 文件或 ZIP 整站包，不用电脑，不用重新打包。</string>
     <string name="import_file">导入 HTML / ZIP</string>
@@ -54,7 +54,7 @@
     <string name="settings_clear_data">清本配置全部网页数据</string>
     <string name="cleared">已清理。</string>
     <string name="about_title">关于 HTML空壳（Android）</string>
-    <string name="about_body">实验版 — 尚未经真机验证。作者无法测试 Android 版，诚邀社区共同测试。\n\n请在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）：\nhttps://github.com/xiaoyuzhou21/htmlshell-ios\n\nMIT 许可证开源。界面语言跟随系统（简体中文 / English，其他语言回退英文）。</string>
+    <string name="about_body">实验版 — 仅经模拟器轻度验证（及少量真机反馈），可能存在潜在问题。诚邀社区真机测试反馈。\n\n请在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）：\nhttps://github.com/xiaoyuzhou21/htmlshell-ios\n\nMIT 许可证开源。界面语言跟随系统（简体中文 / English，其他语言回退英文）。</string>
     <string name="log_title">自检日志（最近操作）</string>
     <string name="log_empty">还没有记录。</string>
     <string name="download_started">开始下载：%1$s</string>
