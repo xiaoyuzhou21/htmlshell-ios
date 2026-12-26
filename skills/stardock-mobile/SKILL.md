@@ -89,10 +89,13 @@ description: Help users on their phone quickly write, debug and package HTML for
 
 ## 工具间交接协议（handoff v1，CLI↔MCP↔桌面↔手机↔PWA）
 
-所有工具/agent 之间无缝衔接靠同一个交接块：一段
-` ```stardock-handoff ` 围栏里放一个 JSON 对象。手机端日志回传
-与交接指令、桌面/PWA 的日志导出、CLI/MCP 的任务输出都用它；
-任何一端收到先解析它，再动手。
+所有工具/agent 之间无缝衔接靠交接协议（定版见仓库
+`docs/skill-mcp-standard.md` §2）：可分享形态是一段
+` ```stardock-handoff ` 围栏里放一个 JSON 对象（名称级状态，
+手机端日志回传与交接指令、桌面/PWA 的日志导出用它）；CLI/MCP
+的任务输出另有本地状态形态 `stardock.handoff/1`（可含本地
+路径、只在本机 agent 间流转，不得原样外发）。两种形态不得
+混用字段；任何一端收到先解析它，再动手。
 
 ```stardock-handoff
 {"format":"stardock-handoff","version":1,"kind":"dev-log","platform":"Android","appVersion":"1.19.0","profile":"默认","entry":"index.html","recentImports":[{"name":"我的应用","source":"clipboard","at":1766800000000}],"nextAction":"fix-and-redeliver","deliver":"stardock-package"}

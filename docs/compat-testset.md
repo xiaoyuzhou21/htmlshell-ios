@@ -6,9 +6,16 @@
 > 标 🔍 的格子在收到回传报告前一律按未验证处理。回传一份报告，
 > 就能把对应格子从 🔍 升级为实测。
 
-配套自测页：[`examples/compat-lab/`](../examples/compat-lab/)（97 项：
-核心 47 / 可选 39 / 手工 11，12 类目）。一致性门禁：
-`python3 tools/check-compat-lab.py`（注册表 ↔ 本规范矩阵同集才通过）；
+配套自测页：[`examples/compat-lab/`](../examples/compat-lab/)（123 项：
+核心 59 / 可选 53 / 手工 11，12 类目）。本集在 97 项基线之上
+扩充现代构建产物（import.meta.url / JSON 模块 / @layer / SVG
+asset / source map / modulepreload）、存储进阶（IndexedDB 索引 /
+大值 / BroadcastChannel / Blob URL）、媒体进阶（离线音频渲染 /
+MediaCapabilities / PiP 守卫 / 图片格式矩阵）与离线（本地资源
+重取 / Cache API 真写读删）等项；新增项矩阵同为代码预期 🔍，
+未经真机验证。一致性门禁：
+`python3 tools/check-compat-lab.py`（注册表 ↔ 本规范矩阵 ↔
+各处项数表述同集才通过）；
 无头真运行门禁：`python3 tools/run-compat-lab.py`（本地静态服务 +
 Chromium 无头 CDP 实时驱动，核心全 ✅、可选无 ❌ 才通过，CI 同跑）。
 
@@ -57,22 +64,22 @@ Chromium 无头 CDP 实时驱动，核心全 ✅、可选无 ❌ 才通过，CI 
 - 一项核心 ❌ 即视为该端兼容缺陷，按 §9 格式报 Issue；
   可选 ❌（非 ⚠️ 形态）同样报——降级形态错了也是 bug。
 
-## 4. 类目总览（12 类 / 97 项）
+## 4. 类目总览（12 类 / 123 项）
 
 | 类目 | 项数 | 覆盖 |
 |---|---|---|
-| A 运行时与模块 ESM | 8 | 静态/动态 import、import maps、现代语法、顶层 await、structuredClone、观察器、matchMedia |
-| B Worker 与并行 | 5 | 经典/Module/Shared Worker、跨源隔离与 SAB、Transferable 与错误隔离 |
-| C WebAssembly | 4 | 字节实例化、流式实例化（MIME）、compile/validate、Memory 增长 |
-| D 图形 WebGL/WebGPU | 7 | Canvas2D、WebGL1/2、WebGPU adapter+device、OffscreenCanvas、rAF 帧率 |
-| E 存储与隔离 | 12 | localStorage 持久、session、IndexedDB 及版本升级、OPFS 嵌套、Cookie 属性、配额、Cache、双配置隔离 |
-| F 网络与文件 | 11 | fetch 相对/绝对/Range/Abort/流式、SPA 回退、上传体、上传、下载、WebSocket、断网 |
-| G 媒体 | 7 | 视频/音频格式矩阵、AudioContext、音频解码、MSE、captureStream、HLS |
-| H 设备能力 | 13 | 定位/相机/麦克风、设备枚举、方向、分享、剪贴板、通知、振动、全屏、常亮、方向锁 |
-| I 构建产物 | 10 | Vite hashed asset、代码分割、React/Vue/Three 模式夹具、SPA 路由、中文文件名、图片 asset、CSS @import 链 |
+| A 运行时与模块 ESM | 10 | 静态/动态 import、import maps、现代语法、顶层 await、structuredClone、观察器、matchMedia、Intl、Promise.withResolvers 守卫 |
+| B Worker 与并行 | 6 | 经典/Module/Shared Worker、跨源隔离与 SAB、Transferable 与错误隔离、Worker 内 fetch |
+| C WebAssembly | 5 | 字节实例化、流式实例化（MIME）、compile/validate、Memory 增长、SIMD 校验守卫 |
+| D 图形 WebGL/WebGPU | 8 | Canvas2D、WebGL1/2、WebGPU adapter+device、OffscreenCanvas、rAF 帧率、内联 SVG 几何 |
+| E 存储与隔离 | 17 | localStorage 持久与大值、session、IndexedDB 升级与索引、OPFS 嵌套、Cookie 属性、配额与 persist 守卫、Cache、BroadcastChannel、Blob URL、双配置隔离 |
+| F 网络与文件 | 13 | fetch 相对/绝对/Range/Abort/流式、SPA 回退、上传体、上传、下载、WebSocket、断网、离线本地重取、Cache API 真写读删 |
+| G 媒体 | 11 | 视频/音频/图片格式矩阵、AudioContext 与离线渲染、音频解码、MSE、captureStream、HLS、MediaCapabilities、PiP 守卫 |
+| H 设备能力 | 14 | 定位/相机/麦克风、设备枚举、方向、分享、剪贴板、通知、振动、全屏、常亮、方向锁、Gamepad 守卫 |
+| I 构建产物 | 17 | Vite hashed asset、代码分割、React/Vue/Three 模式夹具、SPA 路由、中文文件名、图片/SVG asset、CSS @import 链与 :has/@layer、import.meta.url、JSON 模块、modulepreload、source map |
 | J 规模与低内存 | 6 | 5MB Blob、1000 DOM、并发 fetch+大 JSON、内存档位报告、低内存探针、大包分档 |
-| K 生命周期与恢复 | 6 | visibility/pagehide、后台、在线状态、杀进程恢复、重载恢复、bfcache/pageshow |
-| L 宿主与安全上下文 | 8 | isSecureContext、subtle、随机数、StarDock API、安全区、SW 守卫、origin 报告、子帧错误隔离 |
+| K 生命周期与恢复 | 7 | visibility/pagehide、后台、在线状态、杀进程恢复、重载恢复、bfcache/pageshow、冻结/丢弃状态守卫 |
+| L 宿主与安全上下文 | 9 | isSecureContext、subtle、随机数、StarDock API、安全区、SW 守卫、origin 报告、子帧错误隔离、输入形态报告 |
 
 ## 5. 全项矩阵
 
@@ -90,15 +97,19 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `RUN-02` | Resize/IntersectionObserver | 核心 | 两类观察器构造并收到一次回调 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `RUN-03` | matchMedia（深色/减少动态） | 核心 | 媒体查询可求值不抛错 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `ESM-05` | 顶层 await（TLA）模块 | 核心 | 含顶层 await 的模块可 import 并读到导出值 | ⚠️🔍 | ✅🔍 | ✅ | ❌ |
+| `RUN-04` | Intl 国际化格式化 | 核心 | Intl.DateTimeFormat/NumberFormat（zh-CN）格式化不抛错且结果非空 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `RUN-05` | Promise.withResolvers 守卫 | 可选 | 存在则 resolve 往返正确；无则可检测降级手写 executor | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
 | `WRK-01` | 经典 Worker 往返计算 | 核心 | Worker 加载本地脚本并回传计算结果 | ✅🔍 | ✅ | ✅ | ❌ |
 | `WRK-02` | Module Worker（import 共享模块） | 可选 | type:module Worker 内 import 成功并回传 | ⚠️🔍 | ✅🔍 | ✅ | ❌ |
 | `WRK-03` | SharedWorker 守卫 | 可选 | 存在则可用，不存在须可检测、不崩页 | ❌ | ❌🔍 | ✅ | ⚠️ |
 | `WRK-04` | crossOriginIsolated / SharedArrayBuffer | 可选 | 跨源隔离成立才可用；否则明确降级单线程 | ⚠️🔍 | ❌ | ⚠️🔍 | ⚠️ |
 | `WRK-05` | Worker 传输+错误隔离 | 核心 | Transferable 零拷贝往返；Worker 抛错只触发 onerror 不崩页 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `WRK-06` | Worker 内 fetch 本地文件 | 可选 | Worker 相对自身脚本 URL fetch data.json 并回传；失败降级主线程 fetch | ⚠️🔍 | ✅🔍 | ✅ | ❌ |
 | `WASM-01` | WASM 字节实例化并调用导出 | 核心 | instantiate 后 add(20,22)=42 | ✅🔍 | ✅ | ✅ | ❌ |
 | `WASM-02` | WASM 流式实例化（MIME） | 核心 | instantiateStreaming 成功，托管 MIME 为 application/wasm | ✅🔍 | ✅ | ✅ | ❌ |
 | `WASM-03` | WASM 编译/校验 API | 可选 | WebAssembly.compile/validate 可用 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `WASM-04` | WASM Memory 增长 | 可选 | WebAssembly.Memory 可创建并 grow 一页 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `WASM-05` | WASM SIMD 校验守卫 | 可选 | 含 v128 的模块 validate 为真；无 SIMD 须可检测并降级标量构建 | ⚠️🔍 | ⚠️🔍 | ✅ | ⚠️ |
 | `GFX-01` | Canvas 2D 绘制+回读 | 核心 | 填充后 getImageData 读到预期像素 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `GFX-02` | WebGL1 上下文+清屏 | 核心 | 建上下文、clear、读像素正确 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `GFX-03` | WebGL2 绘制+readPixels | 核心 | WebGL2 三角形绘制并回读像素 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
@@ -106,6 +117,7 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `GFX-05` | OffscreenCanvas | 可选 | 离屏画布 2D 绘制可用；无则降级普通 Canvas | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
 | `GFX-06` | requestAnimationFrame 帧率采样 | 核心 | 连续帧回调且帧间隔中位数 ≤50ms | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `GFX-07` | WebGPU device+buffer 往返 | 可选 | requestDevice 后建 buffer 写读回；无则降级 WebGL | ❌🔍 | ⚠️🔍 | ⚠️🔍 | ⚠️ |
+| `GFX-08` | 内联 SVG 渲染+几何回读 | 核心 | 内联 SVG 插入 DOM 后 getBBox 返回非零几何 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `STO-01` | localStorage 读写删 | 核心 | set/get/remove 全程正确 | ✅ | ✅ | ✅ | ❌ |
 | `STO-02` | localStorage 重载持久 | 核心 | 埋点后重载/重开仍在（首次为埋点提示） | ✅🔍 | ✅🔍 | ✅ | ❌ |
 | `STO-03` | sessionStorage 读写 | 核心 | 同会话读写正确 | ✅ | ✅ | ✅ | ❌ |
@@ -118,6 +130,11 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `STO-10` | IndexedDB 版本升级 | 核心 | v1→v2 onupgradeneeded 建新 store 且旧数据保留 | ✅🔍 | ✅🔍 | ✅ | ❌ |
 | `STO-11` | OPFS 嵌套目录 | 可选 | OPFS 建子目录写文件、枚举、删除；无则降级 IndexedDB | ⚠️🔍 | ⚠️🔍 | ✅ | ❌ |
 | `STO-12` | Cookie 属性隔离 | 可选 | 不同 path 的同名 Cookie 互不覆盖、删除干净 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `STO-13` | IndexedDB 索引查询 | 核心 | 建索引后按索引 getAll 范围查询返回正确子集 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `STO-14` | localStorage 大值往返 | 核心 | 256KB 字符串写读回长度与校验和正确，删后干净 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `STO-15` | BroadcastChannel 跨上下文 | 可选 | 同页双通道消息往返；无则降级 storage 事件 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `STO-16` | storage.persist 形态守卫 | 可选 | persist/persisted 存在且 persisted() 返回布尔；不自动调用 persist() 弹授权 | ⚠️🔍 | ⚠️🔍 | ✅ | ❌ |
+| `STO-17` | Blob URL 往返 | 核心 | createObjectURL 后 fetch blob: 读回内容，revoke 后失效形态明确 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `NET-01` | fetch 相对路径本地文件 | 核心 | fetch data.json 成功且内容正确 | ✅ | ✅ | ✅ | ❌ |
 | `NET-02` | fetch 绝对路径（根托管） | 核心 | fetch /data.json 成功（构建产物绝对路径前提） | ⚠️🔍 | ✅ | ✅ | ❌ |
 | `NET-03` | fetch Range 分段 | 可选 | Range 请求返回 206 或可识别的整文件降级 | ✅🔍 | ✅🔍 | ✅ | ❌ |
@@ -129,6 +146,8 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `NET-09` | 断网 fetch 失败不崩 | 手工 | 断网后本地页可用、远程请求明确失败可重试 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `NET-10` | fetch 流式读取 | 核心 | response.body.getReader 分块读完本地文件 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `NET-11` | FormData/上传体构造 | 核心 | FormData+File 构造并经 data URL fetch 往返 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `NET-12` | 离线本地资源重取 | 核心 | 本地文件以 no-store 与 force-cache 两种缓存模式均可重取（断网本地可用前提） | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `NET-13` | Cache API 真写读删 | 可选 | caches.open 后 put/match/delete 全程成功；无则降级直读本地文件 | ⚠️🔍 | ⚠️🔍 | ⚠️🔍 | ❌ |
 | `MED-01` | 视频格式 canPlayType 矩阵 | 核心 | MP4/H.264 优先；无 H.264 编解码的测试浏览器以 WebM 可播降级 ⚠️，全不可播才 ❌ | ✅ | ✅ | ✅ | ⚠️ |
 | `MED-02` | 音频格式 canPlayType 矩阵 | 核心 | MP3 或 M4A 至少 maybe | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `MED-03` | AudioContext 创建 | 核心 | 上下文可建；suspended 须手势 resume 提示 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
@@ -136,6 +155,10 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `MED-05` | canvas.captureStream→video | 可选 | 画布流进 video 并开始播放 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
 | `MED-06` | HLS 原生支持 | 可选 | canPlayType m3u8 非空或降级 hls.js/MP4 | ✅ | ❌ | ❌ | ⚠️ |
 | `MED-07` | 音频解码 decodeAudioData | 可选 | 生成 WAV 经 decodeAudioData 解出正确时长 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `MED-08` | OfflineAudioContext 渲染 | 核心 | 离线渲染振荡器得到非静音样本（WebAudio 合成前提） | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `MED-09` | MediaCapabilities 查询 | 可选 | decodingInfo 查询返回 supported 字段；无则降级 canPlayType | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `MED-10` | 画中画 PiP 守卫 | 可选 | pictureInPictureEnabled/requestPictureInPicture 存在或可检测降级，不自动弹出 | ⚠️🔍 | ⚠️🔍 | ⚠️ | ⚠️ |
+| `MED-11` | 图片格式解码矩阵 | 核心 | SVG/PNG 可解码；WebP/AVIF 如实报告（现代构建图片格式前提） | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `DEV-01` | 地理定位 | 手工 | 授权后拿到坐标；拒绝时明确报错不挂死 | ✅🔍 | ⚠️🔍 | ⚠️ | ❌ |
 | `DEV-02` | 相机 getUserMedia | 手工 | 授权后预览出画；拒绝时明确报错 | ⚠️🔍 | ✅🔍 | ⚠️ | ❌ |
 | `DEV-03` | 麦克风 getUserMedia | 手工 | 授权后拿到音轨；拒绝时明确报错 | ⚠️🔍 | ✅🔍 | ⚠️ | ❌ |
@@ -149,6 +172,7 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `DEV-11` | wakeLock 守卫 | 可选 | 存在或宿主常亮设置替代 | ⚠️🔍 | ⚠️🔍 | ✅ | ⚠️ |
 | `DEV-12` | screen.orientation 守卫 | 可选 | 存在；lock 失败须 catch 降级 | ⚠️🔍 | ⚠️🔍 | ⚠️ | ⚠️ |
 | `DEV-13` | enumerateDevices 守卫 | 可选 | 不授权枚举设备不抛错、不泄露标签 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `DEV-14` | Gamepad 守卫 | 可选 | navigator.getGamepads 调用不抛错；无手柄返回空槽位 | ⚠️🔍 | ⚠️🔍 | ✅ | ⚠️ |
 | `BLD-01` | Vite hashed JS asset 加载 | 核心 | assets/app-<hash>.js 加载并执行 | ✅🔍 | ✅ | ✅ | ❌ |
 | `BLD-02` | Vite hashed CSS asset 生效 | 核心 | assets/app-<hash>.css 加载且样式生效 | ✅🔍 | ✅ | ✅ | ❌ |
 | `BLD-03` | 代码分割懒 chunk | 核心 | 动态 import 懒 chunk 成功（React.lazy/Vue 异步组件模式） | ✅🔍 | ✅ | ✅ | ❌ |
@@ -159,6 +183,13 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `BLD-08` | 中文/空格文件名资源 | 可选 | fetch 编码后的中文文件名成功 | ✅🔍 | ✅🔍 | ✅ | ❌ |
 | `BLD-09` | 图片 asset 解码 | 核心 | fetch PNG asset 并 createImageBitmap 解码 | ✅🔍 | ✅🔍 | ✅ | ❌ |
 | `BLD-10` | CSS @import 链 | 核心 | @import 链样式最终生效（构建产物常见形态） | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `BLD-11` | import.meta.url 资源解析 | 核心 | new URL(asset, import.meta.url) 解析并 fetch 成功（Vite asset 模式） | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `BLD-12` | JSON 模块导入 | 可选 | import data.json with type:json 读到内容；无则降级 fetch+JSON.parse | ⚠️🔍 | ✅🔍 | ✅ | ❌ |
+| `BLD-13` | CSS :has() 现代选择器 | 可选 | :has() 选择器可匹配；无则降级 JS 加类 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `BLD-14` | CSS @layer+自定义属性 | 核心 | @layer 层叠顺序与 var() 自定义属性计算结果正确 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `BLD-15` | SVG asset fetch+解析 | 核心 | fetch SVG asset 并 DOMParser 解析出图形节点 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `BLD-16` | modulepreload 预加载 | 可选 | link rel=modulepreload 加载懒模块成功；无则降级动态 import | ⚠️🔍 | ✅🔍 | ✅ | ❌ |
+| `BLD-17` | source map 文件可达 | 核心 | assets/*.js.map 可 fetch 且为合法 v3 source map JSON | ✅🔍 | ✅🔍 | ✅ | ❌ |
 | `PERF-01` | 5MB Blob 生成+读取 | 核心 | 生成 5MB 并读回校验长度 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `PERF-02` | 1000 DOM 节点渲染 | 核心 | 批量建节点并完成一帧布局 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `PERF-03` | deviceMemory/硬件并发报告 | 可选 | 如实报告设备内存档位与逻辑核数（无则未知） | ⚠️ | ⚠️🔍 | ⚠️ | ⚠️ |
@@ -171,6 +202,7 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `LIFE-04` | 杀进程/崩溃恢复 | 手工 | 埋点后杀 App 重开标记仍在、页面可恢复 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `LIFE-05` | 重载会话恢复 | 核心 | sessionStorage 标记跨重载保留 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `LIFE-06` | bfcache/pageshow 守卫 | 可选 | pageshow 可监听且 persisted 字段可读 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `LIFE-07` | 页面冻结/丢弃状态守卫 | 可选 | document.wasDiscarded 可读、freeze/resume 可监听或可检测降级 | ⚠️🔍 | ⚠️🔍 | ✅ | ⚠️ |
 | `HOST-01` | isSecureContext | 核心 | 安全上下文为 true（敏感 API 前提） | ⚠️🔍 | ✅ | ✅ | ✅ |
 | `HOST-02` | crypto.subtle.digest | 可选 | SHA-256 摘要计算成功 | ⚠️🔍 | ✅ | ✅ | ✅ |
 | `HOST-03` | crypto.getRandomValues | 核心 | 随机数填充成功 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
@@ -179,6 +211,7 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `HOST-06` | Service Worker 注册守卫 | 可选 | 注册成功或失败静默降级，不二次抛错 | ⚠️ | ⚠️ | ⚠️🔍 | ⚠️ |
 | `HOST-07` | origin/scheme 报告 | 核心 | 如实报告 origin 与 scheme 供矩阵归档 | ✅ | ✅ | ✅ | ⚠️ |
 | `HOST-08` | 子帧错误隔离 | 核心 | 沙箱 iframe 内抛错不中断宿主页脚本 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `HOST-09` | 输入形态报告（pointer/hover） | 可选 | pointer:coarse 与 hover 媒体查询可求值，供触控/桌面形态适配 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 
 ## 6. 现状矩阵要点（为什么是这个预期）
 
@@ -285,9 +318,9 @@ localStorage 三者同法各验一次（页面自动项已验单配置读写，
 ## 10. 残余缺口（诚实清单）
 
 - **真机矩阵未系统跑**：本规范三端格子为代码预期（🔍），
-  尚无一端有完整 97 项实测报告入库。这是本集当前最大缺口，
+  尚无一端有完整 123 项实测报告入库。这是本集当前最大缺口，
   也是它公开的原因。已实测的只有无头 Chromium 对照组
-  （`tools/run-compat-lab.py`，核心 47/47），它证明自测页与
+  （`tools/run-compat-lab.py`，核心 59/59），它证明自测页与
   夹具本身成立，不证明任何一端宿主。
 - iOS：`isSecureContext` 真值、本地 getUserMedia、OPFS、Cache API、
   Module Worker、WASM 线程（开跨源隔离开关后）、WebGPU（iOS 26
@@ -338,11 +371,18 @@ localStorage 三者同法各验一次（页面自动项已验单配置读写，
 ---
 
 English summary: This is StarDock's public compatibility test set —
-97 cases in 12 categories (47 core / 39 optional / 11 manual), runnable
+123 cases in 12 categories (59 core / 53 optional / 11 manual), runnable
 via `examples/compat-lab/` on iOS, Android, desktop and the PWA lite
 edition. Automatic cases truly execute (worker/WASM/IndexedDB/WebGL
 round-trips), permission-bound cases are manual-only, and core/optional/
 manual scores are reported separately with an exportable JSON report.
-The matrix states code-based expectations as of v3.14.2; cells marked
+The set was expanded beyond the original 97 cases with modern
+build-output (import.meta.url, JSON modules, @layer, SVG assets,
+source maps, modulepreload), storage (IndexedDB indexes, large
+values, BroadcastChannel, Blob URLs), media (offline audio
+rendering, MediaCapabilities, PiP guard, image format matrix) and
+offline (local re-fetch, real Cache API round-trip) cases; the new
+rows are likewise code-based expectations. The matrix states
+code-based expectations as of v3.14.2; cells marked
 🔍 are not yet verified on real devices, and community reports are how
 they get upgraded to measured results.

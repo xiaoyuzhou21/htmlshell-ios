@@ -161,8 +161,11 @@ https 且以 `.html/.htm/.zip/.stardock` 结尾，参数限长，落地页防 XS
   能力互发现地图（`stardock.capabilities/1`，CLI 22 子命令 ↔ MCP
   20 工具对照）与交接状态（`stardock.handoff/1`）；scaffold/dev/
   watch 均可 `--handoff-file` 落盘，手机/桌面/PWA 的日志回传与
-  交接指令用同形 `stardock-handoff` JSON 块，换工具/agent 不用
-  重复交代环境。交接内容只含名称级状态，不含路径/地址/凭据。
+  交接指令用 `stardock-handoff` JSON 块，换工具/agent 不用
+  重复交代环境。两种形态不得混用（定版见
+  [skill-mcp-standard.md](skill-mcp-standard.md) §2）：本地状态
+  交接可含本地路径、只在本机流转且永不带 preview token；
+  可分享交接块只含名称级状态，不含路径/地址/凭据。
 
 ## 现状与路线
 

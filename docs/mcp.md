@@ -1,7 +1,7 @@
 # MCP server 方案：让 AI 客户端直接调用星坞闭环
 
 `tools/stardock-mcp` 是星坞的 [Model Context Protocol](https://modelcontextprotocol.io)
-server 雏形：支持 MCP 的桌面 AI 客户端（编程助手等）把它作为本地
+server：支持 MCP 的桌面 AI 客户端（编程助手等）把它作为本地
 子进程启动后，AI 就能直接调用星坞的检查/打包/预览/分享工具，
 走完 [ai-loop.md](ai-loop.md) 的全闭环。星坞不内置 AI、不调用任何
 模型、不上传数据——MCP 只是把本地工具以标准协议暴露给外部 AI。
@@ -113,12 +113,12 @@ printf '%s\n%s\n' \
 | `stardock_feedback` | 日志+截图+报告反馈包 zip | — | `path`、`logs`、`screenshots`、`note` |
 | `stardock_loop` | check→pack→share 一条龙 | — | `path`、`out`、`url`、`forkOf` |
 | `stardock_inspect` | 项目/包摘要（结构/manifest/权限/体积） | ✅ | `path` |
-| `stardock_diff` | 两版差异（文件哈希/manifest/权限增减） | ✅ | `path`、`other` |
+| `stardock_diff` | 两版差异（文件哈希/manifest/权限增减） | ✅ | `oldPath`、`newPath` |
 | `stardock_verify` | 包完整性验证（溯源哈希复算） | ✅ | `path` |
 | `stardock_preview_stop` | 停止一次性扫码预览服务 | — | — |
 | `stardock_scaffold` | 模板起项目（blank/game/tool/lan，零外部资源；可选建完一键全链） | — | `path`、`template`、`name`/`author`、`dev` |
 | `stardock_dev` | 一键开发：check→pack→share（可选 preview），回步数/耗时统计 | — | `path`、`out`、`url`、`preview` |
-| `stardock_handoff` | 统一交接：能力互发现 / 读交接文件 / 从包生成交接 | ✅ | `discover` 或 `path` |
+| `stardock_handoff` | 统一交接：能力互发现 / 读交接文件 / 从包生成交接（`writeTo` 落盘时写） | — | `discover` 或 `path`，可选 `writeTo` |
 
 新项目最短路径（v3.21）：`stardock_scaffold`（模板起项目）→ 改代码 →
 `stardock_dev` 一条命令 check→pack→share 并回步数/耗时；换工具/agent
@@ -157,17 +157,29 @@ MCP 工具会被 AI 自主调用，且 AI 可能被不可信内容提示注入�
 三者是同一闭环的不同入口（见 [ai-loop.md](ai-loop.md)）：MCP 给
 AI「手」（直接调工具），Skill 给 AI「规范」（读了照做、自己跑
 CLI），万能指令包给没有 Skill/MCP 的聊天 AI「一段粘贴文本」。
-规范内容以 Skill 与包格式文档为准，MCP 不另立标准。
+接入与交接口径以 [skill-mcp-standard.md](skill-mcp-standard.md)
+定版为准（交接协议 `stardock.handoff/1`、工具表与参数规范、
+Skill 交付规范）；本文是操作指南，工具表与代码由
+`tools/check-skill-mcp.py` 自动对表防漂移。
 
-## 后续演进（未做，预留框架）
+## Resources 与 Prompts（已实现）
+
+- **Resources**（只读静态摘要，不读磁盘文件）：
+  `stardock://spec/workflow`（闭环工作流）、
+  `stardock://spec/permissions`（权限模型）、
+  `stardock://spec/safety`（安全边界），AI 按需拉取，
+  不必整段塞进上下文。
+- **Prompts**：`stardock-create-app`（一句话做应用）、
+  `stardock-fix-from-check`（按检查报告整份修复）、
+  `stardock-remix`（Fork 二创保留来源链）。
+
+## 后续演进（未做）
 
 以下均为**未实现**，集成前不得按已上线宣传；落地时同步更新
-本文工具清单/安全模型、桌面 Skill（`skills/stardock-desktop`）
-§11 清单与中英桌面指南，并核对 `version.json` 引入版本。
+本文与 [skill-mcp-standard.md](skill-mcp-standard.md)、桌面
+Skill（`skills/stardock-desktop`）清单与中英桌面指南，并核对
+`version.json` 引入版本。
 
-- **Resources**：暴露 `stardock://spec/package`、`stardock://spec/lan`
-  等只读规范资源，AI 按需拉取，不必整段塞进上下文。
-- **Prompts**：内置「一句话做应用」「按检查报告修复」等提示模板。
 - **电脑版内嵌**：桌面 App 内置 MCP server（同一工具集），免手动
   配置路径，preview 复用 DevPush 通道与热同步。
 - **远程传输**：暂不做。Streamable HTTP 会把本地文件工具暴露到
@@ -187,6 +199,13 @@ disk root), restart the client, and smoke-test with the read-only
 there is no shell/eval, preview requires explicit
 `confirmLanExposure=true` with a one-time token and TTL on trusted
 Wi-Fi, phone import confirmation is always tapped by the user, and
-author identity is never invented. StarDock ships no built-in AI;
-MCP only hands local tools to external AI clients. Embedded desktop
-MCP, resources/prompts and remote transport are not implemented yet.
+author identity is never invented. Read-only resources
+(`stardock://spec/workflow`, `stardock://spec/permissions`,
+`stardock://spec/safety`) and prompts (`stardock-create-app`,
+`stardock-fix-from-check`, `stardock-remix`) are implemented.
+The normative integration standard (handoff protocol
+`stardock.handoff/1`, tool/parameter rules, Skill delivery rules)
+is [skill-mcp-standard.md](skill-mcp-standard.md), machine-checked
+against the code by `tools/check-skill-mcp.py`. StarDock ships no
+built-in AI; MCP only hands local tools to external AI clients.
+Embedded desktop MCP and remote transport are not implemented yet.

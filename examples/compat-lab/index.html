@@ -39,12 +39,12 @@ input[type=file]{margin:6px 0}
 核心项与可选项分开计分，手工项不计入自动兼容率——不拿降级和未测凑数。</p>
 <script>
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial 1.0.0
-// Compat Lab v3: 97 cases / 12 categories. Registry ids are stable and must
+// Compat Lab v3.1: 123 cases / 12 categories. Registry ids are stable and must
 // stay in sync with docs/compat-testset.md (tools/check-compat-lab.py gates it).
 // Levels: core = must work for ordinary content; opt = feature-detect + degrade;
 // manual = needs permission prompt or human judgement, never auto-triggered.
 'use strict';
-var LAB_VERSION = '3.0.0';
+var LAB_VERSION = '3.1.0';
 var CATS = {
   A:'A 运行时与模块 ESM', B:'B Worker 与并行', C:'C WebAssembly',
   D:'D 图形 WebGL/WebGPU', E:'E 存储与隔离', F:'F 网络与文件',
@@ -61,15 +61,19 @@ var REGISTRY = [
 ['RUN-02','A','Resize/IntersectionObserver','core','两类观察器构造并收到一次回调'],
 ['RUN-03','A','matchMedia（深色/减少动态）','core','媒体查询可求值不抛错'],
 ['ESM-05','A','顶层 await（TLA）模块','core','含顶层 await 的模块可 import 并读到导出值'],
+['RUN-04','A','Intl 国际化格式化','core','Intl.DateTimeFormat/NumberFormat（zh-CN）格式化不抛错且结果非空'],
+['RUN-05','A','Promise.withResolvers 守卫','opt','存在则 resolve 往返正确；无则可检测降级手写 executor'],
 ['WRK-01','B','经典 Worker 往返计算','core','Worker 加载本地脚本并回传计算结果'],
 ['WRK-02','B','Module Worker（import 共享模块）','opt','type:module Worker 内 import 成功并回传'],
 ['WRK-03','B','SharedWorker 守卫','opt','存在则可用，不存在须可检测、不崩页'],
 ['WRK-04','B','crossOriginIsolated / SharedArrayBuffer','opt','跨源隔离成立才可用；否则明确降级单线程'],
 ['WRK-05','B','Worker 传输+错误隔离','core','Transferable 零拷贝往返；Worker 抛错只触发 onerror 不崩页'],
+['WRK-06','B','Worker 内 fetch 本地文件','opt','Worker 相对自身脚本 URL fetch data.json 并回传；失败降级主线程 fetch'],
 ['WASM-01','C','WASM 字节实例化并调用导出','core','instantiate 后 add(20,22)=42'],
 ['WASM-02','C','WASM 流式实例化（MIME）','core','instantiateStreaming 成功，托管 MIME 为 application/wasm'],
 ['WASM-03','C','WASM 编译/校验 API','opt','WebAssembly.compile/validate 可用'],
 ['WASM-04','C','WASM Memory 增长','opt','WebAssembly.Memory 可创建并 grow 一页'],
+['WASM-05','C','WASM SIMD 校验守卫','opt','含 v128 的模块 validate 为真；无 SIMD 须可检测并降级标量构建'],
 ['GFX-01','D','Canvas 2D 绘制+回读','core','填充后 getImageData 读到预期像素'],
 ['GFX-02','D','WebGL1 上下文+清屏','core','建上下文、clear、读像素正确'],
 ['GFX-03','D','WebGL2 绘制+readPixels','core','WebGL2 三角形绘制并回读像素'],
@@ -77,6 +81,7 @@ var REGISTRY = [
 ['GFX-05','D','OffscreenCanvas','opt','离屏画布 2D 绘制可用；无则降级普通 Canvas'],
 ['GFX-06','D','requestAnimationFrame 帧率采样','core','连续帧回调且帧间隔中位数 ≤50ms'],
 ['GFX-07','D','WebGPU device+buffer 往返','opt','requestDevice 后建 buffer 写读回；无则降级 WebGL'],
+['GFX-08','D','内联 SVG 渲染+几何回读','core','内联 SVG 插入 DOM 后 getBBox 返回非零几何'],
 ['STO-01','E','localStorage 读写删','core','set/get/remove 全程正确'],
 ['STO-02','E','localStorage 重载持久','core','埋点后重载/重开仍在（首次为埋点提示）'],
 ['STO-03','E','sessionStorage 读写','core','同会话读写正确'],
@@ -89,6 +94,11 @@ var REGISTRY = [
 ['STO-10','E','IndexedDB 版本升级','core','v1→v2 onupgradeneeded 建新 store 且旧数据保留'],
 ['STO-11','E','OPFS 嵌套目录','opt','OPFS 建子目录写文件、枚举、删除；无则降级 IndexedDB'],
 ['STO-12','E','Cookie 属性隔离','opt','不同 path 的同名 Cookie 互不覆盖、删除干净'],
+['STO-13','E','IndexedDB 索引查询','core','建索引后按索引 getAll 范围查询返回正确子集'],
+['STO-14','E','localStorage 大值往返','core','256KB 字符串写读回长度与校验和正确，删后干净'],
+['STO-15','E','BroadcastChannel 跨上下文','opt','同页双通道消息往返；无则降级 storage 事件'],
+['STO-16','E','storage.persist 形态守卫','opt','persist/persisted 存在且 persisted() 返回布尔；不自动调用 persist() 弹授权'],
+['STO-17','E','Blob URL 往返','core','createObjectURL 后 fetch blob: 读回内容，revoke 后失效形态明确'],
 ['NET-01','F','fetch 相对路径本地文件','core','fetch data.json 成功且内容正确'],
 ['NET-02','F','fetch 绝对路径（根托管）','core','fetch /data.json 成功（构建产物绝对路径前提）'],
 ['NET-03','F','fetch Range 分段','opt','Range 请求返回 206 或可识别的整文件降级'],
@@ -100,6 +110,8 @@ var REGISTRY = [
 ['NET-09','F','断网 fetch 失败不崩','manual','断网后本地页可用、远程请求明确失败可重试'],
 ['NET-10','F','fetch 流式读取','core','response.body.getReader 分块读完本地文件'],
 ['NET-11','F','FormData/上传体构造','core','FormData+File 构造并经 data URL fetch 往返'],
+['NET-12','F','离线本地资源重取','core','本地文件以 no-store 与 force-cache 两种缓存模式均可重取（断网本地可用前提）'],
+['NET-13','F','Cache API 真写读删','opt','caches.open 后 put/match/delete 全程成功；无则降级直读本地文件'],
 ['MED-01','G','视频格式 canPlayType 矩阵','core','MP4/H.264 优先；无 H.264 编解码的测试浏览器以 WebM 可播降级 ⚠️，全不可播才 ❌'],
 ['MED-02','G','音频格式 canPlayType 矩阵','core','MP3 或 M4A 至少 maybe'],
 ['MED-03','G','AudioContext 创建','core','上下文可建；suspended 须手势 resume 提示'],
@@ -107,6 +119,10 @@ var REGISTRY = [
 ['MED-05','G','canvas.captureStream→video','opt','画布流进 video 并开始播放'],
 ['MED-06','G','HLS 原生支持','opt','canPlayType m3u8 非空或降级 hls.js/MP4'],
 ['MED-07','G','音频解码 decodeAudioData','opt','生成 WAV 经 decodeAudioData 解出正确时长'],
+['MED-08','G','OfflineAudioContext 渲染','core','离线渲染振荡器得到非静音样本（WebAudio 合成前提）'],
+['MED-09','G','MediaCapabilities 查询','opt','decodingInfo 查询返回 supported 字段；无则降级 canPlayType'],
+['MED-10','G','画中画 PiP 守卫','opt','pictureInPictureEnabled/requestPictureInPicture 存在或可检测降级，不自动弹出'],
+['MED-11','G','图片格式解码矩阵','core','SVG/PNG 可解码；WebP/AVIF 如实报告（现代构建图片格式前提）'],
 ['DEV-01','H','地理定位','manual','授权后拿到坐标；拒绝时明确报错不挂死'],
 ['DEV-02','H','相机 getUserMedia','manual','授权后预览出画；拒绝时明确报错'],
 ['DEV-03','H','麦克风 getUserMedia','manual','授权后拿到音轨；拒绝时明确报错'],
@@ -120,6 +136,7 @@ var REGISTRY = [
 ['DEV-11','H','wakeLock 守卫','opt','存在或宿主常亮设置替代'],
 ['DEV-12','H','screen.orientation 守卫','opt','存在；lock 失败须 catch 降级'],
 ['DEV-13','H','enumerateDevices 守卫','opt','不授权枚举设备不抛错、不泄露标签'],
+['DEV-14','H','Gamepad 守卫','opt','navigator.getGamepads 调用不抛错；无手柄返回空槽位'],
 ['BLD-01','I','Vite hashed JS asset 加载','core','assets/app-<hash>.js 加载并执行'],
 ['BLD-02','I','Vite hashed CSS asset 生效','core','assets/app-<hash>.css 加载且样式生效'],
 ['BLD-03','I','代码分割懒 chunk','core','动态 import 懒 chunk 成功（React.lazy/Vue 异步组件模式）'],
@@ -130,6 +147,13 @@ var REGISTRY = [
 ['BLD-08','I','中文/空格文件名资源','opt','fetch 编码后的中文文件名成功'],
 ['BLD-09','I','图片 asset 解码','core','fetch PNG asset 并 createImageBitmap 解码'],
 ['BLD-10','I','CSS @import 链','core','@import 链样式最终生效（构建产物常见形态）'],
+['BLD-11','I','import.meta.url 资源解析','core','new URL(asset, import.meta.url) 解析并 fetch 成功（Vite asset 模式）'],
+['BLD-12','I','JSON 模块导入','opt','import data.json with type:json 读到内容；无则降级 fetch+JSON.parse'],
+['BLD-13','I','CSS :has() 现代选择器','opt',':has() 选择器可匹配；无则降级 JS 加类'],
+['BLD-14','I','CSS @layer+自定义属性','core','@layer 层叠顺序与 var() 自定义属性计算结果正确'],
+['BLD-15','I','SVG asset fetch+解析','core','fetch SVG asset 并 DOMParser 解析出图形节点'],
+['BLD-16','I','modulepreload 预加载','opt','link rel=modulepreload 加载懒模块成功；无则降级动态 import'],
+['BLD-17','I','source map 文件可达','core','assets/*.js.map 可 fetch 且为合法 v3 source map JSON'],
 ['PERF-01','J','5MB Blob 生成+读取','core','生成 5MB 并读回校验长度'],
 ['PERF-02','J','1000 DOM 节点渲染','core','批量建节点并完成一帧布局'],
 ['PERF-03','J','deviceMemory/硬件并发报告','opt','如实报告设备内存档位与逻辑核数（无则未知）'],
@@ -142,6 +166,7 @@ var REGISTRY = [
 ['LIFE-04','K','杀进程/崩溃恢复','manual','埋点后杀 App 重开标记仍在、页面可恢复'],
 ['LIFE-05','K','重载会话恢复','core','sessionStorage 标记跨重载保留'],
 ['LIFE-06','K','bfcache/pageshow 守卫','opt','pageshow 可监听且 persisted 字段可读'],
+['LIFE-07','K','页面冻结/丢弃状态守卫','opt','document.wasDiscarded 可读、freeze/resume 可监听或可检测降级'],
 ['HOST-01','L','isSecureContext','core','安全上下文为 true（敏感 API 前提）'],
 ['HOST-02','L','crypto.subtle.digest','opt','SHA-256 摘要计算成功'],
 ['HOST-03','L','crypto.getRandomValues','core','随机数填充成功'],
@@ -149,7 +174,8 @@ var REGISTRY = [
 ['HOST-05','L','安全区 CSS 变量','opt','--stardock-safe-top 等变量有值或 env() 降级'],
 ['HOST-06','L','Service Worker 注册守卫','opt','注册成功或失败静默降级，不二次抛错'],
 ['HOST-07','L','origin/scheme 报告','core','如实报告 origin 与 scheme 供矩阵归档'],
-['HOST-08','L','子帧错误隔离','core','沙箱 iframe 内抛错不中断宿主页脚本']
+['HOST-08','L','子帧错误隔离','core','沙箱 iframe 内抛错不中断宿主页脚本'],
+['HOST-09','L','输入形态报告（pointer/hover）','opt','pointer:coarse 与 hover 媒体查询可求值，供触控/桌面形态适配']
 ];
 
 function pass(d){return{s:'pass',d:d||''};}
@@ -639,7 +665,268 @@ var RUN = {
     f.srcdoc='<script>throw new Error("child-boom")<\/script>';
     f.onload=function(){setTimeout(function(){f.remove();res(true);},100);};
     document.body.appendChild(f);}),5000).then(function(){
-    return pass('沙箱子帧抛错后宿主页脚本继续运行（崩溃隔离形态）');});}
+    return pass('沙箱子帧抛错后宿主页脚本继续运行（崩溃隔离形态）');});},
+'RUN-04':function(){try{
+  var d=new Intl.DateTimeFormat('zh-CN',{year:'numeric',month:'2-digit',day:'2-digit'})
+    .format(new Date(2026,0,2));
+  var n=new Intl.NumberFormat('zh-CN').format(1234567);
+  return d&&n?pass('Intl 格式化 date='+d+' number='+n):fail('Intl 结果为空');}
+  catch(e){return fail('Intl 抛错：'+e.message);}},
+'RUN-05':function(){
+  if(typeof Promise.withResolvers!=='function')
+    return warn('Promise.withResolvers 不存在，降级手写 executor');
+  var w=Promise.withResolvers();w.resolve(42);
+  return w.promise.then(function(v){
+    return v===42?pass('withResolvers resolve 往返 42'):fail('往返异常 '+v);});},
+'WRK-06':function(){if(typeof Worker!=='function')return fail('Worker 不存在');
+  return workerRoundTrip(new Worker('worker-fetch.js'),{}).then(function(d){
+    return d.ok?pass('Worker 内 fetch data.json 并回传 ok')
+      :warn('Worker fetch 失败，降级主线程 fetch：'+(d.error||'未知'));},
+    function(e){return warn('Worker fetch 不可用，降级主线程 fetch：'+e.message);});},
+'WASM-05':function(){if(typeof WebAssembly!=='object'||!WebAssembly.validate)
+    return warn('WebAssembly.validate 不存在');
+  // Minimal module: one function taking a v128 (SIMD) parameter.
+  var bytes=new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,1,123,0,
+    3,2,1,0,10,4,1,2,0,11]);
+  var ok=false;try{ok=WebAssembly.validate(bytes);}catch(e){}
+  return ok?pass('WASM SIMD（v128）模块校验通过')
+    :warn('WASM SIMD 不支持，须降级标量构建');},
+'GFX-08':function(){
+  var host=document.createElement('div');
+  host.innerHTML='<svg width="24" height="24" viewBox="0 0 24 24">'+
+    '<rect id="compat-rect" x="2" y="3" width="20" height="18" fill="#7ee2a8"/></svg>';
+  document.body.appendChild(host);
+  var rect=host.querySelector('#compat-rect');
+  var box=null;try{box=rect.getBBox();}catch(e){}
+  host.remove();
+  return box&&box.width===20&&box.height===18
+    ?pass('内联 SVG getBBox='+box.width+'x'+box.height)
+    :fail('SVG 几何回读异常');},
+'STO-13':function(){if(!window.indexedDB)return fail('IndexedDB 不存在');
+  var name='compat-lab-index';
+  return withTimeout(new Promise(function(res,rej){
+    var req=indexedDB.open(name,1);
+    req.onupgradeneeded=function(){
+      var store=req.result.createObjectStore('items',{keyPath:'id'});
+      store.createIndex('byGroup','group');};
+    req.onerror=function(){rej(req.error);};
+    req.onsuccess=function(){var db=req.result;
+      var tx=db.transaction('items','readwrite');var store=tx.objectStore('items');
+      store.put({id:1,group:'a'});store.put({id:2,group:'b'});
+      store.put({id:3,group:'a'});
+      tx.oncomplete=function(){
+        var g=db.transaction('items').objectStore('items')
+          .index('byGroup').getAll('a');
+        g.onsuccess=function(){db.close();indexedDB.deleteDatabase(name);
+          res(g.result.map(function(r){return r.id;}));};
+        g.onerror=function(){rej(g.error);};};
+      tx.onerror=function(){rej(tx.error);};};
+  }),8000).then(function(ids){
+    return ids.join(',')==='1,3'
+      ?pass('索引 getAll(a) 返回 [1,3]'):fail('索引查询异常 '+ids);});},
+'STO-14':function(){try{
+  var chunk='compat-lab-0123456789';var big='';
+  while(big.length<256*1024)big+=chunk;
+  big=big.slice(0,256*1024);
+  localStorage.setItem('__compat_lab_big',big);
+  var back=localStorage.getItem('__compat_lab_big');
+  localStorage.removeItem('__compat_lab_big');
+  var gone=localStorage.getItem('__compat_lab_big')===null;
+  return back===big&&gone
+    ?pass('256KB 写读回一致且删除干净')
+    :fail('大值往返异常 len='+(back&&back.length)+' gone='+gone);}
+  catch(e){return fail('localStorage 大值抛错（配额/策略）：'+e.message);}},
+'STO-15':function(){
+  if(typeof BroadcastChannel!=='function')
+    return warn('BroadcastChannel 不存在，跨页签同步降级 storage 事件');
+  return withTimeout(new Promise(function(res){
+    var a=new BroadcastChannel('compat-lab'),b=new BroadcastChannel('compat-lab');
+    b.onmessage=function(e){a.close();b.close();res(e.data);};
+    a.postMessage('bc-ok');
+  }),4000).then(function(v){
+    return v==='bc-ok'?pass('BroadcastChannel 双通道往返成功')
+      :warn('BroadcastChannel 往返异常 '+v);},
+    function(e){return warn('BroadcastChannel 不可用：'+e.message);});},
+'STO-16':function(){
+  if(!(navigator.storage&&navigator.storage.persisted))
+    return warn('storage.persisted 不存在，持久化状态未知');
+  return navigator.storage.persisted().then(function(p){
+    return pass('persisted='+p+' persist 函数='+
+      (typeof navigator.storage.persist==='function')+
+      '（未自动调用 persist 弹授权）');},
+    function(e){return warn('persisted 查询失败：'+e.message);});},
+'STO-17':function(){
+  var url=URL.createObjectURL(new Blob(['blob-url-ok'],{type:'text/plain'}));
+  return fetch(url).then(function(r){return r.text();}).then(function(t){
+    URL.revokeObjectURL(url);
+    return fetch(url).then(function(){
+      return warn('revoke 后 blob URL 仍可 fetch（缓存形态，勿依赖失效）');},
+      function(){
+        return t==='blob-url-ok'
+          ?pass('blob URL fetch 读回正确，revoke 后明确失效')
+          :fail('blob 内容异常');});});},
+'NET-12':function(){
+  var get=function(mode){return fetch('data.json',{cache:mode})
+    .then(function(r){if(!r.ok)throw new Error(mode+' HTTP '+r.status);
+      return r.json();});};
+  return get('reload').then(function(){return get('force-cache');})
+    .then(function(j){
+      return j.ok===true
+        ?pass('本地文件 reload 与 force-cache 均可重取（离线本地可用）')
+        :fail('重取内容异常');},
+      function(e){return fail('本地资源重取失败：'+e.message);});},
+'NET-13':function(){
+  if(typeof caches==='undefined')
+    return warn('Cache API 不存在，离线降级直读本地文件');
+  var name='compat-lab-cache';
+  return withTimeout(caches.open(name).then(function(cache){
+    return cache.put('compat-probe.txt',
+      new Response('cache-ok',{headers:{'Content-Type':'text/plain'}}))
+      .then(function(){return cache.match('compat-probe.txt');})
+      .then(function(hit){return hit?hit.text():null;})
+      .then(function(text){
+        return caches.delete(name).then(function(){return text;});});
+  }),8000).then(function(text){
+    return text==='cache-ok'?pass('Cache API put/match/delete 全程成功')
+      :warn('Cache API 读回异常 '+text);},
+    function(e){return warn('Cache API 不可用，降级直读本地文件：'+e.message);});},
+'MED-08':function(){
+  var OC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+  if(!OC)return fail('OfflineAudioContext 不存在');
+  var ctx=new OC(1,8000,8000);
+  var osc=ctx.createOscillator();osc.frequency.value=440;
+  osc.connect(ctx.destination);osc.start();
+  return withTimeout(ctx.startRendering(),6000).then(function(buf){
+    var data=buf.getChannelData(0),peak=0;
+    for(var i=0;i<data.length;i+=40)peak=Math.max(peak,Math.abs(data[i]));
+    return peak>0.1?pass('离线渲染峰值 '+peak.toFixed(2)+'（非静音）')
+      :fail('离线渲染近静音 peak='+peak);});},
+'MED-09':function(){
+  if(!(navigator.mediaCapabilities&&navigator.mediaCapabilities.decodingInfo))
+    return warn('MediaCapabilities 不存在，降级 canPlayType 矩阵');
+  return withTimeout(navigator.mediaCapabilities.decodingInfo({
+    type:'file',
+    video:{contentType:'video/mp4; codecs="avc1.42E01E"',
+           width:1280,height:720,bitrate:2000000,framerate:30}}),6000)
+    .then(function(info){
+      return pass('decodingInfo supported='+info.supported+
+        ' smooth='+info.smooth+' powerEfficient='+info.powerEfficient);},
+      function(e){return warn('decodingInfo 失败：'+e.message);});},
+'MED-10':function(){
+  var v=document.createElement('video');
+  var enabled=document.pictureInPictureEnabled;
+  var req=typeof v.requestPictureInPicture==='function';
+  return (enabled||req)
+    ?pass('PiP enabled='+enabled+' requestPictureInPicture='+req+
+      '（未自动弹出）')
+    :warn('画中画不存在，视频降级页面内播放');},
+'MED-11':function(){
+  var probe=function(src){return new Promise(function(res){
+    var img=new Image();
+    img.onload=function(){res(img.naturalWidth>0);};
+    img.onerror=function(){res(false);};
+    img.src=src;});};
+  var svg='data:image/svg+xml;utf8,'+encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">'+
+    '<rect width="2" height="2" fill="red"/></svg>');
+  var webp='data:image/webp;base64,'+
+    'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AA/vuUAAA=';
+  return Promise.all([probe(svg),probe('assets/pixel.png'),probe(webp)])
+    .then(function(r){
+      var detail='svg='+r[0]+' png='+r[1]+' webp='+r[2]+
+        '（AVIF 随引擎/宿主，构建须备 WebP/PNG 兜底）';
+      return r[0]&&r[1]?pass(detail):fail('基础图片格式解码失败 '+detail);});},
+'DEV-14':function(){
+  if(typeof navigator.getGamepads!=='function')
+    return warn('getGamepads 不存在，手柄输入降级触控/键盘');
+  try{var pads=navigator.getGamepads();
+    var live=Array.prototype.filter.call(pads,function(p){return !!p;}).length;
+    return pass('getGamepads 槽位='+pads.length+' 已连接='+live);}
+  catch(e){return warn('getGamepads 抛错：'+e.message);}},
+'BLD-11':function(){return import('./module-url.js').then(function(m){
+  if(!m.LAB_DATA_URL||m.LAB_DATA_URL.indexOf('data.json')<0)
+    return fail('import.meta.url 解析异常 '+m.LAB_DATA_URL);
+  return fetch(m.LAB_DATA_URL).then(function(r){return r.json();})
+    .then(function(j){
+      return j.ok===true
+        ?pass('new URL(asset, import.meta.url) 解析并 fetch 成功')
+        :fail('解析 URL 内容异常');});});},
+'BLD-12':function(){
+  return withTimeout(import('./data.json',{with:{type:'json'}}),6000)
+    .then(function(m){
+      var data=m.default||m;
+      return data.ok===true?pass('JSON 模块导入读到内容')
+        :warn('JSON 模块内容异常，降级 fetch+JSON.parse');},
+      function(e){return warn('JSON 模块导入不支持，降级 fetch+JSON.parse：'+
+        e.message);});},
+'BLD-13':function(){
+  var host=document.createElement('div');
+  host.innerHTML='<div class="compat-parent"><span class="compat-child"></span></div>';
+  document.body.appendChild(host);
+  var ok=false;
+  try{ok=!!host.querySelector('.compat-parent:has(.compat-child)');}
+  catch(e){ok=false;}
+  host.remove();
+  return ok?pass(':has() 选择器匹配成功')
+    :warn(':has() 不支持，父级样式降级 JS 加类');},
+'BLD-14':function(){
+  var style=document.createElement('style');
+  style.textContent='@layer compat-a, compat-b;'+
+    '@layer compat-a{.compat-layer{color:rgb(255,0,0)}}'+
+    '@layer compat-b{.compat-layer{color:var(--compat-fg)}}'+
+    ':root{--compat-fg:rgb(126,226,168)}';
+  document.head.appendChild(style);
+  var el=document.createElement('div');el.className='compat-layer';
+  document.body.appendChild(el);
+  var col=getComputedStyle(el).color;
+  el.remove();style.remove();
+  return col==='rgb(126, 226, 168)'
+    ?pass('@layer 后层胜出且 var() 生效 '+col)
+    :fail('@layer/var 计算异常 '+col);},
+'BLD-15':function(){return fetch('assets/icon.svg').then(function(r){
+  if(!r.ok)return fail('SVG asset HTTP '+r.status);
+  return r.text();}).then(function(text){
+  var doc=new DOMParser().parseFromString(text,'image/svg+xml');
+  var node=doc.querySelector('#compat-star');
+  return node?pass('SVG asset fetch+DOMParser 解析出图形节点')
+    :fail('SVG 解析无预期节点');});},
+'BLD-16':function(){
+  var link=document.createElement('link');
+  link.rel='modulepreload';link.href='chunk-lazy.js';
+  var loaded=new Promise(function(res){
+    link.onload=function(){res(true);};
+    link.onerror=function(){res(false);};
+    setTimeout(function(){res(false);},3000);});
+  document.head.appendChild(link);
+  return loaded.then(function(ok){
+    link.remove();
+    if(!ok)return warn('modulepreload 未确认加载，降级动态 import');
+    return import('./chunk-lazy.js').then(function(m){
+      return m.LAZY_CHUNK_VALUE==='lazy-chunk-ok'
+        ?pass('modulepreload 预加载后动态 import 成功')
+        :warn('预加载后模块值异常');});});},
+'BLD-17':function(){
+  return fetch('assets/app-a1b2c3d4.js.map').then(function(r){
+    if(!r.ok)return fail('source map HTTP '+r.status);
+    return r.json();}).then(function(map){
+    return map.version===3&&Array.isArray(map.sources)
+      ?pass('source map 可达且为 v3（sources='+map.sources.length+'）')
+      :fail('source map 形状异常');});},
+'LIFE-07':function(){
+  var discarded=document.wasDiscarded;
+  var ok=false;
+  try{var f=function(){};
+    document.addEventListener('freeze',f);
+    document.removeEventListener('freeze',f);ok=true;}catch(e){}
+  return typeof discarded==='boolean'&&ok
+    ?pass('wasDiscarded='+discarded+'，freeze/resume 可监听')
+    :warn('页面冻结状态不可读（wasDiscarded='+discarded+
+      '），恢复须靠持久标记');},
+'HOST-09':function(){
+  var coarse=matchMedia('(pointer: coarse)').matches;
+  var hover=matchMedia('(hover: hover)').matches;
+  return pass('pointerCoarse='+coarse+' hover='+hover+
+    '（供触控/桌面形态适配）');}
 
 };
 

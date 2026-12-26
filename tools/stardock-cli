@@ -2457,7 +2457,10 @@ MCP_TOOL_NAMES = [
 
 def capability_map():
     """CLI↔MCP 能力互发现地图：同一能力在两端的调用方式对照。
-    mcp=None 表示该能力只走 CLI（如 watch 长驻监听不适合 MCP 请求模型）。"""
+    mcp=None 表示只走 CLI（如 watch 长驻监听不适合 MCP 请求模型）；
+    cli=None 表示只走 MCP（如 preview-stop 取消后台预览端口，
+    CLI preview 前台等待、Ctrl-C 取消）。地图须覆盖 CLI 全部
+    子命令与 MCP 全部工具（tools/check-skill-mcp.py 门禁）。"""
     caps = [
         ("scaffold", "模板起项目", "stardock-cli scaffold <目录> --template game",
          "stardock_scaffold"),
@@ -2497,6 +2500,9 @@ def capability_map():
         ("screenshot", "截图推断", "stardock-cli screenshot <图>",
          "stardock_screenshot_infer"),
         ("doctor", "工具链自检", "stardock-cli doctor --json", None),
+        ("qr", "文本转终端二维码", "stardock-cli qr <文本>", None),
+        ("preview-stop", "取消局域网预览端口", None,
+         "stardock_preview_stop"),
     ]
     return {
         "schema": "stardock.capabilities/1",
@@ -2509,7 +2515,9 @@ def capability_map():
         "capabilities": [
             {"id": cid, "label": label, "cli": cli_cmd,
              "mcp": ({"tool": tool} if tool else None),
-             **({} if tool else {"note": "仅 CLI（长驻/本地自检）"})}
+             **({} if tool and cli_cmd else
+                {"note": "仅 CLI（无 MCP 对应工具）" if tool is None
+                 else "仅 MCP（无 CLI 对应子命令）"})}
             for cid, label, cli_cmd, tool in caps],
     }
 

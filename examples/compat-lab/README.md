@@ -1,6 +1,6 @@
 # 星坞兼容实验室 StarDock Compat Lab
 
-公开兼容测试集自测页：**97 项 / 12 类目**（核心 47 · 可选 39 · 手工 11）。
+公开兼容测试集自测页：**123 项 / 12 类目**（核心 59 · 可选 53 · 手工 11）。
 规范、通过标准与三端/PWA 现状矩阵见
 [`docs/compat-testset.md`](../../docs/compat-testset.md)。
 
@@ -23,9 +23,10 @@
 | 文件 | 用途 |
 |---|---|
 | `index.html` | 自测页（注册表 + runner + 手工规程 + 报告导出） |
-| `module.js` / `chunk-lazy.js` / `module-tla.js` | ESM 静态/动态 import、代码分割与顶层 await 夹具 |
-| `assets/css-import.css` / `css-base.css` / `pixel.png` | CSS @import 链与图片 asset 夹具 |
-| `worker.js` / `worker-module.js` | 经典 / Module Worker 夹具 |
+| `module.js` / `chunk-lazy.js` / `module-tla.js` / `module-url.js` | ESM 静态/动态 import、代码分割、顶层 await 与 import.meta.url 夹具 |
+| `assets/css-import.css` / `css-base.css` / `pixel.png` / `icon.svg` | CSS @import 链、图片与 SVG asset 夹具 |
+| `assets/app-a1b2c3d4.js.map` | source map 可达性夹具 |
+| `worker.js` / `worker-module.js` / `worker-fetch.js` | 经典 / Module Worker 与 Worker 内 fetch 夹具 |
 | `tiny.wasm` | 41 字节 WASM 夹具（导出 `add`） |
 | `assets/app-a1b2c3d4.js/.css` | Vite 风格 hashed asset 夹具 |
 | `data.json` / `中文 资源.json` | fetch 相对/绝对路径与中文文件名夹具 |
