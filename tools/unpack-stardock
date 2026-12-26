@@ -153,9 +153,13 @@ def unpack(path, out, key_path=None, device_fingerprint=None, force=False):
             print(f"✗ 路径逃逸输出目录，已拒绝: {clean(name)}")
             return 1
         os.makedirs(os.path.dirname(dest), exist_ok=True)
-        if os.path.islink(dest):
-            print(f"✗ 输出路径是符号链接，已拒绝写入: {clean(name)}")
-            return 1
+        # 末级与父级组件都不能是符号链接（父级链接会把写入带出输出目录）
+        cur = out_abs
+        for seg in os.path.relpath(dest, out_abs).split(os.sep):
+            cur = os.path.join(cur, seg)
+            if os.path.islink(cur):
+                print(f"✗ 输出路径含符号链接，已拒绝写入: {clean(name)}")
+                return 1
         with open(dest, "wb") as f:
             f.write(files[name])
     print(f"✓ 已解开到 {clean(out)}（{len(files)} 个文件）")

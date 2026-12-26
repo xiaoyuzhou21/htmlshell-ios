@@ -133,6 +133,7 @@ const bgSync = require('./background-sync.js');
 const perfCore = require('./perf-core.js');
 const permissionCache = require('./permission-cache.js');
 const storageCore = require('./storage-core.js');
+const workspaceCore = require('./workspace-core.js');
 siteService = siteProtocol.createSiteService({});
 decisionCache = permissionCache.createDecisionCache(guards.permCore, {});
 partitionCache = storageCore.createPartitionCache({});
@@ -287,7 +288,8 @@ let settings = {
   language: 'auto', theme: 'auto', autoReload: true, // 默认跟随系统（与移动端一致）；已存设置不受影响
   deviceName: '', defaultDevice: 'iphone-17-pro-max', deviceId: '',
   updateCheck: true, perfMode: 'balanced', perfAutoThermal: true,
-  dismissedUpdateVersion: '', lastPhone: null, lastProjectPath: '', devPushHot: false
+  dismissedUpdateVersion: '', lastPhone: null, lastProjectPath: '', devPushHot: false,
+  restoreWorkspace: false // 默认关：冷启动只进主界面，用户显式开启才恢复上次工作区
 };
 
 function loadState() {
@@ -1315,6 +1317,151 @@ async function restoreProfileStorage(profile, storage, cookies) {
   return { storage: report, cookiesSet: set, cookiesSkipped: skipped };
 }
 
+/* ---------------- 工作区 / 批量 / 诊断 / 原生菜单 ----------------
+ * 工作区只存打开的配置 id + 窗格布局（workspace.json，原子写）；
+ * 恢复与否由 settings.restoreWorkspace 决定（默认关）。批量与诊断
+ * 都走既有单项处理器/只读统计，不新开权限面：批量导出仍逐包明示
+ * 含登录数据，诊断只报计数与体积、绝不回显 Cookie/存储的值。 */
+function workspaceFile() { return path.join(dataDir(), 'workspace.json'); }
+function workspaceOpts() {
+  return {
+    profileIds: profiles.map((p) => p.id),
+    deviceIds: shared.DEVICES.map((d) => d.id)
+  };
+}
+function readWorkspace() {
+  try {
+    const raw = guards.readJsonWithBak(workspaceFile(), null, 256 * 1024);
+    return workspaceCore.sanitizeWorkspace(raw.value, workspaceOpts());
+  } catch (e) {
+    return workspaceCore.sanitizeWorkspace(null, workspaceOpts());
+  }
+}
+function writeWorkspace(raw) {
+  const clean = workspaceCore.sanitizeWorkspace(raw, workspaceOpts());
+  guards.writeJsonAtomic(workspaceFile(), clean);
+  return clean;
+}
+
+/* 递归统计目录文件（相对路径+大小）：跳符号链接、不跟随；
+ * 文件数封顶防超大站点把诊断拖死，超限如实标 truncated。 */
+const DIAG_MAX_FILES = 20000;
+async function scanDirEntries(root) {
+  const entries = [];
+  let truncated = false;
+  const walk = async (dir, rel) => {
+    if (truncated) return;
+    let names;
+    try { names = await fs.promises.readdir(dir); } catch (e) { return; }
+    for (const name of names) {
+      if (entries.length >= DIAG_MAX_FILES) { truncated = true; return; }
+      const full = path.join(dir, name);
+      const childRel = rel ? rel + '/' + name : name;
+      let st;
+      try { st = await fs.promises.lstat(full); } catch (e) { continue; }
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) await walk(full, childRel);
+      else if (st.isFile()) entries.push({ path: childRel, size: st.size });
+    }
+  };
+  await walk(root, '');
+  return { entries, truncated };
+}
+
+async function profileStorageReport(profile) {
+  const site = await scanDirEntries(siteDir(profile.id));
+  const snaps = await scanDirEntries(path.join(profileDir(profile.id), 'versions'));
+  let cookieCount = 0;
+  try {
+    const cookies = await session
+      .fromPartition('persist:stardock-' + profile.id).cookies.get({});
+    cookieCount = cookies.length; // 只计数，不回显名称/值
+  } catch (e) { /* 会话未建/读取失败按 0，明示不了也不编造 */ }
+  return {
+    id: profile.id, name: profile.name,
+    site: workspaceCore.summarizeStorage(site.entries),
+    snapshots: workspaceCore.summarizeStorage(snaps.entries),
+    cookieCount,
+    truncated: site.truncated || snaps.truncated
+  };
+}
+
+/* 单配置完整备份落盘（profiles:export 与批量导出共用同一条路） */
+async function exportProfileBackupTo(profile, filePath) {
+  const storage = await dumpProfileStorage(profile);
+  let cookies = [];
+  try {
+    cookies = await session
+      .fromPartition('persist:stardock-' + profile.id).cookies.get({});
+  } catch (e) { logCrash('export-cookies', e); }
+  const { buf, manifest } = fullBackup.packFullBackup(siteDir(profile.id), {
+    profile: {
+      id: profile.id, name: profile.name, entry: profile.entry,
+      source: profile.source, createdAt: profile.createdAt,
+      updatedAt: profile.updatedAt,
+      permissions: profile.permissions || null,
+      declared: profile.declared || null,
+      granted: profile.granted || null,
+      undeclared: profile.undeclared === true,
+      manifestId: profile.manifestId || null
+    },
+    storage, cookies, appVersion: app.getVersion(),
+    sourcePlatform: 'desktop'
+  });
+  fs.writeFileSync(filePath, buf);
+  return { path: filePath, bytes: buf.length, contents: manifest.contents };
+}
+function backupFileName(profile, taken) {
+  const base = String(profile.name || 'stardock')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '-').slice(0, 80) || 'stardock';
+  let name = base + '.sdbackup.zip';
+  for (let i = 2; taken.has(name.toLowerCase()); i++) {
+    name = base + ' (' + i + ').sdbackup.zip';
+  }
+  taken.add(name.toLowerCase());
+  return name;
+}
+
+/* 原生应用菜单：规格来自 workspace-core（纯数据），action 发给
+ * 渲染层统一分发，role 直通 Electron 保系统行为（复制/退出等）。
+ * 语言随 settings 变化重建。 */
+function buildAppMenu() {
+  const lang = shared.resolveLang(settings.language,
+    (() => { try { return app.getLocale(); } catch (e) { return ''; } })());
+  const labelOf = (key) => shared.t(lang, key);
+  const labels = {
+    appName: APP_NAME,
+    menuFile: labelOf('menuFile'), menuEdit: labelOf('menuEdit'),
+    menuView: labelOf('menuView'), menuWindow: labelOf('menuWindow'),
+    menuHelp: labelOf('menuHelp'),
+    'import-html': labelOf('importHtml'), 'paste-code': labelOf('pasteCode'),
+    search: labelOf('scSearch'), settings: labelOf('settings'),
+    'reload-pane': labelOf('reload'), 'rotate-pane': labelOf('rotate'),
+    'add-pane': labelOf('addPane'), screenshot: labelOf('screenshot'),
+    suspend: labelOf('suspend'), console: labelOf('console'),
+    diagnostics: labelOf('diagnostics'), devtools: labelOf('devtools'),
+    shortcuts: labelOf('shortcuts')
+  };
+  const toItem = (spec) => {
+    if (spec.type === 'separator') return { type: 'separator' };
+    if (spec.role) return { role: spec.role };
+    return {
+      label: spec.label,
+      accelerator: spec.accelerator,
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.focus();
+        }
+        sendToRenderer('evt:menu', spec.action);
+      }
+    };
+  };
+  const template = workspaceCore.menuSpec(labels, process.platform)
+    .map((menu) => ({ label: menu.label, submenu: menu.submenu.map(toItem) }));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
 /* ---------------- IPC 白名单 ---------------- */
 const handlers = {
   'app:info': () => ({
@@ -1328,12 +1475,15 @@ const handlers = {
   }),
   'settings:get': () => Object.assign({}, settings),
   'settings:set': (patch) => {
-    const allowed = ['language', 'theme', 'autoReload', 'deviceName', 'defaultDevice', 'updateCheck', 'perfMode', 'perfAutoThermal', 'dismissedUpdateVersion'];
+    const allowed = ['language', 'theme', 'autoReload', 'deviceName', 'defaultDevice', 'updateCheck', 'perfMode', 'perfAutoThermal', 'dismissedUpdateVersion', 'restoreWorkspace'];
     const clean = {};
     for (const k of allowed) if (k in asObj(patch)) clean[k] = patch[k];
     const prev = settings;
     settings = guards.sanitizeSettings(Object.assign({}, settings, clean), settings);
     try { saveSettings(); } catch (e) { settings = prev; throw e; }
+    if (prev.language !== settings.language) {
+      try { buildAppMenu(); } catch (e) { logCrash('buildAppMenu', e); }
+    }
     if (prev.perfMode !== settings.perfMode ||
         prev.perfAutoThermal !== settings.perfAutoThermal) {
       // 关智能温控立即回用户档；改档立即应用运行时策略
@@ -1347,6 +1497,34 @@ const handlers = {
     return Object.assign({}, settings);
   },
   'perf:state': () => perfStatePayload(),
+  'workspace:get': () => readWorkspace(),
+  'workspace:set': (raw) => writeWorkspace(raw),
+  'diagnostics:get': async (arg) => {
+    const id = asObj(arg).id;
+    const targets = id
+      ? profiles.filter((p) => p.id === id)
+      : profiles.slice(0, 200);
+    const storage = [];
+    for (const profile of targets) {
+      storage.push(await profileStorageReport(profile));
+    }
+    storage.sort((a, b) =>
+      (b.site.bytes + b.snapshots.bytes) - (a.site.bytes + a.snapshots.bytes));
+    let metrics = [];
+    try { metrics = app.getAppMetrics(); } catch (e) {}
+    return {
+      version: app.getVersion(),
+      electron: process.versions.electron || '',
+      chrome: process.versions.chrome || '',
+      node: process.versions.node || '',
+      platform: process.platform,
+      uptimeSec: Math.round(process.uptime()),
+      profileCount: profiles.length,
+      perf: perfStatePayload(),
+      metrics: workspaceCore.summarizeMetrics(metrics),
+      storage
+    };
+  },
   'update:check': async () => {
     try { return await updates.checkForUpdate(app.getVersion()); }
     catch (e) { return { current: app.getVersion(), latest: null, hasUpdate: false, error: String(e && e.message || e), url: updates.LINKS.releases }; }
@@ -1567,27 +1745,63 @@ const handlers = {
       filters: [{ name: 'StarDock 完整备份', extensions: ['zip'] }]
     });
     if (res.canceled || !res.filePath) return null;
-    const storage = await dumpProfileStorage(profile);
-    let cookies = [];
-    try {
-      cookies = await session.fromPartition('persist:stardock-' + id).cookies.get({});
-    } catch (e) { logCrash('export-cookies', e); }
-    const { buf, manifest } = fullBackup.packFullBackup(siteDir(id), {
-      profile: {
-        id: profile.id, name: profile.name, entry: profile.entry,
-        source: profile.source, createdAt: profile.createdAt,
-        updatedAt: profile.updatedAt,
-        permissions: profile.permissions || null,
-        declared: profile.declared || null,
-        granted: profile.granted || null,
-        undeclared: profile.undeclared === true,
-        manifestId: profile.manifestId || null
-      },
-      storage, cookies, appVersion: app.getVersion(),
-      sourcePlatform: 'desktop'
-    });
-    fs.writeFileSync(res.filePath, buf);
-    return { path: res.filePath, bytes: buf.length, contents: manifest.contents };
+    return exportProfileBackupTo(profile, res.filePath);
+  },
+  'profiles:batch': async (arg) => {
+    const { action, ids } = asObj(arg);
+    const plan = workspaceCore.normalizeBatch(
+      action, ids, profiles.map((p) => p.id));
+    if (!plan) throw new Error('批量操作无效（动作未知或没有有效配置）');
+    const ok = [], failed = [];
+    if (plan.action === 'export') {
+      // 与单项导出同一口径：先明示含登录数据，再选目录逐包落盘
+      const warn = await showConfirm({
+        type: 'warning', buttons: ['导出完整备份', '取消'],
+        defaultId: 1, cancelId: 1,
+        message: '导出选中 ' + plan.ids.length + ' 个配置的完整备份？',
+        detail: '每个备份包都包含站点文件、localStorage、IndexedDB、' +
+          'Cookie（含登录状态）与配置元数据。拿到备份包的人可恢复你的' +
+          '登录状态，请妥善保管，不要随意分享。'
+      });
+      if (warn.response !== 0) return { action: plan.action, canceled: true, ok, failed };
+      const res = await dialog.showOpenDialog(mainWindow, {
+        properties: ['openDirectory', 'createDirectory']
+      });
+      if (res.canceled || !res.filePaths.length) {
+        return { action: plan.action, canceled: true, ok, failed };
+      }
+      const taken = new Set(
+        fs.readdirSync(res.filePaths[0]).map((n) => n.toLowerCase()));
+      for (const id of plan.ids) {
+        const profile = findProfile(id);
+        try {
+          const out = await exportProfileBackupTo(profile,
+            path.join(res.filePaths[0], backupFileName(profile, taken)));
+          ok.push({ id, path: out.path, bytes: out.bytes });
+        } catch (e) {
+          failed.push({ id, error: String(e && e.message || e) });
+        }
+      }
+      return { action: plan.action, ok, failed,
+        unknown: plan.unknown, truncated: plan.truncated };
+    }
+    // snapshot / clear-data / delete 复用单项处理器（同一校验与清理路）
+    const single = {
+      snapshot: (id) => handlers['profiles:snapshot-create']({ id, label: '批量快照' }),
+      'clear-data': (id) => handlers['profiles:clear-data'](id),
+      delete: (id) => handlers['profiles:delete'](id)
+    }[plan.action];
+    for (const id of plan.ids) {
+      try {
+        const r = await single(id);
+        if (r === false) throw new Error('配置不存在');
+        ok.push({ id });
+      } catch (e) {
+        failed.push({ id, error: String(e && e.message || e) });
+      }
+    }
+    return { action: plan.action, ok, failed,
+      unknown: plan.unknown, truncated: plan.truncated };
   },
   'profiles:import-backup': async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -2782,6 +2996,7 @@ if (!gotLock) {
       profiles = [];
     }
     registerIpc();
+    try { buildAppMenu(); } catch (e) { logCrash('buildAppMenu', e); }
     createWindow();
     // 生效档运行时策略（后台节流/采样器/同步间隔）+ 系统热状态
     // 与电源变化即时采样，不等下一个采样周期。

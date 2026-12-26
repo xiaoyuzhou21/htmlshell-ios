@@ -9,6 +9,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const INVOKE_CHANNELS = new Set([
   'app:info', 'settings:get', 'settings:set', 'perf:state',
+  'workspace:get', 'workspace:set', 'diagnostics:get', 'profiles:batch',
   'profiles:list', 'profiles:import-dialog', 'profiles:import-path',
   'profiles:import-code', 'profiles:update-site', 'profiles:rename',
   'profiles:delete', 'profiles:clear-data', 'profiles:open-folder',
@@ -22,7 +23,7 @@ const INVOKE_CHANNELS = new Set([
   'permissions:revoke', 'permissions:restore', 'permissions:log-clear',
   'permissions:global-revoke-sensitive', 'permissions:user-allow-host', 'clipboard:write', 'skill:copy', 'skill:open-repo', 'skill:import-dialog', 'skill:import-path', 'skill:pending'
 ]);
-const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:perf', 'evt:lan', 'evt:devpush', 'evt:theme', 'quick-imported', 'quick-join', 'evt:skill-open', 'evt:skill-package', 'evt:sync', 'evt:open-profile']);
+const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:perf', 'evt:lan', 'evt:devpush', 'evt:theme', 'quick-imported', 'quick-join', 'evt:skill-open', 'evt:skill-package', 'evt:sync', 'evt:open-profile', 'evt:menu']);
 
 contextBridge.exposeInMainWorld('stardock', {
   invoke(channel, arg) {

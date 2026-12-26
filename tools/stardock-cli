@@ -25,6 +25,10 @@ MCP 客户端）完成，本工具负责推断、检查、打包、预览与分�
   stardock-cli lineage  <包.stardock>       # 查看来源链
   stardock-cli feedback <路径> [--log 日志] [--screenshot 截图] [--note 现象]
   stardock-cli loop     <路径> [--preview]  # check→pack→share 一条龙
+  stardock-cli inspect  <路径> [--json]     # 项目/包摘要（不做全量检查）
+  stardock-cli diff     <旧> <新> [--json]  # 两版文件/manifest/权限差异
+  stardock-cli verify   <包.stardock> [--json]  # 溯源哈希与结构完整性
+  stardock-cli doctor   [--json]            # 本地工具链自检（不联网）
 
 设计: docs/ai-loop.md（闭环）/ docs/mcp.md（MCP 方案）/
       docs/stardock-package.md（包格式与权限模型）。
@@ -51,7 +55,7 @@ import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, unquote, urlparse
 
-CLI_VERSION = "0.2.0"
+CLI_VERSION = "0.3.0"
 PERMISSIONS = ["network", "lan", "storage", "camera", "microphone",
                "location", "clipboard", "downloads", "notifications"]
 PERMISSION_LABELS = {
@@ -71,6 +75,18 @@ MAX_SCAN_TOTAL = 32 * 1024 * 1024      # 文本扫描总量上限
 MAX_ICON_BYTES = 1024 * 1024           # 图标 ≤1MB（包规范）
 MAX_PACKAGE_BYTES = 200 * 1024 * 1024  # DevPush 单包上限
 SHARE_BASE = "https://xiaoyuzhou21.github.io/htmlshell-ios/share/"
+# 资源上限与 pack-stardock 对齐：畸形/恶意输入给人话错误，不吃满内存/磁盘。
+MAX_ENTRIES = 10000
+MAX_DEPTH = 32
+MAX_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_FILE_BYTES = 256 * 1024 * 1024
+MAX_MANIFEST_BYTES = 1024 * 1024
+MAX_FINDINGS = 500            # 报告返回上限（counts 仍为全量计数）
+MAX_REFS = 20000
+MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
+MAX_FEEDBACK_FILES = 20
+MAX_FEEDBACK_LOG_BYTES = 2 * 1024 * 1024
+MAX_FEEDBACK_TOTAL_BYTES = 64 * 1024 * 1024
 
 
 def clean(text):
@@ -84,6 +100,166 @@ def human_size(n):
         if n < 1024 or unit == "GB":
             return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
         n /= 1024.0
+
+
+def _open_regular(path):
+    """以不跟随末级符号链接的方式打开普通文件（防派生路径被链接带出）。
+    非普通文件（FIFO/设备等）直接拒绝，避免 open 阻塞或读到设备流。"""
+    flags = os.O_RDONLY
+    for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, flag, 0)
+    fd = os.open(path, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"不是普通文件，已拒绝读取: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return os.fdopen(fd, "rb")
+
+
+def _read_regular_capped(path, cap, label):
+    if os.path.islink(path):
+        raise ValueError(f"{label} 是符号链接，已拒绝跟随读取: {path}")
+    if os.path.getsize(path) > cap:
+        raise ValueError(f"{label} 过大（>{human_size(cap)}）: {path}")
+    with _open_regular(path) as f:
+        raw = f.read(cap + 1)
+    if len(raw) > cap:
+        raise ValueError(f"{label} 过大（>{human_size(cap)}）: {path}")
+    return raw
+
+
+def write_bytes_no_follow(path, data):
+    """原子写派生文件：目标是符号链接/非普通文件一律拒绝（不跟随写入
+    链接指向的外部文件），先写同目录临时文件再 os.replace。"""
+    if os.path.islink(path):
+        raise ValueError(f"输出路径是符号链接，已拒绝跟随写入: {path}")
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(parent):
+        raise ValueError(f"输出目录不存在: {parent}")
+    mode = 0o644
+    if os.path.exists(path):
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"输出路径不是普通文件，已拒绝写入: {path}")
+        mode = stat.S_IMODE(st.st_mode)
+    fd, tmp = tempfile.mkstemp(prefix=".stardock-tmp-", dir=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if os.path.islink(path):  # 写临时文件期间被换成链接也不跟随
+            raise ValueError(f"输出路径是符号链接，已拒绝跟随写入: {path}")
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _validate_output_path(out, suffixes=None):
+    if not isinstance(out, str) or not out or "\x00" in out:
+        raise ValueError("输出路径必须是非空字符串")
+    if os.path.islink(out):
+        raise ValueError(f"输出路径是符号链接，已拒绝跟随写入: {out}")
+    if os.path.isdir(out):
+        raise ValueError(f"输出路径是目录，不是文件: {out}")
+    parent = os.path.dirname(os.path.abspath(out))
+    if not os.path.isdir(parent):
+        raise ValueError(f"输出目录不存在: {parent}（先创建，或换 -o 路径）")
+    if suffixes and not out.lower().endswith(suffixes):
+        raise ValueError(f"输出路径须以 {'/'.join(suffixes)} 结尾: {out}")
+    return os.path.abspath(out)
+
+
+def _validate_text_field(label, value, cap, pattern=None, hint=""):
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} 必须是非空字符串")
+    if len(value) > cap:
+        raise ValueError(f"{label} 超过 {cap} 字符（实际 {len(value)}）")
+    if re.search(r"[\x00-\x1f\x7f]", value):
+        raise ValueError(f"{label} 含控制字符，已拒绝")
+    if pattern and not re.match(pattern, value):
+        raise ValueError(f"{label} 格式非法: {value!r}{hint}")
+    return value
+
+
+def _copy_capped(fin, fout, cap, label):
+    total = 0
+    while True:
+        chunk = fin.read(256 * 1024)
+        if not chunk:
+            return total
+        total += len(chunk)
+        if total > cap:
+            raise ValueError(f"{label} 超过上限 {human_size(cap)}，已中止")
+        fout.write(chunk)
+
+
+def _safe_extract_zip(z, dest):
+    """安全解压到 dest（须为空/新建目录）：拒穿越/绝对路径/符号链接/
+    特殊文件/重复条目，条目数/单文件/总量/深度封顶，实际解压量也封顶
+    （声明大小撒谎兜得住）。不用 extractall，避免链接条目后续路径逃逸。"""
+    infos = [i for i in z.infolist() if not i.is_dir()]
+    if len(infos) > MAX_ENTRIES:
+        raise ValueError(f"条目过多（>{MAX_ENTRIES}），已拒绝解压")
+    seen, total = set(), 0
+    for info in infos:
+        name = info.filename
+        if _is_unsafe_path(name):
+            raise ValueError(f"包内非法路径，已拒绝解压: {name}")
+        if name in seen:
+            raise ValueError(f"包内重复条目，已拒绝解压: {name}")
+        seen.add(name)
+        if name.count("/") > MAX_DEPTH:
+            raise ValueError(f"包内路径嵌套太深（>{MAX_DEPTH} 层）: {name}")
+        mode = (info.external_attr >> 16) & 0xFFFF
+        # 许多打包器只写权限位不写文件类型位（0o644）；仅当类型位存在
+        # 且不是普通文件时才拒绝（链接已由 S_ISLNK 覆盖）。
+        if stat.S_IFMT(mode) and not stat.S_ISREG(mode):
+            raise ValueError(f"包内含符号链接/特殊文件条目，已拒绝: {name}")
+        if info.flag_bits & 0x1:
+            raise ValueError(f"包内含加密条目，已拒绝: {name}")
+        if info.file_size > MAX_FILE_BYTES:
+            raise ValueError(f"包内单文件过大: {name}")
+        total += info.file_size
+        if total > MAX_TOTAL_BYTES:
+            raise ValueError(f"解压总量过大（>{human_size(MAX_TOTAL_BYTES)}）")
+    os.makedirs(dest, exist_ok=True)
+    written = 0
+    for info in infos:
+        target = os.path.join(dest, *info.filename.split("/"))
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+        except (FileExistsError, NotADirectoryError):
+            raise ValueError(f"包内路径冲突（文件/目录同名）: {info.filename}")
+        # 父级组件若被先前条目做成链接（本函数已拒链接条目，双保险）
+        rel = os.path.relpath(os.path.dirname(target), dest)
+        cur = dest
+        for seg in rel.split(os.sep):
+            if seg in (".", ""):
+                continue
+            cur = os.path.join(cur, seg)
+            if os.path.islink(cur) or not os.path.isdir(cur):
+                raise ValueError(f"解压路径父级异常，已拒绝: {info.filename}")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(target, flags, 0o644)
+        except FileExistsError:
+            raise ValueError(f"解压目标已存在，拒绝覆盖: {info.filename}")
+        with z.open(info) as fin, os.fdopen(fd, "wb") as fout:
+            written += _copy_capped(
+                fin, fout, MAX_TOTAL_BYTES - written, "解压总量")
+    return len(infos)
 
 
 # ---------------------------------------------------------------- 项目加载
@@ -115,6 +291,8 @@ class Project:
         self.duplicates = []
         self.unsafe = []
         self.symlinks = []
+        self.special = []           # FIFO/设备等非普通文件
+        self.limits = []            # 深度等资源上限命中说明
         self._scan_budget = MAX_SCAN_TOTAL
         # 扫描结果缓存: check/pack 流程会反复要 refs/inferred/compat，
         # 同一 Project 内容不变，算一次复用（返回值按只读对待）。
@@ -131,11 +309,24 @@ class Project:
     def add_text(self, path, raw):
         if os.path.splitext(path)[1].lower() not in TEXT_EXTS:
             return
-        if len(raw) > MAX_SCAN_FILE or self._scan_budget <= 0:
+        # 扫描预算是硬上限：预算耗尽后不再存文本（旧实现仍逐文件存 2MB，
+        # 文件一多内存无界）。manifest.json 优先保留（≤1MB）供结构判定。
+        if path == "manifest.json":
+            cap = MAX_MANIFEST_BYTES
+        else:
+            cap = max(0, min(MAX_SCAN_FILE, self._scan_budget))
+        if len(raw) > cap:
             self.truncated.append(path)
-            raw = raw[:MAX_SCAN_FILE]
-        self._scan_budget -= len(raw)
+            raw = raw[:cap]
+        if not raw and cap == 0:
+            return
+        if path != "manifest.json":
+            self._scan_budget -= len(raw)
         self.texts[path] = raw.decode("utf-8", "replace")
+
+    def wants_text(self, path):
+        return (os.path.splitext(path)[1].lower() in TEXT_EXTS
+                and (path == "manifest.json" or self._scan_budget > 0))
 
     def entry_path(self):
         if isinstance(self.manifest, dict) and self.manifest.get("entry"):
@@ -148,37 +339,68 @@ class Project:
 
 
 def load_project(source):
-    if not os.path.exists(source):
+    if not isinstance(source, str) or not source:
+        raise ValueError("路径必须是非空字符串")
+    if not os.path.lexists(source):
         raise FileNotFoundError(f"路径不存在: {source}")
     proj = Project(source)
     if os.path.isdir(source):
         proj.kind = "folder"
         for root, dirs, files in os.walk(source):
-            dirs[:] = [d for d in dirs if d != ".git"]
+            rel_root = os.path.relpath(root, source)
+            depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
+            kept = []
+            for d in sorted(dirs):
+                if d == ".git":
+                    continue
+                full_d = os.path.join(root, d)
+                rel_d = os.path.relpath(full_d, source).replace(os.sep, "/")
+                if os.path.islink(full_d):
+                    # 链接目录不跟随且明确报错（旧实现静默跳过，打包丢文件）
+                    proj.symlinks.append(rel_d + "/")
+                    continue
+                if depth >= MAX_DEPTH:
+                    proj.limits.append(f"目录嵌套超过 {MAX_DEPTH} 层: {rel_d}")
+                    continue
+                kept.append(d)
+            dirs[:] = kept
             for fn in sorted(files):
                 full = os.path.join(root, fn)
                 rel = os.path.relpath(full, source).replace(os.sep, "/")
-                if os.path.islink(full):
+                st = os.lstat(full)
+                if stat.S_ISLNK(st.st_mode):
                     proj.symlinks.append(rel)
                     continue
-                size = os.path.getsize(full)
-                proj.entries.append({"path": rel, "size": size})
-                if os.path.splitext(rel)[1].lower() in TEXT_EXTS:
-                    with open(full, "rb") as f:
+                if not stat.S_ISREG(st.st_mode):
+                    proj.special.append(rel)
+                    continue
+                if len(proj.entries) >= MAX_ENTRIES:
+                    raise ValueError(
+                        f"文件数量过多（>{MAX_ENTRIES}）：只打包构建产物"
+                        "（dist/），不要把 node_modules/源码仓整仓打包")
+                proj.entries.append({"path": rel, "size": st.st_size})
+                if proj.wants_text(rel):
+                    with _open_regular(full) as f:
                         proj.add_text(rel, f.read(MAX_SCAN_FILE + 1))
     elif source.lower().endswith((".html", ".htm")):
         proj.kind = "html"
         name = os.path.basename(source)
-        proj.entries.append({"path": name, "size": os.path.getsize(source)})
+        # 单文件入口允许用户显式给的符号链接（MCP 层已做根目录校验），
+        # 但目标必须是普通文件；_open_regular 拒 FIFO/设备防阻塞。
+        st = os.stat(source)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"不是普通文件: {source}")
+        proj.entries.append({"path": name, "size": st.st_size})
         with open(source, "rb") as f:
             proj.add_text(name, f.read(MAX_SCAN_FILE + 1))
     elif zipfile.is_zipfile(source):
         proj.kind = "stardock" if source.lower().endswith(".stardock") else "zip"
         with zipfile.ZipFile(source) as z:
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            if len(infos) > MAX_ENTRIES:
+                raise ValueError(f"包内条目过多（>{MAX_ENTRIES}），已拒绝加载")
             seen = set()
-            for info in z.infolist():
-                if info.is_dir():
-                    continue
+            for info in infos:
                 name = info.filename
                 if _is_unsafe_path(name):
                     proj.unsafe.append(name)
@@ -190,21 +412,32 @@ def load_project(source):
                 if stat.S_ISLNK(mode):
                     proj.symlinks.append(name)
                     continue
+                if stat.S_IFMT(mode) and not stat.S_ISREG(mode):
+                    proj.special.append(name)
+                    continue
+                if name.count("/") > MAX_DEPTH:
+                    proj.limits.append(f"包内路径嵌套超过 {MAX_DEPTH} 层: {name}")
                 proj.entries.append({"path": name, "size": info.file_size})
-                if os.path.splitext(name)[1].lower() in TEXT_EXTS:
+                if proj.wants_text(name):
                     with z.open(info) as f:
                         proj.add_text(name, f.read(MAX_SCAN_FILE + 1))
     else:
         raise ValueError(f"不支持的输入（需文件夹/.html/.zip/.stardock）: {source}")
     raw_manifest = proj.texts.get("manifest.json")
     if raw_manifest is not None:
-        try:
-            proj.manifest = json.loads(raw_manifest)
-            if not isinstance(proj.manifest, dict):
-                proj.manifest_error = "manifest.json 不是 JSON 对象"
-                proj.manifest = None
-        except json.JSONDecodeError as e:
-            proj.manifest_error = f"manifest.json 解析失败: {e}"
+        if "manifest.json" in proj.truncated:
+            proj.manifest_error = "manifest.json 过大（>1MB）"
+        else:
+            try:
+                proj.manifest = json.loads(
+                    raw_manifest,
+                    parse_constant=lambda v: (_ for _ in ()).throw(
+                        ValueError(f"非法 JSON 常量: {v}")))
+                if not isinstance(proj.manifest, dict):
+                    proj.manifest_error = "manifest.json 不是 JSON 对象"
+                    proj.manifest = None
+            except (json.JSONDecodeError, ValueError) as e:
+                proj.manifest_error = f"manifest.json 解析失败: {e}"
     return proj
 
 
@@ -298,8 +531,10 @@ def extract_refs(proj):
         if path.lower().endswith((".html", ".htm")):
             for m in _ATTR_REF_RE.finditer(text):
                 refs.append({"file": path, "line": tracker.line_at(m.start()),
-                             "url": m.group(3).strip(),
+                             "url": m.group(3).strip()[:2048],
                              "tag": m.group(1).lower()})
+                if len(refs) >= MAX_REFS:
+                    break
         css_chunks = []
         if path.lower().endswith(".css"):
             css_chunks = [(0, text)]
@@ -312,7 +547,11 @@ def extract_refs(proj):
                 if url:
                     refs.append({"file": path,
                                  "line": tracker.line_at(offset + m.start()),
-                                 "url": url, "tag": "css"})
+                                 "url": url[:2048], "tag": "css"})
+                    if len(refs) >= MAX_REFS:
+                        break
+        if len(refs) >= MAX_REFS:
+            break
     proj._cache["refs"] = refs
     return refs
 
@@ -467,10 +706,16 @@ def _content_sha256_zip(z, manifest):
                     pass
         else:
             with z.open(info) as f:
+                seen = 0
                 while True:
                     chunk = f.read(1024 * 1024)
                     if not chunk:
                         break
+                    seen += len(chunk)
+                    if seen > MAX_TOTAL_BYTES:
+                        raise ValueError(
+                            f"包解压总量过大（>{human_size(MAX_TOTAL_BYTES)}），"
+                            "已中止哈希校验")
                     h.update(chunk)
         h.update(b"\x00")
     return h.hexdigest()
@@ -491,11 +736,17 @@ def check_project(proj, effective_manifest=None):
     """全量检查，返回报告 dict。effective_manifest 用于 pack 前预检
     （按将要生成的 manifest 判定权限声明，而不是源文件夹现状）。"""
     findings = []
+    counts = {"error": 0, "warn": 0, "info": 0}
+    stored = {"error": 0, "warn": 0, "info": 0}
 
     def add(level, code, message, file=None, line=None):
-        f = {"level": level, "code": code, "message": message}
+        counts[level] += 1
+        if stored[level] >= MAX_FINDINGS:
+            return
+        stored[level] += 1
+        f = {"level": level, "code": code, "message": str(message)[:500]}
         if file:
-            f["file"] = file
+            f["file"] = str(file)[:500]
         if line:
             f["line"] = line
         findings.append(f)
@@ -515,6 +766,10 @@ def check_project(proj, effective_manifest=None):
         add("error", "path-duplicate", f"重复条目，内容哈希无法确定: {p}", p)
     for p in proj.symlinks:
         add("error", "path-symlink", f"含符号链接，打包会拒绝（防带出外部文件）: {p}", p)
+    for p in proj.special:
+        add("error", "path-special", f"含非普通文件（FIFO/设备等），已拒绝: {p}", p)
+    for msg in proj.limits:
+        add("error", "resource-limit", msg)
     if not proj.entries:
         add("error", "empty", "没有任何文件")
     if entry is None:
@@ -546,10 +801,26 @@ def check_project(proj, effective_manifest=None):
             add("error", "manifest-name", "manifest.name 必填且非空", "manifest.json")
         elif len(name) > 60:
             add("error", "manifest-name", "manifest.name 超过 60 字符", "manifest.json")
+        entry_v = manifest.get("entry", "index.html")
+        if not isinstance(entry_v, str) or _is_unsafe_path(entry_v):
+            add("error", "manifest-entry", f"manifest.entry 路径非法: {entry_v!r}",
+                "manifest.json")
+        for field, cap in (("version", 32), ("author", 80),
+                           ("description", 500), ("id", 128)):
+            v = manifest.get(field)
+            if v is not None and (not isinstance(v, str) or len(v) > cap
+                                  or re.search(r"[\x00-\x1f\x7f]", v)):
+                add("error", "manifest-field",
+                    f"manifest.{field} 必须是长度 ≤{cap} 的无控制符字符串",
+                    "manifest.json")
         perms = manifest.get("permissions", [])
         if not isinstance(perms, list) or any(not isinstance(p, str) for p in perms):
             add("error", "manifest-permissions", "permissions 必须是字符串数组", "manifest.json")
             perms = []
+        if len(perms) > 64:
+            add("error", "manifest-permissions", "permissions 过多（>64）", "manifest.json")
+        if len(set(perms)) != len(perms):
+            add("warn", "manifest-permissions", "permissions 有重复项", "manifest.json")
         for p in perms:
             if p not in PERMISSIONS:
                 add("warn", "manifest-permission-unknown",
@@ -559,6 +830,10 @@ def check_project(proj, effective_manifest=None):
             add("info", "manifest-author",
                 "未填 author（版权归属/防冒充建议填，工具不会替你编造）", "manifest.json")
         icon = manifest.get("icon")
+        if icon is not None and (not isinstance(icon, str)
+                                 or _is_unsafe_path(icon)):
+            add("error", "manifest-icon", f"图标路径非法: {icon!r}", "manifest.json")
+            icon = None
         if icon:
             sizes = {e["path"]: e["size"] for e in proj.entries}
             if icon not in sizes:
@@ -773,20 +1048,22 @@ def check_project(proj, effective_manifest=None):
                     if isinstance(value, str) and value.lower() != actual:
                         add("error", "provenance-hash",
                             f"{label} 与内容哈希不一致，内容可能被篡改或改后未重新打包")
-            except (OSError, zipfile.BadZipFile) as e:
+            except (OSError, ValueError, zipfile.BadZipFile) as e:
                 add("error", "package-unreadable", f"包读取失败: {e}")
 
     # --- 不兼容 API 专项（容器不存在/行为不同的 API） ---
     if not encrypted:
-        findings.extend(compat_api_scan(proj))
+        for f in compat_api_scan(proj):
+            add(f["level"], f["code"], f["message"],
+                f.get("file"), f.get("line"))
 
-    counts = {lv: sum(1 for f in findings if f["level"] == lv)
-              for lv in ("error", "warn", "info")}
     score = max(0, 100 - counts["error"] * 15 - counts["warn"] * 4 - counts["info"])
     grade = ("A" if score >= 90 else "B" if score >= 75 else
              "C" if score >= 60 else "D" if score >= 40 else "F")
     order = {"error": 0, "warn": 1, "info": 2}
     findings.sort(key=lambda f: (order[f["level"]], f["code"]))
+    total_findings = sum(counts.values())
+    findings = findings[:MAX_FINDINGS]
     return {
         "source": proj.source, "kind": proj.kind, "entry": entry,
         "name": manifest.get("name") if isinstance(manifest, dict) else None,
@@ -794,7 +1071,8 @@ def check_project(proj, effective_manifest=None):
         "declaredPermissions": sorted(declared or [], key=PERMISSIONS.index),
         "inferredPermissions": {p: inferred[p] for p in PERMISSIONS if p in inferred},
         "externalHosts": sorted(external_hosts),
-        "findings": findings, "counts": counts, "score": score, "grade": grade,
+        "findings": findings, "findingsTruncated": total_findings - len(findings),
+        "counts": counts, "score": score, "grade": grade,
         "ok": counts["error"] == 0,
     }
 
@@ -813,6 +1091,9 @@ def print_report(report):
         if f.get("file"):
             where = f" [{clean(f['file'])}" + (f":{f['line']}" if f.get("line") else "") + "]"
         print(f"{icons[f['level']]} [{f['code']}] {clean(f['message'])}{where}")
+    if report.get("findingsTruncated"):
+        print(f"ℹ 另有 {report['findingsTruncated']} 条问题未列出"
+              "（报告封顶，counts 为全量）")
     c = report["counts"]
     print(f"{'✓ 通过' if report['ok'] else '✗ 未通过'}：错误 {c['error']} / "
           f"警告 {c['warn']} / 提示 {c['info']}，评分 {report['score']}（{report['grade']}）")
@@ -834,8 +1115,31 @@ def build_manifest(proj, name=None, author=None, description=None,
                    version=None, app_id=None, exact_permissions=False):
     """生成/合并 manifest。只填能从内容推断或用户显式给的字段：
     author/id/license 等身份字段绝不编造。返回 (manifest, notes)。"""
+    _validate_text_field("name", name, 60)
+    _validate_text_field("author", author, 80)
+    _validate_text_field("description", description, 500)
+    _validate_text_field("version", version, 32,
+                         r"^[0-9A-Za-z][0-9A-Za-z.+-]*$",
+                         "（如 1.0.0 / 2.1.0-beta.1）")
+    _validate_text_field("id", app_id, 128,
+                         r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                         "（字母/数字/._-，如 com.example.app）")
+    if app_id and ".." in app_id:
+        raise ValueError("id 不能含连续点")
     notes = []
     existing = dict(proj.manifest) if isinstance(proj.manifest, dict) else {}
+    if proj.manifest_error:
+        raise ValueError(proj.manifest_error + "，先修复 manifest.json 再生成")
+    for field in ("name", "version", "author", "description", "id", "entry"):
+        v = existing.get(field)
+        if v is not None and not isinstance(v, str):
+            raise ValueError(f"现有 manifest.{field} 不是字符串，先修复再生成")
+    if existing.get("entry") and _is_unsafe_path(existing["entry"]):
+        raise ValueError(f"现有 manifest.entry 路径非法: {existing['entry']!r}")
+    old_perms_raw = existing.get("permissions", [])
+    if not isinstance(old_perms_raw, list) or any(
+            not isinstance(x, str) for x in old_perms_raw):
+        raise ValueError("现有 manifest.permissions 不是字符串数组，先修复再生成")
     if "encryption" in existing:
         raise ValueError("加密包 manifest 不能在此改写，请先用 unpack-stardock 解开")
     manifest = dict(existing)
@@ -851,8 +1155,10 @@ def build_manifest(proj, name=None, author=None, description=None,
     fallback = os.path.splitext(os.path.basename(
         os.path.abspath(proj.source)))[0]
     manifest["formatVersion"] = 1
-    manifest["name"] = (name or manifest.get("name") or title
-                        or fallback or "未命名应用")[:60]
+    raw_name = (name or manifest.get("name") or title
+                or fallback or "未命名应用")
+    manifest["name"] = re.sub(r"[\x00-\x1f\x7f]", " ", str(raw_name)).strip()[:60] \
+        or "未命名应用"
     if not existing.get("name") and title and not name:
         notes.append(f"name 取自 <title>: {manifest['name']}")
     manifest.setdefault("version", "1.0.0")
@@ -870,7 +1176,7 @@ def build_manifest(proj, name=None, author=None, description=None,
 
     inferred = infer_permissions(proj)
     inferred_set = set(inferred)
-    old_perms = {p for p in manifest.get("permissions", []) if p in PERMISSIONS}
+    old_perms = {p for p in old_perms_raw if p in PERMISSIONS}
     final = inferred_set if exact_permissions else (old_perms | inferred_set)
     manifest["permissions"] = [p for p in PERMISSIONS if p in final]
     if inferred_set - old_perms:
@@ -923,9 +1229,13 @@ def pack_project(source, out=None, name=None, author=None, description=None,
     if not report["ok"] and not force:
         print_report(report)
         raise ValueError("检查未通过（错误级问题），修复后重试或 --force 强行打包")
+    if provenance_source not in ("cli", "ai-skill", "manual", "website"):
+        raise ValueError(f"provenance source 非法: {provenance_source!r}")
     out = out or (re.sub(r"[^\w\-]+", "-", manifest["name"]).strip("-")
                   or "stardock-app") + ".stardock"
-    out_abs = os.path.abspath(out)
+    out_abs = _validate_output_path(out)
+    if os.path.abspath(source) == out_abs:
+        raise ValueError("输出包不能覆盖源路径本身")
     pack_tool = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                              "pack-stardock")
     if not os.path.isfile(pack_tool):
@@ -940,16 +1250,26 @@ def pack_project(source, out=None, name=None, author=None, description=None,
                     continue
                 dst = os.path.join(stage, *e["path"].split("/"))
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
+                st = os.lstat(src)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"打包期间文件变成非普通文件，已中止: {e['path']}")
                 try:
                     # 硬链接零拷贝 staging（pack-stardock 只读 stage）；
                     # 跨文件系统/不支持时回退拷贝
                     os.link(src, dst)
                 except OSError:
-                    shutil.copyfile(src, dst)
+                    with _open_regular(src) as fin, open(dst, "wb") as fout:
+                        _copy_capped(fin, fout, MAX_FILE_BYTES, e["path"])
         elif proj.kind == "html":
-            shutil.copyfile(source, os.path.join(stage, "index.html"))
+            with open(source, "rb") as fin, \
+                    open(os.path.join(stage, "index.html"), "wb") as fout:
+                _copy_capped(fin, fout, MAX_FILE_BYTES, "入口 HTML")
             manifest["entry"] = "index.html"
         elif proj.kind == "zip":
+            if proj.duplicates:
+                raise ValueError("ZIP 含重复条目，内容不确定，拒绝打包: "
+                                 + ", ".join(proj.duplicates[:5]))
+            staged_total = 0
             with zipfile.ZipFile(source) as z:
                 for e in proj.entries:
                     if _is_hidden(e["path"]) or e["path"] == "manifest.json":
@@ -957,7 +1277,9 @@ def pack_project(source, out=None, name=None, author=None, description=None,
                     dst = os.path.join(stage, *e["path"].split("/"))
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
                     with z.open(e["path"]) as fin, open(dst, "wb") as fout:
-                        shutil.copyfileobj(fin, fout)
+                        staged_total += _copy_capped(
+                            fin, fout, MAX_TOTAL_BYTES - staged_total,
+                            "ZIP 解压总量")
         with open(os.path.join(stage, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, ensure_ascii=False, indent=2)
             f.write("\n")
@@ -975,28 +1297,45 @@ def pack_project(source, out=None, name=None, author=None, description=None,
                              "forkedFromSha256": lin["packageSha256"],
                              "parentSha256": lin["packageSha256"]}
             else:
-                with open(fork_of, encoding="utf-8") as f:
-                    fork_meta = json.load(f)
+                fork_meta = json.loads(_read_regular_capped(
+                    fork_of, MAX_MANIFEST_BYTES, "Fork 元数据").decode("utf-8"))
         elif proj.kind == "folder":
             cand = os.path.join(source, ".stardock-fork.json")
-            if os.path.isfile(cand):
-                with open(cand, encoding="utf-8") as f:
-                    fork_meta = json.load(f)
-        if fork_meta:
+            if os.path.lexists(cand):
+                # 派生路径：链接指向仓外文件时拒绝读（防把外部内容写进包）
+                fork_meta = json.loads(_read_regular_capped(
+                    cand, MAX_MANIFEST_BYTES, ".stardock-fork.json"
+                ).decode("utf-8"))
+        if fork_meta is not None:
+            if not isinstance(fork_meta, dict):
+                raise ValueError("Fork 元数据必须是 JSON 对象")
             for k in ("forkedFromName", "forkedFromAuthor",
                       "forkedFromSha256", "parentSha256",
                       "forkedFromAt", "forkNote"):
-                if fork_meta.get(k):
-                    prov[k] = fork_meta[k]
+                v = fork_meta.get(k)
+                if v:
+                    if not isinstance(v, str) or len(v) > 200 or \
+                            re.search(r"[\x00-\x1f\x7f]", v):
+                        raise ValueError(f"Fork 元数据字段 {k} 非法")
+                    if k.endswith("Sha256") and not re.match(
+                            r"^[0-9a-fA-F]{64}$", v):
+                        raise ValueError(f"Fork 元数据字段 {k} 不是 SHA-256")
+                    prov[k] = v
             if not prov.get("parentSha256"):
                 prov["parentSha256"] = prov.get("forkedFromSha256")
         cmd = [sys.executable, pack_tool, stage, "-o", out_abs,
                "--provenance", json.dumps(prov, ensure_ascii=False)]
-        proc = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  timeout=900)
+        except subprocess.TimeoutExpired:
+            raise ValueError("pack-stardock 打包超时（900 秒），已中止")
         sys.stdout.write(proc.stdout)
         sys.stderr.write(proc.stderr)
         if proc.returncode != 0:
             raise ValueError("pack-stardock 打包失败（见上）")
+    if os.path.islink(out_abs) or not os.path.isfile(out_abs):
+        raise ValueError(f"打包未产生普通文件: {out_abs}")
     for note in notes:
         print(f"ℹ {clean(note)}")
     return out_abs, report
@@ -1219,7 +1558,21 @@ def lan_ip():
 
 class PreviewServer:
     def __init__(self, data, name, host="0.0.0.0", port=0, ttl=600):
-        self.data = data
+        if not isinstance(data, (bytes, bytearray)) or not data:
+            raise ValueError("预览包数据为空")
+        if len(data) > MAX_PACKAGE_BYTES:
+            raise ValueError(f"包 {human_size(len(data))} 超过 200MB 推送上限")
+        if isinstance(ttl, bool) or not isinstance(ttl, int) \
+                or not 1 <= ttl <= 86400:
+            raise ValueError("预览 ttl 必须是 1–86400 的整数秒")
+        if isinstance(port, bool) or not isinstance(port, int) \
+                or not 0 <= port <= 65535:
+            raise ValueError("预览 port 必须是 0–65535 的整数（0=随机）")
+        if not isinstance(host, str) or not host or \
+                re.search(r"[\s\x00-\x1f]", host):
+            raise ValueError(f"预览 host 非法: {host!r}")
+        self.data = bytes(data)
+        self._claim_lock = threading.Lock()
         self.name = name
         self.sha256 = hashlib.sha256(data).hexdigest()
         self.token = secrets.token_hex(12)
@@ -1228,19 +1581,24 @@ class PreviewServer:
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = 30  # 慢连接不无限占线程
+            server_version = "StarDockPreview"
+            sys_version = ""
+
             def log_message(self, *args):
                 pass
 
             def do_GET(self):
-                if outer.used or not secrets.compare_digest(
-                        self.path, "/d/" + outer.token):
+                if time.time() > outer.expires_at or outer.used or \
+                        not secrets.compare_digest(
+                            self.path, "/d/" + outer.token):
                     self.send_response(410)
                     self.end_headers()
                     self.wfile.write(b"gone")
                     return
                 size = len(outer.data)
                 start, end, status = 0, size - 1, 200
-                m = re.match(r"bytes=(\d*)-(\d*)$",
+                m = re.match(r"bytes=(\d{0,18})-(\d{0,18})$",
                              (self.headers.get("Range") or "").strip())
                 if m and (m.group(1) or m.group(2)):
                     if not m.group(1):
@@ -1256,7 +1614,14 @@ class PreviewServer:
                         return
                     status = 206
                 if end == size - 1:
-                    outer.used = True  # 下到末尾才作废，Range 补下可多次
+                    # 原子认领：并发两个完整下载只有一个能拿到（一次性）
+                    with outer._claim_lock:
+                        if outer.used:
+                            self.send_response(410)
+                            self.end_headers()
+                            self.wfile.write(b"gone")
+                            return
+                        outer.used = True
                 self.send_response(status)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Accept-Ranges", "bytes")
@@ -1278,6 +1643,7 @@ class PreviewServer:
                     outer.downloaded.set()
 
         self.httpd = ThreadingHTTPServer((host, port), Handler)
+        self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.ttl = ttl
         self.expires_at = time.time() + ttl
@@ -1310,17 +1676,21 @@ class PreviewServer:
 def load_package_bytes(source, **pack_kwargs):
     """preview 入参统一成 (包字节, 名称)：.stardock 原样，其余先打包。"""
     if source.lower().endswith(".stardock") and os.path.isfile(source):
+        if os.path.getsize(source) > MAX_PACKAGE_BYTES:
+            raise ValueError("包超过 200MB 推送上限，未读入内存")
         proj = load_project(source)
         name = (proj.manifest or {}).get("name") or os.path.basename(source)
         with open(source, "rb") as f:
-            return f.read(), name
+            return f.read(MAX_PACKAGE_BYTES + 1), str(name)[:80]
     with tempfile.TemporaryDirectory(prefix="stardock-preview-") as tmp:
         out = os.path.join(tmp, "preview.stardock")
         pack_project(source, out=out, **pack_kwargs)
+        if os.path.getsize(out) > MAX_PACKAGE_BYTES:
+            raise ValueError("打包产物超过 200MB 推送上限")
         proj = load_project(out)
         name = (proj.manifest or {}).get("name") or "preview"
         with open(out, "rb") as f:
-            return f.read(), name
+            return f.read(MAX_PACKAGE_BYTES + 1), str(name)[:80]
 
 
 # ---------------------------------------------------------------- 分享链接
@@ -1329,12 +1699,27 @@ def build_share_link(name=None, author=None, desc=None, url=None,
                      pick_id=None, lang=None):
     """与 desktop/shared.js buildShareUrl 同形（docs/share-card.md）：
     参数限长 id/name 80、author 40、desc 200。url 须 https 直链。"""
+    for label, v, cap in (("name", name, 200), ("author", author, 200),
+                          ("desc", desc, 1000), ("url", url, 2048),
+                          ("id", pick_id, 80), ("lang", lang, 8)):
+        if v is not None:
+            _validate_text_field(label, v, cap)
     if url:
+        if re.search(r"\s", url):
+            raise ValueError("分享直链不能含空白字符")
         parsed = urlparse(url)
         if parsed.scheme != "https" or not parsed.netloc:
             raise ValueError("分享直链必须是 https:// URL")
+        if parsed.username or parsed.password:
+            raise ValueError("分享直链不能带账号密码（会随链接泄露）")
         if not parsed.path.lower().endswith((".html", ".htm", ".zip", ".stardock")):
             raise ValueError("分享直链须以 .html/.htm/.zip/.stardock 结尾")
+    if not (pick_id or url or name):
+        raise ValueError("分享链接至少给一个：包路径/--name、--url 直链或 --id 精选")
+    if pick_id and not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", pick_id):
+        raise ValueError("精选 id 只能含字母/数字/._-")
+    if lang and not re.match(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$", lang):
+        raise ValueError(f"lang 格式非法（如 zh-CN / en）: {lang!r}")
     q = []
 
     def add(key, val, cap):
@@ -1381,9 +1766,13 @@ def _png_pixels(raw):
     w = h = bit_depth = color_type = interlace = None
     while pos + 8 <= len(raw):
         length = struct.unpack(">I", raw[pos:pos + 4])[0]
+        if length > len(raw) or pos + 12 + length > len(raw) + 12:
+            return None
         ctype = raw[pos + 4:pos + 8]
         data = raw[pos + 8:pos + 8 + length]
         if ctype == b"IHDR":
+            if len(data) < 13:
+                return None
             w, h, bit_depth, color_type, _c, _f, interlace = \
                 struct.unpack(">IIBBBBB", data[:13])
         elif ctype == b"PLTE":
@@ -1393,14 +1782,20 @@ def _png_pixels(raw):
         elif ctype == b"IEND":
             break
         pos += 12 + length
-    if not w or bit_depth != 8 or interlace != 0:
+    if not w or not h or bit_depth != 8 or interlace != 0:
         return None
+    # 尺寸封顶：防小文件声明天文尺寸把解压/逐像素循环撑爆（PNG 炸弹）
+    if w > 20000 or h > 20000 or w * h > 60_000_000:
+        raise ValueError(f"截图尺寸异常（{w}x{h}），已拒绝像素推断")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
     if not channels:
         return None
+    expected = h * (w * channels + 1)
     try:
-        scan = zlib.decompress(idat)
+        scan = zlib.decompressobj().decompress(idat, expected + 1)
     except zlib.error:
+        return None
+    if len(scan) > expected:
         return None
     stride = w * channels
     if len(scan) < h * (stride + 1):
@@ -1449,8 +1844,14 @@ def _jpeg_size(raw):
             return None
         marker = raw[pos + 1]
         length = struct.unpack(">H", raw[pos + 2:pos + 4])[0]
+        if length < 2:
+            return None
         if marker in (0xc0, 0xc1, 0xc2):
+            if pos + 9 > len(raw):
+                return None
             h, w = struct.unpack(">HH", raw[pos + 5:pos + 9])
+            if not w or not h or w > 20000 or h > 20000:
+                raise ValueError(f"截图尺寸异常（{w}x{h}），已拒绝")
             return w, h
         pos += 2 + length
     return None
@@ -1458,8 +1859,11 @@ def _jpeg_size(raw):
 
 def infer_screenshot(path):
     """截图 → 尺寸/方向/主色/明暗/安全区风险建议（themeColor 候选）。"""
+    if os.path.getsize(path) > MAX_SCREENSHOT_BYTES:
+        raise ValueError(f"截图超过 {human_size(MAX_SCREENSHOT_BYTES)}，"
+                         "请压缩后再推断")
     with open(path, "rb") as f:
-        raw = f.read(32 * 1024 * 1024)
+        raw = f.read(MAX_SCREENSHOT_BYTES + 1)
     decoded = _png_pixels(raw)
     fmt, w, h, samples = "png", None, None, []
     if decoded:
@@ -1624,6 +2028,9 @@ def compat_api_scan(proj):
                     "level": level, "code": code,
                     "message": f"{why}。替代：{fix}",
                     "file": path, "line": tracker.line_at(m.start())})
+                if len(findings) >= MAX_FINDINGS:
+                    proj._cache["compat"] = findings
+                    return findings
     proj._cache["compat"] = findings
     return findings
 
@@ -1636,12 +2043,16 @@ def detect_web_project(root):
             "buildCommand": None, "distDir": None, "notes": []}
     pkg_path = os.path.join(root, "package.json")
     pkg = {}
-    if os.path.isfile(pkg_path):
+    if os.path.lexists(pkg_path):
         try:
-            with open(pkg_path, encoding="utf-8") as f:
-                pkg = json.load(f)
+            pkg = json.loads(_read_regular_capped(
+                pkg_path, MAX_MANIFEST_BYTES, "package.json"
+            ).decode("utf-8"))
+            if not isinstance(pkg, dict):
+                raise ValueError("package.json 不是 JSON 对象")
         except (OSError, ValueError):
-            info["notes"].append("package.json 无法解析")
+            info["notes"].append("package.json 无法解析（或为符号链接/过大）")
+            pkg = {}
     deps = {}
     for k in ("dependencies", "devDependencies"):
         if isinstance(pkg.get(k), dict):
@@ -1677,14 +2088,15 @@ def _rewrite_absolute_refs(root):
     """构建产物绝对路径 /assets/... → 相对 ./assets/...（配置隔离目录
     下绝对路径易失效）。只改 index.html 的 src/href，返回改动数。"""
     index = os.path.join(root, "index.html")
-    if not os.path.isfile(index):
+    if not os.path.lexists(index):
         return 0
-    with open(index, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+    # 派生路径：dist/index.html 是链接时拒绝改写链接指向的外部文件
+    text = _read_regular_capped(
+        index, 8 * 1024 * 1024, "dist/index.html").decode(
+            "utf-8", "replace")
     new, n = re.subn(r'((?:src|href)\s*=\s*["\'])/(?!/)', r"\1./", text)
     if n:
-        with open(index, "w", encoding="utf-8") as f:
-            f.write(new)
+        write_bytes_no_follow(index, new.encode("utf-8"))
     return n
 
 
@@ -1700,6 +2112,9 @@ def import_project(source, out=None, build=False, name=None, author=None):
                  r"(?:/tree/([\w./-]+))?/?$", source)
     if m:
         owner, repo, ref = m.group(1), m.group(2), m.group(3) or "HEAD"
+        if owner in (".", "..") or repo in (".", "..") or \
+                ".." in ref.split("/") or ref.startswith("/"):
+            raise ValueError(f"GitHub 仓库 URL 非法: {source}")
         origin = f"github:{owner}/{repo}@{ref}"
         tmp = tempfile.mkdtemp(prefix="stardock-import-")
         archive = os.path.join(tmp, "repo.zip")
@@ -1710,17 +2125,22 @@ def import_project(source, out=None, build=False, name=None, author=None):
             url, headers={"User-Agent": "stardock-cli"})
         with urllib.request.urlopen(req, timeout=60) as resp, \
                 open(archive, "wb") as f:
-            shutil.copyfileobj(resp, f, 1024 * 256)
+            declared = resp.headers.get("Content-Length")
+            if declared and declared.isdigit() and \
+                    int(declared) > MAX_FILE_BYTES:
+                raise ValueError("仓库归档过大（>256MB），已拒绝下载")
+            _copy_capped(resp, f, MAX_FILE_BYTES, "仓库归档下载")
+        extract_dir = os.path.join(tmp, "extract")
+        os.makedirs(extract_dir)
         with zipfile.ZipFile(archive) as z:
-            for entry in z.infolist():
-                if _is_unsafe_path(entry.filename):
-                    raise ValueError(f"仓库归档含非法路径: {entry.filename}")
-            z.extractall(tmp)
-        tops = [d for d in os.listdir(tmp)
-                if os.path.isdir(os.path.join(tmp, d))]
+            _safe_extract_zip(z, extract_dir)
+        tmp_extract = extract_dir
+        tops = [d for d in os.listdir(tmp_extract)
+                if os.path.isdir(os.path.join(tmp_extract, d))
+                and not os.path.islink(os.path.join(tmp_extract, d))]
         if len(tops) != 1:
             raise ValueError("仓库归档结构异常（顶层目录不唯一）")
-        root = os.path.join(tmp, tops[0])
+        root = os.path.join(tmp_extract, tops[0])
     elif source.startswith(("http://", "https://")):
         raise ValueError("只支持 github.com 仓库 URL；"
                          "其他直链请下载后用本地路径导入")
@@ -1737,10 +2157,17 @@ def import_project(source, out=None, build=False, name=None, author=None):
                     raise ValueError("--build 需要本机 npm，未找到")
                 print(f"⚠ 执行仓库构建脚本（{info['buildCommand']}），"
                       "只对可信仓库这样做", file=sys.stderr)
-                subprocess.run(["npm", "install", "--no-audit",
-                                "--no-fund"], cwd=root, check=True)
-                subprocess.run(["npm", "run", "build"], cwd=root,
-                               check=True)
+                for cmd in (["npm", "install", "--no-audit", "--no-fund"],
+                            ["npm", "run", "build"]):
+                    try:
+                        proc = subprocess.run(cmd, cwd=root, timeout=1800)
+                    except subprocess.TimeoutExpired:
+                        raise ValueError(
+                            f"构建超时（1800 秒）: {' '.join(cmd)}")
+                    if proc.returncode != 0:
+                        raise ValueError(
+                            f"构建失败（退出码 {proc.returncode}）: "
+                            f"{' '.join(cmd)}，看上方 npm 输出修复后重试")
             if not os.path.isdir(dist):
                 raise ValueError(
                     f"{info['framework'] or info['kind']} 项目未构建："
@@ -1805,14 +2232,13 @@ def fork_package(parent_path, workdir):
     if not lineage["packageSha256"]:
         raise ValueError("父包无 provenance.packageSha256，"
                          "无法建立可核对的来源链（先让原包带 provenance 重打包）")
+    if os.path.lexists(workdir) and not os.path.isdir(workdir):
+        raise ValueError(f"工作目录路径已存在且不是目录: {workdir}")
     os.makedirs(workdir, exist_ok=True)
     if os.listdir(workdir):
         raise ValueError(f"工作目录非空，拒绝覆盖: {workdir}")
     with zipfile.ZipFile(parent_path) as z:
-        for entry in z.infolist():
-            if _is_unsafe_path(entry.filename):
-                raise ValueError(f"包内非法路径: {entry.filename}")
-        z.extractall(workdir)
+        _safe_extract_zip(z, workdir)
     import datetime
     fork_meta = {
         "forkedFromName": lineage["name"],
@@ -1822,9 +2248,10 @@ def fork_package(parent_path, workdir):
         "forkedFromAt": datetime.datetime.now(
             datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    with open(os.path.join(workdir, ".stardock-fork.json"), "w",
-              encoding="utf-8") as f:
-        json.dump(fork_meta, f, ensure_ascii=False, indent=2)
+    write_bytes_no_follow(
+        os.path.join(workdir, ".stardock-fork.json"),
+        (json.dumps(fork_meta, ensure_ascii=False, indent=2) + "\n"
+         ).encode("utf-8"))
     return fork_meta
 
 
@@ -1833,11 +2260,16 @@ def fork_package(parent_path, workdir):
 def make_feedback_bundle(source, out=None, logs=(), screenshots=(),
                          note=None):
     """把检查报告 + 不兼容 API + 日志 + 截图 + 给 AI 的修复提示
-    打成一个 zip，用户发回给 AI 即可整份修复重发（闭环回路）。"""
+    打成一个 zip，用户发回给 AI 即可整份修复重发（闭环回路）。
+    日志只附尾部 2MB（截断注明），截图/总量封顶，输出不跟随符号链接。"""
+    logs, screenshots = list(logs or ()), list(screenshots or ())
+    if len(logs) > MAX_FEEDBACK_FILES or len(screenshots) > MAX_FEEDBACK_FILES:
+        raise ValueError(f"日志/截图各最多 {MAX_FEEDBACK_FILES} 个")
+    _validate_text_field("note", note, 5000)
     proj = load_project(source)
     report = check_project(proj)
     api_findings = compat_api_scan(proj)
-    out = out or "stardock-feedback.zip"
+    out = _validate_output_path(out or "stardock-feedback.zip")
     prompt_lines = [
         "# 星坞反馈包：请 AI 整份修复后重发",
         "",
@@ -1859,33 +2291,66 @@ def make_feedback_bundle(source, out=None, logs=(), screenshots=(),
         "", "## 修复要求",
         "整份重发完整 HTML/项目（不要只发片段），版本号递增；"
         "交付前跑 stardock-cli check 清零 error；"
-        "截图见 screenshots/，日志见 logs/（已按原样附带，"
+        "截图见 screenshots/，日志见 logs/（日志超 2MB 只附尾部并注明；"
         "发送前请用户确认不含隐私）。"]
-    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr("PROMPT-FOR-AI.md", "\n".join(prompt_lines) + "\n")
-        z.writestr("check-report.json",
-                   json.dumps(report, ensure_ascii=False, indent=2))
-        z.writestr("compat-api.json",
-                   json.dumps(api_findings, ensure_ascii=False, indent=2))
-        if proj.manifest:
-            z.writestr("manifest.json", json.dumps(
-                proj.manifest, ensure_ascii=False, indent=2))
-        for i, log in enumerate(logs):
-            with open(log, "rb") as f:
-                z.writestr(f"logs/{i}-{os.path.basename(log)}", f.read())
-        for i, shot in enumerate(screenshots):
-            with open(shot, "rb") as f:
-                z.writestr(f"screenshots/{i}-{os.path.basename(shot)}",
-                           f.read())
-            try:
-                z.writestr(f"screenshots/{i}-inference.json", json.dumps(
-                    infer_screenshot(shot), ensure_ascii=False, indent=2))
-            except (OSError, ValueError):
-                pass
-    return {"out": os.path.abspath(out), "score": report["score"],
+    total = 0
+    parent = os.path.dirname(out)
+    fd, tmp_out = tempfile.mkstemp(prefix=".stardock-feedback-",
+                                   dir=parent, suffix=".zip")
+    os.close(fd)
+    try:
+        with zipfile.ZipFile(tmp_out, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("PROMPT-FOR-AI.md", "\n".join(prompt_lines) + "\n")
+            z.writestr("check-report.json",
+                       json.dumps(report, ensure_ascii=False, indent=2))
+            z.writestr("compat-api.json",
+                       json.dumps(api_findings, ensure_ascii=False, indent=2))
+            if proj.manifest:
+                z.writestr("manifest.json", json.dumps(
+                    proj.manifest, ensure_ascii=False, indent=2))
+            for i, log in enumerate(logs):
+                size = os.path.getsize(log)
+                with open(log, "rb") as f:
+                    if size > MAX_FEEDBACK_LOG_BYTES:
+                        f.seek(size - MAX_FEEDBACK_LOG_BYTES)
+                    data = f.read(MAX_FEEDBACK_LOG_BYTES)
+                total += len(data)
+                if total > MAX_FEEDBACK_TOTAL_BYTES:
+                    raise ValueError("反馈包附件总量过大（>64MB）")
+                arc = f"logs/{i}-{os.path.basename(log) or 'log.txt'}"
+                if size > MAX_FEEDBACK_LOG_BYTES:
+                    data = (f"[日志已截断：原 {human_size(size)}，"
+                            "只附尾部 2MB]\n").encode() + data
+                z.writestr(arc, data)
+            for i, shot in enumerate(screenshots):
+                size = os.path.getsize(shot)
+                if size > MAX_SCREENSHOT_BYTES:
+                    raise ValueError(
+                        f"截图过大（>{human_size(MAX_SCREENSHOT_BYTES)}）: {shot}")
+                total += size
+                if total > MAX_FEEDBACK_TOTAL_BYTES:
+                    raise ValueError("反馈包附件总量过大（>64MB）")
+                z.write(shot, f"screenshots/{i}-"
+                        f"{os.path.basename(shot) or 'shot.png'}")
+                try:
+                    z.writestr(f"screenshots/{i}-inference.json", json.dumps(
+                        infer_screenshot(shot), ensure_ascii=False, indent=2))
+                except (OSError, ValueError):
+                    pass
+        if os.path.islink(out):
+            raise ValueError(f"输出路径是符号链接，已拒绝跟随写入: {out}")
+        os.replace(tmp_out, out)
+    except BaseException:
+        try:
+            os.unlink(tmp_out)
+        except OSError:
+            pass
+        raise
+    return {"out": out, "score": report["score"],
             "errors": report["counts"]["error"],
             "apiErrors": sum(1 for f in api_findings
-                             if f["level"] == "error")}
+                             if f["level"] == "error"),
+            "attachmentsBytes": total}
 
 
 # ------------------------------------------------------------ loop 一条龙
@@ -1946,10 +2411,231 @@ def run_loop(source, out=None, name=None, author=None, share_url=None,
     return result
 
 
+# ------------------------------------------- inspect / diff / verify / doctor
+
+def inspect_project(source):
+    """项目/包摘要：结构、manifest、权限、体积分布，不做全量检查。
+    给 AI 先摸清现状再决定 check/pack，避免一上来刷完整报告。"""
+    proj = load_project(source)
+    manifest = proj.manifest or {}
+    by_ext, largest = {}, []
+    for e in proj.entries:
+        ext = os.path.splitext(e["path"])[1].lower() or "(无扩展名)"
+        slot = by_ext.setdefault(ext, {"files": 0, "bytes": 0})
+        slot["files"] += 1
+        slot["bytes"] += e["size"]
+    largest = sorted(proj.entries, key=lambda e: -e["size"])[:10]
+    declared = manifest.get("permissions")
+    encrypted = "encryption" in manifest
+    return {
+        "source": source, "kind": proj.kind,
+        "entry": proj.entry_path(),
+        "files": len(proj.entries), "totalBytes": proj.total_bytes,
+        "totalHuman": human_size(proj.total_bytes),
+        "manifest": {k: manifest.get(k) for k in
+                     ("name", "version", "author", "id", "entry", "icon",
+                      "themeColor", "formatVersion")
+                     if manifest.get(k) is not None} or None,
+        "manifestError": proj.manifest_error,
+        "encrypted": encrypted,
+        "declaredPermissions": declared if isinstance(declared, list) else None,
+        "inferredPermissions": [] if encrypted else sorted(
+            infer_permissions(proj), key=PERMISSIONS.index),
+        "byExtension": dict(sorted(by_ext.items(),
+                                   key=lambda kv: -kv[1]["bytes"])),
+        "largestFiles": largest,
+        "symlinks": proj.symlinks[:20], "unsafe": proj.unsafe[:20],
+        "duplicates": proj.duplicates[:20], "special": proj.special[:20],
+        "lineage": package_lineage(source) if proj.kind == "stardock" else None,
+        "next": "stardock-cli check 做全量检查" if proj.kind != "stardock"
+                else "stardock-cli verify 验完整性 / preview 扫码预览",
+    }
+
+
+def _entry_hashes(proj):
+    """逐文件 SHA-256（流式，总量封顶）。返回 {path: (size, hex)}。"""
+    hashes, total = {}, 0
+    if proj.kind in ("zip", "stardock"):
+        with zipfile.ZipFile(proj.source) as z:
+            infos = {}
+            for info in z.infolist():
+                if not info.is_dir():
+                    infos.setdefault(info.filename, info)
+            for e in proj.entries:
+                info = infos[e["path"]]
+                h, seen = hashlib.sha256(), 0
+                with z.open(info) as f:
+                    while True:
+                        chunk = f.read(256 * 1024)
+                        if not chunk:
+                            break
+                        seen += len(chunk)
+                        total += len(chunk)
+                        if total > MAX_TOTAL_BYTES:
+                            raise ValueError("diff 内容总量过大（>512MB）")
+                        h.update(chunk)
+                hashes[e["path"]] = (seen, h.hexdigest())
+    elif proj.kind == "folder":
+        for e in proj.entries:
+            full = os.path.join(proj.source, *e["path"].split("/"))
+            h, seen = hashlib.sha256(), 0
+            with _open_regular(full) as f:
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    seen += len(chunk)
+                    total += len(chunk)
+                    if total > MAX_TOTAL_BYTES:
+                        raise ValueError("diff 内容总量过大（>512MB）")
+                    h.update(chunk)
+            hashes[e["path"]] = (seen, h.hexdigest())
+    else:  # html
+        e = proj.entries[0]
+        if os.path.getsize(proj.source) > MAX_FILE_BYTES:
+            raise ValueError("入口 HTML 过大（>256MB），已拒绝 diff")
+        with open(proj.source, "rb") as f:
+            raw = f.read(MAX_FILE_BYTES + 1)
+        hashes[e["path"]] = (len(raw), hashlib.sha256(raw).hexdigest())
+    return hashes
+
+
+def diff_projects(old_source, new_source):
+    """两版差异：文件增/删/改（内容哈希）、manifest 关键字段、权限变化。
+    AI 改版后用它确认只改了该改的、版本号有没有递增。"""
+    old, new = load_project(old_source), load_project(new_source)
+    oh, nh = _entry_hashes(old), _entry_hashes(new)
+    added = sorted(set(nh) - set(oh))
+    removed = sorted(set(oh) - set(nh))
+    changed = sorted(p for p in set(oh) & set(nh) if oh[p] != nh[p])
+    om, nm = old.manifest or {}, new.manifest or {}
+    manifest_changes = {}
+    for k in ("name", "version", "author", "id", "entry", "icon",
+              "themeColor", "description"):
+        if om.get(k) != nm.get(k):
+            manifest_changes[k] = {"from": om.get(k), "to": nm.get(k)}
+    op = set(om.get("permissions") or []) if isinstance(
+        om.get("permissions"), list) else set()
+    np_ = set(nm.get("permissions") or []) if isinstance(
+        nm.get("permissions"), list) else set()
+    cap = 200
+    return {
+        "old": {"source": old_source, "kind": old.kind,
+                "files": len(old.entries), "totalBytes": old.total_bytes,
+                "version": om.get("version")},
+        "new": {"source": new_source, "kind": new.kind,
+                "files": len(new.entries), "totalBytes": new.total_bytes,
+                "version": nm.get("version")},
+        "identical": not (added or removed or changed),
+        "added": added[:cap], "removed": removed[:cap],
+        "changed": [{"path": p, "fromBytes": oh[p][0], "toBytes": nh[p][0]}
+                    for p in changed[:cap]],
+        "counts": {"added": len(added), "removed": len(removed),
+                   "changed": len(changed),
+                   "unchanged": len(set(oh) & set(nh)) - len(changed)},
+        "listsTruncated": max(0, len(added) - cap) + max(0, len(removed) - cap)
+        + max(0, len(changed) - cap),
+        "manifestChanges": manifest_changes,
+        "permissionsAdded": sorted(np_ - op, key=lambda p: PERMISSIONS.index(p)
+                                   if p in PERMISSIONS else 99),
+        "permissionsRemoved": sorted(op - np_, key=lambda p: PERMISSIONS.index(p)
+                                     if p in PERMISSIONS else 99),
+        "versionBumped": bool(om.get("version") and nm.get("version")
+                              and om["version"] != nm["version"]),
+        "next": "内容已变但版本号未变：发新版前先递增 version"
+                if (added or removed or changed)
+                and om.get("version") == nm.get("version")
+                else "check 新版后 pack/preview",
+    }
+
+
+def verify_package(source):
+    """包完整性验证：结构/manifest/溯源哈希复算（聚焦版 check）。
+    全量兼容与安全扫描仍用 check；加密包结构验签用 pack-stardock --check。"""
+    proj = load_project(source)
+    if proj.kind not in ("zip", "stardock"):
+        raise ValueError("verify 只接受 .stardock/.zip 包文件")
+    report = check_project(proj)
+    structural = [f for f in report["findings"] if f["code"].startswith(
+        ("path-", "manifest-", "provenance-", "package-", "entry-",
+         "empty", "resource-", "size-total"))]
+    manifest = proj.manifest or {}
+    prov = manifest.get("provenance") if isinstance(
+        manifest.get("provenance"), dict) else {}
+    declared = prov.get("packageSha256") or manifest.get("sha256")
+    actual = None
+    if manifest and "encryption" not in manifest:
+        try:
+            with zipfile.ZipFile(source) as z:
+                actual = _content_sha256_zip(z, manifest)
+        except (OSError, ValueError, zipfile.BadZipFile):
+            actual = None
+    return {
+        "source": source, "kind": proj.kind,
+        "name": manifest.get("name"), "version": manifest.get("version"),
+        "files": len(proj.entries), "totalBytes": proj.total_bytes,
+        "encrypted": "encryption" in manifest,
+        "declaredSha256": declared, "actualSha256": actual,
+        "hashMatch": (declared.lower() == actual)
+        if isinstance(declared, str) and actual else None,
+        "structuralFindings": structural,
+        "ok": not any(f["level"] == "error" for f in structural)
+        and report["counts"]["error"] == 0,
+        "checkScore": report["score"], "checkCounts": report["counts"],
+        "next": "加密包全量验签: tools/pack-stardock --check <包> [--key 授权.key]"
+                if "encryption" in manifest else
+                "preview 扫码真机验收，或 share 分享",
+    }
+
+
+def doctor():
+    """本地工具链自检（不联网、不写文件）：版本/同目录工具/可写性/上限。"""
+    here = os.path.dirname(os.path.realpath(__file__))
+    checks = []
+
+    def add(name, ok, detail):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    add("python", sys.version_info >= (3, 9),
+        f"{sys.version.split()[0]}（需 ≥3.9）")
+    add("stardock-cli", True, f"v{CLI_VERSION}")
+    for tool in ("pack-stardock", "unpack-stardock", "stardock-mcp"):
+        path = os.path.join(here, tool)
+        add(tool, os.path.isfile(path) and not os.path.islink(path),
+            path if os.path.isfile(path) else "同目录缺失，pack/MCP 不可用")
+    add("cwd-writable", os.access(os.getcwd(), os.W_OK), os.getcwd())
+    add("temp-writable", os.access(tempfile.gettempdir(), os.W_OK),
+        tempfile.gettempdir())
+    checks.append({"name": "npm", "ok": bool(shutil.which("npm")),
+                   "optional": True,
+                   "detail": shutil.which("npm")
+                   or "未找到（仅 import --build 需要，不影响其他命令）"})
+    return {"ok": all(c["ok"] for c in checks if not c.get("optional")),
+            "checks": checks,
+            "limits": {"maxEntries": MAX_ENTRIES, "maxDepth": MAX_DEPTH,
+                       "maxScanFileBytes": MAX_SCAN_FILE,
+                       "maxScanTotalBytes": MAX_SCAN_TOTAL,
+                       "maxPackageBytes": MAX_PACKAGE_BYTES,
+                       "maxTotalBytes": MAX_TOTAL_BYTES}}
+
+
 # ---------------------------------------------------------------- CLI
 
 def _add_common(p):
     p.add_argument("--json", action="store_true", help="输出 JSON（供 AI/脚本消费）")
+
+
+def _int_range(lo, hi, label):
+    def parse(v):
+        try:
+            n = int(v)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{label} 必须是整数: {v!r}")
+        if not lo <= n <= hi:
+            raise argparse.ArgumentTypeError(
+                f"{label} 须在 {lo}–{hi} 之间（实际 {n}）")
+        return n
+    return parse
 
 
 def main(argv=None):
@@ -1994,11 +2680,13 @@ def main(argv=None):
     p.add_argument("--fork-of", dest="fork_of",
                    help="Fork 来源：父 .stardock 包或 .stardock-fork.json，"
                         "来源链写进 provenance")
+    _add_common(p)
 
     p = sub.add_parser("preview", help="局域网一次性二维码，手机扫码预览")
     p.add_argument("path")
-    p.add_argument("--ttl", type=int, default=600, help="二维码有效期秒（默认 600）")
-    p.add_argument("--port", type=int, default=0)
+    p.add_argument("--ttl", type=_int_range(10, 86400, "ttl"), default=600,
+                   help="二维码有效期秒（默认 600，10–86400）")
+    p.add_argument("--port", type=_int_range(0, 65535, "port"), default=0)
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--name"); p.add_argument("--author")
 
@@ -2048,13 +2736,25 @@ def main(argv=None):
                    help="托管直链（生成可导入分享链接）")
     p.add_argument("--preview", action="store_true",
                    help="打包后起扫码预览并等手机下载")
-    p.add_argument("--ttl", type=int, default=600)
+    p.add_argument("--ttl", type=_int_range(10, 86400, "ttl"), default=600)
     p.add_argument("--fork-of", dest="fork_of")
     _add_common(p)
 
     p = sub.add_parser("qr", help="文本转终端二维码 / SVG")
     p.add_argument("text")
     p.add_argument("--svg", help="另存 SVG 文件")
+
+    p = sub.add_parser("inspect", help="项目/包摘要（结构/manifest/权限/体积）")
+    p.add_argument("path"); _add_common(p)
+
+    p = sub.add_parser("diff", help="两版差异（文件哈希/manifest/权限）")
+    p.add_argument("old"); p.add_argument("new"); _add_common(p)
+
+    p = sub.add_parser("verify", help="包完整性验证（溯源哈希复算）")
+    p.add_argument("path"); _add_common(p)
+
+    p = sub.add_parser("doctor", help="本地工具链自检（不联网）")
+    _add_common(p)
 
     args = parser.parse_args(argv)
     try:
@@ -2083,9 +2783,9 @@ def main(argv=None):
                 if proj.kind != "folder":
                     raise ValueError("--write 仅支持文件夹输入")
                 dst = os.path.join(args.path, "manifest.json")
-                with open(dst, "w", encoding="utf-8") as f:
-                    json.dump(manifest, f, ensure_ascii=False, indent=2)
-                    f.write("\n")
+                write_bytes_no_follow(dst, (
+                    json.dumps(manifest, ensure_ascii=False, indent=2)
+                    + "\n").encode("utf-8"))
                 print(f"✓ 已写入 {clean(dst)}")
             print(json.dumps(manifest, ensure_ascii=False, indent=2))
             for note in notes:
@@ -2105,6 +2805,22 @@ def main(argv=None):
             return 0
 
         if args.cmd == "pack":
+            if args.json:
+                import contextlib
+                with contextlib.redirect_stdout(sys.stderr):
+                    out, report = pack_project(
+                        args.path, out=args.out, name=args.name,
+                        author=args.author, description=args.description,
+                        version=args.version, app_id=args.app_id,
+                        provenance_source=args.source, force=args.force,
+                        exact_permissions=args.exact_permissions,
+                        fork_of=args.fork_of)
+                print(json.dumps(
+                    {"package": out, "score": report["score"],
+                     "grade": report["grade"], "counts": report["counts"],
+                     "next": "preview 扫码手机预览，或 share 生成分享链接"},
+                    ensure_ascii=False, indent=2))
+                return 0
             out, report = pack_project(
                 args.path, out=args.out, name=args.name, author=args.author,
                 description=args.description, version=args.version,
@@ -2266,6 +2982,81 @@ def main(argv=None):
                 for f in result["errors"]:
                     print(f"✗ [{f['code']}] {clean(f['message'])}")
                 print(result["next"])
+            return 0 if result["ok"] else 1
+
+        if args.cmd == "inspect":
+            result = inspect_project(args.path)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                m = result["manifest"] or {}
+                print(f"{clean(m.get('name') or args.path)}"
+                      f"（{result['kind']}，{result['files']} 文件，"
+                      f"{result['totalHuman']}，入口 "
+                      f"{clean(result['entry'] or '无')}）")
+                if m:
+                    print(f"版本 {clean(m.get('version') or '?')} "
+                          f"作者 {clean(m.get('author') or '未知')}")
+                print(f"声明权限: {result['declaredPermissions'] or '无'}  "
+                      f"推断权限: {result['inferredPermissions'] or '无'}")
+                for e in result["largestFiles"][:5]:
+                    print(f"  {clean(e['path'])}  {human_size(e['size'])}")
+                print(f"下一步: {result['next']}")
+            return 0
+
+        if args.cmd == "diff":
+            result = diff_projects(args.old, args.new)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                c = result["counts"]
+                print(f"新增 {c['added']} / 删除 {c['removed']} / "
+                      f"修改 {c['changed']} / 未变 {c['unchanged']}"
+                      f"（版本 {result['old']['version']} → "
+                      f"{result['new']['version']}）")
+                for pth in result["added"]:
+                    print(f"+ {clean(pth)}")
+                for pth in result["removed"]:
+                    print(f"- {clean(pth)}")
+                for ch in result["changed"]:
+                    print(f"~ {clean(ch['path'])} "
+                          f"{human_size(ch['fromBytes'])} → "
+                          f"{human_size(ch['toBytes'])}")
+                if result["permissionsAdded"]:
+                    print(f"权限新增: {result['permissionsAdded']}")
+                if result["permissionsRemoved"]:
+                    print(f"权限移除: {result['permissionsRemoved']}")
+                print(f"下一步: {result['next']}")
+            return 0 if result["identical"] else 1
+
+        if args.cmd == "verify":
+            result = verify_package(args.path)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(f"{clean(result['name'] or args.path)} "
+                      f"v{clean(result['version'] or '?')}"
+                      f"（{result['files']} 文件，"
+                      f"{human_size(result['totalBytes'])}）")
+                print(f"溯源哈希: "
+                      f"{'一致 ✓' if result['hashMatch'] else '不一致 ✗' if result['hashMatch'] is False else '无声明/加密包'}")
+                icons = {"error": "✗", "warn": "⚠", "info": "ℹ"}
+                for f in result["structuralFindings"]:
+                    print(f"{icons[f['level']]} [{f['code']}] "
+                          f"{clean(f['message'])}")
+                print(f"{'✓ 完整性通过' if result['ok'] else '✗ 完整性未通过'}"
+                      f"（check 评分 {result['checkScore']}）")
+                print(f"下一步: {result['next']}")
+            return 0 if result["ok"] else 1
+
+        if args.cmd == "doctor":
+            result = doctor()
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                for c in result["checks"]:
+                    icon = "✓" if c["ok"] else "ℹ" if c.get("optional") else "✗"
+                    print(f"{icon} {c['name']}: {clean(c['detail'])}")
             return 0 if result["ok"] else 1
 
         if args.cmd == "qr":

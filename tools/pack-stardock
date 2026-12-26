@@ -528,6 +528,13 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
         manifest = parse_manifest(f.read(MAX_MANIFEST_BYTES + 1))
     out = out or (os.path.basename(os.path.abspath(folder)) + ".stardock")
     out_abs = os.path.abspath(out)
+    # 派生/显式输出都不跟随符号链接（ZipFile("w") 会截断链接目标文件）
+    if os.path.islink(out_abs) or os.path.isdir(out_abs):
+        print(f"✗ 输出路径是符号链接或目录，已拒绝写入: {clean(out)}")
+        return 1
+    if not os.path.isdir(os.path.dirname(out_abs)):
+        print(f"✗ 输出目录不存在: {clean(os.path.dirname(out_abs))}")
+        return 1
     names, sizes, total = [], {}, 0
     for root, dirs, files in os.walk(folder):
         rel_root = os.path.relpath(root, folder)
@@ -705,8 +712,14 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
             print("✗", e)
         return 1
     encrypted_set = set(manifest.get("encryption", {}).get("encryptedFiles", []))
+    # 先写同目录临时文件再原子替换：打包失败不截断/删除用户原有包
+    import tempfile as _tempfile
+    _fd, out_tmp = _tempfile.mkstemp(
+        prefix=".stardock-pack-", dir=os.path.dirname(out_abs),
+        suffix=".tmp")
+    os.close(_fd)
     try:
-        with zipfile.ZipFile(out, "w") as z:
+        with zipfile.ZipFile(out_tmp, "w") as z:
             for n in sorted(names):
                 info = zipfile.ZipInfo(n, time.localtime()[:6])
                 # 密文已逐块压缩过、已压缩媒体 deflate 无收益：
@@ -736,12 +749,17 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
                         raise ValueError(
                             f"打包期间文件大小变化，已中止: {clean(n)}")
     except BaseException:
-        # 半成品包绝不留在原地冒充成品
+        # 半成品绝不留在原地冒充成品；原有包保持不动
         try:
-            os.unlink(out)
+            os.unlink(out_tmp)
         except OSError:
             pass
         raise
+    if os.path.islink(out_abs):
+        os.unlink(out_tmp)
+        print(f"✗ 输出路径是符号链接，已拒绝写入: {clean(out)}")
+        return 1
+    os.replace(out_tmp, out_abs)
     print(f"✓ 已打包 {clean(out)}（{os.path.getsize(out)} 字节，{len(names)} 个文件）")
     if encrypt:
         license_secret, distribution_id, binding_type, fingerprint_hash = \

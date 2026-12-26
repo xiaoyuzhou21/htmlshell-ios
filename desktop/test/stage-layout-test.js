@@ -21,6 +21,7 @@ const path = require('path');
 const vm = require('vm');
 const shared = require('../shared.js');
 const perfCore = require('../perf-core.js');
+const workspaceCore = require('../workspace-core.js');
 
 const ROOT = path.join(__dirname, '..');
 let passed = 0;
@@ -293,6 +294,7 @@ const rafQueue = [];
 const windowObj = {
   StarDockShared: shared,
   StarDockPerfCore: perfCore,
+  StarDockWorkspace: workspaceCore,
   stardock: api,
   addEventListener: () => {}
 };

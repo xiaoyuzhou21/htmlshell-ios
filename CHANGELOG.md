@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.20.0 — 桌面端能力升级 + MCP/Skill 全面提升 (iOS 3.20.0 + Android 1.18.0 + 桌面 1.12.0)
+
+- 桌面工作区：配置库搜索（名称/入口/来源/权限/加密，空格 AND）/排序/状态筛选、多选批量操作（快照/完整备份/清除存储/删除，逐项汇总）、可选启动恢复上次工作区（默认关，冷启动主界面口径不变）
+- 桌面开发者面板四页签（控制台/存储/性能/快捷键）：存储诊断只计 Cookie 数量不回显值、性能页显示生效档与进程 CPU/内存；原生应用菜单 + 12 个快捷键（⌘K 搜索、⌘O 导入、⌘J 控制台等，Win 对应 Ctrl）
+- MCP 13→17 工具：新增 inspect/diff/verify/preview_stop，Resources（spec 摘要）与 Prompts（create-app/fix-from-check/remix）；schema 驱动参数校验（非法参数 -32602）、协议版本协商、单条消息 1MB 上限
+- CLI 14→18 子命令：新增 inspect/diff/verify/doctor（均支持 --json），pack 新增 --json，preview/loop 参数范围校验
+- 工具链安全收紧：派生输出落允许根目录内、拒跟随符号链接写入、安全解压（条目/总量/压缩比封顶）、扫描硬上限、feedback 截断脱敏面收窄
+- 桌面 Skill 与桌面指南/MCP 文档全面对齐 v3.20：五管线、性能三档温控、完整备份、API v2、MCP 接入三步与排障
+- 公开上传与投稿审核通道关闭展示的口径不变，精选内容仅通过官方渠道发布；源码开放（source-available）非商业许可不变
+- 未验证：桌面原生菜单/快捷键真机手感、批量导出与诊断扫描真实数据耗时待实测；移动端本版仅版本号同步
+
 ## v3.19.0 — 先进内核架构：模块化五管线 (iOS 3.19.0 + Android 1.17.0 + 桌面 1.11.0)
 
 - 内核模块化五管线（渲染 / 存储 / 网络 / 权限 / 工具链，架构说明见 docs/architecture.md，中英双版）：四端（iOS/Android/桌面/PWA）纯逻辑核心下沉为可单测模块——iOS `HSPermissionCore.h` 纯 C 权限核心 + 性能核心扩展，Android `KernelCache`/`IoCoalescer` 与权限/本地站点管线重构，桌面/PWA 同份 `permission-cache.js`/`storage-core.js`（逐字一致断言），本地站点服务缓存化；跨端一致性契约（逐字一致 / 同语义移植 / 字节级规范）写入架构文档并纳入文档一致性检查

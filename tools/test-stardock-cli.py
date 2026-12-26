@@ -6,7 +6,8 @@
 
 运行: python3 tools/test-stardock-cli.py [-v]
 覆盖: 权限推断 / manifest 生成 / 自动检查（兼容/体积/安全）/ 打包闭环 /
-二维码与桌面实现逐格比对 / 一次性预览服务 / 分享链接 / MCP 协议。
+二维码与桌面实现逐格比对 / 一次性预览服务 / 分享链接 / MCP 协议 /
+inspect-diff-verify-doctor / 资源上限与符号链接派生路径防护。
 """
 import importlib.machinery
 import importlib.util
@@ -357,11 +358,13 @@ class CliSmokeTest(unittest.TestCase):
 
 
 class McpTest(unittest.TestCase):
-    def rpc(self, messages, cwd):
+    def rpc(self, messages, cwd, env=None):
         proc = subprocess.run(
             [sys.executable, os.path.join(HERE, "stardock-mcp")],
-            input="\n".join(json.dumps(m) for m in messages) + "\n",
-            capture_output=True, text=True, cwd=cwd, timeout=30)
+            input="\n".join(json.dumps(m) if not isinstance(m, str) else m
+                             for m in messages) + "\n",
+            capture_output=True, text=True, cwd=cwd, timeout=30,
+            env={**os.environ, **(env or {})})
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return [json.loads(line) for line in proc.stdout.splitlines() if line]
 
@@ -387,13 +390,132 @@ class McpTest(unittest.TestCase):
             self.assertEqual(replies[0]["result"]["serverInfo"]["name"],
                              "stardock-mcp")
             tool_names = {t["name"] for t in replies[1]["result"]["tools"]}
-            self.assertEqual(len(tool_names), 13)
+            self.assertEqual(len(tool_names), 17)
+            self.assertTrue({"stardock_inspect", "stardock_diff",
+                             "stardock_verify", "stardock_preview_stop"}
+                            <= tool_names)
             self.assertFalse(replies[2]["result"]["isError"])
             self.assertIn("score", replies[2]["result"]["structuredContent"])
-            # 路径白名单外拒绝；preview 未显式确认局域网暴露拒绝
+            # 路径白名单外拒绝（工具错误 isError）
             self.assertTrue(replies[3]["result"]["isError"])
-            self.assertTrue(replies[4]["result"]["isError"])
+            # preview 未显式确认局域网暴露：必填参数缺失回 -32602
+            self.assertEqual(replies[4]["error"]["code"], -32602)
+            self.assertIn("confirmLanExposure", replies[4]["error"]["message"])
 
+    def test_validation_resources_prompts_and_new_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            replies = self.rpc([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "stardock_check",
+                            "arguments": {"path": folder, "bogus": 1}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "stardock_check",
+                            "arguments": {"path": 123}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "stardock_nope", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "resources/list"},
+                {"jsonrpc": "2.0", "id": 5, "method": "resources/read",
+                 "params": {"uri": "stardock://spec/workflow"}},
+                {"jsonrpc": "2.0", "id": 6, "method": "resources/read",
+                 "params": {"uri": "stardock://spec/nope"}},
+                {"jsonrpc": "2.0", "id": 7, "method": "prompts/list"},
+                {"jsonrpc": "2.0", "id": 8, "method": "prompts/get",
+                 "params": {"name": "stardock-create-app",
+                            "arguments": {"idea": "记账本"}}},
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                 "params": {"name": "stardock_inspect",
+                            "arguments": {"path": folder}}},
+                "not-json{{{",
+                {"jsonrpc": "2.0", "id": 10, "method": "nope/method"},
+            ], cwd=tmp)
+            self.assertEqual([r["error"]["code"] for r in replies[:3]],
+                             [-32602, -32602, -32602])
+            self.assertEqual(len(replies[3]["result"]["resources"]), 3)
+            self.assertIn("stardock_check",
+                          replies[4]["result"]["contents"][0]["text"])
+            self.assertEqual(replies[5]["error"]["code"], -32002)
+            self.assertEqual(len(replies[6]["result"]["prompts"]), 3)
+            self.assertIn("记账本", replies[7]["result"]["messages"][0]
+                          ["content"]["text"])
+            self.assertFalse(replies[8]["result"]["isError"])
+            self.assertEqual(replies[8]["result"]["structuredContent"]
+                             ["kind"], "folder")
+            self.assertEqual(replies[9]["error"]["code"], -32700)
+            self.assertEqual(replies[10]["error"]["code"], -32601)
+
+    def test_default_pack_out_stays_in_roots_and_preview_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            # server cwd 在根目录外、根目录只含 tmp：派生 out 必须落源旁
+            replies = self.rpc([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "stardock_pack",
+                            "arguments": {"path": folder}}},
+            ], cwd=ROOT, env={"STARDOCK_MCP_ROOTS": tmp})
+            result = replies[0]["result"]["structuredContent"]
+            self.assertTrue(result["package"].startswith(tmp), result)
+            self.assertTrue(os.path.isfile(result["package"]))
+            replies = self.rpc([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "stardock_preview",
+                            "arguments": {"path": result["package"],
+                                          "confirmLanExposure": True,
+                                          "ttlSeconds": 60}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "stardock_verify",
+                            "arguments": {"path": result["package"]}}},
+            ], cwd=tmp)
+            preview = replies[0]["result"]["structuredContent"]
+            self.assertIn("previewId", preview)
+            self.assertTrue(replies[1]["result"]["structuredContent"]["ok"])
+            # 新进程里 previewId 不存在：stop 给人话错误而非崩溃
+            replies = self.rpc([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "stardock_preview_stop",
+                            "arguments": {"previewId": preview["previewId"]}}},
+            ], cwd=tmp)
+            self.assertTrue(replies[0]["result"]["isError"])
+
+
+
+class McpPreviewRegistryTest(unittest.TestCase):
+    def test_preview_stop_same_process_and_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            old_env = os.environ.get("STARDOCK_MCP_ROOTS")
+            os.environ["STARDOCK_MCP_ROOTS"] = tmp
+            try:
+                loader = importlib.machinery.SourceFileLoader(
+                    "stardock_mcp_test", os.path.join(HERE, "stardock-mcp"))
+                spec = importlib.util.spec_from_loader(
+                    "stardock_mcp_test", loader)
+                mcp = importlib.util.module_from_spec(spec)
+                loader.exec_module(mcp)
+            finally:
+                if old_env is None:
+                    os.environ.pop("STARDOCK_MCP_ROOTS", None)
+                else:
+                    os.environ["STARDOCK_MCP_ROOTS"] = old_env
+            ids = []
+            try:
+                for _ in range(mcp.MAX_PREVIEWS):
+                    result = mcp.call_tool("stardock_preview", {
+                        "path": folder, "confirmLanExposure": True,
+                        "ttlSeconds": 60})
+                    ids.append(result["previewId"])
+                with self.assertRaises(ValueError):
+                    mcp.call_tool("stardock_preview", {
+                        "path": folder, "confirmLanExposure": True,
+                        "ttlSeconds": 60})
+                stopped = mcp.call_tool(
+                    "stardock_preview_stop", {"previewId": ids[0]})
+                self.assertEqual(stopped["active"], mcp.MAX_PREVIEWS - 1)
+                stopped = mcp.call_tool(
+                    "stardock_preview_stop", {"all": True})
+                self.assertEqual(stopped["active"], 0)
+            finally:
+                mcp.call_tool("stardock_preview_stop", {"all": True})
 
 
 class AiLoopClosureTest(unittest.TestCase):
@@ -492,6 +614,207 @@ class AiLoopClosureTest(unittest.TestCase):
             with zipfile.ZipFile(fb["out"]) as z:
                 self.assertIn("PROMPT-FOR-AI.md", z.namelist())
                 self.assertIn("logs/0-app.log", z.namelist())
+
+
+class InspectDiffVerifyDoctorTest(unittest.TestCase):
+    def test_inspect_diff_verify_doctor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            info = cli.inspect_project(folder)
+            self.assertEqual(info["kind"], "folder")
+            self.assertEqual(info["entry"], "index.html")
+            self.assertEqual(info["inferredPermissions"], ["lan", "storage"])
+            out1 = os.path.join(tmp, "v1.stardock")
+            with redirect_stdout(io.StringIO()):
+                cli.pack_project(folder, out=out1, author="小明")
+            ver = cli.verify_package(out1)
+            self.assertTrue(ver["ok"], ver)
+            self.assertTrue(ver["hashMatch"])
+            # 改版：加文件 + 改入口，未递增版本时 diff 应提醒
+            make_project(tmp, GOOD_HTML + "<!-- v2 -->",
+                         extra={"new.txt": "hi"})
+            out2 = os.path.join(tmp, "v2.stardock")
+            with redirect_stdout(io.StringIO()):
+                cli.pack_project(folder, out=out2, author="小明")
+            diff = cli.diff_projects(out1, out2)
+            self.assertFalse(diff["identical"])
+            self.assertIn("new.txt", diff["added"])
+            self.assertTrue(any(c["path"] == "index.html"
+                                for c in diff["changed"]))
+            self.assertFalse(diff["versionBumped"])
+            self.assertIn("版本号", diff["next"])
+            same = cli.diff_projects(out1, out1)
+            self.assertTrue(same["identical"])
+            doc = cli.doctor()
+            self.assertIn("checks", doc)
+            self.assertEqual(doc["limits"]["maxEntries"], cli.MAX_ENTRIES)
+            with self.assertRaises(ValueError):
+                cli.verify_package(folder)
+
+    def test_cli_new_subcommands_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            for args in (["inspect", folder, "--json"],
+                         ["doctor", "--json"],
+                         ["diff", folder, folder, "--json"]):
+                proc = subprocess.run(
+                    [sys.executable, os.path.join(HERE, "stardock-cli"), *args],
+                    capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                json.loads(proc.stdout)
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "stardock-cli"),
+                 "preview", folder, "--ttl", "5"],
+                capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 2)  # argparse 范围校验
+            self.assertIn("ttl", proc.stderr)
+
+
+class ResourceLimitTest(unittest.TestCase):
+    def test_scan_budget_is_hard_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, extra={
+                f"f{i}.js": "x" * 5000 for i in range(10)})
+            old = cli.MAX_SCAN_TOTAL
+            cli.MAX_SCAN_TOTAL = 8000
+            try:
+                proj = cli.load_project(folder)
+            finally:
+                cli.MAX_SCAN_TOTAL = old
+            stored = sum(len(t) for pth, t in proj.texts.items()
+                         if pth != "manifest.json")
+            self.assertLessEqual(stored, 8000)
+            self.assertTrue(proj.truncated)
+
+    @unittest.skipUnless(hasattr(os, "symlink"), "需要符号链接")
+    def test_symlink_dir_reported_and_derived_writes_refuse_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = os.path.join(tmp, "outside")
+            os.makedirs(outside)
+            with open(os.path.join(outside, "secret.txt"), "w") as f:
+                f.write("x")
+            folder = make_project(tmp)
+            os.symlink(outside, os.path.join(folder, "linked"))
+            proj = cli.load_project(folder)
+            self.assertIn("linked/", proj.symlinks)
+            report = cli.check_project(proj)
+            self.assertIn("path-symlink",
+                          {f["code"] for f in report["findings"]})
+            # manifest 派生写不跟随链接
+            target = os.path.join(tmp, "target.json")
+            with open(target, "w") as f:
+                f.write("original")
+            link = os.path.join(folder, "manifest.json")
+            os.symlink(target, link)
+            with self.assertRaises(ValueError):
+                cli.write_bytes_no_follow(link, b"pwned")
+            with open(target) as f:
+                self.assertEqual(f.read(), "original")
+            # pack 输出是链接也拒绝
+            out_link = os.path.join(tmp, "out.stardock")
+            os.symlink(target, out_link)
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    cli.pack_project(folder, out=out_link)
+            with open(target) as f:
+                self.assertEqual(f.read(), "original")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "需要 mkfifo")
+    def test_fifo_is_special_not_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            os.mkfifo(os.path.join(folder, "pipe.html"))
+            proj = cli.load_project(folder)  # 不应阻塞
+            self.assertIn("pipe.html", proj.special)
+
+    def test_zip_symlink_entry_fork_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            out = os.path.join(tmp, "a.stardock")
+            with redirect_stdout(io.StringIO()):
+                cli.pack_project(folder, out=out)
+            evil = os.path.join(tmp, "evil.stardock")
+            with zipfile.ZipFile(out) as zin, \
+                    zipfile.ZipFile(evil, "w") as zout:
+                for item in zin.infolist():
+                    zout.writestr(item.filename, zin.read(item.filename))
+                info = zipfile.ZipInfo("link")
+                info.external_attr = 0o120777 << 16
+                zout.writestr(info, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                cli.fork_package(evil, os.path.join(tmp, "work"))
+            self.assertFalse(os.path.lexists(os.path.join(tmp, "work", "link")))
+
+    def test_feedback_log_truncated_and_caps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            log = os.path.join(tmp, "big.log")
+            with open(log, "wb") as f:
+                f.write(b"x" * (cli.MAX_FEEDBACK_LOG_BYTES + 1000))
+            fb = cli.make_feedback_bundle(
+                folder, out=os.path.join(tmp, "fb.zip"), logs=[log])
+            with zipfile.ZipFile(fb["out"]) as z:
+                data = z.read("logs/0-big.log")
+            self.assertIn("截断".encode(), data[:80])
+            self.assertLess(len(data), cli.MAX_FEEDBACK_LOG_BYTES + 200)
+            with self.assertRaises(ValueError):
+                cli.make_feedback_bundle(
+                    folder, out=os.path.join(tmp, "fb2.zip"),
+                    logs=[log] * (cli.MAX_FEEDBACK_FILES + 1))
+
+    def test_screenshot_png_bomb_and_share_userinfo(self):
+        import struct
+        import zlib
+        with tempfile.TemporaryDirectory() as tmp:
+            def chunk(typ, data):
+                return (struct.pack(">I", len(data)) + typ + data
+                        + struct.pack(">I", zlib.crc32(typ + data)
+                                      & 0xffffffff))
+            png = (b"\x89PNG\r\n\x1a\n"
+                   + chunk(b"IHDR", struct.pack(">IIBBBBB", 100000, 100000,
+                                                 8, 2, 0, 0, 0))
+                   + chunk(b"IDAT", zlib.compress(b"\x00" * 100))
+                   + chunk(b"IEND", b""))
+            shot = os.path.join(tmp, "bomb.png")
+            with open(shot, "wb") as f:
+                f.write(png)
+            with self.assertRaises(ValueError):
+                cli.infer_screenshot(shot)
+        with self.assertRaises(ValueError):
+            cli.build_share_link(
+                url="https://user:pass@example.com/app.stardock")
+        with self.assertRaises(ValueError):
+            cli.build_share_link(pick_id="../etc")
+
+    def test_manifest_field_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            proj = cli.load_project(folder)
+            for kw in ({"version": "v1; rm"}, {"app_id": "../evil"},
+                       {"author": "a" * 81}, {"name": "x\x01y"}):
+                with self.assertRaises(ValueError, msg=str(kw)):
+                    cli.build_manifest(proj, **kw)
+            bad = make_project(tmp, manifest={
+                "formatVersion": 1, "name": "x", "permissions": "camera"})
+            with self.assertRaises(ValueError):
+                cli.build_manifest(cli.load_project(bad))
+
+    def test_preview_validation_and_huge_range(self):
+        for kw in ({"ttl": 0}, {"ttl": "60"}, {"port": 70000},
+                   {"host": "a b"}):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                cli.PreviewServer(b"x", "n", **kw)
+        server = cli.PreviewServer(b"hello" * 10, "n",
+                                   host="127.0.0.1", ttl=60).start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{server.port}/d/{server.token}",
+                headers={"Range": "bytes=" + "9" * 40 + "-"})
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)  # 畸形 Range 不崩、整包给
+                self.assertEqual(len(resp.read()), 50)
+        finally:
+            server.shutdown()
 
 
 if __name__ == "__main__":

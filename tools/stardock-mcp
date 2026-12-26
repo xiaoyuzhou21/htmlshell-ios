@@ -5,15 +5,21 @@
 """stardock-mcp — 星坞 MCP server 雏形（stdio / JSON-RPC 2.0，零依赖）。
 
 让支持 MCP 的 AI 客户端（桌面编程助手等）直接调用星坞闭环能力：
-推断权限、生成 manifest、自动检查、打包、分享链接、局域网扫码预览。
+项目摘要、推断权限、生成 manifest、自动检查、打包、两版差异、
+完整性验证、分享链接、局域网扫码预览（含取消）、反馈包。
+另暴露只读 Resources（工作流/权限/安全规范摘要）与 Prompts 模板。
 星坞不内置 AI：本 server 只暴露本地工具，不调用任何模型、不上传数据。
 
 安全边界（见 docs/mcp.md）:
 - 仅 stdio 本地进程，不监听网络端口；preview 工具是唯一例外，
   须显式传 confirmLanExposure=true，且为一次性 token + TTL。
 - 所有路径必须位于允许根目录内：环境变量 STARDOCK_MCP_ROOTS
-  （os.pathsep 分隔），未设时默认为启动时工作目录。
-- 不执行 shell、不 eval 内容；pack 输出同样受根目录约束。
+  （os.pathsep 分隔），未设时默认为启动时工作目录。未显式给 out 时
+  派生输出落在源路径旁（仍在根目录内），绝不落到 server 的 cwd。
+- 输出路径是符号链接一律拒绝跟随写入；manifest 写入原子且不跟随链接。
+- 入参按工具 schema 严格校验（类型/必填/枚举/长度/未知字段），
+  非法参数回 JSON-RPC -32602，工具执行失败回 isError。
+- 不执行 shell、不 eval 内容；preview 并发封顶且可 stardock_preview_stop。
 
 用法: stardock-mcp            # 由 MCP 客户端以子进程方式启动
 协议与工具清单: docs/mcp.md
@@ -22,12 +28,16 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import secrets
 import sys
 import time
 
 SERVER_NAME = "stardock-mcp"
-SERVER_VERSION = "0.2.0"
+SERVER_VERSION = "0.3.0"
 DEFAULT_PROTOCOL = "2025-03-26"
+SUPPORTED_PROTOCOLS = ("2025-03-26", "2024-11-05", "2025-06-18")
+MAX_LINE_BYTES = 1024 * 1024     # 单条 JSON-RPC 消息上限
+MAX_PREVIEWS = 4                 # 并发预览端口上限
 
 _here = os.path.dirname(os.path.realpath(__file__))
 _loader = importlib.machinery.SourceFileLoader(
@@ -36,16 +46,35 @@ _spec = importlib.util.spec_from_loader("stardock_cli", _loader)
 cli = importlib.util.module_from_spec(_spec)
 _loader.exec_module(cli)
 
-ROOTS = [os.path.realpath(p) for p in
-         os.environ.get("STARDOCK_MCP_ROOTS", os.getcwd()).split(os.pathsep)
-         if p.strip()]
-_preview_servers = []
+def _load_roots():
+    roots = []
+    for raw in os.environ.get(
+            "STARDOCK_MCP_ROOTS", os.getcwd()).split(os.pathsep):
+        if not raw.strip():
+            continue
+        root = os.path.realpath(raw.strip())
+        if not os.path.isdir(root):
+            print(f"stardock-mcp: 忽略不存在的允许根目录: {raw}",
+                  file=sys.stderr)
+            continue
+        if root == os.path.abspath(os.sep):
+            print("stardock-mcp: 警告：允许根目录是文件系统根，"
+                  "路径白名单形同虚设", file=sys.stderr)
+        if root not in roots:
+            roots.append(root)
+    return roots
+
+
+ROOTS = _load_roots()
+_previews = {}                   # previewId -> PreviewServer
 
 
 def guard_path(path, must_exist=True):
     """路径必须落在允许根目录内，防 MCP 客户端被提示注入读任意文件。"""
     if not isinstance(path, str) or not path:
         raise ValueError("path 必须是字符串")
+    if "\x00" in path or len(path) > 4096:
+        raise ValueError("path 非法（过长或含 NUL）")
     resolved = os.path.realpath(path)
     if not any(resolved == root or resolved.startswith(root + os.sep)
                for root in ROOTS):
@@ -53,8 +82,47 @@ def guard_path(path, must_exist=True):
             f"路径不在允许根目录内: {path}（允许: {', '.join(ROOTS)}；"
             "用 STARDOCK_MCP_ROOTS 扩展）")
     if must_exist and not os.path.exists(resolved):
-        raise ValueError(f"路径不存在: {path}")
+        raise ValueError(f"路径不存在: {path}（相对路径以 server 启动"
+                         "目录为基准，建议传绝对路径）")
     return resolved
+
+
+def guard_output(path, suffixes):
+    """输出路径：根目录内 + 父目录存在 + 不是目录 + 末级不是符号链接
+    （链接即使指向根目录内也拒绝，避免写穿到调用方没指明的文件）。"""
+    if isinstance(path, str) and os.path.islink(path):
+        raise ValueError(f"输出路径是符号链接，已拒绝跟随写入: {path}")
+    resolved = guard_path(path, must_exist=False)
+    if os.path.isdir(resolved):
+        raise ValueError(f"输出路径是目录，不是文件: {path}")
+    parent = os.path.dirname(resolved)
+    if not os.path.isdir(parent):
+        raise ValueError(f"输出目录不存在: {parent}（先创建，或换 out 路径）")
+    if suffixes and not resolved.lower().endswith(suffixes):
+        raise ValueError(f"out 须以 {'/'.join(suffixes)} 结尾: {path}")
+    return resolved
+
+
+def default_output(source_resolved, suffix):
+    """未给 out 时的派生输出：源路径旁、同名换后缀（根目录内）。
+    旧实现落到 server cwd，可能逃出允许根目录。"""
+    stem = os.path.splitext(os.path.basename(
+        source_resolved.rstrip(os.sep)))[0] or "stardock-app"
+    parent = os.path.dirname(source_resolved.rstrip(os.sep))
+    candidate = os.path.join(parent, stem + suffix)
+    if candidate == source_resolved:
+        candidate = os.path.join(parent, stem + "-new" + suffix)
+    return guard_output(candidate, (suffix,))
+
+
+def _prune_previews():
+    for pid, server in list(_previews.items()):
+        if server.used or time.time() > server.expires_at:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            del _previews[pid]
 
 
 TOOLS = [
@@ -121,7 +189,9 @@ TOOLS = [
         "description": "局域网一次性扫码预览：起临时 HTTP 服务并返回 "
                        "stardock://import 深链与终端二维码文本，手机扫码后"
                        "在星坞内确认导入。明文传输，仅可信 Wi-Fi；"
-                       "须 confirmLanExposure=true 显式确认暴露局域网端口。",
+                       "须 confirmLanExposure=true 显式确认暴露局域网端口。"
+                       "返回 previewId，可用 stardock_preview_stop 提前取消；"
+                       "并发上限 4 个。",
         "inputSchema": {"type": "object",
                         "required": ["path", "confirmLanExposure"],
                         "properties": {
@@ -181,9 +251,11 @@ TOOLS = [
                        "给 AI 的修复提示打成 zip，用户发回 AI 整份修复。",
         "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"}, "out": {"type": "string"},
-            "logs": {"type": "array", "items": {"type": "string"}},
-            "screenshots": {"type": "array", "items": {"type": "string"}},
-            "note": {"type": "string"}}},
+            "logs": {"type": "array", "maxItems": 20,
+                     "items": {"type": "string", "maxLength": 4096}},
+            "screenshots": {"type": "array", "maxItems": 20,
+                            "items": {"type": "string", "maxLength": 4096}},
+            "note": {"type": "string", "maxLength": 5000}}},
         "annotations": {"readOnlyHint": False},
     },
     {
@@ -197,7 +269,201 @@ TOOLS = [
             "url": {"type": "string"}, "forkOf": {"type": "string"}}},
         "annotations": {"readOnlyHint": False},
     },
+    {
+        "name": "stardock_inspect",
+        "description": "项目/包摘要：结构/manifest/声明与推断权限/体积分布/"
+                       "最大文件/来源链，不做全量检查。AI 先 inspect 摸清"
+                       "现状，再决定 check/pack。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_diff",
+        "description": "两版差异：文件增/删/改（内容哈希）/manifest 关键字段/"
+                       "权限增减/版本号是否递增。改版后确认只改了该改的。",
+        "inputSchema": {"type": "object",
+                        "required": ["oldPath", "newPath"], "properties": {
+                            "oldPath": {"type": "string"},
+                            "newPath": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_verify",
+        "description": "包完整性验证：结构/manifest/溯源哈希复算是否一致。"
+                       "全量兼容安全扫描用 stardock_check。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}}},
+        "annotations": {"readOnlyHint": True},
+    },
+    {
+        "name": "stardock_preview_stop",
+        "description": "提前取消局域网预览端口：传 previewId 停单个，"
+                       "或 all=true 停全部。下载完成/过期也会自动失效。",
+        "inputSchema": {"type": "object", "properties": {
+            "previewId": {"type": "string", "maxLength": 64},
+            "all": {"type": "boolean"}}},
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+    },
 ]
+
+# schema 统一收紧：未知字段拒绝、字符串默认限长（校验层据此执行）
+for _tool in TOOLS:
+    _schema = _tool["inputSchema"]
+    _schema["additionalProperties"] = False
+    for _key, _prop in _schema.get("properties", {}).items():
+        if _prop.get("type") == "string":
+            _prop.setdefault("maxLength", {
+                "name": 60, "author": 80, "description": 500, "desc": 500,
+                "version": 32, "id": 128, "url": 2048, "lang": 8,
+            }.get(_key, 4096))
+_TOOLS_BY_NAME = {t["name"]: t for t in TOOLS}
+
+
+class InvalidParams(ValueError):
+    """入参不合 schema：回 JSON-RPC -32602（区别于工具执行失败）。"""
+
+
+def validate_args(name, args):
+    tool = _TOOLS_BY_NAME.get(name)
+    if tool is None:
+        raise InvalidParams(
+            f"未知工具: {name}（可用: {', '.join(sorted(_TOOLS_BY_NAME))}）")
+    if not isinstance(args, dict):
+        raise InvalidParams("arguments 必须是对象")
+    schema = tool["inputSchema"]
+    props = schema.get("properties", {})
+    unknown = sorted(set(args) - set(props))
+    if unknown:
+        raise InvalidParams(f"{name} 未知参数: {', '.join(unknown)}")
+    for req in schema.get("required", []):
+        if req not in args or args[req] is None:
+            raise InvalidParams(f"{name} 缺少必填参数: {req}")
+    for key, value in args.items():
+        if value is None:
+            continue
+        spec = props[key]
+        kind = spec.get("type")
+        if kind == "string":
+            if not isinstance(value, str):
+                raise InvalidParams(f"{name}.{key} 必须是字符串")
+            if key in schema.get("required", []) and not value.strip():
+                raise InvalidParams(f"{name}.{key} 不能为空")
+            if len(value) > spec.get("maxLength", 4096):
+                raise InvalidParams(
+                    f"{name}.{key} 超过 {spec.get('maxLength', 4096)} 字符")
+            if "enum" in spec and value not in spec["enum"]:
+                raise InvalidParams(
+                    f"{name}.{key} 必须是 {'/'.join(spec['enum'])} 之一")
+        elif kind == "boolean":
+            if not isinstance(value, bool):
+                raise InvalidParams(f"{name}.{key} 必须是布尔值")
+        elif kind == "integer":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise InvalidParams(f"{name}.{key} 必须是整数")
+            if "minimum" in spec and value < spec["minimum"]:
+                raise InvalidParams(f"{name}.{key} 须 ≥{spec['minimum']}")
+            if "maximum" in spec and value > spec["maximum"]:
+                raise InvalidParams(f"{name}.{key} 须 ≤{spec['maximum']}")
+        elif kind == "array":
+            if not isinstance(value, list):
+                raise InvalidParams(f"{name}.{key} 必须是数组")
+            if len(value) > spec.get("maxItems", 100):
+                raise InvalidParams(
+                    f"{name}.{key} 最多 {spec.get('maxItems', 100)} 项")
+            item_spec = spec.get("items", {})
+            for i, item in enumerate(value):
+                if item_spec.get("type") == "string" and (
+                        not isinstance(item, str) or not item
+                        or len(item) > item_spec.get("maxLength", 4096)):
+                    raise InvalidParams(
+                        f"{name}.{key}[{i}] 必须是非空字符串")
+    return args
+
+
+# ------------------------------------------------------------ Resources
+# 静态规范摘要（不读磁盘文件，无派生路径面）：AI 按需拉取，不必塞上下文。
+RESOURCES = {
+    "stardock://spec/workflow": {
+        "name": "星坞 AI 创作闭环工作流",
+        "description": "inspect→check→pack→preview→share 标准流程",
+        "mimeType": "text/plain",
+        "text": "1) stardock_inspect 摸清项目结构与权限；"
+                "2) stardock_check 修复全部 error（findings[].code/file/line "
+                "即修复清单）；3) stardock_pack 打包（author/id 不编造，"
+                "须用户显式给）；4) stardock_preview 扫码真机验收"
+                "（须用户确认局域网暴露）；5) 改版后 stardock_diff 确认"
+                "差异与版本号递增，stardock_verify 验完整性；"
+                "6) stardock_share_link 分享。真机反馈用 stardock_feedback "
+                "整包回传修复。星坞不内置 AI。",
+    },
+    "stardock://spec/permissions": {
+        "name": "星坞权限模型摘要",
+        "description": "九项权限与最小权限原则",
+        "mimeType": "text/plain",
+        "text": "权限: network 联网 / lan 局域网联机 / storage 本地存储 / "
+                "camera 相机 / microphone 麦克风 / location 定位 / "
+                "clipboard 剪贴板 / downloads 下载 / notifications 通知。"
+                "未声明内容仅 network+storage 基线，敏感权限默认拒绝。"
+                "用 stardock_infer_permissions 推断并附证据，声明集取"
+                "最小够用；敏感权限与联网并存时须能解释数据去向。",
+    },
+    "stardock://spec/safety": {
+        "name": "MCP 安全边界摘要",
+        "description": "路径白名单/预览确认/资源上限",
+        "mimeType": "text/plain",
+        "text": "所有路径须在 STARDOCK_MCP_ROOTS 允许根目录内；输出不跟随"
+                "符号链接；preview 是唯一开局域网端口的工具，须显式确认、"
+                "一次性 token、TTL 封顶、可提前取消；单文件扫描 ≤2MB、"
+                "总量 ≤32MB、条目 ≤10000、包 ≤200MB。工具不执行 shell、"
+                "不 eval 包内代码、不上传数据。",
+    },
+}
+
+PROMPTS = [
+    {"name": "stardock-create-app",
+     "description": "一句话做星坞应用：生成代码后走完检查/打包/预览闭环",
+     "arguments": [{"name": "idea", "description": "想做的应用一句话",
+                    "required": True}]},
+    {"name": "stardock-fix-from-check",
+     "description": "按 stardock_check 报告整份修复并重打包",
+     "arguments": [{"name": "report", "description": "check 报告 JSON/摘要",
+                    "required": False}]},
+    {"name": "stardock-remix",
+     "description": "Fork 已有 .stardock 做二创并保留来源链",
+     "arguments": [{"name": "change", "description": "想改什么",
+                    "required": True}]},
+]
+
+
+def get_prompt(name, args):
+    args = args or {}
+    if not isinstance(args, dict) or any(
+            not isinstance(v, str) or len(v) > 4000
+            for v in args.values()):
+        raise InvalidParams("prompt arguments 必须是 ≤4000 字符的字符串对象")
+    if name == "stardock-create-app":
+        if not args.get("idea"):
+            raise InvalidParams("stardock-create-app 缺少必填参数: idea")
+        text = (f"做一个星坞应用：{args['idea']}\n"
+                "要求：单文件夹静态 HTML（index.html 入口、viewport-fit=cover、"
+                "safe-area-inset 兜底、无外部依赖优先）；生成后依次调用 "
+                "stardock_check 修复全部 error、stardock_pack 打包、"
+                "stardock_preview 请用户扫码真机验收；author 不编造，先问用户。")
+    elif name == "stardock-fix-from-check":
+        text = ("按这份 stardock_check 报告整份修复项目（不要只发片段），"
+                "版本号递增，修复后重跑 check 清零 error 再 pack：\n"
+                + (args.get("report") or "（先对项目跑 stardock_check 取报告）"))
+    elif name == "stardock-remix":
+        if not args.get("change"):
+            raise InvalidParams("stardock-remix 缺少必填参数: change")
+        text = (f"Fork 父 .stardock 到空工作目录（stardock_fork 保留来源链），"
+                f"然后改：{args['change']}\n"
+                "改完 check→pack（自动带 parentSha256）→preview 验收。")
+    else:
+        raise InvalidParams(f"未知 prompt: {name}")
+    return {"description": name, "messages": [
+        {"role": "user", "content": {"type": "text", "text": text}}]}
 
 
 def call_tool(name, args):
@@ -218,17 +484,17 @@ def call_tool(name, args):
         if args.get("write"):
             if proj.kind != "folder":
                 raise ValueError("write=true 仅支持文件夹输入")
-            with open(os.path.join(path, "manifest.json"), "w",
-                      encoding="utf-8") as f:
-                json.dump(manifest, f, ensure_ascii=False, indent=2)
-                f.write("\n")
+            # 派生路径 manifest.json 是链接时拒绝跟随（原子写）
+            cli.write_bytes_no_follow(
+                os.path.join(path, "manifest.json"),
+                (json.dumps(manifest, ensure_ascii=False, indent=2)
+                 + "\n").encode("utf-8"))
             written = True
         return {"manifest": manifest, "notes": notes, "written": written}
     if name == "stardock_pack":
         path = guard_path(args["path"])
-        out = args.get("out")
-        if out:
-            out = guard_path(out, must_exist=False)
+        out = guard_output(args["out"], (".stardock",)) if args.get("out") \
+            else default_output(path, ".stardock")
         out_path, report = cli.pack_project(
             path, out=out, name=args.get("name"), author=args.get("author"),
             description=args.get("description"), version=args.get("version"),
@@ -255,14 +521,18 @@ def call_tool(name, args):
                 "preview 会在局域网明文暴露一次性下载端口（可信 Wi-Fi 专用），"
                 "须显式传 confirmLanExposure=true")
         path = guard_path(args["path"])
-        ttl = int(args.get("ttlSeconds") or 600)
-        ttl = max(30, min(ttl, 1800))
+        ttl = args.get("ttlSeconds") or 600
+        _prune_previews()
+        if len(_previews) >= MAX_PREVIEWS:
+            raise ValueError(
+                f"并发预览已达上限 {MAX_PREVIEWS} 个，先 stardock_preview_stop "
+                "取消旧的，或等过期/下载完成")
         data, pkg_name = cli.load_package_bytes(path)
-        if len(data) > cli.MAX_PACKAGE_BYTES:
-            raise ValueError("包超过 200MB 推送上限")
         server = cli.PreviewServer(data, pkg_name, ttl=ttl).start()
-        _preview_servers.append(server)
-        return {"name": pkg_name, "deepLink": server.qr_text,
+        preview_id = secrets.token_hex(6)
+        _previews[preview_id] = server
+        return {"previewId": preview_id, "name": pkg_name,
+                "deepLink": server.qr_text,
                 "qrTerminal": cli.qr_terminal(server.qr_text, color=False),
                 "expiresAt": int(server.expires_at),
                 "warning": "局域网明文传输，仅可信 Wi-Fi；链接一次性，"
@@ -274,67 +544,146 @@ def call_tool(name, args):
         return {"findings": cli.compat_api_scan(
             cli.load_project(guard_path(args["path"])))}
     if name == "stardock_import":
-        out = guard_path(args["out"], must_exist=False) \
-            if args.get("out") else None
-        return cli.import_project(guard_path(args["path"]), out=out,
-                                  name=args.get("name"),
+        path = guard_path(args["path"])
+        out = guard_output(args["out"], (".stardock",)) if args.get("out") \
+            else default_output(path, ".stardock")
+        return cli.import_project(path, out=out, name=args.get("name"),
                                   author=args.get("author"))
     if name == "stardock_fork":
-        return cli.fork_package(guard_path(args["path"]),
-                                guard_path(args["workdir"],
-                                           must_exist=False))
+        if os.path.islink(args["workdir"]):
+            raise ValueError("workdir 是符号链接，已拒绝（请给真实目录路径）")
+        workdir = guard_path(args["workdir"], must_exist=False)
+        if os.path.lexists(workdir) and not os.path.isdir(workdir):
+            raise ValueError(f"workdir 已存在且不是目录: {args['workdir']}")
+        if not os.path.isdir(os.path.dirname(workdir)):
+            raise ValueError("workdir 父目录不存在，先创建父目录")
+        return cli.fork_package(guard_path(args["path"]), workdir)
     if name == "stardock_lineage":
         return cli.package_lineage(guard_path(args["path"]))
     if name == "stardock_feedback":
-        out = guard_path(args["out"], must_exist=False) \
-            if args.get("out") else None
+        path = guard_path(args["path"])
+        out = guard_output(args["out"], (".zip",)) if args.get("out") \
+            else default_output(path, "-feedback.zip")
         return cli.make_feedback_bundle(
-            guard_path(args["path"]), out=out,
+            path, out=out,
             logs=[guard_path(p) for p in args.get("logs") or []],
             screenshots=[guard_path(p)
                          for p in args.get("screenshots") or []],
             note=args.get("note"))
     if name == "stardock_loop":
-        out = guard_path(args["out"], must_exist=False) \
-            if args.get("out") else None
+        path = guard_path(args["path"])
+        out = guard_output(args["out"], (".stardock",)) if args.get("out") \
+            else default_output(path, ".stardock")
         fork_of = guard_path(args["forkOf"]) if args.get("forkOf") else None
-        return cli.run_loop(guard_path(args["path"]), out=out,
+        return cli.run_loop(path, out=out,
                             name=args.get("name"),
                             author=args.get("author"),
                             share_url=args.get("url"), fork_of=fork_of)
-    raise ValueError(f"未知工具: {name}")
+    if name == "stardock_inspect":
+        return cli.inspect_project(guard_path(args["path"]))
+    if name == "stardock_diff":
+        return cli.diff_projects(guard_path(args["oldPath"]),
+                                 guard_path(args["newPath"]))
+    if name == "stardock_verify":
+        return cli.verify_package(guard_path(args["path"]))
+    if name == "stardock_preview_stop":
+        _prune_previews()
+        if args.get("all"):
+            stopped = sorted(_previews)
+            for server in _previews.values():
+                server.shutdown()
+            _previews.clear()
+            return {"stopped": stopped, "active": 0}
+        pid = args.get("previewId")
+        if not pid:
+            raise ValueError("传 previewId 停单个，或 all=true 停全部")
+        server = _previews.pop(pid, None)
+        if server is None:
+            raise ValueError(f"previewId 不存在或已失效: {pid}"
+                             f"（当前活跃 {len(_previews)} 个）")
+        server.shutdown()
+        return {"stopped": [pid], "active": len(_previews)}
+    raise InvalidParams(f"未知工具: {name}")
+
+
+def _error(msg_id, code, message):
+    return {"jsonrpc": "2.0", "id": msg_id,
+            "error": {"code": code, "message": message}}
 
 
 def handle(msg):
+    if not isinstance(msg, dict):
+        return _error(None, -32600, "Invalid Request: 消息必须是 JSON 对象")
     method = msg.get("method")
     msg_id = msg.get("id")
-    if method is None:
+    if not isinstance(method, str) or not method:
+        return None if msg_id is None else _error(
+            msg_id, -32600, "Invalid Request: method 必须是字符串")
+    if msg_id is None:            # notification：永不回响应
         return None
-    if method.startswith("notifications/"):
-        return None
+    if not isinstance(msg_id, (str, int)) or isinstance(msg_id, bool):
+        return _error(None, -32600, "Invalid Request: id 必须是字符串或整数")
+    params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        return _error(msg_id, -32602, "Invalid params: params 必须是对象")
     if method == "initialize":
-        params = msg.get("params") or {}
+        client_proto = params.get("protocolVersion")
         return {"jsonrpc": "2.0", "id": msg_id, "result": {
-            "protocolVersion": params.get("protocolVersion") or DEFAULT_PROTOCOL,
-            "capabilities": {"tools": {"listChanged": False}},
+            "protocolVersion": client_proto
+            if client_proto in SUPPORTED_PROTOCOLS else DEFAULT_PROTOCOL,
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "resources": {"subscribe": False, "listChanged": False},
+                "prompts": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": "星坞 AI 创作闭环：先 stardock_check 修复 error，"
-                            "再 stardock_pack 打包，stardock_preview 扫码真机验收，"
-                            "stardock_share_link 分享。星坞不内置 AI。",
+            "instructions": "星坞 AI 创作闭环：先 stardock_inspect 摸清现状，"
+                            "stardock_check 修复 error，再 stardock_pack 打包，"
+                            "stardock_preview 扫码真机验收（可 preview_stop 取消），"
+                            "改版用 stardock_diff/verify 复核，"
+                            "stardock_share_link 分享。规范摘要见 "
+                            "stardock://spec/workflow。星坞不内置 AI。",
         }}
     if method == "ping":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": TOOLS}}
+    if method == "resources/list":
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": [
+            {"uri": uri, "name": r["name"], "description": r["description"],
+             "mimeType": r["mimeType"]} for uri, r in RESOURCES.items()]}}
+    if method == "resources/read":
+        uri = params.get("uri")
+        res = RESOURCES.get(uri) if isinstance(uri, str) else None
+        if res is None:
+            return _error(msg_id, -32002,
+                          f"Resource not found: {uri}"
+                          f"（可用: {', '.join(RESOURCES)}）")
+        return {"jsonrpc": "2.0", "id": msg_id, "result": {"contents": [
+            {"uri": uri, "mimeType": res["mimeType"], "text": res["text"]}]}}
+    if method == "prompts/list":
+        return {"jsonrpc": "2.0", "id": msg_id,
+                "result": {"prompts": PROMPTS}}
+    if method == "prompts/get":
+        try:
+            result = get_prompt(params.get("name"), params.get("arguments"))
+        except InvalidParams as e:
+            return _error(msg_id, -32602, f"Invalid params: {e}")
+        return {"jsonrpc": "2.0", "id": msg_id, "result": result}
     if method == "tools/call":
-        params = msg.get("params") or {}
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        try:
+            if not isinstance(name, str):
+                raise InvalidParams("tools/call.name 必须是字符串")
+            validate_args(name, args)
+        except InvalidParams as e:
+            return _error(msg_id, -32602, f"Invalid params: {e}")
         try:
             # CLI 层会 print 进度；MCP stdout 是协议通道，必须隔离，
             # 否则 JSON-RPC 流被污染（pack/loop/import 都会打印）。
             import contextlib
             with contextlib.redirect_stdout(sys.stderr):
-                result = call_tool(params.get("name"),
-                                   params.get("arguments") or {})
+                result = call_tool(name, args)
             return {"jsonrpc": "2.0", "id": msg_id, "result": {
                 "content": [{"type": "text",
                              "text": json.dumps(result, ensure_ascii=False)}],
@@ -343,25 +692,45 @@ def handle(msg):
             return {"jsonrpc": "2.0", "id": msg_id, "result": {
                 "content": [{"type": "text", "text": f"✗ {cli.clean(e)}"}],
                 "isError": True}}
-    return {"jsonrpc": "2.0", "id": msg_id, "error": {
-        "code": -32601, "message": f"method not found: {method}"}}
+    return _error(msg_id, -32601, f"method not found: {method}")
 
 
 def main():
-    for line in sys.stdin:
+    if not ROOTS:
+        print("stardock-mcp: 无有效允许根目录（STARDOCK_MCP_ROOTS 指向的"
+              "目录都不存在），拒绝启动", file=sys.stderr)
+        return 2
+    stream = sys.stdin.buffer
+    while True:
+        line = stream.readline(MAX_LINE_BYTES + 2)
+        if not line:
+            break
+        if len(line) > MAX_LINE_BYTES and not line.endswith(b"\n"):
+            # 超长消息：排空到换行后回协议错误，不把整行吃进内存
+            while line and not line.endswith(b"\n"):
+                line = stream.readline(MAX_LINE_BYTES + 2)
+            response = _error(None, -32700,
+                              f"Parse error: 单条消息超过 {MAX_LINE_BYTES} 字节")
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
         line = line.strip()
         if not line:
             continue
         try:
             msg = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            response = _error(None, -32700, "Parse error: 不是合法 JSON")
+            sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
             continue
         response = handle(msg)
         if response is not None:
             sys.stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
             sys.stdout.flush()
-    for server in _preview_servers:
+    for server in list(_previews.values()):
         server.shutdown()
+    _previews.clear()
     return 0
 
 

@@ -89,7 +89,8 @@ const SETTINGS_SCHEMA = {
   perfAutoThermal: { type: 'boolean' },
   dismissedUpdateVersion: { type: 'string', max: 32 },
   lastProjectPath: { type: 'string', max: 4096 },
-  devPushHot: { type: 'boolean' }
+  devPushHot: { type: 'boolean' },
+  restoreWorkspace: { type: 'boolean' }
 };
 
 /** 净化 settings：只接受已知键且类型/长度合法，其余回退默认值。 */

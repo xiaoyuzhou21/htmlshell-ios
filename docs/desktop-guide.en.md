@@ -16,6 +16,14 @@
      (.app / .exe), minimum OS versions, and the phone-preview device
      list / entry point, then remove this comment. -->
 
+> Current release anchor: `v3.20.0` (desktop 1.12.0); `version.json`
+> at the repo root is the version source of truth. StarDock is
+> source-available (not OSI open source) under a noncommercial
+> license: personal use free, commercial use needs the author's
+> written authorization. Public upload/review is closed; curated
+> listing is official-channel only. Normal package import/sharing
+> is unrestricted.
+
 ## Download
 
 Get the latest desktop build from
@@ -130,8 +138,30 @@ after you import it inside the app.
   and touch feel still need on-device testing.
 - **LAN multiplayer (experimental)**: interoperates with the phone
   apps; see the next section.
+- **Send to phone (experimental)**: push/QR-import a desktop project
+  to the phone with hot-sync refresh; see
+  [dev-to-phone.en.md](dev-to-phone.en.md).
+- **Performance modes + smart thermal throttling**: Settings offers
+  Performance / Balanced (default) / Energy saver plus the thermal
+  toggle; see "Performance and thermals" below.
+- **Full backup/restore**: export from the profile menu, restore from
+  the home screen; migrates across iOS/Android/desktop/PWA. See
+  "Full backup" below.
+- **StarDock API v2**: imported pages call host capabilities via
+  `window.StarDock` (notifications/files/widget mini-window/
+  background sync, …); see [capability-api.md](capability-api.md).
+- **Skill Center**: in Settings, copy the desktop/mobile Skill
+  install instruction for an AI assistant, or import a
+  `.stardock-skill` file to view (never installs silently, never runs
+  package code). MCP setup: [mcp.md](mcp.md).
 - **Bilingual UI**: Simplified Chinese by default + English, following
   the system language, falling back to Chinese for other languages.
+
+The kernel is the v3.19 modular five pipelines (render / storage /
+network / permission / toolchain); see
+[architecture.en.md](architecture.en.md). For troubleshooting:
+display → render, data mix-ups → storage, LAN/push → network,
+denied capabilities → permission, pack/check → toolchain.
 
 ## LAN multiplayer (experimental)
 
@@ -141,12 +171,13 @@ apps on the same local network, speaking
 and a message channel for multiplayer mini-games, exposed to pages
 as the `window.StarDockLAN` API.
 
-> ⚠️ **Experimental, LAN v2 tiered encryption** (QR verified / manual-code unverified / old-peer labelled plaintext); protocol v1 peers remain plaintext on the
-> local network, so others on that network could in principle see the
-> traffic. Use it only on a home/personal Wi-Fi you trust, and
-> **never send sensitive data over public Wi-Fi** (cafés, hotels,
-> airports). No cloud server is involved; when the host leaves, the
-> room ends.
+> ⚠️ **Experimental, LAN v2 tiered encryption** (QR verified /
+> manual-code unverified / old peers labelled plaintext; the host can
+> require encryption only). Use it only on a home/personal Wi-Fi you
+> trust, and **never send sensitive data over public Wi-Fi** (cafés,
+> hotels, airports). No cloud server is involved; when the host
+> leaves, the room ends. DevPush ("send to phone") is a separate
+> channel and is still LAN plaintext (DevPush) — trusted Wi-Fi only.
 
 Steps (desktop hosts, phone joins — the reverse works too):
 
@@ -169,6 +200,62 @@ Steps (desktop hosts, phone joins — the reverse works too):
 
 The first time you host, the OS may ask about the firewall (see FAQ):
 allow it, and only on private/home networks, not public ones.
+
+
+## Performance and thermals
+
+Settings → Performance mode (since v3.18): **Performance** (full
+speed, background panes unthrottled) / **Balanced** (default,
+recommended; keeps the glass look, drops the priciest layers) /
+**Energy saver** (idle background panes auto-suspend after ~5
+minutes, shell animation/blur off, lower running limits; a pane
+hosting a LAN room is never auto-frozen).
+
+Smart thermal throttling is on by default: under sustained load or
+high system temperature it steps down one or two modes to stay cool,
+then recovers gradually with hysteresis. It **never goes above your
+chosen mode** and never rewrites your choice; turning it off returns
+to your mode immediately. Settings shows the currently active mode.
+Kernel switches such as GPU rasterization are injected at launch per
+mode — restart to apply them fully; everything else applies
+immediately. The shell never throttles the imported page itself;
+modes govern shell overhead only. See [perf-modes.md](perf-modes.md).
+
+Pick Balanced day to day, Energy saver on battery/older machines,
+Performance only plugged in with heavy pages. A slow page is usually
+page code — check the console first.
+
+## Full backup and restore
+
+Before switching machines or reinstalling, use full backup (format
+`stardock-full-backup` v1, see [full-backup.md](full-backup.md)):
+
+1. Profile menu → **Full backup** exports `<name>.sdbackup.zip`
+   (site files + localStorage + IndexedDB + cookies).
+2. On the new device, home screen → **Restore full backup**, check
+   the source platform and item counts in the confirmation, confirm.
+   Restore creates a **new profile**; it never overwrites existing
+   ones.
+3. Cross-platform gaps are labelled honestly (e.g. a PWA backup
+   cannot read HttpOnly cookies), so you may need to sign in again.
+
+> ⚠️ A backup contains login data — treat it like a credential.
+> Store it safely, never share it casually, only restore backups you
+> trust, and note the confirmation cannot be bypassed.
+
+Version snapshots are different: local site-file rollback (last 5
+kept). Full backup is cross-device migration including web storage.
+
+## For AI assistants: Skill and MCP
+
+- **Skill**: Settings → Skill Center copies the install instruction
+  for Skill-capable assistants; chat AIs use the universal prompt
+  pack (see [ai-compat.md](ai-compat.md)).
+- **MCP**: MCP-capable desktop AI clients can connect to the local
+  `tools/stardock-mcp` (17 tools: check/pack/QR preview/share, …).
+  Setup, the path allowlist and troubleshooting: [mcp.md](mcp.md).
+  StarDock ships no built-in AI, and phone import confirmation is
+  always tapped by you.
 
 ## FAQ
 
@@ -224,6 +311,42 @@ Expected: every new version is a new file, and unsigned software has
 no reputation to inherit, so macOS and Windows may each block it once
 again. Repeat the matching steps above. Installing over the old
 version keeps existing profiles and data (per the Release notes).
+
+
+**Hot / loud fan / auto-throttled**
+
+Check "currently active" in Settings: thermal step-down is cooling
+protection and recovers automatically — not a fault. On battery or
+older hardware pick Energy saver; restart once after switching modes
+so kernel switches apply fully. In Energy saver, frozen background
+pages losing in-page state is expected (LAN room panes excepted);
+durable state belongs in localStorage/IndexedDB.
+
+**Full-backup restore fails / asks to sign in again**
+
+Make sure the file is a complete `.sdbackup.zip` (verify with
+`python3 tools/full-backup.py verify <file>`); restore creates a new
+profile, so look for it in the profile list. Labelled cross-platform
+gaps (e.g. PWA backups missing HttpOnly cookies) mean signing in
+again, not data loss. Oversized or symlink-containing packages are
+rejected — do not edit a package to bypass that.
+
+**StarDock API returns false**
+
+Check in order: `window.StarDock.version === 2`, `capabilities()`
+for that capability, the package manifest declaring the permission,
+and the grant toggle/tier not revoked. Desktop specifics: vibration
+is always unsupported, share falls back to clipboard. See
+[capability-api.md](capability-api.md).
+
+**MCP tools missing / path rejected**
+
+Check the client config JSON, the absolute `tools/stardock-mcp`
+path, local `python3` (on Windows try `python`/`py`), and restart
+the client after editing config. "Path outside allowed roots" is the
+`STARDOCK_MCP_ROOTS` allowlist working — move the project under an
+allowed root instead of widening it to the whole disk. See
+[mcp.md](mcp.md).
 
 **Why unsigned?**
 

@@ -4,7 +4,7 @@
 # build-tools 34.0.0. Point ANDROID_HOME at the SDK (or ANDROID_SDK_ROOT).
 #
 #   export ANDROID_HOME=$HOME/Android/Sdk
-#   ./build.sh            # -> build/StarDock-android-1.17.0-release.apk (formal key)
+#   ./build.sh            # -> build/StarDock-android-1.18.0-release.apk (formal key)
 # Formal signing: set STARDOCK_KEYSTORE + STARDOCK_KS_PASS (+ STARDOCK_KEY_ALIAS,
 # default stardock). CI injects them from GitHub Secrets. Without them the
 # build falls back to a local DEBUG key for testing only (NOT a release signature).
@@ -31,7 +31,7 @@ echo "== aapt2 compile/link resources =="
   --manifest app/src/main/AndroidManifest.xml \
   --java "$OUT/gen" \
   --min-sdk-version 28 --target-sdk-version 34 \
-  --version-code 40 --version-name 1.17.0 \
+  --version-code 41 --version-name 1.18.0 \
   "$OUT/compiled_res.zip"
 
 echo "== javac =="
@@ -58,13 +58,13 @@ cp "$OUT/unsigned.apk" "$OUT/packaged.apk"
 
 if [ -n "${STARDOCK_KEYSTORE:-}" ] && [ -n "${STARDOCK_KS_PASS:-}" ]; then
   echo "== sign (formal release key) =="
-  APK="$OUT/StarDock-android-1.17.0-release.apk"
+  APK="$OUT/StarDock-android-1.18.0-release.apk"
   "$BT/apksigner" sign --ks "$STARDOCK_KEYSTORE" --ks-pass env:STARDOCK_KS_PASS \
     --key-pass env:STARDOCK_KS_PASS --ks-key-alias "${STARDOCK_KEY_ALIAS:-stardock}" \
     --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true --out "$APK" "$OUT/aligned.apk"
 else
   echo "== sign (DEBUG key fallback — NOT for release) =="
-  APK="$OUT/StarDock-android-1.17.0-debug.apk"
+  APK="$OUT/StarDock-android-1.18.0-debug.apk"
   if [ ! -f "$OUT/debug.keystore" ]; then
     keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android \
       -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \

@@ -34,7 +34,38 @@
       <span data-i18n="profiles">多开配置</span>
       <span id="profile-count" class="count-pill">0</span>
     </div>
+    <div class="library-tools">
+      <input id="profile-search" class="input" type="search" autocomplete="off" spellcheck="false">
+      <div class="library-row">
+        <select id="profile-sort" class="select">
+          <option value="recent" data-i18n="sortRecent">最近更新</option>
+          <option value="name" data-i18n="sortName">名称</option>
+          <option value="created" data-i18n="sortCreated">最近导入</option>
+          <option value="oldest" data-i18n="sortOldest">最早导入</option>
+        </select>
+        <select id="profile-filter" class="select">
+          <option value="all" data-i18n="filterAll">全部状态</option>
+          <option value="running" data-i18n="running">运行中</option>
+          <option value="suspended" data-i18n="suspended">已挂起</option>
+          <option value="docked" data-i18n="docked">已停靠</option>
+        </select>
+      </div>
+      <div class="library-row">
+        <button id="btn-select-visible" class="btn btn-glass btn-sm" data-i18n="selectAllVisible">全选可见</button>
+        <button id="btn-clear-selection" class="btn btn-glass btn-sm" data-i18n="clearSelection">清空选择</button>
+      </div>
+    </div>
+    <div id="batch-bar" class="batch-bar glass-soft" hidden>
+      <span id="batch-count"></span>
+      <div class="p-actions">
+        <button class="btn btn-glass btn-sm" data-batch="snapshot" data-i18n="batchSnapshot">批量快照</button>
+        <button class="btn btn-glass btn-sm" data-batch="export" data-i18n="batchExport">批量完整备份</button>
+        <button class="btn btn-glass btn-sm" data-batch="clear-data" data-i18n="batchClear">批量清除存储</button>
+        <button class="btn btn-danger btn-sm" data-batch="delete" data-i18n="batchDelete">批量删除</button>
+      </div>
+    </div>
     <div id="profile-list" class="profile-list"></div>
+    <p id="no-match" class="hint" hidden data-i18n="noMatch">没有符合条件的配置。</p>
     <div id="empty-state" class="empty-state" hidden>
       <h2 data-i18n="emptyTitle">星坞还空着</h2>
       <p data-i18n="emptyShort">导入后会停靠在这里。</p>
@@ -95,10 +126,19 @@
 
     <section id="console-panel" class="glass-soft" hidden>
       <header>
-        <span data-i18n="console">控制台</span>
-        <button id="btn-console-clear" class="btn btn-glass btn-sm" data-i18n="consoleClear">清空</button>
+        <div class="dev-tabs" role="tablist">
+          <button class="btn btn-glass btn-sm dev-tab" data-dev-tab="console" data-i18n="console">控制台</button>
+          <button class="btn btn-glass btn-sm dev-tab" data-dev-tab="storage" data-i18n="storageTab">存储</button>
+          <button class="btn btn-glass btn-sm dev-tab" data-dev-tab="perf" data-i18n="perfTab">性能</button>
+          <button class="btn btn-glass btn-sm dev-tab" data-dev-tab="shortcuts" data-i18n="shortcuts">快捷键</button>
+        </div>
+        <span class="dev-actions">
+          <button id="btn-diag-refresh" class="btn btn-glass btn-sm" data-i18n="refreshDiag" hidden>刷新诊断</button>
+          <button id="btn-console-clear" class="btn btn-glass btn-sm" data-i18n="consoleClear">清空</button>
+        </span>
       </header>
       <div id="console-log"></div>
+      <div id="dev-body" class="dev-body" hidden></div>
     </section>
 
     <section id="suspended-dock" class="glass-strong" hidden>
@@ -168,6 +208,10 @@
       <small data-i18n="perfAutoThermalHint"></small></span>
     </label>
     <p class="about" id="perf-status"></p>
+    <label class="check field-check"><input type="checkbox" id="set-restore-workspace">
+      <span><span data-i18n="restoreWorkspace">启动时恢复上次工作区</span>
+      <small data-i18n="restoreWorkspaceHint">重新打开上次运行的配置与窗格布局；默认关</small></span>
+    </label>
     <label class="check field-check"><input type="checkbox" id="set-update-check">
       <span><span data-i18n="autoUpdateCheck">启动时自动检查更新</span>
       <small data-i18n="autoUpdateCheckHint">只查 GitHub 公开 Release，不上传任何数据；可随时关闭</small></span>
@@ -324,6 +368,7 @@
 
 <script src="../shared.js"></script>
 <script src="../perf-core.js"></script>
+<script src="../workspace-core.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

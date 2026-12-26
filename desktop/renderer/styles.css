@@ -307,3 +307,26 @@ html[data-perf="energy"] *::after {
 html[data-perf="energy"] .btn:active,
 html[data-perf="energy"] .icon-btn:active,
 html[data-perf="energy"] .profile-card:hover { transform: none; }
+
+/* 配置库工具：搜索/排序/筛选/批量 */
+.library-tools { display: flex; flex-direction: column; gap: 8px; }
+.library-tools .input { width: 100%; box-sizing: border-box; }
+.library-row { display: flex; gap: 8px; }
+.library-row .select, .library-row .btn { flex: 1; min-width: 0; }
+.batch-bar { border-radius: 16px; padding: 10px 12px; font-size: 13px; font-weight: 650; }
+.batch-bar .p-actions { margin-top: 8px; }
+.profile-card .p-select { accent-color: #0B7A5C; width: 18px; height: 18px; flex: none; cursor: pointer; }
+.profile-card.selected { outline: 2px solid rgba(127,231,196,.8); }
+
+/* 开发者面板页签（控制台/存储/性能/快捷键） */
+#console-panel { max-height: 320px; }
+.dev-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.dev-tab.active { outline: 2px solid rgba(255,233,168,.75); }
+.dev-actions { display: flex; gap: 6px; margin-left: auto; }
+.dev-body { overflow-y: auto; font-size: 12.5px; line-height: 1.65; }
+.dev-body table { width: 100%; border-collapse: collapse; }
+.dev-body th, .dev-body td { text-align: left; padding: 3px 8px 3px 0; border-bottom: 1px solid var(--hairline); vertical-align: top; }
+.dev-body .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.dev-body kbd { font-family: ui-monospace, Menlo, Consolas, monospace; background: rgba(255,255,255,.12); border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
+html[data-theme="light"] .dev-body kbd { background: rgba(10,15,36,.10); }
+.dev-body .muted { color: var(--text-2); }

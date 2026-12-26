@@ -1,10 +1,10 @@
 #!/bin/bash
-# Build one unsigned 星坞 StarDock v3.19.0 IPA on Linux (no Xcode needed).
+# Build one unsigned 星坞 StarDock v3.20.0 IPA on Linux (no Xcode needed).
 # Usage: SDK=/path/to/iPhoneOS16.5.sdk ./build.sh [out.ipa] [bundle-id] [display-name] [badge] [palette]
 set -euo pipefail
 cd "$(dirname "$0")"
 SDK="${SDK:?set SDK to an iPhoneOS SDK path}"
-OUT="${1:-StarDock-3.19.0-unsigned.ipa}"
+OUT="${1:-StarDock-3.20.0-unsigned.ipa}"
 BUNDLE_ID="${2:-com.mystar.htmlshell}"
 DISPLAY_NAME="${3:-星坞}"
 BADGE="${4:-}"
@@ -142,8 +142,8 @@ info = {
     'CFBundleInfoDictionaryVersion': '6.0',
     'CFBundleName': 'StarDockWidget',
     'CFBundlePackageType': 'XPC!',
-    'CFBundleShortVersionString': '3.19.0',
-    'CFBundleVersion': '3190',
+    'CFBundleShortVersionString': '3.20.0',
+    'CFBundleVersion': '3200',
     'MinimumOSVersion': '15.0',
     'NSExtension': {
         'NSExtensionPointIdentifier':

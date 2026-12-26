@@ -5,6 +5,7 @@
 (function () {
   const S = window.StarDockShared;
   const PC = window.StarDockPerfCore;
+  const W = window.StarDockWorkspace;
   const api = window.stardock;
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -19,6 +20,8 @@
     dockCollapsed: false,
     perf: { userMode: 'balanced', effectiveMode: 'balanced', level: 0,
       reason: 'ok', freezeBackground: false, restartNeeded: false },
+    library: { query: '', sort: 'recent', status: 'all' },
+    selected: new Set(), devTab: 'console', diag: null,
     lan: { available: false, state: { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 }, peers: [], code: '', qrSvg: '', boundProfileId: null },
     rooms: []
   };
@@ -43,6 +46,8 @@
     document.querySelectorAll('[data-i18n-title]').forEach((el) => { el.title = t(el.dataset.i18nTitle); el.setAttribute('aria-label', t(el.dataset.i18nTitle)); });
     cardHeights.clear(); // 语言切换后卡片高度变化，虚拟列表重新实测
     $('paste-code').placeholder = t('pastePlaceholder');
+    $('profile-search').placeholder = t('searchProfiles');
+    renderBatchBar();
     $('btn-dock-toggle').textContent = state.dockCollapsed ? t('expand') : t('collapse');
     renderProfiles(); renderSuspended(); renderLan(); updateToolbar(); renderPerfStatus();
   }
@@ -185,9 +190,11 @@
     actions.push('<button class="btn btn-glass btn-sm" data-act="export">' + t('exportProfile') + '</button>');
     actions.push('<button class="btn btn-glass btn-sm" data-act="clear">' + t('clearData') + '</button>');
     actions.push('<button class="btn btn-danger btn-sm" data-act="delete">' + t('delete') + '</button>');
-    return '<article class="profile-card glass-soft' + (p.id === state.activeId ? ' active' : '') + '" data-id="' + p.id + '"' +
+    return '<article class="profile-card glass-soft' + (p.id === state.activeId ? ' active' : '') +
+      (state.selected.has(p.id) ? ' selected' : '') + '" data-id="' + p.id + '"' +
       (st === 'running' ? ' tabindex="0"' : '') + ' aria-label="' + esc(p.name) + ' · ' + t(st) + '">' +
-      '<div class="p-name">' + esc(p.name) +
+      '<div class="p-name"><input type="checkbox" class="p-select" data-select="' + p.id + '"' +
+      (state.selected.has(p.id) ? ' checked' : '') + ' aria-label="' + esc(p.name) + '">' + esc(p.name) +
       '<span class="status-pill ' + st + '">' + t(st) + '</span>' +
       (p.encrypted ? '<span class="status-pill encrypted">' + t('encryptedBadge') + '</span>' : '') +
       '</div>' +
@@ -196,22 +203,33 @@
       '<div class="p-actions">' + actions.join('') + '</div></article>';
   }
 
+  function visibleProfiles() {
+    return W.queryProfiles(state.profiles, {
+      query: state.library.query, sort: state.library.sort,
+      status: state.library.status, statusOf
+    });
+  }
+
   function renderProfiles() {
     const list = $('profile-list');
-    $('profile-count').textContent = state.profiles.length;
+    const visible = visibleProfiles();
+    $('profile-count').textContent = visible.length === state.profiles.length
+      ? state.profiles.length
+      : visible.length + ' / ' + state.profiles.length;
     $('empty-state').hidden = state.profiles.length > 0;
-    const virtual = state.profiles.length > VIRTUAL_THRESHOLD;
+    $('no-match').hidden = !(state.profiles.length > 0 && visible.length === 0);
+    const virtual = visible.length > VIRTUAL_THRESHOLD;
     list.classList.toggle('virtual', virtual);
     if (!virtual) {
       virtualOffsets = null;
       virtualWindow = { start: -1, end: -1 };
-      list.innerHTML = state.profiles.map(profileCardHtml).join('');
+      list.innerHTML = visible.map(profileCardHtml).join('');
       updateStageEmpty();
       return;
     }
     // 偏移表：实测高度优先，未测用估算（状态按钮行数不同取中位）
     virtualOffsets = [0];
-    for (const p of state.profiles) {
+    for (const p of visible) {
       const h = cardHeights.get(p.id) || 186;
       virtualOffsets.push(virtualOffsets[virtualOffsets.length - 1] + h + CARD_GAP);
     }
@@ -224,7 +242,7 @@
     const range = S.virtualRange(virtualOffsets, list.scrollTop,
       list.clientHeight || 600, perfPolicy().virtualOverscanPx);
     virtualWindow = range;
-    const slice = state.profiles.slice(range.start, range.end);
+    const slice = visible.slice(range.start, range.end);
     list.innerHTML = '<div class="profile-list-spacer" style="height:' +
       range.totalHeight + 'px"></div>' + slice.map((p, i) =>
         profileCardHtml(p).replace('<article ',
@@ -242,6 +260,13 @@
       const card = e.target.closest ? e.target.closest('.profile-card') : null;
       if (!card) return;
       const id = card.dataset.id;
+      if (e.target.classList && e.target.classList.contains('p-select')) {
+        if (e.target.checked) state.selected.add(id);
+        else state.selected.delete(id);
+        card.classList.toggle('selected', e.target.checked);
+        renderBatchBar();
+        return;
+      }
       const btn = e.target.closest ? e.target.closest('button[data-act]') : null;
       if (btn) { profileAction(id, btn.dataset.act, card); return; }
       if (statusOf(id) === 'running') activate(id);
@@ -437,7 +462,72 @@
 
   async function refreshProfiles() {
     state.profiles = await api.invoke('profiles:list');
-    renderProfiles(); renderSuspended(); updateToolbar();
+    const alive = new Set(state.profiles.map((p) => p.id));
+    for (const id of Array.from(state.selected)) {
+      if (!alive.has(id)) state.selected.delete(id);
+    }
+    renderProfiles(); renderSuspended(); updateToolbar(); renderBatchBar();
+  }
+
+  /* ---------------- 配置库工具 / 批量操作 ---------------- */
+  function renderBatchBar() {
+    const bar = $('batch-bar');
+    if (!bar) return;
+    bar.hidden = state.selected.size === 0;
+    $('batch-count').textContent =
+      t('selectedCount') + ' ' + state.selected.size;
+  }
+  async function runBatch(action) {
+    const ids = Array.from(state.selected);
+    if (!ids.length) return;
+    if (action === 'delete' && !confirm(t('confirmBatchDelete') + '（' + ids.length + '）')) return;
+    if (action === 'clear-data' && !confirm(t('confirmBatchClear') + '（' + ids.length + '）')) return;
+    // 删除前先关窗格（与单项删除同序），避免 webview 占着 partition 删不净
+    if (action === 'delete') {
+      for (const id of ids) { closeProfile(id, true); state.suspended.delete(id); }
+      renderProfiles(); renderSuspended(); updateToolbar();
+    }
+    try {
+      const out = await api.invoke('profiles:batch', { action, ids });
+      if (!out || out.canceled) return;
+      if (action === 'delete' || action === 'clear-data') {
+        for (const r of out.ok) {
+          if (action === 'clear-data') reloadProfile(r.id, true);
+          state.selected.delete(r.id);
+        }
+      }
+      if (action === 'snapshot') state.selected.clear();
+      toast(t('batchDone') + '：' + out.ok.length +
+        (out.failed.length ? ' · ' + t('batchFailed') + ' ' + out.failed.length +
+          '（' + out.failed[0].error + '）' : ''));
+      await refreshProfiles();
+    } catch (err) { fail(err); }
+  }
+  function bindLibrary() {
+    let searchTimer = null;
+    $('profile-search').addEventListener('input', (e) => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        state.library.query = e.target.value;
+        $('profile-list').scrollTop = 0;
+        renderProfiles();
+      }, 120);
+    });
+    $('profile-sort').addEventListener('change', (e) => {
+      state.library.sort = e.target.value; renderProfiles();
+    });
+    $('profile-filter').addEventListener('change', (e) => {
+      state.library.status = e.target.value; renderProfiles();
+    });
+    $('btn-select-visible').addEventListener('click', () => {
+      for (const p of visibleProfiles()) state.selected.add(p.id);
+      renderProfiles(); renderBatchBar();
+    });
+    $('btn-clear-selection').addEventListener('click', () => {
+      state.selected.clear(); renderProfiles(); renderBatchBar();
+    });
+    document.querySelectorAll('[data-batch]').forEach((btn) =>
+      btn.addEventListener('click', () => runBatch(btn.dataset.batch)));
   }
 
   /* ---------------- 运行 / 挂起 / 关闭 ---------------- */
@@ -466,7 +556,39 @@
     $('btn-stage-empty').className = 'btn ' + (stagePrimary ? 'btn-primary' : 'btn-glass');
     $('btn-import-html').className = 'btn ' + (stagePrimary ? 'btn-glass' : 'btn-primary');
   }
-  function openProfile(id) {
+  /* 工作区持久化：只存打开的配置+窗格布局，主进程净化落盘；
+   * 是否在启动时恢复由设置决定（默认关）。保存防抖合并。 */
+  let workspaceTimer = null;
+  function saveWorkspace() {
+    clearTimeout(workspaceTimer);
+    workspaceTimer = setTimeout(() => {
+      const open = Array.from(state.running.entries()).map(([id, rec]) => ({
+        id,
+        panes: rec.panes.map((pane) => ({
+          deviceId: pane.deviceId, landscape: pane.landscape
+        }))
+      }));
+      api.invoke('workspace:set', { version: 1, activeId: state.activeId, open })
+        .catch(() => {});
+    }, 400);
+  }
+  async function restoreWorkspace() {
+    let ws = null;
+    try { ws = await api.invoke('workspace:get'); } catch (e) { return; }
+    if (!ws || !Array.isArray(ws.open) || !ws.open.length) return;
+    for (const item of ws.open) {
+      if (!profileById(item.id)) continue;
+      state.suspended.delete(item.id);
+      openProfile(item.id, item.panes[0]);
+      for (const paneSpec of item.panes.slice(1)) {
+        addPane(item.id, paneSpec.deviceId, paneSpec.landscape);
+      }
+    }
+    if (ws.activeId && state.running.has(ws.activeId)) activate(ws.activeId);
+    renderSuspended();
+  }
+
+  function openProfile(id, paneSpec) {
     if (!profileById(id)) return;
     if (!state.running.has(id)) {
       if (state.running.size >= perfPolicy().maxRunning) { toast('同时运行的配置已达上限（' + perfPolicy().maxRunning + '），先挂起或关闭一些'); return; }
@@ -481,7 +603,9 @@
        * 布局的是这个新配置（而不是上一个激活配置/空），首帧即缩放到位，
        * 不依赖 rAF 补布局。 */
       activate(id);
-      addPane(id, state.settings.defaultDevice, false);
+      addPane(id, (paneSpec && paneSpec.deviceId) || state.settings.defaultDevice,
+        !!(paneSpec && paneSpec.landscape));
+      saveWorkspace();
       renderProfiles(); updateToolbar();
       return;
     }
@@ -495,6 +619,7 @@
       rec.container.style.display = pid === id ? 'contents' : 'none';
     }
     syncStageEmpty();
+    saveWorkspace();
     const p = profileById(id);
     if (p) $('current-name').textContent = p.name;
     renderProfiles(); updateToolbar();
@@ -545,6 +670,7 @@
     rec.container.remove();
     state.running.delete(id);
     lastActiveAt.delete(id);
+    saveWorkspace();
   }
   function reloadProfile(id, hard) {
     const rec = state.running.get(id);
@@ -617,16 +743,16 @@
 
     const select = paneEl.querySelector('.pane-device');
     fillDeviceSelect(select, pane.deviceId);
-    select.addEventListener('change', () => { pane.deviceId = select.value; layoutPane(pane); layoutPanes(); });
+    select.addEventListener('change', () => { pane.deviceId = select.value; layoutPane(pane); layoutPanes(); saveWorkspace(); });
     paneEl.querySelector('.pane-rotate').addEventListener('click', () => {
-      pane.landscape = !pane.landscape; layoutPane(pane); layoutPanes();
+      pane.landscape = !pane.landscape; layoutPane(pane); layoutPanes(); saveWorkspace();
     });
     paneEl.querySelector('.pane-shot').addEventListener('click', () => screenshotPane(pane));
     paneEl.querySelector('.pane-remove').addEventListener('click', () => {
       if (rec.panes.length <= 1) return;
       rec.panes = rec.panes.filter((x) => x !== pane);
       api.invoke('capability:action', { action: 'keepAwake', key: pane.capKey, payload: { on: false } }).catch(() => {});
-      paneEl.remove(); layoutPanes();
+      paneEl.remove(); layoutPanes(); saveWorkspace();
     });
     wireWebview(pane);
     layoutPane(pane);
@@ -962,6 +1088,155 @@
     });
   }
 
+  /* ---------------- 开发者面板页签：控制台/存储/性能/快捷键 ----------------
+   * 存储与性能走主进程 diagnostics:get（只报计数与体积，不回显
+   * Cookie/存储的值）；快捷键表来自 workspace-core，与原生菜单同源。 */
+  function showDevPanel(tab) {
+    state.devTab = tab || state.devTab || 'console';
+    $('console-panel').hidden = false;
+    document.querySelectorAll('[data-dev-tab]').forEach((btn) =>
+      btn.classList.toggle('active', btn.dataset.devTab === state.devTab));
+    const isConsole = state.devTab === 'console';
+    $('console-log').hidden = !isConsole;
+    $('dev-body').hidden = isConsole;
+    $('btn-console-clear').hidden = !isConsole;
+    $('btn-diag-refresh').hidden = !(state.devTab === 'storage' || state.devTab === 'perf');
+    if (isConsole && !$('console-log').children.length) {
+      logConsole('log', t('consoleEmpty'), '');
+    }
+    if (state.devTab === 'shortcuts') renderShortcuts();
+    if ((state.devTab === 'storage' || state.devTab === 'perf') && !state.diag) {
+      refreshDiagnostics();
+    } else if (state.devTab === 'storage' || state.devTab === 'perf') {
+      renderDiagnostics();
+    }
+    layoutPanes();
+  }
+  async function refreshDiagnostics() {
+    $('dev-body').innerHTML = '<p class="muted">' + t('diagLoading') + '</p>';
+    try {
+      state.diag = await api.invoke('diagnostics:get', {});
+    } catch (err) { fail(err); return; }
+    renderDiagnostics();
+  }
+  function renderDiagnostics() {
+    const d = state.diag;
+    const body = $('dev-body');
+    if (!d) { body.innerHTML = '<p class="muted">' + t('diagEmpty') + '</p>'; return; }
+    if (state.devTab === 'perf') {
+      const m = d.metrics;
+      const rows = m.byType.map((r) =>
+        '<tr><td>' + esc(r.type) + '</td><td class="num">' + r.processes +
+        '</td><td class="num">' + r.cpuPercent + '%</td><td class="num">' +
+        W.formatBytes(r.memKB * 1024) + '</td></tr>').join('');
+      body.innerHTML =
+        '<p>' + t('perfEffective') + '：' + esc(perfModeLabel(d.perf.effectiveMode)) +
+        ' · ' + t('diagProcesses') + ' ' + m.processes +
+        ' · ' + t('diagCpu') + ' ' + m.cpuPercent + '%' +
+        ' · ' + t('diagMemory') + ' ' + W.formatBytes(m.memKB * 1024) +
+        ' · ' + t('diagUptime') + ' ' + Math.floor(d.uptimeSec / 60) + ' min</p>' +
+        '<p class="muted">StarDock ' + esc(d.version) + ' · Electron ' +
+        esc(d.electron) + ' · Chrome ' + esc(d.chrome) + ' · Node ' +
+        esc(d.node) + ' · ' + esc(d.platform) + ' · ' + t('profiles') +
+        ' ' + d.profileCount + '</p>' +
+        '<table><tr><th></th><th class="num">' + t('diagProcesses') +
+        '</th><th class="num">' + t('diagCpu') + '</th><th class="num">' +
+        t('diagMemory') + '</th></tr>' + rows + '</table>';
+      return;
+    }
+    let totalSite = 0, totalSnap = 0;
+    const rows = d.storage.map((r) => {
+      totalSite += r.site.bytes; totalSnap += r.snapshots.bytes;
+      const largest = r.site.largest[0]
+        ? esc(r.site.largest[0].path) + ' (' +
+          W.formatBytes(r.site.largest[0].size) + ')'
+        : '—';
+      return '<tr><td>' + esc(r.name) +
+        (r.truncated ? '<br><span class="muted">' + t('diagTruncated') + '</span>' : '') +
+        '</td><td class="num">' + W.formatBytes(r.site.bytes) + '<br><span class="muted">' +
+        r.site.files + ' ' + t('diagFiles') + '</span></td>' +
+        '<td class="num">' + W.formatBytes(r.snapshots.bytes) + '</td>' +
+        '<td class="num">' + r.cookieCount + '</td>' +
+        '<td class="muted">' + largest + '</td></tr>';
+    }).join('');
+    body.innerHTML =
+      '<p>' + t('diagTotal') + '：' + t('diagSite') + ' ' +
+      W.formatBytes(totalSite) + ' · ' + t('diagSnapshots') + ' ' +
+      W.formatBytes(totalSnap) + '</p>' +
+      '<table><tr><th>' + t('profiles') + '</th><th class="num">' +
+      t('diagSite') + '</th><th class="num">' + t('diagSnapshots') +
+      '</th><th class="num">' + t('diagCookies') + '</th><th>' +
+      t('diagLargest') + '</th></tr>' + rows + '</table>';
+  }
+  function renderShortcuts() {
+    const platform = state.info ? state.info.platform : '';
+    const rows = W.SHORTCUTS.map((s) =>
+      '<tr><td><kbd>' + esc(W.shortcutLabel(s, platform)) + '</kbd></td><td>' +
+      t(s.labelKey) + '</td></tr>').join('');
+    const devKey = platform === 'darwin' ? '⌘⌥I' : 'F12';
+    $('dev-body').innerHTML = '<table>' + rows +
+      '<tr><td><kbd>' + devKey + '</kbd></td><td>' + t('devtools') + '</td></tr>' +
+      '<tr><td><kbd>' + (platform === 'darwin' ? '⌘' : 'Ctrl+') +
+      '1…9</kbd></td><td>' + t('scSwitch') + '</td></tr></table>';
+  }
+  function bindDevPanel() {
+    document.querySelectorAll('[data-dev-tab]').forEach((btn) =>
+      btn.addEventListener('click', () => showDevPanel(btn.dataset.devTab)));
+    $('btn-diag-refresh').addEventListener('click', refreshDiagnostics);
+  }
+
+  /* 统一动作分发：原生菜单（evt:menu）与渲染层键盘共用一条路；
+   * 菜单加速键与 keydown 可能双发，300ms 内同动作去重。弹窗打开时
+   * 只放行设置/快捷键，避免在粘贴代码时误触发导入/刷新。 */
+  let lastActionAt = 0, lastAction = '';
+  function runAction(action) {
+    const now = Date.now();
+    if (action === lastAction && now - lastActionAt < 300) return;
+    lastAction = action; lastActionAt = now;
+    const modalOpen = MODAL_IDS.some((id) => !$(id).hidden) ||
+      !$('skill-modal').hidden || !$('catalog-modal').hidden;
+    if (modalOpen && action !== 'settings' && action !== 'shortcuts') return;
+    if (action.startsWith('switch-')) {
+      const target = visibleProfiles()[Number(action.slice(7)) - 1];
+      if (target) { state.suspended.delete(target.id); openProfile(target.id); renderSuspended(); }
+      return;
+    }
+    switch (action) {
+      case 'search': $('profile-search').focus(); $('profile-search').select(); break;
+      case 'import-html': importViaDialog('html'); break;
+      case 'paste-code': openModal('paste-modal'); break;
+      case 'settings': $('btn-settings').click(); break;
+      case 'reload-pane': if (state.activeId) reloadProfile(state.activeId); break;
+      case 'rotate-pane': $('btn-rotate').click(); break;
+      case 'add-pane': $('btn-add-pane').click(); break;
+      case 'screenshot': $('btn-screenshot').click(); break;
+      case 'suspend': if (state.activeId) suspendProfile(state.activeId); break;
+      case 'console':
+        if (!$('console-panel').hidden && state.devTab === 'console') {
+          $('console-panel').hidden = true; layoutPanes();
+        } else showDevPanel('console');
+        break;
+      case 'diagnostics': showDevPanel('storage'); refreshDiagnostics(); break;
+      case 'devtools': $('btn-devtools').click(); break;
+      case 'shortcuts': showDevPanel('shortcuts'); break;
+      default: break;
+    }
+  }
+  function bindShortcuts() {
+    window.addEventListener('keydown', (e) => {
+      const el = e.target;
+      const typing = el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ||
+        el.tagName === 'SELECT' || el.isContentEditable);
+      const action = W.matchShortcut(e, state.info ? state.info.platform : '');
+      if (!action) return;
+      if (typing && action !== 'search' && action !== 'settings' &&
+          action !== 'shortcuts') return;
+      e.preventDefault();
+      runAction(action);
+    });
+    if (api.on) api.on('evt:menu', (action) => runAction(String(action || '')));
+  }
+
   /* ---------------- LAN UI ---------------- */
   function lanEncLabel(enc, verified) {
     if (enc === 'qr') return verified ? t('lanEncQr') : t('lanEncQrPending');
@@ -1090,6 +1365,9 @@
   function bind() {
     bindModalKeys();
     bindProfileList();
+    bindLibrary();
+    bindDevPanel();
+    bindShortcuts();
     $('btn-stage-empty').addEventListener('click', () => {
       if (!state.profiles.length) { importViaDialog('html'); return; }
       const recent = state.profiles.slice()
@@ -1130,19 +1408,19 @@
       if (!pane) return;
       pane.deviceId = e.target.value;
       pane.el.querySelector('.pane-device').value = pane.deviceId;
-      layoutPane(pane); layoutPanes();
+      layoutPane(pane); layoutPanes(); saveWorkspace();
     });
     $('btn-rotate').addEventListener('click', () => {
       const pane = activePane();
       if (!pane) return;
-      pane.landscape = !pane.landscape; layoutPane(pane); layoutPanes();
+      pane.landscape = !pane.landscape; layoutPane(pane); layoutPanes(); saveWorkspace();
     });
     $('btn-add-pane').addEventListener('click', () => {
       if (!state.activeId) return;
       const rec = state.running.get(state.activeId);
       const used = rec.panes.map((p) => p.deviceId);
       const next = S.DEVICES.find((d) => !used.includes(d.id)) || S.DEVICES[0];
-      addPane(state.activeId, next.id, false);
+      if (addPane(state.activeId, next.id, false)) saveWorkspace();
     });
     ['opt-cutout', 'opt-statusbar', 'opt-safearea'].forEach((id) =>
       $(id).addEventListener('change', () => {
@@ -1151,12 +1429,7 @@
     $('zoom-select').addEventListener('change', layoutPanes);
     $('btn-screenshot').addEventListener('click', () => { const p = activePane(); if (p) screenshotPane(p); });
     $('btn-devtools').addEventListener('click', () => { const p = activePane(); try { if (p) p.webview.openDevTools(); } catch (e) {} });
-    $('btn-console').addEventListener('click', () => {
-      const panel = $('console-panel');
-      panel.hidden = !panel.hidden;
-      if (!panel.hidden && !$('console-log').children.length) logConsole('log', t('consoleEmpty'), '');
-      layoutPanes();
-    });
+    $('btn-console').addEventListener('click', () => runAction('console'));
     $('btn-console-clear').addEventListener('click', () => { $('console-log').innerHTML = ''; });
     $('btn-suspend').addEventListener('click', () => { if (state.activeId) suspendProfile(state.activeId); });
     $('btn-dock-toggle').addEventListener('click', () => {
@@ -1174,6 +1447,7 @@
       renderPerfStatus();
       $('set-autoreload').checked = !!state.settings.autoReload;
       $('set-update-check').checked = state.settings.updateCheck !== false;
+      $('set-restore-workspace').checked = state.settings.restoreWorkspace === true;
       $('about-line').textContent = t('about') + ' · ' + t('version') + ' ' + state.info.version +
         (state.info.deviceFingerprint ? ' · ' + t('deviceFingerprint') + '：' + state.info.deviceFingerprint : '');
       openModal('settings-modal');
@@ -1187,13 +1461,14 @@
         autoReload: $('set-autoreload').checked,
         perfMode: $('set-perf-mode').value,
         perfAutoThermal: $('set-perf-thermal').checked,
-        updateCheck: $('set-update-check').checked
+        updateCheck: $('set-update-check').checked,
+        restoreWorkspace: $('set-restore-workspace').checked
       });
       applyPerf(await api.invoke('perf:state').catch(() => null));
       state.lang = S.resolveLang(state.settings.language, state.info.systemLocale);
       applyTheme(); applyI18n();
     };
-    ['set-language', 'set-theme', 'set-device', 'set-autoreload', 'set-update-check', 'set-perf-mode', 'set-perf-thermal'].forEach((id) =>
+    ['set-language', 'set-theme', 'set-device', 'set-autoreload', 'set-update-check', 'set-perf-mode', 'set-perf-thermal', 'set-restore-workspace'].forEach((id) =>
       $(id).addEventListener('change', saveSettings));
     $('set-device-name').addEventListener('change', saveSettings);
     $('btn-settings-close').addEventListener('click', () => closeModal('settings-modal'));
@@ -1630,6 +1905,10 @@
     bindSkillCenter();
     applyI18n(); // 内含 renderProfiles/renderSuspended/renderLan/updateToolbar 各一遍
     syncStageEmpty();
+    // 工作区恢复默认关（冷启动只进主界面）；用户开启才重开上次布局
+    if (state.settings.restoreWorkspace === true) {
+      await restoreWorkspace().catch(() => {});
+    }
     // 性能档：空闲预加载精选目录，打开秒开；均衡/节能不预付成本
     if (perfPolicy().preload === 'idle' && state.loadCatalog) {
       const idle = window.requestIdleCallback ||

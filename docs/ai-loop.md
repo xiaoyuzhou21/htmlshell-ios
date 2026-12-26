@@ -150,7 +150,7 @@ https 且以 `.html/.htm/.zip/.stardock` 结尾，参数限长，落地页防 XS
 
 已落地：三条生成入口、CLI 全套（infer/manifest/check/pack/preview/
 share/qr/screenshot/compat-api/import/fork/lineage/feedback/loop）
-+ 自测、MCP server（13 工具）、电脑版 DevPush 扫码/热同步、
++ 自测、MCP server（17 工具）、电脑版 DevPush 扫码/热同步、
 分享落地页。未做（按价值排序）：
 
 1. 电脑版内嵌「检查报告」面板与一键修复提示（复用 CLI 规则）；
