@@ -26,7 +26,7 @@ main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
 check(info.get('CFBundleShortVersionString') == '3.20.0'
-      and info.get('CFBundleVersion') == '3190', 'version 3.20.0 (3200)')
+      and info.get('CFBundleVersion') == '3200', 'version 3.20.0 (3200)')
 check('Copyright © 2026 xiaoyuzhou21' in
       info.get('NSHumanReadableCopyright', '')
       and 'PolyForm Noncommercial' in info.get('NSHumanReadableCopyright', ''),

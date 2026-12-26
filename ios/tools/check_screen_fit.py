@@ -32,7 +32,7 @@ def check(cond, msg):
 
 
 check(info['CFBundleShortVersionString'] == '3.20.0'
-      and info['CFBundleVersion'] == '3190', 'version 3.20.0 (3200)')
+      and info['CFBundleVersion'] == '3200', 'version 3.20.0 (3200)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged')
 for token, msg in [
