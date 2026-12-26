@@ -8,6 +8,8 @@
   各有对应 id；
 - 自动项有 runner、手工项有规程条目；
 - 夹具文件齐全、tiny.wasm 魔数正确、manifest 权限在枚举内；
+- 项数表述同集：规范/README/manifest 里的总项数与核心/可选/手工
+  分项数必须等于注册表实际计数（防扩项后文档项数漂移）；
 - 自测页无外部资源引用（断网可跑；手工断网探测的 example.com 除外）。
 
 用法：python3 tools/check-compat-lab.py [--json]
@@ -47,14 +49,21 @@ REQUIRED = {
     "IndexedDB升级": ["STO-10"],
     "流式fetch": ["NET-10"],
     "并发规模": ["PERF-06"],
+    "现代构建产物": ["BLD-11", "BLD-12", "BLD-14", "BLD-15", "BLD-17"],
+    "存储进阶": ["STO-13", "STO-14", "STO-15", "STO-17"],
+    "媒体进阶": ["MED-08", "MED-09", "MED-11"],
+    "离线": ["NET-12", "NET-13", "NET-09"],
+    "现代运行时": ["RUN-04", "RUN-05", "BLD-13"],
 }
 PERMISSION_ENUM = {"network", "lan", "storage", "camera", "microphone",
                    "location", "clipboard", "downloads", "notifications"}
 AUX_FILES = ["index.html", "data.json", "module.js", "chunk-lazy.js",
-             "module-tla.js", "worker.js", "worker-module.js", "tiny.wasm",
+             "module-tla.js", "module-url.js", "worker.js",
+             "worker-module.js", "worker-fetch.js", "tiny.wasm",
              "manifest.json", "assets/app-a1b2c3d4.js",
-             "assets/app-a1b2c3d4.css", "assets/css-import.css",
-             "assets/css-base.css", "assets/pixel.png", "中文 资源.json"]
+             "assets/app-a1b2c3d4.js.map", "assets/app-a1b2c3d4.css",
+             "assets/css-import.css", "assets/css-base.css",
+             "assets/pixel.png", "assets/icon.svg", "中文 资源.json"]
 
 
 def main() -> int:
@@ -130,6 +139,43 @@ def main() -> int:
         "categories": len(cats),
         "topics": len(REQUIRED),
     }
+    # 项数表述同集：扩项后三处文档数字必须同步，旧数字残留即失败。
+    readme = (LAB / "README.md").read_text(encoding="utf-8") \
+        if (LAB / "README.md").exists() else ""
+    manifest_desc = ""
+    try:
+        manifest_desc = json.loads(
+            (LAB / "manifest.json").read_text(encoding="utf-8")
+        ).get("description", "")
+    except Exception:  # noqa: BLE001 - 上面已报 JSON 错误
+        pass
+    auto = counts["core"] + counts["opt"]
+    count_needles = [
+        ("docs/compat-testset.md", doc,
+         f"{counts['total']} 项："),
+        ("docs/compat-testset.md", doc,
+         f"核心 {counts['core']} / 可选 {counts['opt']} / "
+         f"手工 {counts['manual']}"),
+        ("docs/compat-testset.md", doc,
+         f"{counts['total']} cases in {counts['categories']} categories "
+         f"({counts['core']} core / {counts['opt']} optional / "
+         f"{counts['manual']} manual)"),
+        ("examples/compat-lab/README.md", readme,
+         f"{counts['total']} 项 / {counts['categories']} 类目"),
+        ("examples/compat-lab/README.md", readme,
+         f"核心 {counts['core']} · 可选 {counts['opt']} · "
+         f"手工 {counts['manual']}"),
+        ("examples/compat-lab/manifest.json description", manifest_desc,
+         f"{counts['total']} 项（{auto} 自动真运行 + "
+         f"{counts['manual']} 手工规程）"),
+        ("examples/compat-lab/index.html", html,
+         f"{counts['total']} cases / {counts['categories']} categories"),
+    ]
+    for where, text, needle in count_needles:
+        if needle not in text:
+            errors.append(f"{where} 项数表述漂移：缺 {needle!r}"
+                          "（与注册表计数不一致）")
+
     if "--json" in sys.argv:
         print(json.dumps({"counts": counts, "errors": errors},
                          ensure_ascii=False, indent=2))

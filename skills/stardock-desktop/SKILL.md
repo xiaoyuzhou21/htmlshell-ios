@@ -328,7 +328,7 @@ JSON-RPC 2.0），复用 `tools/stardock-cli` 全部逻辑，CLI 与 MCP
    `STARDOCK_MCP_ROOTS` 多个根用系统路径分隔符
    （macOS/Linux `:`，Windows `;`）。未设时默认为 server 启动时
    工作目录——显式设置更可控，**不要把根设成整个主目录**。
-3. **验证**：重启/刷新客户端后应能看到 17 个 `stardock_*` 工具；
+3. **验证**：重启/刷新客户端后应能看到 20 个 `stardock_*` 工具；
    先让 AI 对一个示例项目跑 `stardock_check`（只读）确认通路，
    再跑打包类写操作。看不到工具先查 §12 MCP 排障。
 
@@ -337,12 +337,14 @@ JSON-RPC 2.0），复用 `tools/stardock-cli` 全部逻辑，CLI 与 MCP
 只读：`stardock_infer_permissions`（推断权限+证据）、
 `stardock_check`（评分/问题/权限差集/外部域名）、
 `stardock_share_link`、`stardock_screenshot_infer`、
-`stardock_compat_api`、`stardock_lineage`。
-v3.21 新增：`stardock_scaffold`（模板起项目 blank/game/tool/lan，
-可选建完一键全链）、`stardock_dev`（check→pack→share 一条命令，
-回步数/耗时）、`stardock_handoff`（能力互发现/读交接/生成交接，
-只读）；另有 v3.20 的 `stardock_inspect`/`stardock_diff`/
-`stardock_verify`（只读）与 `stardock_preview_stop`。
+`stardock_compat_api`、`stardock_lineage`、`stardock_inspect`、
+`stardock_diff`（`oldPath`/`newPath`）、`stardock_verify`。
+写操作另有 v3.21 新增：`stardock_scaffold`（模板起项目
+blank/game/tool/lan，可选建完一键全链）、`stardock_dev`
+（check→pack→share 一条命令，回步数/耗时）、`stardock_handoff`
+（能力互发现/读交接/生成交接，`writeTo` 落盘时写，故不标只读）、
+`stardock_preview_stop`。完整工具表与参数规范见
+`docs/skill-mcp-standard.md`（与代码自动对表）。
 写操作：`stardock_generate_manifest`（`write=true` 才落盘）、
 `stardock_pack`（检查门禁后打包含 provenance）、
 `stardock_preview`（一次性扫码预览）、`stardock_import`
@@ -562,5 +564,6 @@ path allowlist via `STARDOCK_MCP_ROOTS`, preview needs explicit
 (user confirms on phone) → share, or one-shot `stardock_loop`.
 Source-available noncommercial license (not OSI open source); public
 upload/review is closed, curated listing is official-channel only.
-Roadmap items in §11 (embedded desktop MCP, MCP resources/prompts,
-remote MCP) are not implemented — do not present them as shipped.
+MCP resources (`stardock://spec/*`) and prompts are implemented.
+Roadmap items in §11 (embedded desktop MCP, remote MCP) are not
+implemented — do not present them as shipped.

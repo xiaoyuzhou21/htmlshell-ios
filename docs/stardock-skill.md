@@ -42,3 +42,6 @@ tools/pack-skill --check skills/stardock-mobile.stardock-skill
 ```
 
 目录里放 SKILL.md 即可，manifest 缺失时工具按目录名自动生成。
+
+Skill 交付规范（默认 `.stardock`、权限推断、验收）与 MCP 接入
+标准见 [skill-mcp-standard.md](skill-mcp-standard.md)。
