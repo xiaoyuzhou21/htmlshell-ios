@@ -72,11 +72,19 @@ final class ProfileSnapshots {
 
     private static void copyTree(File src, File dst, long[] count)
             throws IOException {
+        // 源不存在绝不静默返回空树：回滚目标被 prune 删掉时旧实现
+        // 复制出空 staging 再换成空站（审计 P1）。源必须是目录，
+        // listFiles 失败（权限/竞态删除）同样抛错。
+        if (src == null || !src.isDirectory()) {
+            throw new IOException("复制源不存在: " + src);
+        }
         if (!dst.mkdirs() && !dst.isDirectory()) {
             throw new IOException("cannot create " + dst);
         }
         File[] kids = src.listFiles();
-        if (kids == null) return;
+        if (kids == null) {
+            throw new IOException("无法读取复制源: " + src);
+        }
         for (File kid : kids) {
             if (Files.isSymbolicLink(kid.toPath())) continue;
             File out = new File(dst, kid.getName());
@@ -102,13 +110,20 @@ final class ProfileSnapshots {
         }
     }
 
-    private static void deleteTree(File f) {
-        if (f == null || !f.exists()) return;
+    /** 递归删除并回报是否真删净（调用方据此报错，不假报成功）。 */
+    static boolean deleteTree(File f) {
+        if (f == null || !f.exists()) return true;
+        boolean ok = true;
         if (f.isDirectory() && !Files.isSymbolicLink(f.toPath())) {
             File[] kids = f.listFiles();
-            if (kids != null) for (File k : kids) deleteTree(k);
+            if (kids == null) {
+                ok = false;
+            } else {
+                for (File k : kids) ok = deleteTree(k) && ok;
+            }
         }
-        f.delete();
+        if (f.exists() && !f.delete()) ok = false;
+        return ok && !f.exists();
     }
 
     private static void writeMeta(File dir, Meta m) throws IOException {
@@ -168,15 +183,37 @@ final class ProfileSnapshots {
         return out;
     }
 
-    private static void prune(File profileDir) {
+    /**
+     * 超限删最旧，但永不删 protectId（回滚目标）。桌面端
+     * profile-snapshots.js 用 keep+1 保护目标；这里双保险：
+     * keep 抬高一格 + protectId 显式跳过，即使目标是最旧、
+     * 且列表里还有更旧的残缺条目也不会误删目标。
+     */
+    private static void prune(File profileDir, int keep,
+                              String protectId) {
         List<Meta> all = list(profileDir);
-        for (int i = MAX_SNAPSHOTS; i < all.size(); i++) {
-            deleteTree(new File(versionsDir(profileDir), all.get(i).id));
+        int kept = 0;
+        for (Meta m : all) {
+            if (m.id != null && m.id.equals(protectId)) {
+                kept++;
+                continue;
+            }
+            if (kept < keep) {
+                kept++;
+                continue;
+            }
+            deleteTree(new File(versionsDir(profileDir), m.id));
         }
     }
 
     /** 给当前 www 打快照；入口文件不存在时拒绝（不存空站）。 */
     static Meta snapshot(File profileDir, String entry, String label)
+            throws IOException {
+        return snapshot(profileDir, entry, label, MAX_SNAPSHOTS, null);
+    }
+
+    static Meta snapshot(File profileDir, String entry, String label,
+                         int keep, String protectId)
             throws IOException {
         File www = new File(profileDir, "www");
         if (!www.isDirectory()) throw new IOException("站点目录不存在");
@@ -206,7 +243,7 @@ final class ProfileSnapshots {
             deleteTree(tmp);
             throw e;
         }
-        prune(profileDir);
+        prune(profileDir, Math.max(1, keep), protectId);
         return m;
     }
 
@@ -220,11 +257,33 @@ final class ProfileSnapshots {
         File snapWww = new File(new File(versionsDir(profileDir),
                 snapshotId), "www");
         if (!snapWww.isDirectory()) throw new IOException("快照不存在");
-        Meta backup = snapshot(profileDir, entry, "回滚前自动快照");
+        // keep+1 且显式保护目标：目标是最旧快照时，回滚前自动
+        // 快照的 prune 曾把目标删掉，随后复制空目录换成空站
+        // （审计 P1；与桌面 restoreSnapshot 同口径）。
+        Meta backup = snapshot(profileDir, entry, "回滚前自动快照",
+                MAX_SNAPSHOTS + 1, snapshotId);
+        if (!snapWww.isDirectory()) {
+            throw new IOException("回滚目标快照已不存在，已取消回滚");
+        }
         File www = new File(profileDir, "www");
         File staging = new File(profileDir, ".rollback-staging");
         deleteTree(staging);
-        copyTree(snapWww, staging);
+        try {
+            copyTree(snapWww, staging);
+        } catch (IOException e) {
+            deleteTree(staging);
+            throw e;
+        }
+        Meta targetMeta = readMeta(new File(
+                versionsDir(profileDir), snapshotId));
+        String targetEntry = targetMeta != null
+                && targetMeta.entry != null
+                ? targetMeta.entry : entry;
+        if (targetEntry != null
+                && !new File(staging, targetEntry).isFile()) {
+            deleteTree(staging);
+            throw new IOException("快照入口缺失，已取消回滚");
+        }
         File old = new File(profileDir, ".rollback-old");
         deleteTree(old);
         if (www.exists() && !www.renameTo(old)) {
@@ -236,6 +295,9 @@ final class ProfileSnapshots {
             throw new IOException("回滚失败：快照无法换入");
         }
         deleteTree(old);
+        // 回滚完成后再收回上限（此时目标已换入 www，不再需要
+        // 保护；自动快照是最新的，不会被 prune）。
+        prune(profileDir, MAX_SNAPSHOTS, null);
         return backup;
     }
 
@@ -525,28 +587,70 @@ final class ProfileSnapshots {
             throw new IOException("备份包缺入口文件: " + entry);
         }
         out.entry = entry;
+        if (entryFile.length() == 0) {
+            deleteTree(staging);
+            throw new IOException("备份包入口文件为空，已拒绝恢复");
+        }
+        // 待恢复存储先于站点 swap 原子落盘（审计 P1）：旧实现
+        // swap 后才写 pending，写失败/被杀就站点已换、存储没
+        // 恢复还报成功。storage/cookies 存在却不是 JSON 对象/
+        // 数组形态时整包拒绝，不顶替空值洗白。
+        String storage = out.storageJson == null
+                ? "{}" : out.storageJson.trim();
+        String cookies = out.cookiesJson == null
+                ? "[]" : out.cookiesJson.trim();
+        if (!storage.startsWith("{") || !storage.endsWith("}")
+                || !cookies.startsWith("[")
+                || !cookies.endsWith("]")) {
+            deleteTree(staging);
+            throw new IOException(
+                    "完整备份包的存储数据损坏，已拒绝恢复");
+        }
+        String pending = "{\"storage\":" + storage
+                + ",\"cookies\":" + cookies + "}";
+        File pendingFile = new File(profileDir,
+                "pending-restore.json");
+        File pendingTmp = new File(profileDir,
+                ".pending-restore.tmp");
+        try {
+            Files.write(pendingTmp.toPath(),
+                    pending.getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.move(pendingTmp.toPath(),
+                        pendingFile.toPath(),
+                        java.nio.file.StandardCopyOption
+                                .REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption
+                                .ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(pendingTmp.toPath(),
+                        pendingFile.toPath(),
+                        java.nio.file.StandardCopyOption
+                                .REPLACE_EXISTING);
+            }
+        } catch (IOException e) {
+            deleteTree(pendingTmp);
+            deleteTree(staging);
+            throw new IOException("恢复失败：待恢复存储无法落盘，"
+                    + "原站点未动");
+        }
         File www = new File(profileDir, "www");
         File old = new File(profileDir, ".backup-restore-old");
         deleteTree(old);
         if (www.exists() && !www.renameTo(old)) {
+            // swap 没发生：pending 不能留给旧站误用。
+            deleteTree(pendingFile);
             deleteTree(staging);
             throw new IOException("恢复失败：当前站点无法挪开");
         }
         if (!stagingWww.renameTo(www)) {
             old.renameTo(www);
+            deleteTree(pendingFile);
             deleteTree(staging);
             throw new IOException("恢复失败：备份站点无法换入");
         }
         deleteTree(old);
         deleteTree(staging);
-        // 待恢复存储：页面加载后在源内应用（见 MainActivity）
-        String pending = "{\"storage\":"
-                + (out.storageJson == null ? "{}" : out.storageJson)
-                + ",\"cookies\":"
-                + (out.cookiesJson == null ? "[]" : out.cookiesJson)
-                + "}";
-        Files.write(new File(profileDir, "pending-restore.json").toPath(),
-                pending.getBytes(StandardCharsets.UTF_8));
         return out;
     }
 

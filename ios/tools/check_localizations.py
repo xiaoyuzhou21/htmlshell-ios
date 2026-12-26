@@ -74,9 +74,9 @@ check(info.get('CFBundleLocalizations') == ['zh-Hans', 'en'],
       'Info.plist: CFBundleLocalizations = [zh-Hans, en]')
 check(info.get('CFBundleDevelopmentRegion') == 'zh-Hans',
       'Info.plist: CFBundleDevelopmentRegion = zh-Hans (Chinese default/fallback)')
-check(info.get('CFBundleShortVersionString') == '3.24.2'
+check(info.get('CFBundleShortVersionString') == '3.24.3'
       and info.get('CFBundleVersion') == "3242",
-      'Info.plist: version 3.24.2 (3242)')
+      'Info.plist: version 3.24.3 (3242)')
 check(info.get('CFBundleDisplayName') == '星坞'
       and info.get('CFBundleName') == '星坞'
       and info.get('CFBundleIdentifier') == 'com.mystar.htmlshell',

@@ -5,9 +5,14 @@
 package com.mystar.htmlshell;
 
 import android.app.Application;
+import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Build;
 import android.webkit.WebView;
+
+import java.io.File;
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Per-profile WebView data isolation.
@@ -28,6 +33,59 @@ import android.webkit.WebView;
 public class ShellApp extends Application {
     public static final String PREFS = "shell";
     public static final String KEY_CURRENT_PROFILE = "currentProfileId";
+    /** Profile ids whose WebView data dir still needs deleting
+     *  (deleted while current/in-use; purged next launch before
+     *  any WebView exists, audit P1 真删). */
+    public static final String KEY_PENDING_WEBVIEW_PURGE =
+            "pendingWebViewPurge";
+
+    /** app_webview_<suffix> for a profile (suffix = p_<id>). */
+    static File webViewDataDir(Context ctx, String profileId) {
+        return new File(ctx.getDataDir(),
+                "app_webview_p_" + Profiles.sanitize(profileId));
+    }
+
+    /** Queue a profile's WebView data dir for purge at next
+     *  launch (used when it is the live one and cannot be
+     *  deleted under the running WebView). */
+    static void queueWebViewPurge(Context ctx, String profileId) {
+        try {
+            SharedPreferences prefs =
+                    ctx.getSharedPreferences(PREFS, MODE_PRIVATE);
+            Set<String> pending = new HashSet<>(prefs.getStringSet(
+                    KEY_PENDING_WEBVIEW_PURGE, new HashSet<>()));
+            pending.add(profileId);
+            prefs.edit().putStringSet(KEY_PENDING_WEBVIEW_PURGE,
+                    pending).commit();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void purgePendingWebViewDirs(String currentId) {
+        try {
+            SharedPreferences prefs =
+                    getSharedPreferences(PREFS, MODE_PRIVATE);
+            Set<String> pending = new HashSet<>(prefs.getStringSet(
+                    KEY_PENDING_WEBVIEW_PURGE, new HashSet<>()));
+            if (pending.isEmpty()) return;
+            Set<String> remaining = new HashSet<>();
+            for (String id : pending) {
+                if (id != null && id.equals(currentId)) {
+                    remaining.add(id); // live store: never delete
+                    continue;
+                }
+                File dir = webViewDataDir(this, id);
+                if (!Profiles.deleteRecursive(dir)) {
+                    remaining.add(id); // retry next launch
+                }
+            }
+            prefs.edit().putStringSet(KEY_PENDING_WEBVIEW_PURGE,
+                    remaining).commit();
+        } catch (Throwable e) {
+            CrashLog.appendLog(getFilesDir(), "webview purge failed "
+                    + e.getClass().getSimpleName());
+        }
+    }
 
     @Override
     public void onCreate() {
@@ -48,6 +106,10 @@ public class ShellApp extends Application {
             } catch (Throwable e) {
                 id = Profiles.DEFAULT_ID;
             }
+            // 真删已删配置的 WebView 数据目录：必须在
+            // setDataDirectorySuffix / 任何 WebView 创建之前，
+            // 且绝不删当前配置的目录。
+            purgePendingWebViewDirs(id);
             String suffix = "p_" + Profiles.sanitize(id);
             if (Build.VERSION.SDK_INT >= 28) {
                 try {

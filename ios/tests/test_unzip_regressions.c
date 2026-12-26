@@ -263,10 +263,10 @@ int main(int argc, char **argv) {
         int rc = hs_unzip_info(zipPath, err, sizeof(err), &entries, &total);
         printf("     total-overflow info rc=%d total=%llu\n", rc,
                (unsigned long long)total);
-        check(rc == 0 && total > 2ULL * 1024 * 1024 * 1024,
+        check(rc == 0 && total > 512ULL * 1024 * 1024,
               "declared total saturates instead of wrapping");
         check(try_unzip("total-overflow", es, 2, out, sizeof(out)) != 0,
-              "declared total over 2GiB rejected at pre-scan");
+              "declared total over 512MiB rejected at pre-scan");
     }
     // R2-P0-1: multi-disk EOCD fields must be read (from locals,
     // not freed tail) and rejected by both unzip and info paths.
@@ -324,6 +324,42 @@ int main(int argc, char **argv) {
                   "zip_add_data over-long name rejected");
             hs_zip_abort(w);
         }
+    }
+
+    // Audit P2: desktop sanitizeEntryPath alignment -- reserved
+    // names, ADS colon, trailing dot/space segments rejected;
+    // NFC/NFD twins collide; rejected archive leaves no files.
+    {
+        const char *evil[] = {"CON.html", "a/nul", "index.html:ads",
+                              ".. /evil.html", "a/b. ", "com1.txt"};
+        for (int i = 0; i < 6; i++) {
+            entry_spec e = base;
+            e.name = (const unsigned char *)evil[i];
+            e.nameLen = (uint16_t)strlen(evil[i]);
+            char label[64];
+            snprintf(label, sizeof(label), "evil-path-%d", i);
+            check(try_unzip(label, &e, 1, out, sizeof(out)) != 0,
+                  "reserved/ADS/trailing path rejected");
+        }
+        // NFC cafe\u0301 vs NFD cafe + combining acute.
+        entry_spec es[2] = {base, base};
+        const unsigned char nfc[] = {'c','a','f',0xC3,0xA9,'.','h','t','m','l'};
+        const unsigned char nfd[] = {'c','a','f','e',0xCC,0x81,'.','h','t','m','l'};
+        es[0].name = nfc; es[0].nameLen = sizeof(nfc);
+        es[1].name = nfd; es[1].nameLen = sizeof(nfd);
+        check(try_unzip("nfc-nfd", es, 2, out, sizeof(out)) != 0,
+              "NFC/NFD collision rejected");
+        // First entry good, second evil: good file must be
+        // cleaned up, not left in staging.
+        entry_spec es2[2] = {base, base};
+        es2[1].name = (const unsigned char *)"CON.html";
+        es2[1].nameLen = 8;
+        check(try_unzip("cleanup", es2, 2, out, sizeof(out)) != 0,
+              "mixed archive rejected");
+        char landed[1400];
+        snprintf(landed, sizeof(landed), "%s/index.html", out);
+        check(access(landed, F_OK) != 0,
+              "rejected archive leaves no extracted files");
     }
 
     printf(failures ? "REGRESSION FAILURES: %d\n" : "ALL REGRESSIONS OK\n",

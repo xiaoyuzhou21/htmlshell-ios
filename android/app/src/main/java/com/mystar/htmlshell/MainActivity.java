@@ -842,9 +842,26 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             restoredState = true;
         }
         // Finish interrupted profile deletions off-thread.
+        // 子集注册表时 orphanProfileDirs 为空（守卫在 Profiles），
+        // 这里只记录告警，绝不删被净化丢弃配置的站点本体。
+        if (profiles.registrySubset) {
+            log("registry subset: dropped=" + profiles.registryDropped
+                    + ", orphan cleanup skipped this launch");
+        }
         bgExecute(() -> {
             for (File orphan : profiles.orphanProfileDirs()) {
-                Profiles.deleteRecursive(orphan);
+                boolean gone = Profiles.deleteRecursive(orphan);
+                // 孤儿配置的 WebView 数据目录一并真删（非当前）。
+                if (!orphan.getName().equals(
+                        Profiles.sanitize(current.id))) {
+                    gone = Profiles.deleteRecursive(
+                            ShellApp.webViewDataDir(this,
+                                    orphan.getName())) && gone;
+                }
+                if (!gone) {
+                    log("orphan cleanup incomplete: "
+                            + orphan.getName());
+                }
             }
         });
         if (restoredState && current.entry != null && !homeShown
@@ -3291,12 +3308,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         try {
             ClipboardManager cm = (ClipboardManager)
                     getSystemService(CLIPBOARD_SERVICE);
-            if (cm != null) {
-                cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            if (cm == null) {
+                throw new IllegalStateException("no clipboard");
             }
+            cm.setPrimaryClip(ClipData.newPlainText(label, text));
             Toast.makeText(this, toastRes, Toast.LENGTH_LONG).show();
         } catch (Throwable e) {
             log("copy failed " + e.getClass().getSimpleName());
+            Toast.makeText(this, R.string.copy_failed,
+                    Toast.LENGTH_LONG).show();
         }
     }
 
@@ -3317,6 +3337,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     log("dev report shared");
                 } catch (Throwable e) {
                     log("dev report share failed");
+                    Toast.makeText(this, R.string.share_failed,
+                            Toast.LENGTH_LONG).show();
                 }
             });
         }, "stardock-dev-report");
@@ -6244,6 +6266,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if ("ZIP_TOO_LARGE".equals(code)) {
             return getString(R.string.import_too_large);
         }
+        if ("EMPTY_HTML".equals(code)) {
+            return getString(R.string.empty_html);
+        }
         if ("ZIP_BOMB".equals(code)) {
             return getString(R.string.import_zip_bomb);
         }
@@ -6325,6 +6350,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     dialog.dismiss();
                     if (profiles.byId(target.id) == null) {
                         log("import finished for removed profile");
+                        Toast.makeText(this,
+                                "导入目标配置已被删除，导入未生效",
+                                Toast.LENGTH_LONG).show();
                         return;
                     }
                     profileIconCache.remove(target.id);
@@ -6338,7 +6366,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 r.manifest.name);
                     }
                     target.updatedAt = System.currentTimeMillis();
-                    profiles.save();
+                    if (!profiles.save()) {
+                        // 站点已换入但元数据没落盘：明确报错，
+                        // 不报导入成功（重启后入口可能回退）。
+                        log("import save failed target=" + target.id);
+                        Toast.makeText(this,
+                                "导入已写入站点，但配置保存失败，"
+                                        + "请重试导入或重启后再看",
+                                Toast.LENGTH_LONG).show();
+                        refreshGuide();
+                        return;
+                    }
                     recordRecentImport(target, source, r);
                     if (intoOther) {
                         // New profile: its files are already in
@@ -7715,10 +7753,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                             }))
                                     .setNeutralButton("删除快照", (d, i) ->
                                             bgExecute(() -> {
-                                                ProfileSnapshots.delete(
-                                                        profileDir, meta.id);
-                                                runOnUiThread(() ->
-                                                        showSnapshotPanel(p));
+                                                boolean gone =
+                                                        ProfileSnapshots
+                                                                .delete(
+                                                                        profileDir,
+                                                                        meta.id);
+                                                runOnUiThread(() -> {
+                                                    if (!gone) {
+                                                        Toast.makeText(
+                                                                this,
+                                                                "快照删除失败，请重试",
+                                                                Toast.LENGTH_LONG)
+                                                                .show();
+                                                    }
+                                                    showSnapshotPanel(p);
+                                                });
                                             }))
                                     .setNegativeButton(R.string.cancel, null)
                                     .show()));
@@ -7969,8 +8018,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         c.put("value", part.substring(eq + 1).trim());
                         c.put("domain", LocalSite.HOST);
                         c.put("path", "/");
-                        c.put("secure", true);
-                        c.put("httpOnly", false);
+                        // CookieManager 只给 name=value 串，
+                        // secure/httpOnly/expires 无从得知：
+                        // 不硬编码假值，缺字段 + completeness
+                        // .cookies=false 如实标注（审计 P1）。
+                        c.put("attributesKnown", false);
                         c.put("source", "cookie-manager");
                         cookies.put(c);
                     }
@@ -8009,11 +8061,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 contents.put("cookies", cookies.length());
                 contents.put("indexedDBEnumeration",
                         dump.optString("enumeration", "unavailable"));
+                // completeness 按实际采集如实标注：IndexedDB
+                // 枚举不可用（enumeration=unavailable）时库
+                // 清单未知，不能报完整；localStorage 以转储
+                // 里确有数组为准；Cookie 属性/全域不可枚举。
+                String enumeration =
+                        dump.optString("enumeration", "unavailable");
                 org.json.JSONObject completeness =
                         new org.json.JSONObject();
                 completeness.put("site", true);
-                completeness.put("localStorage", true);
-                completeness.put("indexedDB", true);
+                completeness.put("localStorage", ls != null);
+                completeness.put("indexedDB",
+                        !"unavailable".equals(enumeration));
                 completeness.put("cookies", false);
                 completeness.put("config", true);
                 org.json.JSONObject manifest = new org.json.JSONObject();
@@ -8226,8 +8285,24 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             try {
                 text = new String(java.nio.file.Files.readAllBytes(
                         pending.toPath()), "UTF-8");
+                // 先验 JSON 可解析：损坏 pending 隔离 + 提示，
+                // 不每次进站静默重试（审计 P1）。
+                new org.json.JSONObject(text);
             } catch (Exception e) {
                 pendingRestoreApplying = false;
+                File bad = new File(pending.getParentFile(),
+                        "pending-restore.json.bad-"
+                                + System.currentTimeMillis());
+                boolean moved = pending.renameTo(bad);
+                log("pending restore corrupt, quarantined=" + moved);
+                runOnUiThread(() -> {
+                    if (!destroyed) {
+                        Toast.makeText(this,
+                                "完整备份待恢复数据已损坏，已隔离，"
+                                        + "存储未恢复",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
                 return;
             }
             runOnUiThread(() -> {
@@ -8250,7 +8325,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     .append(c.optString("value"));
                             sb.append("; Path=")
                                     .append(c.optString("path", "/"));
+                            // expires 为毫秒（iOS/Android 口径）；
+                            // 兼容桌面 expirationDate（秒）。
                             long exp = c.optLong("expires", 0);
+                            if (exp <= 0) {
+                                long expSec = c.optLong(
+                                        "expirationDate", 0);
+                                if (expSec > 0) exp = expSec * 1000L;
+                            } else if (exp < 100_000_000_000L) {
+                                exp = exp * 1000L; // 秒级误写兼容
+                            }
                             if (exp > 0) {
                                 sb.append("; Expires=").append(
                                         new java.text.SimpleDateFormat(
@@ -8357,9 +8441,34 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         // process restarts first (deleting current),
                         // orphan cleanup on next launch finishes it.
                         final File doomed = profiles.profileDir(p.id);
-                        Thread deleter = new Thread(() ->
-                                Profiles.deleteRecursive(doomed),
-                                "stardock-profile-delete");
+                        // WebView 数据目录真删：非当前直接删，
+                        // 当前的排队到切换重启后、WebView 创建前
+                        // 由 ShellApp purge（审计 P1）。
+                        ShellApp.queueWebViewPurge(this, p.id);
+                        final boolean purgeNow = !wasCurrent;
+                        final String doomedId = p.id;
+                        Thread deleter = new Thread(() -> {
+                            boolean gone = Profiles
+                                    .deleteRecursive(doomed);
+                            if (purgeNow) {
+                                gone = Profiles.deleteRecursive(
+                                        ShellApp.webViewDataDir(
+                                                this, doomedId))
+                                        && gone;
+                            }
+                            if (!gone) {
+                                log("profile delete incomplete "
+                                        + doomedId);
+                                runOnUiThread(() -> {
+                                    if (!destroyed) {
+                                        Toast.makeText(this,
+                                                R.string.profile_delete_failed,
+                                                Toast.LENGTH_LONG)
+                                                .show();
+                                    }
+                                });
+                            }
+                        }, "stardock-profile-delete");
                         deleter.setDaemon(true);
                         deleter.start();
                         disableProfileShortcut(p.id);
@@ -8371,7 +8480,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         if (profiles.list.isEmpty()) {
                             profiles.list.add(new Profiles.Profile(Profiles.DEFAULT_ID,
                                     null, null, System.currentTimeMillis()));
-                            profiles.save();
+                            if (!profiles.save()) {
+                                Toast.makeText(this,
+                                        R.string.profile_delete_failed,
+                                        Toast.LENGTH_LONG).show();
+                            }
                         }
                         refreshGuide();
                         if (wasCurrent) switchProfile(profiles.list.get(0));
@@ -8391,9 +8504,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * WebView data-directory suffix for the new profile. Imported files
      * live in per-profile directories; web data (localStorage / cookies /
      * cache / IndexedDB) lives in per-profile WebView data directories.
-     * Note: deleting a profile removes its files; its WebView data
-     * directory is reclaimed when the app data is cleared (framework
-     * limitation -- there is no API to delete another suffix's data).
+     * Note: deleting a profile removes its files AND its
+     * app_webview_p_<id> data directory (immediately when not
+     * current; queued for ShellApp to purge before WebView
+     * creation after the switch restart when current).
      *
      * 1.1.1 restart fix: the old code scheduled an AlarmManager
      * PendingIntent 150 ms ahead and then finish()+killProcess().
@@ -8584,7 +8698,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                                     web.clearCache(true);
                                                 }
                                             } catch (Throwable e) {
-                                                log("clear cache failed");
+                                                log("clear cache failed "
+                                                        + e.getClass()
+                                                                .getSimpleName());
+                                                Toast.makeText(this,
+                                                        R.string.clear_failed,
+                                                        Toast.LENGTH_LONG)
+                                                        .show();
+                                                return;
                                             }
                                             log("cache cleared");
                                             Toast.makeText(this, R.string.cleared,
@@ -8598,15 +8719,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 .setMessage(R.string.settings_clear_data_confirm)
                                 .setPositiveButton(R.string.settings_clear_data,
                                         (d, i) -> {
-                                            try {
-                                                CookieManager.getInstance()
-                                                        .removeAllCookies(null);
-                                            } catch (Throwable ignored) {
-                                            }
+                                            // 等 removeAllCookies 回调
+                                            // 再报已清理/重载：旧实现
+                                            // 传 null 立即 reload，
+                                            // Cookie 可能还没删掉就
+                                            // 被页面重新读到/写回，
+                                            // 异常也被吞（审计 P1）。
+                                            final boolean[] failed =
+                                                    {false};
                                             try {
                                                 WebStorage.getInstance()
                                                         .deleteAllData();
-                                            } catch (Throwable ignored) {
+                                            } catch (Throwable e) {
+                                                failed[0] = true;
+                                                log("deleteAllData failed "
+                                                        + e.getClass()
+                                                                .getSimpleName());
                                             }
                                             try {
                                                 if (web != null) {
@@ -8614,18 +8742,59 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                                     web.clearHistory();
                                                     web.clearFormData();
                                                 }
-                                            } catch (Throwable ignored) {
+                                            } catch (Throwable e) {
+                                                failed[0] = true;
+                                                log("clear webview failed "
+                                                        + e.getClass()
+                                                                .getSimpleName());
                                             }
-                                            prefs.edit().remove(lastUrlKey())
-                                                    .remove(suspendedKey()).commit();
-                                            suspendedStore.removeForProfile(current.id);
-                                            suspendedSignature = "";
-                                            pageClosed = false;
-                                            log("web data cleared");
-                                            Toast.makeText(this, R.string.cleared,
-                                                    Toast.LENGTH_SHORT).show();
-                                            if (web != null && current.entry != null) {
-                                                web.loadUrl(site.entryUrl());
+                                            Runnable finish = () -> {
+                                                prefs.edit()
+                                                        .remove(lastUrlKey())
+                                                        .remove(suspendedKey())
+                                                        .commit();
+                                                suspendedStore
+                                                        .removeForProfile(
+                                                                current.id);
+                                                suspendedSignature = "";
+                                                pageClosed = false;
+                                                if (failed[0]) {
+                                                    log("web data clear "
+                                                            + "partial");
+                                                    Toast.makeText(this,
+                                                            R.string.clear_failed,
+                                                            Toast.LENGTH_LONG)
+                                                            .show();
+                                                } else {
+                                                    log("web data cleared");
+                                                    Toast.makeText(this,
+                                                            R.string.cleared,
+                                                            Toast.LENGTH_SHORT)
+                                                            .show();
+                                                }
+                                                if (web != null
+                                                        && current.entry
+                                                                != null) {
+                                                    web.loadUrl(
+                                                            site.entryUrl());
+                                                }
+                                            };
+                                            try {
+                                                CookieManager.getInstance()
+                                                        .removeAllCookies(
+                                                                removed -> {
+                                                                    CookieManager
+                                                                            .getInstance()
+                                                                            .flush();
+                                                                    runOnUiThread(
+                                                                            finish);
+                                                                });
+                                            } catch (Throwable e) {
+                                                failed[0] = true;
+                                                log("removeAllCookies failed "
+                                                        + e.getClass()
+                                                                .getSimpleName());
+                                                finish.run();
                                             }
                                         })
                                 .setNegativeButton(R.string.cancel, null)

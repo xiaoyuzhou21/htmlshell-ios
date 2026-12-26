@@ -16,7 +16,13 @@
 #include <zlib.h>
 
 #define HS_MAX_ENTRIES 20000
-#define HS_MAX_TOTAL_BYTES (2ULL * 1024 * 1024 * 1024)
+/* 解压总量 512MB、单文件 256MB，与桌面 zip.js LIMITS 对齐
+ * （原总量 2GB，审计 P2 收紧；正常大站不受影响）。 */
+#define HS_MAX_TOTAL_BYTES (512ULL * 1024 * 1024)
+#define HS_MAX_FILE_BYTES (256ULL * 1024 * 1024)
+/* zip 炸弹：>128MB 且压缩比 >100:1（真站文本约 3-10:1）。 */
+#define HS_BOMB_MIN_BYTES (128ULL * 1024 * 1024)
+#define HS_BOMB_RATIO 100ULL
 #define HS_MAX_NAME 1024
 #define HS_MAX_CD_BYTES (64ULL * 1024 * 1024)
 
@@ -106,22 +112,62 @@ static char *decode_name(const unsigned char *raw, size_t len, int utf8Flag) {
     return out;
 }
 
-// Validate a relative entry path; rejects absolute paths and "..".
-// Also normalises backslashes to slashes. Modifies in place.
+// Validate a relative entry path, aligned with desktop
+// shared.js sanitizeEntryPath: rejects absolute paths, "..",
+// drive letters, colon (NTFS ADS), control chars, segments
+// ending in dot/space (Windows strips them: ".. " lands as
+// parent traversal) and Windows reserved device names.
+// Normalises backslashes to slashes. Modifies in place.
+static int hs_reserved_segment(const char *p, size_t len) {
+    // Base name before first dot, ASCII case-insensitive.
+    size_t base = 0;
+    while (base < len && p[base] != '.') base++;
+    char buf[8];
+    if (base == 0 || base >= sizeof(buf)) return 0;
+    for (size_t i = 0; i < base; i++) {
+        char c = p[i];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        buf[i] = c;
+    }
+    buf[base] = '\0';
+    if (strcmp(buf, "con") == 0 || strcmp(buf, "prn") == 0 ||
+        strcmp(buf, "aux") == 0 || strcmp(buf, "nul") == 0)
+        return 1;
+    if (base == 4 && (strncmp(buf, "com", 3) == 0 ||
+                      strncmp(buf, "lpt", 3) == 0) &&
+        buf[3] >= '1' && buf[3] <= '9')
+        return 1;
+    return 0;
+}
 static int safe_relative_path(char *path) {
-    if (path[0] == '/' || path[0] == '\\') return 0;
+    if (!path[0] || path[0] == '/' || path[0] == '\\') return 0;
     for (char *p = path; *p; p++) if (*p == '\\') *p = '/';
     // Reject drive-letter style "C:/..."
     if (path[0] && path[1] == ':') return 0;
     const char *p = path;
+    int anySegment = 0;
     while (*p) {
         const char *slash = strchr(p, '/');
         size_t compLen = slash ? (size_t)(slash - p) : strlen(p);
-        if (compLen == 2 && p[0] == '.' && p[1] == '.') return 0;
+        if (compLen > 0 &&
+            !(compLen == 1 && p[0] == '.')) {
+            anySegment = 1;
+            if (compLen == 2 && p[0] == '.' && p[1] == '.')
+                return 0;
+            if (p[compLen - 1] == '.' ||
+                p[compLen - 1] == ' ')
+                return 0;
+            for (size_t i = 0; i < compLen; i++) {
+                unsigned char c = (unsigned char)p[i];
+                if (c < 0x20 || c == 0x7f || c == ':')
+                    return 0;
+            }
+            if (hs_reserved_segment(p, compLen)) return 0;
+        }
         if (!slash) break;
         p = slash + 1;
     }
-    return 1;
+    return anySegment;
 }
 
 static time_t dos_time_to_unix(uint16_t dosTime, uint16_t dosDate) {
@@ -247,17 +293,102 @@ typedef struct {
     char **names;
     size_t count, cap;
 } hs_seen_names;
+// Collision key: backslash-normalised, ASCII case-folded, and
+// Unicode-normalisation-folded so NFC/NFD twins (e.g. U+00E9
+// vs e + U+0301) collide here instead of overwriting each
+// other on normalisation-insensitive filesystems (APFS).
+// Folding: combining marks (U+0300-036F, U+20D0-20FF) are
+// dropped and precomposed Latin letters map to their base
+// letter; other codepoints pass through (lowercased where
+// ASCII). This is a collision detector, not a full NFC
+// implementation -- false positives only refuse the archive.
+static uint32_t hs_utf8_decode(const unsigned char *s, size_t n,
+                               size_t *used) {
+    if (n == 0) { *used = 0; return 0; }
+    unsigned char c = s[0];
+    if (c < 0x80) { *used = 1; return c; }
+    int extra;
+    uint32_t cp;
+    if ((c & 0xE0) == 0xC0) { extra = 1; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { extra = 2; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { extra = 3; cp = c & 0x07; }
+    else { *used = 1; return c; }
+    if ((size_t)extra >= n) { *used = 1; return c; }
+    for (int k = 1; k <= extra; k++) {
+        if ((s[k] & 0xC0) != 0x80) { *used = 1; return c; }
+        cp = (cp << 6) | (s[k] & 0x3F);
+    }
+    *used = (size_t)extra + 1;
+    return cp;
+}
+static char hs_latin_base(uint32_t cp) {
+    // Latin-1 Supplement + Latin Extended-A precomposed letters
+    // folded to base ASCII (both cases). 0 = no folding.
+    if ((cp >= 0xC0 && cp <= 0xC5) || (cp >= 0xE0 && cp <= 0xE5) ||
+        (cp >= 0x100 && cp <= 0x105)) return 'a';
+    if (cp == 0xC6 || cp == 0xE6) return 'a'; // ae ligature ~ a
+    if (cp == 0xC7 || cp == 0xE7 ||
+        (cp >= 0x106 && cp <= 0x10D)) return 'c';
+    if ((cp >= 0x10E && cp <= 0x111) || cp == 0xD0 || cp == 0xF0)
+        return 'd';
+    if ((cp >= 0xC8 && cp <= 0xCB) || (cp >= 0xE8 && cp <= 0xEB) ||
+        (cp >= 0x112 && cp <= 0x11B)) return 'e';
+    if (cp >= 0x11C && cp <= 0x123) return 'g';
+    if (cp >= 0x124 && cp <= 0x127) return 'h';
+    if ((cp >= 0xCC && cp <= 0xCF) || (cp >= 0xEC && cp <= 0xEF) ||
+        (cp >= 0x128 && cp <= 0x131)) return 'i';
+    if (cp == 0x134 || cp == 0x135) return 'j';
+    if (cp == 0x136 || cp == 0x137) return 'k';
+    if (cp >= 0x139 && cp <= 0x142) return 'l';
+    if (cp == 0xD1 || cp == 0xF1 ||
+        (cp >= 0x143 && cp <= 0x14B)) return 'n';
+    if ((cp >= 0xD2 && cp <= 0xD6) || (cp >= 0xF2 && cp <= 0xF6) ||
+        (cp >= 0x14C && cp <= 0x151) || cp == 0xD8 || cp == 0xF8)
+        return 'o';
+    if (cp == 0x152 || cp == 0x153) return 'o'; // oe ligature ~ o
+    if (cp >= 0x154 && cp <= 0x159) return 'r';
+    if (cp >= 0x15A && cp <= 0x161) return 's';
+    if (cp == 0xDF) return 's';
+    if (cp >= 0x162 && cp <= 0x167) return 't';
+    if ((cp >= 0xD9 && cp <= 0xDC) || (cp >= 0xF9 && cp <= 0xFC) ||
+        (cp >= 0x168 && cp <= 0x173)) return 'u';
+    if (cp == 0xDD || cp == 0xFD || cp == 0xFF ||
+        cp == 0x176 || cp == 0x177) return 'y';
+    if (cp == 0xDE || cp == 0xFE) return 't';
+    if (cp >= 0x179 && cp <= 0x17E) return 'z';
+    return 0;
+}
 static char *hs_normalised_name_key(const char *name) {
     size_t len = strlen(name);
     while (len > 0 && name[len - 1] == '/') len--;
     char *key = malloc(len + 1);
     if (!key) return NULL;
-    for (size_t i = 0; i < len; i++) {
-        char c = name[i] == '\\' ? '/' : name[i];
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        key[i] = c;
+    size_t out = 0;
+    size_t i = 0;
+    while (i < len) {
+        size_t used = 1;
+        uint32_t cp = hs_utf8_decode(
+            (const unsigned char *)name + i, len - i, &used);
+        if ((cp >= 0x300 && cp <= 0x36F) ||
+            (cp >= 0x20D0 && cp <= 0x20FF)) {
+            i += used; // combining mark: NFD twin folds away
+            continue;
+        }
+        char base = hs_latin_base(cp);
+        if (base) {
+            key[out++] = base;
+        } else if (cp < 0x80) {
+            char c = (char)cp;
+            if (c == '\\') c = '/';
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+            key[out++] = c;
+        } else {
+            memcpy(key + out, name + i, used);
+            out += used;
+        }
+        i += used;
     }
-    key[len] = '\0';
+    key[out] = '\0';
     return key;
 }
 // Returns 1 if name is new (and records it), 0 if duplicate, -1 OOM.
@@ -402,11 +533,11 @@ int hs_unzip2(const char *zipPath, const char *destDir,
         result->totalBytes = declaredTotal;
         if (declaredTotal > HS_MAX_TOTAL_BYTES) {
             free(inBuf); free(outBuf); fclose(f);
-            return fail(errBuf, errLen, "ZIP 解压后太大（超过 2GB），已拒绝");
+            return fail(errBuf, errLen, "ZIP 解压后太大（超过 512MB），已拒绝");
         }
         // Extreme compression ratio at large scale = zip bomb pattern.
-        if (declaredTotal > 512ULL * 1024 * 1024 && declaredComp > 0 &&
-            declaredTotal / declaredComp > 500) {
+        if (declaredTotal > HS_BOMB_MIN_BYTES && declaredComp > 0 &&
+            declaredTotal / declaredComp > HS_BOMB_RATIO) {
             free(inBuf); free(outBuf); fclose(f);
             return fail(errBuf, errLen, "ZIP 压缩比异常（疑似 zip 炸弹），已拒绝");
         }
@@ -414,6 +545,10 @@ int hs_unzip2(const char *zipPath, const char *destDir,
 
     hs_seen_names seenNames;
     memset(&seenNames, 0, sizeof(seenNames));
+    // 已写出文件清单：拒绝/取消时全部 unlink，不留 staging
+    // 残留给调用方擦屁股（审计 P2；空目录由调用方删 staging）。
+    hs_seen_names writtenPaths;
+    memset(&writtenPaths, 0, sizeof(writtenPaths));
     uint64_t totalOut = 0;      // declared uncompressed, cumulative
     uint64_t totalWritten = 0;  // actual bytes written, cumulative
     int extracted = 0;
@@ -569,14 +704,20 @@ int hs_unzip2(const char *zipPath, const char *destDir,
             continue;
         }
 
+        if (rawSize > HS_MAX_FILE_BYTES) {
+            rc = fail(errBuf, errLen,
+                      "ZIP 内单文件太大（超过 256MB），已拒绝");
+            free(name);
+            break;
+        }
         if (rawSize > HS_MAX_TOTAL_BYTES - totalOut) {
-            rc = fail(errBuf, errLen, "ZIP 解压后太大（超过 2GB）");
+            rc = fail(errBuf, errLen, "ZIP 解压后太大（超过 512MB）");
             free(name);
             break;
         }
         totalOut += rawSize;
         if (totalOut > HS_MAX_TOTAL_BYTES) {
-            rc = fail(errBuf, errLen, "ZIP 解压后太大（超过 2GB）");
+            rc = fail(errBuf, errLen, "ZIP 解压后太大（超过 512MB）");
             free(name);
             break;
         }
@@ -669,7 +810,7 @@ int hs_unzip2(const char *zipPath, const char *destDir,
                 crcActual = crc32(crcActual, inBuf, (uInt)got);
                 written += got;
                 if (totalWritten + written > HS_MAX_TOTAL_BYTES) {
-                    rc = fail(errBuf, errLen, "ZIP 实际解压总量超过 2GB，已中止");
+                    rc = fail(errBuf, errLen, "ZIP 实际解压总量超过 512MB，已中止");
                     break;
                 }
                 if (progress && written >= nextCancelCheck) {
@@ -772,6 +913,30 @@ int hs_unzip2(const char *zipPath, const char *destDir,
         }
         totalWritten += written;
         extracted++;
+        // Record exact path for failure cleanup (key folding in
+        // hs_seen_names_add would corrupt the path, so append
+        // the raw string directly).
+        {
+            if (writtenPaths.count == writtenPaths.cap) {
+                size_t ncap = writtenPaths.cap
+                    ? writtenPaths.cap * 2 : 64;
+                char **nn = realloc(writtenPaths.names,
+                                    ncap * sizeof(*nn));
+                if (nn) {
+                    writtenPaths.names = nn;
+                    writtenPaths.cap = ncap;
+                }
+            }
+            if (writtenPaths.count < writtenPaths.cap) {
+                size_t plen = strlen(outPath);
+                char *copy = malloc(plen + 1);
+                if (copy) {
+                    memcpy(copy, outPath, plen + 1);
+                    writtenPaths.names[writtenPaths.count++] =
+                        copy;
+                }
+            }
+        }
         if (progress && progress(progressCtx, extracted, result->totalEntries,
                                  totalWritten, result->totalBytes, name)) {
             result->cancelled = 1;
@@ -783,6 +948,11 @@ int hs_unzip2(const char *zipPath, const char *destDir,
         free(name);
     }
 
+    if (rc != 0) {
+        for (size_t i = 0; i < writtenPaths.count; i++)
+            unlink(writtenPaths.names[i]);
+    }
+    hs_seen_names_free(&writtenPaths);
     hs_seen_names_free(&seenNames);
     free(inBuf);
     free(outBuf);

@@ -73,7 +73,8 @@ def main():
                  "indexes": [], "records": [{"key": "k", "value": 1}]}]}],
             "cookies": [], "enumeration": "databases()",
         }
-        cookies = [{"name": "sid", "value": "x", "httpOnly": True}]
+        cookies = [{"name": "sid", "value": "x", "httpOnly": True,
+                    "expirationDate": 1893456000}]  # 桌面秒，入包转 expires 毫秒
         (td / "storage.json").write_text(json.dumps(storage))
         (td / "cookies.json").write_text(json.dumps(cookies))
         pkg = td / "app.sdbackup.zip"
@@ -92,7 +93,12 @@ def main():
         assert manifest["contents"]["indexedDBRecords"] == 1
         assert manifest["contents"]["cookies"] == 1
         assert json.loads((out / "data" / "storage.json").read_text()) == storage
-        assert json.loads((out / "data" / "cookies.json").read_text()) == cookies
+        packed_cookies = json.loads((out / "data" / "cookies.json").read_text())
+        assert packed_cookies == [{"name": "sid", "value": "x",
+                                   "httpOnly": True, "expires": 1893456000000}], packed_cookies
+        assert manifest["completeness"] == {
+            "site": True, "localStorage": True, "indexedDB": True,
+            "cookies": True, "config": True}, manifest["completeness"]
         # 非备份包拒绝
         bad = td / "bad.zip"
         with zipfile.ZipFile(bad, "w") as z:

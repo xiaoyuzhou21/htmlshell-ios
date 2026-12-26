@@ -159,7 +159,30 @@
     }
     return out;
   }
-  function cookieSetString(c) {
+  /* Cookie 过期字段统一口径：expires = 毫秒 epoch（移动端/PWA）。
+   * 桌面 Electron session.cookies 给的是 expirationDate（秒），
+   * 入包前一律经 normalizeCookie 转 expires 毫秒并删 expirationDate，
+   * 免得跨端恢复把秒当毫秒（1970 年过期）或反之。旧包只有
+   * expirationDate 时按秒识别（>1e11 视为已是毫秒，防误转）。 */
+  function normalizeCookie(c) {
+    if (!c || typeof c !== 'object') return c;
+    const out = Object.assign({}, c);
+    let exp = (typeof out.expires === 'number' && isFinite(out.expires)
+      && out.expires > 0) ? out.expires : null;
+    if (exp == null && typeof out.expirationDate === 'number'
+        && isFinite(out.expirationDate) && out.expirationDate > 0) {
+      exp = out.expirationDate > 1e11
+        ? out.expirationDate : Math.round(out.expirationDate * 1000);
+    }
+    out.expires = exp;
+    delete out.expirationDate;
+    return out;
+  }
+  function normalizeCookies(list) {
+    return (Array.isArray(list) ? list : []).map(normalizeCookie);
+  }
+  function cookieSetString(raw) {
+    const c = normalizeCookie(raw) || {};
     let s = c.name + '=' + (c.value == null ? '' : c.value);
     s += '; Path=' + (c.path || '/');
     if (c.expires) s += '; Expires=' + new Date(c.expires).toUTCString();
@@ -248,12 +271,22 @@
     }
     const cookies = env.document
       ? parseCookieHeader(env.document.cookie || '', env.origin || null) : [];
+    /* 缺了什么如实记账：无 localStorage 环境 / IndexedDB 枚举不可用
+     * 或只能按已知名单导出 / 无 document（Cookie 须原生层另采）都进
+     * missing，buildManifest 据此把 completeness 对应项压成 false，
+     * 不许「枚举不可用仍全 true」造假。 */
+    const missing = [];
+    if (!ls) missing.push('localStorage');
+    if (!idb) missing.push('indexedDB');
+    else if (enumeration !== 'databases()') missing.push('indexedDB-enumeration');
+    if (!env.document) missing.push('cookies');
     const dump = {
       origin: env.origin || null,
       localStorage: local,
       indexedDB: databases,
       cookies,
-      enumeration
+      enumeration,
+      missing
     };
     const bytes = JSON.stringify(dump).length;
     if (bytes > LIMITS.maxEncodedBytes) throw new Error('存储转储超过上限 256MB');
@@ -303,10 +336,43 @@
     }
   }
 
-  async function restoreStorage(dump, env, opts) {
-    env = env || {};
-    const clear = !opts || opts.clear !== false;
-    const report = { localStorage: 0, databases: 0, records: 0, cookies: 0, skippedCookies: 0 };
+  /* 恢复前预检：条目形状/记录可解码先全验一遍，坏包在动现有
+   * 数据之前就拒绝，不许清到一半才发现。 */
+  function validateDump(dump) {
+    const errors = [];
+    if (!dump || typeof dump !== 'object') return ['存储转储不是对象'];
+    if (dump.localStorage != null) {
+      if (!Array.isArray(dump.localStorage)) errors.push('localStorage 不是数组');
+      else for (const e of dump.localStorage) {
+        if (!Array.isArray(e) || typeof e[0] !== 'string') {
+          errors.push('localStorage 条目形状非法'); break;
+        }
+      }
+    }
+    if (dump.indexedDB != null) {
+      if (!Array.isArray(dump.indexedDB)) errors.push('indexedDB 不是数组');
+      else for (const d of dump.indexedDB) {
+        if (!d || typeof d.name !== 'string' || !d.name) {
+          errors.push('IndexedDB 库缺名称'); continue;
+        }
+        for (const st of d.stores || []) {
+          if (!st || typeof st.name !== 'string') {
+            errors.push('IndexedDB 对象仓缺名称: ' + d.name); continue;
+          }
+          for (const rec of st.records || []) {
+            try { decodeValue(rec && rec.key); decodeValue(rec && rec.value); }
+            catch (e) { errors.push('IndexedDB 记录不可解码: ' + d.name + '/' + st.name); }
+          }
+        }
+      }
+    }
+    return errors;
+  }
+
+  /* 真正落盘（无回滚逻辑）：restoreStorage 与回滚共用。 */
+  async function applyStorage(dump, env, clear) {
+    const report = { localStorage: 0, databases: 0, records: 0,
+      cookies: 0, skippedCookies: 0, cookiesSkipped: 0 };
     if (env.localStorage && Array.isArray(dump.localStorage)) {
       if (clear) env.localStorage.clear();
       for (const [k, v] of dump.localStorage) {
@@ -318,7 +384,9 @@
       for (const dbDump of dump.indexedDB) {
         await restoreDatabase(env.indexedDB, dbDump);
         report.databases++;
-        for (const s of dbDump.stores || []) report.records += (s.records || []).length;
+        for (const st of dbDump.stores || []) {
+          report.records += (st.records || []).length;
+        }
       }
     }
     if (env.document && Array.isArray(dump.cookies)) {
@@ -328,14 +396,136 @@
         try { env.document.cookie = cookieSetString(c); report.cookies++; }
         catch (e) { report.skippedCookies++; }
       }
+      report.cookiesSkipped = report.skippedCookies;
     }
     return report;
   }
 
+  function deleteDatabaseQuiet(idb, name) {
+    return new Promise((resolve) => {
+      try {
+        const req = idb.deleteDatabase(name);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => resolve(false);
+        req.onblocked = () => resolve(false);
+      } catch (e) { resolve(false); }
+    });
+  }
+
+  /* 恢复：先预检、再留现有数据副本、后落盘；任一步失败尝试用
+   * 副本回滚（并删掉恢复新建、副本里没有的库），结果如实进
+   * report（errors/rolledBack/rollbackAvailable）并抛错带 report，
+   * 绝不半恢复静默。opts.allowNoRollback=true 时副本采集失败仍
+   * 继续（调用方明示承担）；默认副本失败即取消且未改动数据。 */
+  async function restoreStorage(dump, env, opts) {
+    env = env || {};
+    const clear = !opts || opts.clear !== false;
+    const problems = validateDump(dump);
+    if (problems.length) {
+      const err = new Error('备份存储数据不合法，未改动现有数据：' +
+        problems.join('；'));
+      err.report = { localStorage: 0, databases: 0, records: 0, cookies: 0,
+        skippedCookies: 0, cookiesSkipped: 0, errors: problems,
+        rolledBack: false, rollbackAvailable: false };
+      throw err;
+    }
+    let snapshot = null;
+    try {
+      snapshot = await dumpStorage({
+        localStorage: env.localStorage, indexedDB: env.indexedDB,
+        document: env.document, origin: env.origin,
+        knownDatabases: (dump.indexedDB || []).map((d) => d.name)
+      });
+    } catch (e) {
+      if (!opts || !opts.allowNoRollback) {
+        const err = new Error('恢复前副本采集失败，已取消恢复（未改动现有数据）：' +
+          String((e && e.message) || e));
+        err.report = { localStorage: 0, databases: 0, records: 0, cookies: 0,
+          skippedCookies: 0, cookiesSkipped: 0,
+          errors: [String((e && e.message) || e)],
+          rolledBack: false, rollbackAvailable: false };
+        throw err;
+      }
+    }
+    try {
+      const report = await applyStorage(dump, env, clear);
+      report.errors = [];
+      report.rolledBack = false;
+      report.rollbackAvailable = !!snapshot;
+      return report;
+    } catch (e) {
+      const report = { localStorage: 0, databases: 0, records: 0, cookies: 0,
+        skippedCookies: 0, cookiesSkipped: 0,
+        errors: [String((e && e.message) || e)],
+        rolledBack: false, rollbackAvailable: !!snapshot };
+      if (snapshot) {
+        try {
+          await applyStorage(snapshot, env, clear);
+          // 恢复新建、原副本里没有的库删掉，回到恢复前集合
+          if (env.indexedDB) {
+            const before = new Set((snapshot.indexedDB || []).map((d) => d.name));
+            for (const d of dump.indexedDB || []) {
+              if (!before.has(d.name)) {
+                await deleteDatabaseQuiet(env.indexedDB, d.name);
+              }
+            }
+          }
+          report.rolledBack = true;
+        } catch (rbErr) {
+          report.errors.push('回滚失败：' + String((rbErr && rbErr.message) || rbErr));
+        }
+      }
+      const err = new Error('存储恢复失败' +
+        (report.rolledBack ? '，已回滚到恢复前数据'
+          : snapshot ? '，且回滚未成功，数据可能不完整'
+            : '（无回滚副本），数据可能不完整') +
+        '：' + report.errors.join('；'));
+      err.report = report;
+      throw err;
+    }
+  }
+
   /* ---------- 清单 ---------- */
+  /* completeness 如实推导并封顶：调用方声称 true 也压不过实况——
+   * IndexedDB 枚举不可用/仅已知名单、Cookie 未由原生层全量采集
+   * （o.cookiesComplete!==true）、站点文件数未知时对应项必为
+   * false，并自动补 notes 说明缺了什么。调用方显式 false 保留。 */
+  function deriveCompleteness(o, dump) {
+    const missing = Array.isArray(dump.missing) ? dump.missing : [];
+    const derived = {
+      site: o.siteFiles != null,
+      localStorage: Array.isArray(dump.localStorage) &&
+        !missing.includes('localStorage'),
+      indexedDB: dump.enumeration === 'databases()' &&
+        !missing.includes('indexedDB'),
+      cookies: o.cookiesComplete === true,
+      config: !!(o.profile && typeof o.profile === 'object' &&
+        Object.keys(o.profile).length)
+    };
+    const claimed = o.completeness || {};
+    const out = {};
+    for (const k of Object.keys(derived)) {
+      out[k] = derived[k] && claimed[k] !== false;
+    }
+    return out;
+  }
+
   function buildManifest(opts) {
     const o = opts || {};
     const dump = o.storage || {};
+    const completeness = deriveCompleteness(o, dump);
+    const notes = (o.notes || []).slice();
+    const addNote = (n) => { if (!notes.includes(n)) notes.push(n); };
+    if (!completeness.indexedDB) {
+      addNote(dump.enumeration === 'known-list'
+        ? 'IndexedDB 只能按已知名单导出，可能缺未登记的库'
+        : 'IndexedDB 数据库枚举不可用，IndexedDB 可能未完整导出');
+    }
+    if (!completeness.cookies) {
+      addNote('Cookie 未全量采集（HttpOnly 等可能缺失）');
+    }
+    if (!completeness.localStorage) addNote('localStorage 未完整导出');
+    if (!completeness.site) addNote('站点文件未完整导出');
     return {
       format: FORMAT,
       formatVersion: FORMAT_VERSION,
@@ -354,11 +544,8 @@
           : (Array.isArray(dump.cookies) ? dump.cookies.length : 0),
         indexedDBEnumeration: dump.enumeration || 'unavailable'
       },
-      completeness: o.completeness || {
-        site: true, localStorage: true, indexedDB: true,
-        cookies: true, config: true
-      },
-      notes: o.notes || []
+      completeness: completeness,
+      notes: notes
     };
   }
 
@@ -377,7 +564,8 @@
     FORMAT, FORMAT_VERSION, LIMITS,
     encodeValue, decodeValue,
     parseCookieHeader, cookieSetString,
-    dumpStorage, restoreStorage,
+    normalizeCookie, normalizeCookies,
+    dumpStorage, restoreStorage, validateDump, deriveCompleteness,
     buildManifest, validateManifest
   };
 });

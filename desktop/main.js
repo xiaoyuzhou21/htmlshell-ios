@@ -258,11 +258,19 @@ process.on('uncaughtException', (err) => {
   // 给落盘/弹窗一点时间后有序退出；before-quit 清理仍会走
   setTimeout(() => { try { app.quit(); } catch (e) { process.exit(1); } }, 300);
 });
-function safeOpenExternal(url) {
+/* 打开外部链接：失败必须让用户知道（渲染层 toast），不许静默
+ * 吞掉；返回 Promise<boolean> 供调用方如实回执。sendToRenderer
+ * 定义在下方，函数声明提升保证此处可引用（运行时才调用）。 */
+async function safeOpenExternal(url) {
   try {
-    const r = shell.openExternal(url);
-    if (r && r.catch) r.catch((e) => logCrash('openExternal', e));
-  } catch (e) { logCrash('openExternal', e); }
+    await shell.openExternal(url);
+    return true;
+  } catch (e) {
+    logCrash('openExternal', e);
+    sendToRenderer('evt:open-external-failed',
+      { url: String(url || '').slice(0, 300) });
+    return false;
+  }
 }
 function sendToRenderer(channel, payload) {
   try {
@@ -338,9 +346,17 @@ function loadState() {
     }
   }
   try {
-    const res = guards.cleanupStaleStaging(path.join(dataDir(), 'profiles'));
-    if (res && res.restored > 0) {
-      loadWarnings.push('已从崩溃残留备份恢复 ' + res.restored + ' 个配置的站点文件。');
+    const res = guards.cleanupStaleStaging(path.join(dataDir(), 'profiles'),
+      { dataRoot: dataDir() });
+    let recovered = (res && res.restored) || 0;
+    // 快照回滚 rename 窗口残留：site 缺失时先恢复 .rollback 唯一副本
+    for (const profile of profiles) {
+      try {
+        if (profileSnapshots.recoverRollback(profileDir(profile.id))) recovered++;
+      } catch (e) { logCrash('recoverRollback', e); }
+    }
+    if (recovered > 0) {
+      loadWarnings.push('已从崩溃残留备份恢复 ' + recovered + ' 个配置的站点文件。');
     }
   } catch (e) {}
 }
@@ -360,6 +376,56 @@ function saveSettings() {
   guards.writeJsonAtomic(settingsFile(), settings);
 }
 function findProfile(id) { return profiles.find((p) => p.id === id) || null; }
+
+/* 待清理删除日志：删配置时存储/目录清理失败的 id 记账落盘，
+ * 下次启动自动重试回收孤儿，绝不吞掉失败照报成功。 */
+function pendingDeletesFile() { return path.join(dataDir(), 'pending-deletes.json'); }
+function readPendingDeletes() {
+  try {
+    const raw = guards.readJsonWithBak(pendingDeletesFile(), [], 256 * 1024);
+    return guards.sanitizePendingDeletes(raw.value);
+  } catch (e) { return []; }
+}
+function writePendingDeletes(list) {
+  guards.writeJsonAtomic(pendingDeletesFile(),
+    guards.sanitizePendingDeletes(list));
+}
+function recordPendingDelete(id) {
+  try {
+    const list = readPendingDeletes().filter((e) => e.id !== id);
+    list.push({ id, at: Date.now() });
+    writePendingDeletes(list);
+  } catch (e) { logCrash('recordPendingDelete', e); }
+}
+/* 清理一个已删配置的会话存储+缓存+目录；失败收集返回，不吞。 */
+async function cleanupDeletedProfile(id) {
+  const failures = [];
+  const ses = session.fromPartition('persist:stardock-' + id);
+  try { await ses.clearStorageData(); } catch (e) {
+    failures.push('会话存储清理失败：' + String((e && e.message) || e));
+  }
+  try { await ses.clearCache(); } catch (e) {
+    failures.push('缓存清理失败：' + String((e && e.message) || e));
+  }
+  try { fs.rmSync(profileDir(id), { recursive: true, force: true }); } catch (e) {
+    failures.push('配置目录删除失败：' + String((e && e.message) || e));
+  }
+  return failures;
+}
+async function retryPendingDeletes() {
+  const list = readPendingDeletes()
+    .filter((e) => !profiles.some((prof) => prof.id === e.id));
+  if (!list.length) return;
+  const remaining = [];
+  for (const entry of list) {
+    const failures = await cleanupDeletedProfile(entry.id);
+    if (failures.length) {
+      remaining.push(entry);
+      logCrash('retryPendingDelete:' + entry.id, new Error(failures.join('；')));
+    }
+  }
+  try { writePendingDeletes(remaining); } catch (e) { logCrash('writePendingDeletes', e); }
+}
 
 /* ---------------- 性能模式 / 智能温控 ----------------
  * 用户档 settings.perfMode 是上限；调速器按系统温度（macOS
@@ -620,6 +686,7 @@ function publicProfile(p) {
   return {
     id: p.id, name: p.name, entry: p.entry, source: p.source,
     encrypted: p.encrypted === true, keyId: p.keyId || null,
+    manifestId: p.manifestId || null,
     permissions: guards.effectivePermissions(p),
     permissionDetail: permissionDetail(p),
     undeclared: p.undeclared === true || !Array.isArray(p.permissions),
@@ -1420,11 +1487,17 @@ async function profileStorageReport(profile) {
 async function exportProfileBackupTo(profile, filePath) {
   const storage = await dumpProfileStorage(profile);
   let cookies = [];
+  let cookiesComplete = true;
   try {
     cookies = await session
       .fromPartition('persist:stardock-' + profile.id).cookies.get({});
-  } catch (e) { logCrash('export-cookies', e); }
-  const { buf, manifest } = fullBackup.packFullBackup(siteDir(profile.id), {
+  } catch (e) {
+    // Cookie 读失败绝不照标完整：清单 completeness.cookies=false，
+    // 导出结果 warnings 明示用户缺了登录状态。
+    cookiesComplete = false;
+    logCrash('export-cookies', e);
+  }
+  const { buf, manifest, warnings } = fullBackup.packFullBackup(siteDir(profile.id), {
     profile: {
       id: profile.id, name: profile.name, entry: profile.entry,
       source: profile.source, createdAt: profile.createdAt,
@@ -1435,11 +1508,12 @@ async function exportProfileBackupTo(profile, filePath) {
       undeclared: profile.undeclared === true,
       manifestId: profile.manifestId || null
     },
-    storage, cookies, appVersion: app.getVersion(),
+    storage, cookies, cookiesComplete, appVersion: app.getVersion(),
     sourcePlatform: 'desktop'
   });
-  fs.writeFileSync(filePath, buf);
-  return { path: filePath, bytes: buf.length, contents: manifest.contents };
+  guards.writeFileAtomic(filePath, buf);
+  return { path: filePath, bytes: buf.length, contents: manifest.contents,
+    completeness: manifest.completeness, warnings };
 }
 function backupFileName(profile, taken) {
   const base = String(profile.name || 'stardock')
@@ -1573,18 +1647,18 @@ const handlers = {
         url: updates.LINKS.releases };
     }
   },
-  'shell:open-github': (key) => {
+  'shell:open-github': async (key) => {
     const k = String(key || '');
     const url = Object.prototype.hasOwnProperty.call(updates.LINKS, k) ? updates.LINKS[k] : null;
-    if (typeof url === 'string') { safeOpenExternal(url); return true; }
+    if (typeof url === 'string') return safeOpenExternal(url);
     return false;
   },
-  'shell:open-url': (url) => {
+  'shell:open-url': async (url) => {
     const u = String(url || '');
     if (/^https:\/\/github\.com\/xiaoyuzhou21\/(htmlshell-ios|stardock-games)(\/|$)/.test(u)
         || /^https:\/\/xiaoyuzhou21\.github\.io\/htmlshell-ios(\/|$)/.test(u)
         || /^https:\/\/cdn\.jsdelivr\.net\/gh\/xiaoyuzhou21\/(htmlshell-ios|stardock-games)@/.test(u)) {
-      safeOpenExternal(u); return true;
+      return safeOpenExternal(u);
     }
     return false;
   },
@@ -1730,8 +1804,12 @@ const handlers = {
       try { startWatch(profile); } catch (_) {}
       throw e;
     }
-    try { await session.fromPartition('persist:stardock-' + id).clearStorageData(); } catch (e) {}
-    fs.rmSync(profileDir(id), { recursive: true, force: true });
+    const failures = await cleanupDeletedProfile(id);
+    if (failures.length) {
+      recordPendingDelete(id);
+      throw new Error('配置已从列表移除，但数据清理未完成（' +
+        failures.join('；') + '）。已记录，下次启动会自动重试清理。');
+    }
     return true;
   },
   'profiles:clear-data': async (id) => {
@@ -1825,7 +1903,8 @@ const handlers = {
         try {
           const out = await exportProfileBackupTo(profile,
             path.join(res.filePaths[0], backupFileName(profile, taken)));
-          ok.push({ id, path: out.path, bytes: out.bytes });
+          ok.push({ id, path: out.path, bytes: out.bytes,
+            warnings: out.warnings || [] });
         } catch (e) {
           failed.push({ id, error: String(e && e.message || e) });
         }
@@ -1891,7 +1970,16 @@ const handlers = {
         profile.manifestId = manifest.profile.manifestId || null;
       }
       saveProfiles();
-      const report = await restoreProfileStorage(profile, storage, cookies);
+      let report;
+      try {
+        report = await restoreProfileStorage(profile, storage, cookies);
+      } catch (e) {
+        // 站点已恢复为新配置；存储恢复失败如实回报告（含回滚结果），
+        // 不假装全量恢复成功，也不删掉已恢复的站点。
+        report = { error: String((e && e.message) || e),
+          storage: (e && e.report) || null,
+          cookiesSet: 0, cookiesSkipped: (cookies || []).length };
+      }
       return { profile: publicProfile(profile), report };
     } finally {
       try { fs.rmSync(staging, { recursive: true, force: true }); } catch (e) {}
@@ -1914,7 +2002,7 @@ const handlers = {
       filters: [{ name: 'PNG', extensions: ['png'] }]
     });
     if (res.canceled || !res.filePath) return null;
-    fs.writeFileSync(res.filePath, Buffer.from(m[1], 'base64'));
+    guards.writeFileAtomic(res.filePath, Buffer.from(m[1], 'base64'));
     return res.filePath;
   },
   /* ---- LAN ---- */
@@ -2055,11 +2143,10 @@ const handlers = {
     clipboard.writeText(t);
     return true;
   },
-  'skill:open-repo': (id) => {
+  'skill:open-repo': async (id) => {
     const sk = skillCenter.builtinById(String(id || ''));
     if (!sk) return false;
-    shell.openExternal(skillCenter.repoSkillUrl(sk.id));
-    return true;
+    return safeOpenExternal(skillCenter.repoSkillUrl(sk.id));
   },
   'skill:import-dialog': async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
@@ -2165,14 +2252,12 @@ const handlers = {
         throw new Error('密钥文件不能与包文件保存在同一路径，请另选位置单独保存 .key');
       }
       keyPath = keyRes.filePath;
-      // 先写密钥（0600）再写包：包写失败时删掉孤儿密钥，不留半成品
-      const fd = fs.openSync(keyPath, 'w', 0o600);
-      try { fs.writeFileSync(fd, pkg.encryption.keyFile); fs.fsyncSync(fd); }
-      finally { fs.closeSync(fd); }
-      try { fs.chmodSync(keyPath, 0o600); } catch (e) {}
+      // 先写密钥（0600 原子写）再写包：包写失败时删掉孤儿密钥，
+      // 不留半成品，也不截断用户原有文件
+      guards.writeFileAtomic(keyPath, pkg.encryption.keyFile, { mode: 0o600 });
     }
     try {
-      fs.writeFileSync(res.filePath, pkg.buffer);
+      guards.writeFileAtomic(res.filePath, pkg.buffer);
     } catch (e) {
       if (keyPath) { try { fs.rmSync(keyPath, { force: true }); } catch (_) {} }
       throw e;
@@ -2187,41 +2272,22 @@ const handlers = {
 };
 
 handlers['catalog:import'] = async (arg) => {
-  const url = String((arg && arg.url) || '');
-  const u = new URL(url);
-  const okHost = (['cdn.jsdelivr.net', 'fastly.jsdelivr.net',
-        'gcore.jsdelivr.net', 'cdn.jsdmirror.com'].includes(u.hostname) &&
-      u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games@')) ||
-    (u.hostname === 'cdn.statically.io' &&
-      u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games/')) ||
-    (u.hostname === 'raw.githubusercontent.com' &&
-      u.pathname.startsWith('/xiaoyuzhou21/stardock-games/'));
-  // 编码穿越（%2e%2e%2f / %5c）会在镜像端解码成 ../ 逃出官方
-  // 仓库前缀；带账号/非标端口同样不算白名单地址。
-  let decodedPath = '';
-  try { decodedPath = decodeURIComponent(u.pathname); } catch (e) {}
-  const pathOk = decodedPath && !decodedPath.includes('\\') &&
-    !decodedPath.split('/').includes('..');
-  if (u.protocol !== 'https:' || !okHost || !pathOk ||
-      u.username || u.password || u.port) {
-    throw new Error('精选下载地址不在白名单');
-  }
-  /* 官方精选 sha256 必填：白名单主机只证明「从官方仓库路径下载」，
-   * 不证明包没被镜像/缓存换掉；缺哈希或格式错在弹确认框前就拒绝。
-   * size 若带则须为正整数并与实际下载字节数一致。 */
-  const sha = String((arg && arg.sha256) || '').toLowerCase();
-  if (!/^[0-9a-f]{64}$/.test(sha)) {
-    throw new Error('官方精选缺 sha256（必填），已拒绝导入');
-  }
-  const size = arg && arg.size;
-  if (size !== undefined && size !== null &&
-      (!Number.isSafeInteger(size) || size <= 0)) {
-    throw new Error('官方精选 size 不合法，已拒绝导入');
-  }
-  const name = String((arg && arg.name) || '星坞精选').slice(0, 80);
-  const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'],
-    defaultId: 0, cancelId: 1, message: '导入精选「' + name + '」？',
-    detail: '将下载 .stardock 包并校验 SHA256，导入前仍会确认权限。' });
+  /* 官方精选走白名单+镜像竞速；第三方订阅源放行完整确认流：
+   * 公网 https + sha256 必填强制比对 + 确认框明示非官方来源
+   * 主机 + 导入前权限确认（profiles:import-path），安全校验
+   * 不因放行而降级（guards.catalogImportPlan）。 */
+  const plan = guards.catalogImportPlan(arg);
+  const { official, sha256: sha, size, name } = plan;
+  const u = new URL(plan.url);
+  const r = await showConfirm({ type: official ? 'question' : 'warning',
+    buttons: ['导入并打开', '取消'],
+    defaultId: 0, cancelId: 1,
+    message: '导入' + (official ? '精选' : '第三方精选') + '「' + name + '」？',
+    detail: official
+      ? '将下载 .stardock 包并校验 SHA256，导入前仍会确认权限。'
+      : '来源主机：' + plan.host + '（第三方源，未经官方审核）。' +
+        '将下载 .stardock 包并校验 SHA256，导入前仍会确认权限；' +
+        '哈希只证明包与该源目录登记一致，不证明内容安全。' });
   if (r.response !== 0) return null;
   /* 已下载包离线缓存：按 sha256 存 userData/catalog-cache/，
    * 命中先复验大小+哈希再用（缓存被改过就删掉重下），断网可重装。
@@ -2229,7 +2295,7 @@ handlers['catalog:import'] = async (arg) => {
   const cacheDir = path.join(dataDir(), 'catalog-cache');
   const cacheFile = path.join(cacheDir, sha + '.stardock');
   const verifyBuf = (buf) => {
-    if (size !== undefined && size !== null && buf.length !== size) return 'size';
+    if (size != null && buf.length !== size) return 'size';
     return crypto.createHash('sha256').update(buf).digest('hex') === sha ? 'ok' : 'hash';
   };
   let buf = null;
@@ -2244,40 +2310,44 @@ handlers['catalog:import'] = async (arg) => {
     /* 多源竞速下载：镜像优先 hedged 发出，慢/失败自动切换备用
      * 线路，首个大小+SHA256 双校验通过的胜出；整轮失败退避重试。
      * 流式封顶防超大响应撑爆内存（每条线路各自封顶）。 */
-    const cap = Math.min(64 * 1024 * 1024,
-      size !== undefined && size !== null ? size : 64 * 1024 * 1024);
+    const cap = Math.min(guards.CATALOG_MAX_BYTES,
+      size != null ? size : guards.CATALOG_MAX_BYTES);
     const prefFile = path.join(dataDir(), 'update-cache.json');
     let pref = null;
     try { pref = (JSON.parse(fs.readFileSync(prefFile, 'utf8')) || {}).pref || null; } catch (e) {}
-    const candidates = netCore.orderByPref(netCore.mirrorCandidates(u.href), pref);
+    const candidates = official
+      ? netCore.orderByPref(netCore.mirrorCandidates(u.href), pref)
+      : [u.href];
     let sawHashMismatch = false;
     try {
       const won = await netCore.raceWithRetry(candidates, async (cand, signal) => {
-        const res = await fetch(cand, { signal });
-        if (!res.ok) throw new Error('下载失败 ' + res.status);
-        const chunks = [];
-        let received = 0;
-        for await (const chunk of res.body) {
-          received += chunk.length;
-          if (received > cap) throw new Error('精选包过大');
-          chunks.push(Buffer.from(chunk));
+        try {
+          return await guards.downloadCapped(fetch, cand, {
+            cap, sha256: sha, size, signal,
+            validateUrl: (next) => {
+              const nu = new URL(next);
+              if (nu.protocol !== 'https:' || nu.username || nu.password ||
+                  guards.isPrivateHost(nu.hostname)) {
+                throw new Error('下载重定向到不安全地址，已拒绝导入');
+              }
+              return true;
+            }
+          });
+        } catch (e) {
+          if (/SHA256|大小校验/.test(String(e && e.message || e))) {
+            sawHashMismatch = true;
+          }
+          throw e;
         }
-        const b = Buffer.concat(chunks);
-        const v = verifyBuf(b);
-        if (v !== 'ok') { sawHashMismatch = true; throw new Error(v === 'size' ? '大小校验失败' : 'SHA256 校验失败'); }
-        return b;
       }, { staggerMs: 2500, timeoutMs: 60000, rounds: 2 });
       buf = won.value;
     } catch (e) {
       throw new Error(sawHashMismatch
-        ? 'SHA256 校验失败，已取消导入（各镜像线路的包与目录登记不一致，可能被换过，请稍后从精选重新导入）'
+        ? 'SHA256 校验失败，已取消导入（下载到的包与目录登记不一致，可能被换过，请稍后从精选重新导入）'
         : netCore.friendlyNetError('package'));
     }
     try {
-      fs.mkdirSync(cacheDir, { recursive: true });
-      const tmpCache = cacheFile + '.tmp-' + process.pid;
-      fs.writeFileSync(tmpCache, buf, { mode: 0o600 });
-      fs.renameSync(tmpCache, cacheFile);
+      guards.writeFileAtomic(cacheFile, buf, { mode: 0o600 });
       const entries = fs.readdirSync(cacheDir)
         .filter((f) => /^[0-9a-f]{64}\.stardock$/.test(f))
         .map((f) => { const st = fs.statSync(path.join(cacheDir, f));
@@ -2640,8 +2710,7 @@ handlers['capability:action'] = async (arg) => {
   if (a.action === 'openExternal') {
     const u = String(payload.url || '');
     if (!/^https?:\/\//i.test(u) || u.length > 2048) return fail;
-    safeOpenExternal(u);
-    return done(true);
+    return done(await safeOpenExternal(u));
   }
   if (a.action === 'notify') {
     const title = String(payload.title || '').slice(0, 120);
@@ -2713,7 +2782,7 @@ handlers['capability:action'] = async (arg) => {
       { defaultPath: name });
     if (res.canceled || !res.filePath) return fail;
     if (!stillValid()) return fail; // navigated during the dialog
-    fs.writeFileSync(res.filePath, data);
+    guards.writeFileAtomic(res.filePath, data);
     return done(true);
   }
   if (a.action === 'clipboardRead') return done(clipboard.readText());
@@ -2736,7 +2805,7 @@ handlers['capability:action'] = async (arg) => {
           { target: process.execPath, args: url, description: title }));
       }
       if (process.platform === 'darwin') {
-        fs.writeFileSync(path.join(desktopDir, title + '.webloc'),
+        guards.writeFileAtomic(path.join(desktopDir, title + '.webloc'),
           '<?xml version="1.0" encoding="UTF-8"?>\n' +
           '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" ' +
           '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n' +
@@ -2745,7 +2814,7 @@ handlers['capability:action'] = async (arg) => {
           '</string></dict></plist>\n');
         return done(true);
       }
-      fs.writeFileSync(path.join(desktopDir, title + '.desktop'),
+      guards.writeFileAtomic(path.join(desktopDir, title + '.desktop'),
         '[Desktop Entry]\nType=Link\nName=' + title + '\nURL=' + url + '\n');
       return done(true);
     } catch (e) { return fail; }
@@ -3046,46 +3115,61 @@ async function handleDeepLink(raw) {
     if (u.protocol !== 'stardock:') return;
     const sk = skillCenter.parseSkillDeepLink(String(raw));
     if (sk) { emitSkillEvent('evt:skill-open', { id: sk.id }); return; }
-    const remote = u.searchParams.get('url');
-    if (u.hostname === 'import' && remote) {
-      /* 与移动同形：stardock://import?url=<http(s) 直链>&name=
-       * 只放行 http/https 的 .html/.zip/.stardock 直链，确认弹窗明示
-       * 来源，下载后仍走 profiles:import-path 的权限确认，不静默装。 */
-      let target = null;
-      try { target = new URL(remote); } catch (e) {}
-      const ext = target ? (target.pathname.match(/\.(html?|zip|stardock)$/i) || [])[1] : null;
-      if (!target || !/^https?:$/.test(target.protocol) || !ext) return;
-      const name = (u.searchParams.get('name') || '').slice(0, 80);
+    if (u.hostname === 'import') {
+      /* 与 iOS 同口径：sha256=/size= 钉扎畸形整链拒绝并弹窗说明，
+       * 不静默丢弃；下载流式封顶 64MB 并强制比对钉扎，确认弹窗
+       * 明示来源，下载后仍走 profiles:import-path 权限确认。 */
+      const plan = guards.parseDeepLinkImport(String(raw));
+      if (!plan) return;
+      if (plan.kind === 'text') {
+        const prof = await handlers['profiles:import-code'](
+          { name: plan.name, code: plan.text });
+        if (prof) sendToRenderer('quick-imported', prof);
+        return;
+      }
+      const target = new URL(plan.url);
       const r = await showConfirm({ type: 'question', buttons: ['下载并导入', '取消'],
         defaultId: 0, cancelId: 1,
-        message: '从深链导入' + (name ? '「' + name + '」' : '') + '？',
-        detail: '来源：' + target.origin + '\n' + remote.slice(0, 300) +
+        message: '从深链导入' + (plan.name ? '「' + plan.name + '」' : '') + '？',
+        detail: '来源：' + target.origin + '\n' + plan.url.slice(0, 300) +
+          (plan.sha256 ? '\n带 SHA256 完整性钉扎，下载后强制比对。' : '') +
           '\n下载后仍会确认包权限，不会静默安装。' });
       if (r.response !== 0) return;
-      const res = await fetch(remote);
-      if (!res.ok) throw new Error('下载失败 ' + res.status);
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 64 * 1024 * 1024) throw new Error('文件过大（上限 64MB）');
-      const tmp = path.join(app.getPath('temp'),
-        'stardock-deeplink-' + Date.now() + '.' + ext.toLowerCase());
-      fs.writeFileSync(tmp, buf);
+      const buf = await guards.downloadCapped(fetch, plan.url, {
+        cap: guards.CATALOG_MAX_BYTES,
+        sha256: plan.sha256, size: plan.size,
+        validateUrl: (next) => {
+          const nu = new URL(next);
+          if (!/^https?:$/.test(nu.protocol) || nu.username || nu.password) {
+            throw new Error('下载重定向到不安全地址，已拒绝导入');
+          }
+          // 带钉扎的深链不许重定向进局域网（与解析期口径一致）
+          if ((plan.sha256 || plan.size) && guards.isPrivateHost(nu.hostname)) {
+            throw new Error('带 sha256= 的深链不接受局域网下载地址，已拒绝导入');
+          }
+          return true;
+        }
+      });
+      const tmpDir = fs.mkdtempSync(path.join(app.getPath('temp'),
+        'stardock-deeplink-'));
+      const tmp = path.join(tmpDir, 'package.' + plan.ext);
       try {
+        fs.writeFileSync(tmp, buf, { flag: 'wx' });
         const prof = await handlers['profiles:import-path'](tmp);
         if (prof) sendToRenderer('quick-imported', prof);
-      } finally { try { fs.rmSync(tmp, { force: true }); } catch (e) {} }
-      return;
-    }
-    const text = u.searchParams.get('text') || u.searchParams.get('html');
-    if (u.hostname === 'import' && text) {
-      // import-code 内弹未声明权限确认，不静默导入
-      const prof = await handlers['profiles:import-code']({ name: u.searchParams.get('name') || '快捷导入', code: text });
-      if (prof) sendToRenderer('quick-imported', prof);
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+      }
       return;
     }
     if (u.hostname === 'join') {
       sendToRenderer('quick-join', { host: u.searchParams.get('host') || '', port: u.searchParams.get('port') || '', code: u.searchParams.get('code') || '', room: u.searchParams.get('room') || '' });
     }
-  } catch (e) { logCrash('handleDeepLink', e); }
+  } catch (e) {
+    logCrash('handleDeepLink', e);
+    // 畸形深链/下载校验失败要让用户看见原因，不只进日志
+    try { dialog.showErrorBox('深链导入失败', String((e && e.message) || e)); } catch (_) {}
+  }
 }
 function scanArgv(argv) {
   for (const a of argv || []) {
@@ -3158,6 +3242,7 @@ if (!gotLock) {
     registerIpc();
     try { buildAppMenu(); } catch (e) { logCrash('buildAppMenu', e); }
     createWindow();
+    retryPendingDeletes().catch((e) => logCrash('retryPendingDeletes', e));
     // 生效档运行时策略（后台节流/采样器/同步间隔）+ 系统热状态
     // 与电源变化即时采样，不等下一个采样周期。
     try { applyPerfRuntime(); } catch (e) { logCrash('applyPerfRuntime', e); }

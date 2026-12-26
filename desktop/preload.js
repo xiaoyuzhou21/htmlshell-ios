@@ -23,7 +23,7 @@ const INVOKE_CHANNELS = new Set([
   'permissions:revoke', 'permissions:restore', 'permissions:log-clear',
   'permissions:global-revoke-sensitive', 'permissions:user-allow-host', 'clipboard:write', 'skill:copy', 'skill:open-repo', 'skill:import-dialog', 'skill:import-path', 'skill:pending'
 ]);
-const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:perf', 'evt:lan', 'evt:devpush', 'evt:theme', 'quick-imported', 'quick-join', 'evt:skill-open', 'evt:skill-package', 'evt:sync', 'evt:open-profile', 'evt:menu']);
+const EVENT_CHANNELS = new Set(['evt:files-changed', 'evt:perf', 'evt:lan', 'evt:devpush', 'evt:theme', 'quick-imported', 'quick-join', 'evt:skill-open', 'evt:skill-package', 'evt:sync', 'evt:open-profile', 'evt:menu', 'evt:open-external-failed']);
 
 contextBridge.exposeInMainWorld('stardock', {
   invoke(channel, arg) {

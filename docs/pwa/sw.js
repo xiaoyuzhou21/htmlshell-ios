@@ -1,7 +1,7 @@
 /* 冷启动瘦身：install 只预缓存外壳核心（首屏必需），其余脚本
  * 空闲暖缓存（页面 sdWarm 消息）或首次使用时经 fetch 运行时缓存；
  * 离线能力在暖缓存完成后与旧版一致，install 不再被大脚本拖住。 */
-const CACHE = 'stardock-pwa-v7';
+const CACHE = 'stardock-pwa-v8';
 const CORE_ASSETS = ['./', './index.html', './manifest.webmanifest', './perf-core.js'];
 const WARM_ASSETS = ['./icon.png', '../stardock-play.js', './stardock-api.js', './permission-core.js', './identity-core.js', './permission-cache.js', './storage-core.js', './backup-core.js', './widget-template.json', './widget-data.json'];
 const ASSETS = CORE_ASSETS.concat(WARM_ASSETS);

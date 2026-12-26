@@ -3218,7 +3218,7 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (NSString *)profileDirectoryForID:(NSString *)pid;
 - (BOOL)profileHasSite:(NSString *)pid;
 - (void)saveProfiles;
-- (void)saveProfilesNow;
+- (BOOL)saveProfilesNow;
 - (NSMutableDictionary *)createProfileWithName:(NSString *)name;
 - (void)switchToProfileID:(NSString *)pid;
 - (void)switchToProfileID:(NSString *)pid completion:(void (^)(void))completion;
@@ -3665,6 +3665,8 @@ static NSArray<NSURL *> *HSMirrorCandidateURLs(NSURL *url) {
 // silent launch check stays quiet for exactly that tag (a manual
 // check still shows it, and a newer tag reminds again).
 static NSString * const kUpdateIgnoredTag = @"update.ignoredTag";
+static NSString * const kUpdateSnoozedTag = @"update.snoozedTag";
+static NSString * const kUpdateSnoozedDay = @"update.snoozedDay";
 
 // Update-check race order: mirrors first, GitHub API last.
 // Mirrors can lag (CDN cache on @main), so the race keeps a
@@ -4306,6 +4308,10 @@ static NSString *HSPackagePermissionDisplayName(NSString *permission) {
 }
 // Relative in-package path, or nil when unsafe (absolute, "..", "\").
 static NSString *HSPackageSafeRelativePath(id value) {
+    // Aligned with desktop shared.js sanitizeEntryPath: no
+    // absolute/drive/backslash paths, no "..", no colon (ADS),
+    // no control chars, no trailing dot/space segments, no
+    // Windows reserved device names.
     if (![value isKindOfClass:NSString.class]) return nil;
     NSString *path = [(NSString *)value
         stringByTrimmingCharactersInSet:
@@ -4313,10 +4319,35 @@ static NSString *HSPackageSafeRelativePath(id value) {
     if (!path.length || [path hasPrefix:@"/"] ||
         [path containsString:@"\\"] || [path isEqualToString:@"."])
         return nil;
-    for (NSString *part in path.pathComponents) {
-        if ([part isEqualToString:@".."]) return nil;
+    if (path.length >= 2 &&
+        [path characterAtIndex:1] == ':')
+        return nil;
+    BOOL anySegment = NO;
+    for (NSString *part in [path componentsSeparatedByString:@"/"]) {
+        if (!part.length || [part isEqualToString:@"."]) continue;
+        anySegment = YES;
+        if ([part isEqualToString:@".."] ||
+            [part hasSuffix:@"."] || [part hasSuffix:@" "])
+            return nil;
+        for (NSUInteger i = 0; i < part.length; i++) {
+            unichar c = [part characterAtIndex:i];
+            if (c < 0x20 || c == 0x7f || c == ':') return nil;
+        }
+        NSString *base = [[part componentsSeparatedByString:@"."]
+            .firstObject lowercaseString];
+        static NSSet<NSString *> *reserved;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            reserved = [NSSet setWithArray:@[
+                @"con", @"prn", @"aux", @"nul",
+                @"com1", @"com2", @"com3", @"com4", @"com5",
+                @"com6", @"com7", @"com8", @"com9",
+                @"lpt1", @"lpt2", @"lpt3", @"lpt4", @"lpt5",
+                @"lpt6", @"lpt7", @"lpt8", @"lpt9"]];
+        });
+        if ([reserved containsObject:base]) return nil;
     }
-    return path;
+    return anySegment ? path : nil;
 }
 static NSString *HSPackageString(id value, NSUInteger maxLength) {
     return HSSanitizedDisplayString(value, maxLength);
@@ -4766,6 +4797,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // Profile-store write coalescing (see saveProfiles).
     dispatch_block_t _saveProfilesBlock;
     NSTimeInterval _saveFirstDirtyAt;
+    // loadProfiles 净化丢弃/截断计数：>0 时本轮跳过孤儿数据
+    // 存储 GC（被丢配置的存储不在 live 集，删它就是误删）。
+    NSUInteger _profilesLoadDropped;
     NSData *_lastSavedProfilesData;
     NSMutableSet<NSString *> *_sdSessionApproved; // profile|origin|perm keys
     NSMutableDictionary<NSString *, NSDictionary *> *_sdOnceGrants;
@@ -5052,19 +5086,38 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         HSLog(NSLocalizedString(@"profiles.json 损坏，已备份到 %@，按目录重建索引", nil), backup.lastPathComponent);
         root = nil;
     }
+    _profilesLoadDropped = 0;
     NSArray *saved = root ? root[@"profiles"] : nil;
     if ([saved isKindOfClass:NSArray.class]) {
         NSMutableSet<NSString *> *seenIDs = [NSMutableSet set];
+        NSUInteger index = 0;
         for (id item in (NSArray *)saved) {
-            if (self.profiles.count >= 512) break;
-            if (![item isKindOfClass:NSDictionary.class]) continue;
+            index++;
+            if (self.profiles.count >= 512) {
+                // 截断：剩余条目计入 dropped，触发 GC 守卫。
+                _profilesLoadDropped +=
+                    ((NSArray *)saved).count - index + 1;
+                break;
+            }
+            if (![item isKindOfClass:NSDictionary.class]) {
+                _profilesLoadDropped++;
+                continue;
+            }
             NSString *pid = ((NSDictionary *)item)[@"id"];
             if (![pid isKindOfClass:NSString.class] ||
                 ![self isValidProfileID:pid] ||
-                [seenIDs containsObject:pid])
-                continue; // duplicate ids corrupt delete/switch/store
+                [seenIDs containsObject:pid]) {
+                // duplicate/invalid ids corrupt delete/switch/
+                // store; dropping makes this a subset registry.
+                _profilesLoadDropped++;
+                continue;
+            }
             [seenIDs addObject:pid];
             [self.profiles addObject:HSSanitizedProfile(item, pid)];
+        }
+        if (_profilesLoadDropped > 0) {
+            HSLog(NSLocalizedString(@"配置索引净化丢弃 %lu 条，本轮跳过孤儿数据存储清理，避免误删被丢配置的数据", nil),
+                  (unsigned long)_profilesLoadDropped);
         }
     }
     if (self.profiles.count == 0) {
@@ -5072,7 +5125,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         NSArray<NSString *> *dirs = [fm contentsOfDirectoryAtPath:[self profilesDirectory]
                                                             error:nil] ?: @[];
         for (NSString *dir in dirs) {
-            if (self.profiles.count >= 512) break;
+            if (self.profiles.count >= 512) {
+                _profilesLoadDropped++;
+                break;
+            }
             if (![self isValidProfileID:dir]) continue;
             NSString *metaPath = [[[self profilesDirectory]
                 stringByAppendingPathComponent:dir]
@@ -5134,7 +5190,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             for (NSString *entry in
                  [fm contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
                 if (![entry hasPrefix:@".www-old-"] &&
-                    ![entry isEqualToString:@".restore-tmp"])
+                    ![entry isEqualToString:@".restore-tmp"] &&
+                    ![entry isEqualToString:@".rollback-old"] &&
+                    ![entry isEqualToString:@".backup-restore-old"])
                     continue;
                 NSString *candidate =
                     [profileDir stringByAppendingPathComponent:entry];
@@ -5155,15 +5213,11 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                 if ([fm moveItemAtPath:bestOld toPath:www error:nil])
                     HSLog(NSLocalizedString(@"已恢复中断导入前的站点（%@）", nil),
                           bestOld.lastPathComponent);
-            } else {
-                NSString *backupWWW = [profileDir
-                    stringByAppendingPathComponent:@"backup-www"];
-                if ([fm fileExistsAtPath:
-                        [backupWWW stringByAppendingPathComponent:@"index.html"]]) {
-                    [fm removeItemAtPath:www error:nil];
-                    [fm copyItemAtPath:backupWWW toPath:www error:nil];
-                }
             }
+            // www 缺失且无 rename 窗口候选时如实缺失：不用陈旧
+            // backup-www 伪装回填（那是上一版，用户会以为站点
+            // 还在；恢复上一版是显式菜单动作，见
+            // restoreBackupForProfile）。
         }
         if (![fm fileExistsAtPath:www])
             [fm createDirectoryAtPath:www
@@ -5186,9 +5240,15 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                      [bg contentsOfDirectoryAtPath:profileDir error:nil] ?: @[]) {
                     if ([entry hasPrefix:@".staging-"] ||
                         [entry hasPrefix:@".sync-tmp"] ||
-                        // .www-old is the recovery copy until www is
-                        // verified present; only then is it an orphan.
-                        (wwwOK && [entry hasPrefix:@".www-old-"])) {
+                        [entry isEqualToString:@".rollback-staging"] ||
+                        [entry isEqualToString:@".backup-restore-staging"] ||
+                        // .www-old/.rollback-old/.restore-tmp are
+                        // recovery copies until www is verified
+                        // present; only then are they orphans.
+                        (wwwOK && ([entry hasPrefix:@".www-old-"] ||
+                                   [entry isEqualToString:@".rollback-old"] ||
+                                   [entry isEqualToString:@".backup-restore-old"] ||
+                                   [entry isEqualToString:@".restore-tmp"]))) {
                         [bg removeItemAtPath:
                             [profileDir stringByAppendingPathComponent:entry]
                                        error:nil];
@@ -5209,6 +5269,11 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 // Borrowed from WebSpace's container GC idea (MIT): reconcile persisted
 // data stores against live profiles, delete orphans. Best-effort, iOS 17+.
 - (void)cleanupOrphanDataStores {
+    if (_profilesLoadDropped > 0) {
+        HSLog(NSLocalizedString(@"配置索引为子集（丢弃 %lu 条），跳过孤儿数据存储清理", nil),
+              (unsigned long)_profilesLoadDropped);
+        return;
+    }
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17) return;
     if (![WKWebsiteDataStore respondsToSelector:
             @selector(fetchAllDataStoreIdentifiersWithCompletionHandler:)]) return;
@@ -5250,7 +5315,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         @"created": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
     [self.profiles addObject:p];
     [self writeProfileMeta:p];
-    [self saveProfiles];
+    // 新配置同步落盘：防抖窗口内崩溃会让它成孤儿目录。
+    if (![self saveProfilesNow]) {
+        HSLog(NSLocalizedString(@"新建配置落盘失败 %@", nil), pid);
+    }
     [self updateDockBadge];
     HSLog(NSLocalizedString(@"新建配置「%@」(%@)，共 %lu 个", nil),
           p[@"name"], pid, (unsigned long)self.profiles.count);
@@ -5296,8 +5364,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         (int64_t)(MAX(0.0, deadline - now) * NSEC_PER_SEC)),
         dispatch_get_main_queue(), _saveProfilesBlock);
 }
-- (void)saveProfilesNow {
-    if (!self.profiles) return;
+- (BOOL)saveProfilesNow {
+    if (!self.profiles) return NO;
     @synchronized (self) { _permGeneration++; }
     if (_saveProfilesBlock) {
         dispatch_block_cancel(_saveProfilesBlock);
@@ -5321,15 +5389,17 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSData *data = [NSJSONSerialization dataWithJSONObject:root
                                                    options:0
                                                      error:nil];
-    if (!data) return;
+    if (!data) return NO;
     // Compare against the last bytes we wrote (seeded from disk
     // once) instead of re-reading up to 4MB per save.
     if (!_lastSavedProfilesData)
         _lastSavedProfilesData = HSLimitedFileData(
             [self profilesFilePath], 4 * 1024 * 1024, NULL);
-    if (![_lastSavedProfilesData isEqualToData:data] &&
-        [data writeToFile:[self profilesFilePath] atomically:YES])
-        _lastSavedProfilesData = data;
+    if ([_lastSavedProfilesData isEqualToData:data]) return YES;
+    BOOL written = [data writeToFile:[self profilesFilePath]
+                          atomically:YES];
+    if (written) _lastSavedProfilesData = data;
+    return written;
 }
 - (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name {
     if (name.length == 0) return;
@@ -5381,25 +5451,70 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     }
     if (toRemove) [self.profiles removeObject:toRemove];
     HSScreenDeleteProfile(pid); // spec §4.3: params die with profile
-    [NSFileManager.defaultManager
-        removeItemAtPath:[self profileDirectoryForID:pid] error:nil];
-    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
-        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:pid];
-        if (uuid && [WKWebsiteDataStore respondsToSelector:
-                        @selector(removeDataStoreForIdentifier:completionHandler:)]) {
-            // Clear-then-delete ordering per WebSpace container experience:
-            // remove(forIdentifier:) silently no-ops while a WebView holds
-            // the store, so we already switched away above.
-            [WKWebsiteDataStore removeDataStoreForIdentifier:uuid completionHandler:^{}];
-        }
-    }
-    [self saveProfiles];
+    // 同步落盘（防抖窗口内崩溃会让已删配置复活，审计 P1），
+    // 验目录真删，等数据存储删除回调后才报完成/成功。
+    BOOL saved = [self saveProfilesNow];
+    NSString *profileDir = [self profileDirectoryForID:pid];
+    NSError *removeError = nil;
+    BOOL dirGone = ![NSFileManager.defaultManager
+                        fileExistsAtPath:profileDir] ||
+        [NSFileManager.defaultManager removeItemAtPath:profileDir
+                                                 error:&removeError];
+    dirGone = dirGone && ![NSFileManager.defaultManager
+                              fileExistsAtPath:profileDir];
     [self updateDockBadge];
     [_suspendedThumbCache removeObjectForKey:pid];
     _suspendedSignature = nil;
     [self refreshSuspendedPreviews];
-    HSLog(NSLocalizedString(@"删除配置 %@", nil), pid);
-    if (completion) completion();
+    void (^finish)(BOOL storeRemoved) = ^(BOOL storeRemoved) {
+        if (!saved || !dirGone || !storeRemoved) {
+            HSLog(NSLocalizedString(@"删除配置未完全成功 %@ saved=%d dirGone=%d store=%d", nil),
+                  pid, saved, dirGone, storeRemoved);
+            [self showAlertWithTitle:NSLocalizedString(@"删除未完全成功", nil)
+                             message:NSLocalizedString(@"配置已从列表移除，但部分数据可能残留（落盘/目录/网站数据存储删除未确认）。重启 App 后孤儿清理会再处理；如仍残留，请在系统设置中清除 App 数据。", nil)];
+        } else {
+            HSLog(NSLocalizedString(@"删除配置 %@", nil), pid);
+        }
+        if (completion) completion();
+    };
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17) {
+        NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:pid];
+        if (uuid && [WKWebsiteDataStore respondsToSelector:
+                        @selector(removeDataStoreForIdentifier:completionHandler:)]) {
+            // remove(forIdentifier:) silently no-ops while a
+            // WebView holds the store, so we already switched
+            // away above. Wait for the callback and verify the
+            // identifier is really gone before reporting.
+            [WKWebsiteDataStore removeDataStoreForIdentifier:uuid
+                completionHandler:^{
+                if ([WKWebsiteDataStore respondsToSelector:
+                        @selector(fetchAllDataStoreIdentifiersWithCompletionHandler:)]) {
+                    [WKWebsiteDataStore
+                        fetchAllDataStoreIdentifiersWithCompletionHandler:
+                        ^(NSArray<NSUUID *> *identifiers) {
+                        BOOL stillThere = NO;
+                        for (NSUUID *other in identifiers) {
+                            if ([other.UUIDString.uppercaseString
+                                    isEqualToString:
+                                        uuid.UUIDString.uppercaseString])
+                                stillThere = YES;
+                        }
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            finish(!stillThere);
+                        });
+                    }];
+                } else {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        finish(YES);
+                    });
+                }
+            }];
+            return;
+        }
+    }
+    // iOS <17: shared default store cannot be deleted per
+    // profile; confirm dialog already disclosed this.
+    finish(YES);
 }
 - (NSDictionary *)directoryStatsForProfileID:(NSString *)pid {
     long long count = 0;
@@ -5576,6 +5691,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 }
 - (BOOL)createSnapshotForProfile:(NSDictionary *)profile
                            label:(NSString *)label {
+    return [self createSnapshotForProfile:profile label:label
+                                     keep:5 protectID:nil];
+}
+- (BOOL)createSnapshotForProfile:(NSDictionary *)profile
+                           label:(NSString *)label
+                            keep:(NSUInteger)keep
+                       protectID:(NSString *)protectID {
     NSString *pid = profile[@"id"];
     NSString *www = [self wwwDirectoryForProfileID:pid];
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -5612,13 +5734,39 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         [fm removeItemAtPath:tmp error:nil];
         return NO;
     }
+    // Prune to keep, never deleting protectID (rollback target:
+    // keep+1 + explicit protection, same as desktop/Android).
     NSArray *all = [self snapshotsForProfileID:pid];
-    for (NSUInteger i = 5; i < all.count; i++) {
+    NSUInteger kept = 0;
+    for (NSDictionary *meta in all) {
+        if (protectID && [meta[@"id"] isEqualToString:protectID]) {
+            kept++;
+            continue;
+        }
+        if (kept < keep) {
+            kept++;
+            continue;
+        }
+        NSString *doomed = [dir stringByAppendingPathComponent:
+                                 meta[@"id"]];
+        if (![fm removeItemAtPath:doomed error:nil] &&
+            [fm fileExistsAtPath:doomed]) {
+            HSLog(NSLocalizedString(@"快照 prune 删除失败 %@", nil),
+                  meta[@"id"]);
+        }
+    }
+    return YES;
+}
+- (void)pruneSnapshotsForProfileID:(NSString *)pid
+                              keep:(NSUInteger)keep {
+    NSString *dir = [self snapshotsDirectoryForProfileID:pid];
+    NSArray *all = [self snapshotsForProfileID:pid];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSUInteger i = keep; i < all.count; i++) {
         [fm removeItemAtPath:[dir stringByAppendingPathComponent:
                                   all[i][@"id"]]
                        error:nil];
     }
-    return YES;
 }
 - (BOOL)rollbackProfile:(NSDictionary *)profile
            toSnapshotID:(NSString *)sid {
@@ -5628,9 +5776,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         stringByAppendingPathComponent:sid]
         stringByAppendingPathComponent:@"www"];
     if (![fm fileExistsAtPath:snapWWW]) return NO;
+    // keep+1 且保护目标：目标是最旧时自动快照的 prune 曾把
+    // 它删掉，随后复制失败/空站（审计 P1）。
     if (![self createSnapshotForProfile:profile
-                                   label:NSLocalizedString(@"回滚前自动快照", nil)])
+                                   label:NSLocalizedString(@"回滚前自动快照", nil)
+                                    keep:6 protectID:sid])
         return NO;
+    if (![fm fileExistsAtPath:snapWWW]) return NO;
     NSString *www = [self wwwDirectoryForProfileID:pid];
     NSString *profileDir = [self profileDirectoryForID:pid];
     NSString *staging = [profileDir stringByAppendingPathComponent:
@@ -5651,6 +5803,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         return NO;
     }
     [fm removeItemAtPath:old error:nil];
+    [self pruneSnapshotsForProfileID:pid keep:5];
     if ([pid isEqualToString:self.currentProfileID])
         [self loadCurrentProfilePage];
     return YES;
@@ -5813,6 +5966,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                  WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache,
                  WKWebsiteDataTypeFetchCache, WKWebsiteDataTypeServiceWorkerRegistrations, nil];
     }
+    // iOS <17 无 per-profile 数据存储：当前配置用的是共享
+    // default store，清它实际清全部配置，文案如实明说。
+    BOOL sharedStore =
+        NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17;
     [store removeDataOfTypes:types modifiedSince:NSDate.distantPast completionHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             if (allData) {
@@ -5820,8 +5977,17 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                 [self saveProfiles];
                 [self refreshSuspendedPreviews];
             }
-            [self showToast:allData ? NSLocalizedString(@"已清除该配置全部网站数据（登录状态已退出）", nil)
-                                    : NSLocalizedString(@"已清除该配置缓存（登录状态保留）", nil) success:YES];
+            NSString *doneText;
+            if (sharedStore && allData) {
+                doneText = NSLocalizedString(@"已清除全部配置的网站数据（此系统版本各配置共享存储，登录状态已退出）", nil);
+            } else if (sharedStore) {
+                doneText = NSLocalizedString(@"已清除全部配置的缓存（此系统版本各配置共享存储，登录状态保留）", nil);
+            } else {
+                doneText = allData
+                    ? NSLocalizedString(@"已清除该配置全部网站数据（登录状态已退出）", nil)
+                    : NSLocalizedString(@"已清除该配置缓存（登录状态保留）", nil);
+            }
+            [self showToast:doneText success:YES];
             if (allData && [pid isEqualToString:self.currentProfileID]) {
                 [self reloadCurrentPage];
             }
@@ -9758,22 +9924,49 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSString *ignored = [NSUserDefaults.standardUserDefaults
         stringForKey:kUpdateIgnoredTag];
     if (!anyManual && [ignored isEqualToString:tag]) return;
+    // 「稍后」snooze：同一版本当日不再弹（手动检查不受限）。
+    if (!anyManual) {
+        NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+        NSString *snoozedTag = [defs stringForKey:kUpdateSnoozedTag];
+        NSString *snoozedDay = [defs stringForKey:kUpdateSnoozedDay];
+        NSDateFormatter *dayFmt = [[NSDateFormatter alloc] init];
+        dayFmt.dateFormat = @"yyyy-MM-dd";
+        NSString *today = [dayFmt stringFromDate:NSDate.date];
+        if ([snoozedTag isEqualToString:tag] &&
+            [snoozedDay isEqualToString:today])
+            return;
+    }
     if (!anyManual && UIApplication.sharedApplication.applicationState
             != UIApplicationStateActive) return;
     if (!anyManual && [[self topmostViewController]
             isKindOfClass:UIDocumentPickerViewController.class]) return;
+    NSString *updateMessage = [NSString stringWithFormat:
+        NSLocalizedString(@"当前版本 %@，新版本 %@ 已发布。去 GitHub Release 页下载最新安装包，覆盖安装即可升级（数据保留）。", nil),
+        currentVersion, candidate];
+    if (stale) {
+        // 离线缓存结果如实标注，不冒充实时检查。
+        updateMessage = [updateMessage stringByAppendingString:
+            NSLocalizedString(@"\n（网络暂时不通，以上为上次检查结果，可能不是最新。）", nil)];
+    }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:
                 NSLocalizedString(@"发现新版本 %@", nil), candidate]
-                         message:[NSString stringWithFormat:
-                NSLocalizedString(@"当前版本 %@，新版本 %@ 已发布。去 GitHub Release 页下载最新安装包，覆盖安装即可升级（数据保留）。", nil),
-                currentVersion, candidate]
+                         message:updateMessage
                   preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction
         actionWithTitle:NSLocalizedString(@"去下载", nil)
                   style:UIAlertActionStyleDefault
                 handler:^(UIAlertAction *action) {
-        HSOpenExternalURLString(releaseURL, nil);
+        HSOpenExternalURLString(releaseURL, ^(BOOL ok) {
+            if (!ok) {
+                [weakSelf showAlertWithTitle:
+                    NSLocalizedString(@"打开下载页失败", nil)
+                    message:[NSString stringWithFormat:
+                        NSLocalizedString(@"没能打开下载链接，请手动访问：%@", nil),
+                        releaseURL ?: @""]];
+            }
+        });
     }]];
     [alert addAction:[UIAlertAction
         actionWithTitle:NSLocalizedString(@"不再提醒此版本", nil)
@@ -9785,7 +9978,16 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     }]];
     [alert addAction:[UIAlertAction
         actionWithTitle:NSLocalizedString(@"稍后", nil)
-                  style:UIAlertActionStyleCancel handler:nil]];
+                  style:UIAlertActionStyleCancel
+                handler:^(UIAlertAction *action) {
+        NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+        NSDateFormatter *dayFmt = [[NSDateFormatter alloc] init];
+        dayFmt.dateFormat = @"yyyy-MM-dd";
+        [defs setObject:tag ?: @"" forKey:kUpdateSnoozedTag];
+        [defs setObject:[dayFmt stringFromDate:NSDate.date]
+                 forKey:kUpdateSnoozedDay];
+        HSLog(@"update reminder snoozed for tag %@ (today)", tag);
+    }]];
     [self presentAlertQueued:alert];
 }
 
@@ -10091,8 +10293,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             return NO;
         }
         if ((doneFiles && *doneFiles > 50000) ||
-            (doneBytes && *doneBytes > 2ULL * 1024 * 1024 * 1024)) {
-            if (error) *error = ShellError(NSLocalizedString(@"文件夹文件太多或太大（上限 50000 个 / 2GB），已取消导入。", nil));
+            (doneBytes && *doneBytes > 512ULL * 1024 * 1024)) {
+            if (error) *error = ShellError(NSLocalizedString(@"文件夹文件太多或太大（上限 50000 个 / 512MB），已取消导入。", nil));
+            return NO;
+        }
+        if (!HSPackageSafeRelativePath(entry)) {
+            if (error) *error = ShellError([NSString stringWithFormat:
+                NSLocalizedString(@"文件夹内有不安全文件名（%@），已取消导入。", nil), entry]);
             return NO;
         }
         if ([entry isEqualToString:@"__MACOSX"] || [entry isEqualToString:@".DS_Store"] ||
@@ -10138,9 +10345,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             }
         } else if (S_ISREG(st.st_mode)) {
             unsigned long long fileBytes = (unsigned long long)st.st_size;
-            if (doneBytes &&
-                fileBytes > 2ULL * 1024 * 1024 * 1024 - *doneBytes) {
-                if (error) *error = ShellError(NSLocalizedString(@"文件夹文件太多或太大（上限 50000 个 / 2GB），已取消导入。", nil));
+            if (fileBytes > 256ULL * 1024 * 1024 ||
+                (doneBytes &&
+                 fileBytes > 512ULL * 1024 * 1024 - *doneBytes)) {
+                if (error) *error = ShellError(NSLocalizedString(@"文件夹文件太多或太大（上限 50000 个 / 512MB，单文件 256MB），已取消导入。", nil));
                 return NO;
             }
             [fm removeItemAtPath:d error:nil];
@@ -10731,8 +10939,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             // Clipboard single-page import. Stage first, commit
             // after: the current site (and its assets) survive a
             // failed write.
-            if (inlineData.length > 128 * 1024 * 1024) {
-                error = ShellError(NSLocalizedString(@"粘贴的代码太大了（上限 128MB）。", nil));
+            if (inlineData.length == 0) {
+                error = ShellError(NSLocalizedString(@"粘贴的代码是空的，已拒绝导入，原内容未动。", nil));
+            } else if (inlineData.length > 50 * 1024 * 1024) {
+                error = ShellError(NSLocalizedString(@"粘贴的代码太大了（上限 50MB）。", nil));
             } else if (!undeclaredConfirmed &&
                        ![self askUndeclaredImportConfirmation:presenter]) {
                 error = ShellError(NSLocalizedString(@"已取消导入", nil));
@@ -10762,8 +10972,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         } else if (isHTMLImport) {
             NSDictionary *attrs = [fm attributesOfItemAtPath:url.path error:nil];
             totalBytes = [attrs[NSFileSize] unsignedLongLongValue];
-            if (totalBytes > 2ULL * 1024 * 1024 * 1024) {
-                error = ShellError(NSLocalizedString(@"这个 HTML 文件太大了（上限 2GB）。", nil));
+            if (totalBytes == 0) {
+                error = ShellError(NSLocalizedString(@"这个 HTML 文件是空的，已拒绝导入，原内容未动。", nil));
+            } else if (totalBytes > 50ULL * 1024 * 1024) {
+                error = ShellError(NSLocalizedString(@"这个 HTML 文件太大了（上限 50MB）。", nil));
             } else if (!undeclaredConfirmed &&
                        ![self askUndeclaredImportConfirmation:presenter]) {
                 error = ShellError(NSLocalizedString(@"已取消导入", nil));
@@ -10796,8 +11008,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 unsigned long long srcBytes = 0;
                 HSDirectoryStats(url.path, &totalFiles, &srcBytes);
                 unsigned long long freeBytes = HSFreeDiskBytes();
-                if (srcBytes > 2ULL * 1024 * 1024 * 1024) {
-                    error = ShellError(NSLocalizedString(@"文件夹超过 2GB，已拒绝导入。", nil));
+                if (srcBytes > 512ULL * 1024 * 1024) {
+                    error = ShellError(NSLocalizedString(@"文件夹超过 512MB，已拒绝导入。", nil));
                     ok = NO;
                 } else if (freeBytes > 0 &&
                            srcBytes > freeBytes - MIN(freeBytes, 64ULL * 1024 * 1024)) {
@@ -10826,8 +11038,8 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     error = ShellError([NSString stringWithUTF8String:errBuf] ?:
                                        NSLocalizedString(@"ZIP 读取失败。", nil));
                     ok = NO;
-                } else if (declared > 2ULL * 1024 * 1024 * 1024) {
-                    error = ShellError(NSLocalizedString(@"解压后超过 2GB，已拒绝导入。", nil));
+                } else if (declared > 512ULL * 1024 * 1024) {
+                    error = ShellError(NSLocalizedString(@"解压后超过 512MB，已拒绝导入。", nil));
                     ok = NO;
                 } else if (HSFreeDiskBytes() > 0 &&
                            declared > HSFreeDiskBytes() -
@@ -11076,6 +11288,63 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 ok = NO;
                 error = ShellError(NSLocalizedString(@"已取消导入", nil));
             }
+            if (ok && siteRoot) {
+                NSString *stagedIndex = [siteRoot
+                    stringByAppendingPathComponent:@"index.html"];
+                NSDictionary *indexAttrs = [fm
+                    attributesOfItemAtPath:stagedIndex error:nil];
+                if (indexAttrs &&
+                    [indexAttrs[NSFileSize] unsignedLongLongValue] == 0) {
+                    ok = NO;
+                    error = ShellError(NSLocalizedString(@"入口页是空文件，已拒绝导入，原内容未动。", nil));
+                }
+            }
+            NSString *pendingRestorePath = [profileDir
+                stringByAppendingPathComponent:@"pending-restore.json"];
+            BOOL pendingWritten = NO;
+            if (ok && fullBackupManifest) {
+                // 待恢复存储先于站点 swap 校验+原子落盘（审计
+                // P1）：旧实现 swap 后解析失败顶替空值、write
+                // 不查结果，站点已换还报导入成功。数据文件
+                // 存在却损坏/超限时整包拒绝，原站未动。
+                NSString *storagePath = [staging
+                    stringByAppendingPathComponent:@"data/storage.json"];
+                NSString *cookiesPath = [staging
+                    stringByAppendingPathComponent:@"data/cookies.json"];
+                BOOL storageOversize = NO, cookiesOversize = NO;
+                NSData *storageData = HSLimitedFileData(
+                    storagePath, 256 * 1024 * 1024, &storageOversize);
+                NSData *cookiesData = HSLimitedFileData(
+                    cookiesPath, 16 * 1024 * 1024, &cookiesOversize);
+                id storageParsed = storageData
+                    ? HSParseJSONData(storageData) : nil;
+                id cookiesParsed = cookiesData
+                    ? HSParseJSONData(cookiesData) : nil;
+                BOOL storageBad = storageOversize ||
+                    ([fm fileExistsAtPath:storagePath] &&
+                     ![storageParsed isKindOfClass:NSDictionary.class]);
+                BOOL cookiesBad = cookiesOversize ||
+                    ([fm fileExistsAtPath:cookiesPath] &&
+                     ![cookiesParsed isKindOfClass:NSArray.class]);
+                if (storageBad || cookiesBad) {
+                    ok = NO;
+                    error = ShellError(NSLocalizedString(@"完整备份包的存储数据损坏，已取消导入，原内容未动。", nil));
+                } else {
+                    NSDictionary *pending = @{
+                        @"storage": storageParsed ?: @{},
+                        @"cookies": cookiesParsed ?: @[]};
+                    NSData *pendingData = [NSJSONSerialization
+                        dataWithJSONObject:pending options:0
+                                     error:nil];
+                    pendingWritten = pendingData &&
+                        [pendingData writeToFile:pendingRestorePath
+                                      atomically:YES];
+                    if (!pendingWritten) {
+                        ok = NO;
+                        error = ShellError(NSLocalizedString(@"完整备份待恢复数据落盘失败，已取消导入，原内容未动。", nil));
+                    }
+                }
+            }
             if (ok) {
                 // Atomic-ish swap with previous-version backup retained.
                 NSString *backupWWW = [profileDir
@@ -11094,6 +11363,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 if (ok) ok = [fm moveItemAtPath:siteRoot toPath:www
                                            error:&moveError];
                 if (!ok) {
+                    // swap 没成：pending 不能留给旧站误用。
+                    if (pendingWritten)
+                        [fm removeItemAtPath:pendingRestorePath
+                                       error:nil];
                     if ([fm fileExistsAtPath:oldWWW] &&
                         ![fm fileExistsAtPath:www]) {
                         [fm moveItemAtPath:oldWWW toPath:www error:nil];
@@ -11116,34 +11389,14 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     totalBytes = bytes;
                 }
             }
+            if (ok && !fullBackupManifest) {
+                // 新站导入成功：旧备份的待恢复存储不得再应用
+                // 到新站（审计 P1）。
+                [fm removeItemAtPath:[profileDir
+                    stringByAppendingPathComponent:
+                        @"pending-restore.json"] error:nil];
+            }
             if (ok && fullBackupManifest) {
-                // 待恢复存储落盘：页面加载后在源内应用
-                NSData *storageData = HSLimitedFileData(
-                    [staging stringByAppendingPathComponent:
-                        @"data/storage.json"],
-                    256 * 1024 * 1024, NULL);
-                NSData *cookiesData = HSLimitedFileData(
-                    [staging stringByAppendingPathComponent:
-                        @"data/cookies.json"],
-                    16 * 1024 * 1024, NULL);
-                id storageParsed = storageData
-                    ? HSParseJSONData(storageData) : nil;
-                id cookiesParsed = cookiesData
-                    ? HSParseJSONData(cookiesData) : nil;
-                NSDictionary *pending = @{
-                    @"storage": [storageParsed
-                        isKindOfClass:NSDictionary.class]
-                        ? storageParsed : @{},
-                    @"cookies": [cookiesParsed
-                        isKindOfClass:NSArray.class]
-                        ? cookiesParsed : @[]};
-                NSData *pendingData = [NSJSONSerialization
-                    dataWithJSONObject:pending options:0 error:nil];
-                if (pendingData) {
-                    [pendingData writeToFile:[profileDir
-                        stringByAppendingPathComponent:
-                            @"pending-restore.json"] atomically:YES];
-                }
                 NSString *backupName = HSSanitizedDisplayString(
                     fullBackupManifest[@"profile"][@"name"], 120);
                 if (createdNewProfile && backupName.length &&
@@ -11237,6 +11490,13 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         }
 
         if (scoped) [url stopAccessingSecurityScopedResource];
+        if (ok && !fullBackupManifest) {
+            // 单 HTML/粘贴导入同样清旧 pending（归档分支已清，
+            // 重复删除无害）。
+            [fm removeItemAtPath:[profileDir
+                stringByAppendingPathComponent:
+                    @"pending-restore.json"] error:nil];
+        }
         report[@"fileCount"] = @(fileCount);
         report[@"totalBytes"] = @(totalBytes);
         report[@"skipped"] = @(skipped);
@@ -11354,8 +11614,16 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         [self writeProfileMeta:p];
                     }
                 }
-                [self saveProfiles];
+                // 导入成功关键路径同步落盘（防抖窗口崩溃会让
+                // 新配置成孤儿/入口回退，审计 P1）；失败明确
+                // 报错，不报导入成功。
+                if (![self saveProfilesNow])
+                    report[@"saveFailed"] = @YES;
             });
+            if (report[@"saveFailed"]) {
+                ok = NO;
+                error = ShellError(NSLocalizedString(@"站点已写入，但配置落盘失败，请重试导入。", nil));
+            }
         }
         HSLog(NSLocalizedString(@"导入%@ 来源=%@ 目标=%@ 文件=%lld 大小=%@ 跳过=%lld %@", nil),
               ok ? NSLocalizedString(@"成功", nil) : NSLocalizedString(@"失败", nil),
@@ -11845,11 +12113,26 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     NSString *pendingPath = [[self profileDirectoryForID:
         self.currentProfileID]
         stringByAppendingPathComponent:@"pending-restore.json"];
+    BOOL pendingOversize = NO;
     NSData *pendingData = HSLimitedFileData(
-        pendingPath, 256 * 1024 * 1024, NULL);
-    if (!pendingData) return;
-    id parsed = HSParseJSONData(pendingData);
-    if (![parsed isKindOfClass:NSDictionary.class]) return;
+        pendingPath, 256 * 1024 * 1024, &pendingOversize);
+    if (!pendingData && !pendingOversize &&
+        ![NSFileManager.defaultManager fileExistsAtPath:pendingPath])
+        return;
+    id parsed = pendingData ? HSParseJSONData(pendingData) : nil;
+    if (![parsed isKindOfClass:NSDictionary.class]) {
+        // pending 损坏/超限：隔离 + 明确提示，不每次进站
+        // 静默重试（审计 P1）。
+        NSString *quarantine = [pendingPath stringByAppendingFormat:
+            @".bad-%ld", (long)NSDate.date.timeIntervalSince1970];
+        BOOL moved = [NSFileManager.defaultManager
+            moveItemAtPath:pendingPath toPath:quarantine error:nil];
+        HSLog(NSLocalizedString(@"完整备份待恢复数据损坏，已隔离 %@ moved=%d", nil),
+              quarantine.lastPathComponent, moved);
+        [self showAlertWithTitle:NSLocalizedString(@"完整备份存储未恢复", nil)
+                         message:NSLocalizedString(@"待恢复数据已损坏并隔离，站点文件不受影响；如需恢复存储，请重新导入完整备份包。", nil)];
+        return;
+    }
     self.pendingRestoreApplying = YES;
     NSDictionary *pending = parsed;
     // Cookie 全量（含 HttpOnly）原生恢复
@@ -11865,7 +12148,16 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         props[NSHTTPCookieDomain] = HSStringValue(item[@"domain"], 512)
             ?: [self hostForProfileID:self.currentProfileID];
         props[NSHTTPCookiePath] = HSStringValue(item[@"path"], 512) ?: @"/";
+        // expires 为毫秒（iOS/Android 口径）；兼容桌面
+        // expirationDate（秒），秒级误写也兼容。
         double expires = HSDoubleValue(item[@"expires"], 0);
+        if (expires <= 0) {
+            double expSec = HSDoubleValue(
+                item[@"expirationDate"], 0);
+            if (expSec > 0) expires = expSec * 1000.0;
+        } else if (expires < 100000000000.0) {
+            expires *= 1000.0;
+        }
         if (expires > 0) {
             props[NSHTTPCookieExpires] =
                 [NSDate dateWithTimeIntervalSince1970:expires / 1000.0];
@@ -12259,9 +12551,21 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 @"indexedDBEnumeration":
                     HSStringValue(storage[@"enumeration"], 64)
                         ?: @"unavailable"},
+            // completeness 按实际采集如实标注（审计 P1）：
+            // IndexedDB 枚举不可用时库清单未知；localStorage
+            // 以转储确有数组为准；Cookie 经 httpCookieStore
+            // 全量采集（含 HttpOnly）才报完整。
             @"completeness": @{
-                @"site": @YES, @"localStorage": @YES,
-                @"indexedDB": @YES, @"cookies": @YES,
+                @"site": @(siteFiles > 0),
+                @"localStorage":
+                    @([storage[@"localStorage"]
+                        isKindOfClass:NSArray.class]),
+                @"indexedDB":
+                    @(![HSStringValue(storage[@"enumeration"], 64)
+                        isEqualToString:@"unavailable"] &&
+                      [storage[@"indexedDB"]
+                          isKindOfClass:NSArray.class]),
+                @"cookies": @YES,
                 @"config": @YES},
             @"notes": @[NSLocalizedString(@"包内含登录数据，妥善保管", nil)]};
         NSData *manifestData = [NSJSONSerialization
@@ -17062,9 +17366,13 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)confirmDeleteProfile:(NSDictionary *)profile {
+    BOOL sharedStore =
+        NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:NSLocalizedString(@"删除「%@」？", nil), profile[@"name"]]
-                         message:NSLocalizedString(@"该配置的站点文件和单独存储（localStorage/cookie/缓存）都会被清掉，无法恢复。建议先导出备份包。", nil)
+                         message:sharedStore
+        ? NSLocalizedString(@"该配置的站点文件会被删掉，无法恢复。此系统版本各配置共享网站存储（localStorage/cookie/缓存），删除配置不会单独清掉它的网页数据，会残留到清除全部网站数据或卸载为止。建议先导出备份包。", nil)
+        : NSLocalizedString(@"该配置的站点文件和单独存储（localStorage/cookie/缓存）都会被清掉，无法恢复。建议先导出备份包。", nil)
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
                                               style:UIAlertActionStyleCancel handler:nil]];
@@ -17085,10 +17393,14 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 - (void)confirmClearAllData:(NSDictionary *)profile {
+    BOOL sharedStore =
+        NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17;
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:
             NSLocalizedString(@"清除「%@」全部网站数据？", nil), profile[@"name"]]
-                         message:NSLocalizedString(@"localStorage、cookie、缓存、IndexedDB 都会清掉，登录状态会退出。站点文件保留。", nil)
+                         message:sharedStore
+        ? NSLocalizedString(@"此系统版本各配置共享网站存储：清除会清掉全部配置的 localStorage、cookie、缓存、IndexedDB，登录状态会退出。站点文件保留。", nil)
+        : NSLocalizedString(@"localStorage、cookie、缓存、IndexedDB 都会清掉，登录状态会退出。站点文件保留。", nil)
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"取消", nil)
                                               style:UIAlertActionStyleCancel handler:nil]];

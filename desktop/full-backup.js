@@ -106,7 +106,12 @@ function packFullBackup(siteDir, opts) {
     delete profile.entry;
   }
   const storage = o.storage || { localStorage: [], indexedDB: [], cookies: [], enumeration: 'unavailable' };
-  const cookies = Array.isArray(o.cookies) ? o.cookies : (storage.cookies || []);
+  if (Array.isArray(storage.cookies)) {
+    storage.cookies = backupCore.normalizeCookies(storage.cookies);
+  }
+  // Cookie 过期统一 expires 毫秒（桌面 session 的 expirationDate 秒在此转掉）
+  const cookies = backupCore.normalizeCookies(
+    Array.isArray(o.cookies) ? o.cookies : (storage.cookies || []));
   const manifest = backupCore.buildManifest({
     profile,
     storage, cookies,
@@ -115,6 +120,9 @@ function packFullBackup(siteDir, opts) {
     siteFiles: site.entries.length,
     siteBytes: site.bytes,
     completeness: o.completeness,
+    // 只有调用方明示原生层全量采集成功才算 Cookie 完整；读失败
+    // 传 cookiesComplete:false，清单与导出结果都如实标注缺失。
+    cookiesComplete: o.cookiesComplete === true,
     notes: o.notes
   });
   const entries = [
@@ -123,7 +131,12 @@ function packFullBackup(siteDir, opts) {
     { name: 'data/cookies.json', data: Buffer.from(JSON.stringify(cookies, null, 2), 'utf8') },
     ...site.entries
   ];
-  return { buf: zipStore(entries), manifest };
+  const warnings = [];
+  if (!manifest.completeness.cookies) warnings.push('Cookie 未全量采集（登录状态可能不完整）');
+  if (!manifest.completeness.indexedDB) warnings.push('IndexedDB 未完整导出（数据库枚举不可用或仅已知名单）');
+  if (!manifest.completeness.localStorage) warnings.push('localStorage 未完整导出');
+  if (!manifest.completeness.site) warnings.push('站点文件未完整导出');
+  return { buf: zipStore(entries), manifest, warnings };
 }
 
 /** 是否完整备份包（ZIP 内含 backup.json 且清单合法）。
@@ -201,7 +214,8 @@ function unpackFullBackup(buf, destDir) {
     };
     const storage = readJson('data/storage.json',
       { localStorage: [], indexedDB: [], cookies: [], enumeration: 'unavailable' });
-    const cookies = readJson('data/cookies.json', storage.cookies || []);
+    const cookies = backupCore.normalizeCookies(
+      readJson('data/cookies.json', storage.cookies || []));
     fs.rmSync(destDir, { recursive: true, force: true });
     fs.renameSync(www, destDir);
     return { manifest, storage, cookies };

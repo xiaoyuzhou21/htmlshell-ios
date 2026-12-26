@@ -55,11 +55,23 @@ public class Importer {
      *  bomb or a runaway archive fails cleanly instead of filling the
      *  phone. Staging + rollback still protects the previous site. */
     static final int MAX_ZIP_ENTRIES = 20000;
-    /** Aligned with iOS HS_MAX_TOTAL_BYTES. */
-    static final long MAX_TOTAL_BYTES = 2L * 1024 * 1024 * 1024;
-    /** Zip-bomb pattern (iOS): huge output at extreme ratio. */
-    static final long BOMB_MIN_BYTES = 512L * 1024 * 1024;
-    static final long BOMB_RATIO = 500;
+    /**
+     * 解压总量上限 512MB，与桌面 zip.js LIMITS.maxTotalBytes /
+     * guards maxFolderBytes 对齐（原 2GB，审计 P2 收紧）。正常
+     * 大站（带视频/模型资产）512MB 内不受影响；再大请拆分或
+     * 走文件夹分批。单文件 256MB 与桌面 maxFileBytes 对齐。
+     */
+    static final long MAX_TOTAL_BYTES = 512L * 1024 * 1024;
+    static final long MAX_FILE_BYTES = 256L * 1024 * 1024;
+    /** 单 HTML 上限 50MB，与桌面 guards maxHtmlBytes 对齐。 */
+    static final long MAX_HTML_BYTES = 50L * 1024 * 1024;
+    /**
+     * Zip-bomb pattern: >128MB output at >100:1 ratio. Real
+     * sites compress text ~3-10:1, wasm/media less; 100:1 at
+     * this scale is repetitive filler, not a real site.
+     */
+    static final long BOMB_MIN_BYTES = 128L * 1024 * 1024;
+    static final long BOMB_RATIO = 100;
     /** Keep at least this much free space after importing. */
     static final long SPACE_RESERVE_BYTES = 64L * 1024 * 1024;
     /** Max path segments in an imported entry / folder tree. */
@@ -335,7 +347,11 @@ public class Importer {
         File staging = freshStaging();
         try {
             File index = new File(staging, "index.html");
-            copy(in, index);
+            long bytes = copy(in, index, MAX_HTML_BYTES);
+            if (bytes == 0) {
+                // 空 HTML 不是站点：拒绝，旧站不动（审计 P2）。
+                throw new IOException("EMPTY_HTML");
+            }
             Result r = new Result();
             r.fileCount = 1;
             r.entry = "index.html";
@@ -362,6 +378,9 @@ public class Importer {
             String entryPath = findEntry(staging);
             if (entryPath == null) {
                 throw new IOException("NO_HTML");
+            }
+            if (new File(staging, entryPath).length() == 0) {
+                throw new IOException("EMPTY_HTML");
             }
             Result r = new Result();
             r.fileCount = count[0];
@@ -391,6 +410,11 @@ public class Importer {
             for (File kid : kids) {
                 checkCancelled();
                 if (kid.getName().equals(".DS_Store")) continue;
+                if (!isSafeRelativePath(kid.getName())) {
+                    throw new IOException(
+                            "Blocked unsafe path in folder: "
+                                    + kid.getName());
+                }
                 File target = new File(pair[1], kid.getName());
                 boolean symlink = java.nio.file.Files
                         .isSymbolicLink(kid.toPath());
@@ -412,6 +436,7 @@ public class Importer {
                     if (depthOf(dst, target) > MAX_PATH_DEPTH) {
                         throw new IOException("ZIP_TOO_DEEP");
                     }
+                    long fileBytes = 0;
                     try (BufferedInputStream in =
                                  new BufferedInputStream(
                                          new FileInputStream(kid),
@@ -424,7 +449,9 @@ public class Importer {
                         while ((n = in.read(buf)) > 0) {
                             checkCancelled();
                             total[0] += n;
-                            if (total[0] > MAX_TOTAL_BYTES) {
+                            fileBytes += n;
+                            if (fileBytes > MAX_FILE_BYTES
+                                    || total[0] > MAX_TOTAL_BYTES) {
                                 throw new IOException("ZIP_TOO_LARGE");
                             }
                             sinceSpaceCheck += n;
@@ -455,7 +482,9 @@ public class Importer {
     }
 
     public Result importPaste(String html) throws IOException {
-        if (html == null) throw new IOException("NO_HTML");
+        if (html == null || html.trim().isEmpty()) {
+            throw new IOException("EMPTY_HTML");
+        }
         byte[] bytes = html.getBytes(StandardCharsets.UTF_8);
         if (bytes.length > MAX_PASTE_BYTES) {
             throw new IOException("ZIP_TOO_LARGE");
@@ -708,6 +737,9 @@ public class Importer {
                         : encEntry && declared >= 0
                         ? declared - PackageCrypto.OVERHEAD_BYTES
                         : declared;
+                if (declaredPlain > MAX_FILE_BYTES) {
+                    throw new IOException("ZIP_TOO_LARGE");
+                }
                 if (declaredPlain > 0
                         && totalBytes + declaredPlain
                                 > MAX_TOTAL_BYTES) {
@@ -794,7 +826,8 @@ public class Importer {
                         checkCancelled();
                         entryBytes += n;
                         totalBytes += n;
-                        if (totalBytes > MAX_TOTAL_BYTES) {
+                        if (entryBytes > MAX_FILE_BYTES
+                                || totalBytes > MAX_TOTAL_BYTES) {
                             throw new IOException("ZIP_TOO_LARGE");
                         }
                         if (declared >= 0
@@ -875,6 +908,9 @@ public class Importer {
             }
             if (entryPath == null) {
                 throw new IOException("NO_HTML");
+            }
+            if (new File(staging, entryPath).length() == 0) {
+                throw new IOException("EMPTY_HTML");
             }
             Result r = new Result();
             r.fileCount = count;
@@ -1090,25 +1126,57 @@ public class Importer {
         try {
             if (profileDir == null) return;
             File www = new File(profileDir, "www");
-            File prev = new File(profileDir, "www_prev");
-            if (!prev.isDirectory()) return;
-            String[] prevKids = prev.list();
-            if (prevKids == null || prevKids.length == 0) return;
-            if (!www.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                prev.renameTo(www);
+            // 所有 rename 窗口的旧站候选（审计 P1 冷启补齐）：
+            // 导入 www_prev、快照回滚 .rollback-old、完整备份
+            // 恢复 .backup-restore-old。任一窗口被杀，www 缺失/
+            // 空壳时都从候选恢复，而不是留空站。
+            String[] oldNames = {"www_prev", ".rollback-old",
+                    ".backup-restore-old"};
+            String[] stagingNames = {".rollback-staging",
+                    ".backup-restore-staging"};
+            boolean wwwUsable = www.isDirectory()
+                    && www.list() != null && www.list().length > 0;
+            if (wwwUsable) {
+                // www 已是完整站点：回滚/恢复的 old/staging 是
+                // swap 完成后的残留，清理（www_prev 是保留的
+                // 上一版，不动）。
+                for (String name : new String[]{".rollback-old",
+                        ".backup-restore-old",
+                        ".rollback-staging",
+                        ".backup-restore-staging"}) {
+                    Profiles.deleteRecursive(
+                            new File(profileDir, name));
+                }
                 return;
             }
-            if (www.isDirectory()) {
-                String[] kids = www.list();
-                if (kids != null && kids.length == 0) {
-                    //noinspection ResultOfMethodCallIgnored
-                    www.delete();
-                    if (!prev.renameTo(www)) {
-                        //noinspection ResultOfMethodCallIgnored
-                        www.mkdirs();
-                    }
+            for (String name : oldNames) {
+                File prev = new File(profileDir, name);
+                if (!prev.isDirectory()) continue;
+                String[] prevKids = prev.list();
+                if (prevKids == null || prevKids.length == 0) {
+                    continue;
                 }
+                if (www.exists()) {
+                    // 空壳 www（wwwDir() 先 mkdir）或残缺文件：
+                    // 先删空壳再恢复；删不掉就不动候选。
+                    if (!Profiles.deleteRecursive(www)) return;
+                }
+                if (prev.renameTo(www)) {
+                    for (String staging : stagingNames) {
+                        Profiles.deleteRecursive(
+                                new File(profileDir, staging));
+                    }
+                    return;
+                }
+                // rename 失败：候选原样保留，下次启动再试，
+                // 不 mkdir 空 www 伪装恢复成功。
+                return;
+            }
+            // 无候选可恢复：staging 残留清掉，www 缺失如实缺失
+            // （上层按未导入处理，不拿陈旧备份伪装回填）。
+            for (String staging : stagingNames) {
+                Profiles.deleteRecursive(
+                        new File(profileDir, staging));
             }
         } catch (Throwable ignored) {
             // Recovery must never block startup.
@@ -1141,9 +1209,15 @@ public class Importer {
             }
             throw new IOException("Could not install imported site");
         }
+        // 新站导入成功：旧完整备份的待恢复存储绝不能再应用到
+        // 新站上（审计 P1 pending 入队）。完整备份恢复不走
+        // swapIn，其 pending 在 unpackFullBackup 内落盘。
+        Profiles.deleteRecursive(
+                new File(profileDir, "pending-restore.json"));
     }
 
-    private void copy(InputStream in, File target) throws IOException {
+    private long copy(InputStream in, File target, long limit)
+            throws IOException {
         long sinceSpaceCheck = 0;
         try (BufferedInputStream bin = new BufferedInputStream(
                 in, BUFFER_BYTES);
@@ -1156,7 +1230,7 @@ public class Importer {
             while ((n = bin.read(buf)) > 0) {
                 checkCancelled();
                 total += n;
-                if (total > MAX_TOTAL_BYTES) {
+                if (total > limit) {
                     throw new IOException("ZIP_TOO_LARGE");
                 }
                 sinceSpaceCheck += n;
@@ -1168,30 +1242,59 @@ public class Importer {
             }
             out.flush();
             fos.getFD().sync(); // durable before swap-in
+            return total;
         }
     }
 
     /**
-     * Pure relative-path safety check (unit-tested): rejects absolute
-     * paths, drive letters, NUL and any ".." segment. "." and empty
-     * segments are harmless and allowed.
+     * Pure relative-path safety check (unit-tested), aligned with
+     * desktop shared.js sanitizeEntryPath: rejects absolute paths,
+     * drive letters, NUL/control chars, any ".." segment, colon
+     * (NTFS ADS / drive), segments ending in dot/space (Windows
+     * strips them: ".. " lands as parent traversal), and Windows
+     * reserved device names (con/prn/aux/nul/com1-9/lpt1-9, with
+     * or without extension). "." and empty segments are allowed
+     * (normalised away by the caller / filesystem). Duplicate /
+     * case / NFC-NFD collisions are rejected separately via
+     * duplicateKey() at extraction time.
      */
     static boolean isSafeRelativePath(String name) {
         if (name == null || name.isEmpty()) return false;
-        if (name.startsWith("/") || name.indexOf('\0') >= 0) return false;
+        if (name.startsWith("/") || name.startsWith("\\")) {
+            return false;
+        }
         if (name.length() >= 2 && name.charAt(1) == ':'
                 && Character.isLetter(name.charAt(0))) {
             return false;
         }
+        String p = name.replace('\\', '/');
         int start = 0;
-        while (start <= name.length()) {
-            int slash = name.indexOf('/', start);
-            String seg = slash < 0 ? name.substring(start)
-                    : name.substring(start, slash);
-            if (seg.equals("..")) return false;
+        boolean anySegment = false;
+        while (start <= p.length()) {
+            int slash = p.indexOf('/', start);
+            String seg = slash < 0 ? p.substring(start)
+                    : p.substring(start, slash);
+            if (!seg.isEmpty() && !seg.equals(".")) {
+                anySegment = true;
+                if (seg.equals("..")) return false;
+                if (seg.endsWith(".") || seg.endsWith(" ")) {
+                    return false;
+                }
+                for (int i = 0; i < seg.length(); i++) {
+                    char c = seg.charAt(i);
+                    if (c < 0x20 || c == 0x7f || c == ':') {
+                        return false;
+                    }
+                }
+                if (seg.matches(
+                        "(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])"
+                                + "(\\..*)?")) {
+                    return false;
+                }
+            }
             if (slash < 0) break;
             start = slash + 1;
         }
-        return true;
+        return anySegment;
     }
 }

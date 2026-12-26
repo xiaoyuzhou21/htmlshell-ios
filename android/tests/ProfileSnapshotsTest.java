@@ -143,6 +143,32 @@ public class ProfileSnapshotsTest {
                     "www/index.html"))), "old site intact");
         }
 
+        // 回归（审计 P1）：快照已满 5 个时回滚到最旧快照，
+        // 回滚前自动快照的 prune 不得删掉目标，更不得换入空站。
+        File profile3 = new File(root, "p3");
+        File www3 = new File(profile3, "www");
+        write(new File(www3, "index.html"), "oldest");
+        ProfileSnapshots.Meta oldest = ProfileSnapshots.snapshot(
+                profile3, "index.html", "最旧");
+        for (int i = 0; i < 4; i++) {
+            Thread.sleep(2);
+            write(new File(www3, "index.html"), "v" + i);
+            ProfileSnapshots.snapshot(profile3, "index.html",
+                    "s" + i);
+        }
+        check(ProfileSnapshots.list(profile3).size()
+                == ProfileSnapshots.MAX_SNAPSHOTS,
+                "at snapshot cap before rollback");
+        write(new File(www3, "index.html"), "current");
+        ProfileSnapshots.rollback(profile3, oldest.id,
+                "index.html");
+        check("oldest".equals(read(new File(www3, "index.html"))),
+                "rollback to oldest at cap restores target, "
+                        + "not an empty site");
+        check(ProfileSnapshots.list(profile3).size()
+                <= ProfileSnapshots.MAX_SNAPSHOTS,
+                "prune back to cap after rollback");
+
         String id = ProfileSnapshots.list(profile).get(0).id;
         check(ProfileSnapshots.delete(profile, id), "delete snapshot");
         check(!ProfileSnapshots.delete(profile, "../evil"),

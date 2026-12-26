@@ -111,8 +111,10 @@ ok(dev.platform === 'desktop' && dev.screen.width === 1512 &&
   const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
   ok(main.includes('powerSaveBlocker') && main.includes("'capability:action'"),
     'main capability handler + powerSaveBlocker');
-  ok(main.includes("u.hostname === 'import' && remote"),
-    'desktop deep link import?url handled');
+  ok(main.includes("u.hostname === 'import'") &&
+    main.includes('guards.parseDeepLinkImport') &&
+    main.includes('guards.downloadCapped'),
+    'desktop deep link import?url handled (pins + streaming cap)');
   const preload = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
   ok(preload.includes("'capability:action'") && preload.includes("'clipboard:write'"),
     'preload whitelist');

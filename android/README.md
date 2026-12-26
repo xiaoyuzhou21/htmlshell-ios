@@ -5,7 +5,7 @@
 > https://github.com/xiaoyuzhou21/htmlshell-ios
 
 空壳 App：默认是空的，HTML 全部在 **App 内导入**，不用电脑、不用重新
-打包。与 iOS 版功能对齐的 Android 同步版。当前版本：iOS 3.24.2 / Android 1.22.2 / 电脑版 1.16.2（Release `v3.24.2`）。
+打包。与 iOS 版功能对齐的 Android 同步版。当前版本：iOS 3.24.3 / Android 1.22.3 / 电脑版 1.16.3（Release `v3.24.3`）。
 
 **语言策略：中文是默认语言。** App 跟随系统语言——系统中文→中文，
 系统英文→英文，中英之外的系统语言回退中文（默认 `values/` 为中文，
@@ -411,7 +411,7 @@ debug 签名），不代表当前版本；当前版本与口径以上方版本�
 
 An empty-shell app: it starts empty, and you import your HTML **inside
 the app** — no computer, no repackaging. Android counterpart of the iOS
-app, feature-aligned with the iOS core. Current version: iOS 3.24.2 / Android 1.22.2 / Desktop 1.16.2 (Release `v3.24.2`).
+app, feature-aligned with the iOS core. Current version: iOS 3.24.3 / Android 1.22.3 / Desktop 1.16.3 (Release `v3.24.3`).
 
 **Language policy: Chinese is the default language.** The app follows
 the system language — Chinese system → Chinese, English system →

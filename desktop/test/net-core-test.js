@@ -28,9 +28,13 @@ const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
     assert.deepStrictEqual(net.mirrorCandidates('https://example.com/a.stardock'),
       ['https://example.com/a.stardock']);
   });
-  await ok('精选导入白名单含 cdn.jsdmirror.com', () => {
+  await ok('精选导入白名单含 cdn.jsdmirror.com（guards.catalogImportPlan）', () => {
+    const guardsSrc = fs.readFileSync(path.join(__dirname, '..', 'guards.js'), 'utf8');
     const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
-    assert.ok(main.includes("'cdn.jsdmirror.com'"), 'main.js 精选导入白名单缺 cdn.jsdmirror.com');
+    assert.ok(guardsSrc.includes("'cdn.jsdmirror.com'"),
+      'guards.js 官方精选白名单缺 cdn.jsdmirror.com');
+    assert.ok(main.includes('guards.catalogImportPlan'),
+      'main.js 精选导入须走 guards.catalogImportPlan 校验');
   });
   await ok('优选线路排最前，过期优选失效', () => {
     const urls = net.mirrorCandidates(

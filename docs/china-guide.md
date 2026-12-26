@@ -7,7 +7,7 @@
 > 先说清：GitHub / GitHub Pages 在国内可能不稳定（时快时慢、偶尔
 > 打不开、下载中断），这是网络环境问题，不是星坞坏了。下面每一步都
 > 给了镜像或备选走法；**国内实际速度未经实测，不做保证**，哪个快用哪个。
-> 当前版本：iOS 3.24.2 / Android 1.22.2 / 电脑版 1.16.2（Release `v3.24.2`，
+> 当前版本：iOS 3.24.3 / Android 1.22.3 / 电脑版 1.16.3（Release `v3.24.3`，
 > 以 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 最新版为准）。
 
 ## 一、不用梯子怎么装

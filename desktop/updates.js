@@ -126,7 +126,9 @@ function fetchLatestRelease(timeoutMs, getImpl) {
 /* 竞速一轮：镜像优先 hedged 发出（staggerMs 间隔叠加），某源失败
  * 立即补发下一源；首个拿到桌面版本后 graceMs 内继续收集，取最高
  * 版本（镜像 CDN 缓存可能滞后，源站/API 的更新答案不能被漏掉）。
- * 可达但无桌面版本的结果只作兜底（不误报）。全失败抛聚合错误。 */
+ * 源可达但无桌面版本字段 ≠ 已是最新版：绝不拿它当成功结果回
+ * upToDate，只记入错误聚合，整轮无版本时抛错（上层可回 stale
+ * 缓存并标注），避免「假安慰」。 */
 function raceUpdateRound(currentVersion, fetch, opts) {
   const staggerMs = opts.staggerMs == null ? 700 : opts.staggerMs;
   const graceMs = opts.graceMs == null ? 1200 : opts.graceMs;
@@ -143,10 +145,12 @@ function raceUpdateRound(currentVersion, fetch, opts) {
       if (graceTimer) clearTimeout(graceTimer);
       if (staggerTimer) clearTimeout(staggerTimer);
       if (best) return resolve(best);
-      if (reachableFallback) return resolve(reachableFallback);
       const err = new Error('update check failed (' + errors.join('; ') + ')');
       err.errors = errors;
-      err.friendly = netCore.friendlyNetError('update');
+      err.noDesktopVersion = !!reachableFallback;
+      err.friendly = reachableFallback
+        ? '更新源可达，但未提供电脑版版本信息，无法确认是否已是最新版，请稍后再试。'
+        : netCore.friendlyNetError('update');
       reject(err);
     };
     const maybeFinish = () => {
@@ -238,7 +242,9 @@ async function checkForUpdateOnce(currentVersion, opts) {
         ? cache.url : LINKS.releases,
       hasUpdate: compareVersions(cache.latest, currentVersion) > 0,
       source: cache.source || 'cache', stale: true, checkedAt: cache.at,
-      friendly: '网络暂时不通，显示上次检查结果（已自动尝试多条镜像线路）。'
+      friendly: lastErr && lastErr.noDesktopVersion
+        ? '更新源未提供电脑版版本信息，显示上次检查结果（可能已过期）。'
+        : '网络暂时不通，显示上次检查结果（已自动尝试多条镜像线路）。'
     };
   }
   throw lastErr;

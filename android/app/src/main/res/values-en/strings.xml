@@ -41,7 +41,7 @@
     <string name="profile_rename">Rename</string>
     <string name="profile_delete">Delete</string>
     <string name="profile_switch_restart">Switching profile restarts the app briefly so web data stays fully isolated.</string>
-    <string name="profile_delete_confirm">Delete profile “%1$s” and its imported files?</string>
+    <string name="profile_delete_confirm">Delete profile “%1$s” and its imported files? Its cookies, localStorage and IndexedDB will be deleted too (for the current profile, right after the switch restart).</string>
     <string name="profile_default_name">Default</string>
     <string name="profile_unnamed">Profile %1$d</string>
     <string name="profile_empty_site">No site imported yet</string>
@@ -146,7 +146,11 @@
     <string name="import_cancel">Cancel import</string>
     <string name="import_cancelled">Import cancelled; your existing site is untouched.</string>
     <string name="import_too_many">Too many files in the ZIP (over 20,000). Rejected; your existing site is untouched.</string>
-    <string name="import_too_large">The ZIP expands to more than 2 GB. Rejected; your existing site is untouched.</string>
+    <string name="import_too_large">Too large (single HTML max 50 MB; ZIP expands to max 512 MB total, 256 MB per file). Rejected; your existing site is untouched.</string>
+    <string name="empty_html">This HTML file is empty. Import rejected; your existing site is untouched.</string>
+    <string name="clear_failed">Clearing failed. Please retry.</string>
+    <string name="copy_failed">Copy failed. Please retry.</string>
+    <string name="share_failed">Sharing failed: no app available to share with.</string>
     <string name="import_zip_bomb">Abnormal ZIP compression ratio (possible zip bomb). Rejected; your existing site is untouched.</string>
     <string name="import_no_space">Not enough free space; import stopped. Your existing site is untouched.</string>
     <string name="download_saved">Saved to Downloads: %1$s</string>

@@ -1,0 +1,62 @@
+# 测试门禁：push/PR 即跑桌面全量单测 + tools 测试 + iOS API 静态检查。
+# 此前桌面测试只在本地跑、桌面 CI 仅 tag 触发构建不跑 test，
+# tools 有 4 个测试不进任何 CI——回归只能靠人肉发现。
+# mDNS 沙箱限制在 lan-test 内记 WARN 跳过（不红）；真失败退出码非 0。
+name: Tests (desktop + tools)
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: Desktop unit tests (npm test)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      # 单测是纯 Node（不 require electron）；--ignore-scripts 跳过
+      # Electron 二进制下载，门禁更快也更稳。
+      - name: Install dependencies (no Electron binary needed)
+        run: npm ci --ignore-scripts
+      - name: Run desktop tests
+        run: npm test
+
+  tools:
+    name: Tools tests + iOS API check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Tools tests
+        run: |
+          python3 tools/test-bench-core.py
+          python3 tools/test-full-backup.py
+          python3 tools/test-stardock-cli.py
+          python3 tools/test-stardock-encryption.py
+          python3 tools/test-skill-mcp.py
+          python3 tools/test-stardock-conformance.py
+          node tools/test-lan-conformance.js
+      - name: iOS StarDock API static check
+        run: python3 ios/tools/check_stardock_api.py

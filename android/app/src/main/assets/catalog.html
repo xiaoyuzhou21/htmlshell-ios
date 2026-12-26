@@ -44,6 +44,7 @@ dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
 <button class="chip" data-f="lan">联机</button><button class="chip" data-f="solo">单机</button>
 <button class="chip" id="subscribeBtn" style="display:none" aria-hidden="true">🌐 订阅源</button><button class="chip" id="refresh">↻ 刷新</button></div>
 <div class="sources" id="sources"></div>
+<div id="storageWarn"></div><div id="delisted"></div>
 <div id="list" class="grid"></div><div id="state" class="state">正在加载精选目录…</div>
 <dialog id="dlg"></dialog>
 <script>
@@ -80,10 +81,126 @@ const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&g
 const CATNAME={party:'多人派对',tool:'高频工具',native:'原生能力展示'};
 const SENSITIVE=['network','camera','microphone','location'];
 let apps=[],filter='all',marks={reviewed:[],revoked:[]};
-const installed=JSON.parse(localStorage.getItem('sd-installed')||'{}');
-const installedSrc=JSON.parse(localStorage.getItem('sd-installed-src')||'{}');
-let subs=JSON.parse(localStorage.getItem('sd-sources')||'[]'); // [{url,name,publisher,publicKey,addedAt}]
-function saveSubs(){localStorage.setItem('sd-sources',JSON.stringify(subs));}
+/* 本地记录安全读取：损坏 JSON 不得整页白屏。原值隔离到
+ * <key>.corrupt-backup（只留首份，不覆盖），损坏键移除自愈，
+ * 页面顶部如实提示；绝不静默当空数据写回覆盖原值。 */
+const storageWarnings=[];
+function safeParse(key,fallback,valid){
+ let raw=null;
+ try{raw=localStorage.getItem(key);}catch(e){return fallback;}
+ if(raw===null||raw===undefined)return fallback;
+ try{const v=JSON.parse(raw);if(valid&&!valid(v))throw new Error('shape');return v;}
+ catch(e){
+  try{if(localStorage.getItem(key+'.corrupt-backup')===null)
+   localStorage.setItem(key+'.corrupt-backup',raw);}catch(e2){}
+  try{localStorage.removeItem(key);}catch(e2){}
+  storageWarnings.push(key);
+  return fallback;
+ }
+}
+const isPlainObj=v=>!!v&&typeof v==='object'&&!Array.isArray(v);
+/* 导入状态（诚实标记）：交给星坞 != 已导入。原生确认前只记
+ * pending（待确认），仅本次打开目录期间展示「已交给星坞确认」；
+ * 下次打开若拿不到真实配置列表对账，pending 不显示已导入、
+ * 不压更新角标，30 天未确认自动清理。confirmed 只来自真实
+ * 配置列表对账或宿主导入结果回执；对账发现配置已删除即删标记。
+ * 旧版 sd-installed 是确认前落盘的不可信标记，迁移为 pending
+ * （不展示），等对账证实或过期清理，绝不继续冒充已导入。 */
+const IMPORT_STATE_KEY='sd-import-state';
+const IMPORT_SESSION=Date.now().toString(36)+Math.random().toString(36).slice(2);
+const PENDING_TTL=30*24*3600*1000;
+let importState=safeParse(IMPORT_STATE_KEY,{},isPlainObj);
+function persistImportState(){
+ try{localStorage.setItem(IMPORT_STATE_KEY,JSON.stringify(importState));}catch(e){}
+}
+(function migrateLegacyInstalled(){
+ const legacy=safeParse('sd-installed',{},isPlainObj);
+ const legacySrc=safeParse('sd-installed-src',{},isPlainObj);
+ let changed=false;
+ for(const id of Object.keys(legacy)){
+  if(!importState[id]){
+   const src=isPlainObj(legacySrc[id])?legacySrc[id]:{};
+   importState[id]={state:'pending',version:String(legacy[id]||src.version||''),
+    name:'',sourceURL:String(src.sourceURL||''),sha256:String(src.sha256||''),
+    handedAt:Date.now(),session:null,legacy:true};
+   changed=true;
+  }
+ }
+ try{localStorage.removeItem('sd-installed');
+  localStorage.removeItem('sd-installed-src');}catch(e){}
+ const now=Date.now();
+ for(const id of Object.keys(importState)){
+  const r=importState[id];
+  if(!isPlainObj(r)||(r.state!=='pending'&&r.state!=='confirmed')){
+   delete importState[id];changed=true;continue;}
+  if(r.state==='pending'&&now-(r.handedAt||0)>PENDING_TTL){
+   delete importState[id];changed=true;}
+ }
+ if(changed)persistImportState();
+})();
+function confirmedVersion(id){
+ const r=importState[id];
+ return r&&r.state==='confirmed'?String(r.version||''):null;
+}
+function pendingThisSession(id){
+ const r=importState[id];
+ return !!(r&&r.state==='pending'&&r.session===IMPORT_SESSION);
+}
+function markPending(a){
+ importState[a.id]={state:'pending',version:String(a.version||''),
+  name:String(a.name||''),sourceURL:String(a._sourceURL||''),
+  sha256:String(a.sha256||''),handedAt:Date.now(),session:IMPORT_SESSION};
+ persistImportState();
+}
+/* 真实配置列表对账：宿主（桌面父窗口）回 profiles 列表时，
+ * 命中->confirmed，未命中->删标记（取消/失败/删配置不残留）。
+ * 匹配键：catalogId/appId 精确，或配置名=导入时名称（深链 name）。
+ * 拿不到列表的端（iOS/Android 目录页无桥）永不产生 confirmed，
+ * 宁可不显示已导入，不许假已导入。 */
+function reconcileProfiles(profiles){
+ if(!Array.isArray(profiles))return;
+ const names=new Set(),ids=new Set();
+ for(const p of profiles){
+  if(!p||typeof p!=='object')continue;
+  if(p.name)names.add(String(p.name).trim().toLowerCase());
+  if(p.catalogId)ids.add(String(p.catalogId));
+  if(p.appId)ids.add(String(p.appId));
+ }
+ for(const id of Object.keys(importState)){
+  const r=importState[id];
+  const hit=ids.has(id)||(r.name&&names.has(String(r.name).trim().toLowerCase()));
+  if(hit){r.state='confirmed';r.confirmedAt=Date.now();delete r.session;}
+  else delete importState[id];
+ }
+ persistImportState();render();
+}
+function requestProfiles(){
+ if(window.parent!==window){
+  try{window.parent.postMessage({type:'stardock-catalog-profiles-request'},
+   location.origin&&location.origin!=='null'?location.origin:'*');}catch(e){}
+ }
+}
+window.addEventListener('message',e=>{
+ if(window.parent===window||e.source!==window.parent)return;
+ const d=e.data||{};
+ if(d.type==='stardock-catalog-profiles')reconcileProfiles(d.profiles);
+ else if(d.type==='stardock-catalog-import-result'){
+  /* 宿主导入回执：成功才 confirmed，取消/失败立即回滚 pending */
+  for(const id of Object.keys(importState)){
+   const r=importState[id];
+   const hit=(d.id&&String(d.id)===id)
+    ||(d.sha256&&r.sha256&&String(d.sha256).toLowerCase()===String(r.sha256).toLowerCase())
+    ||(d.name&&r.name&&String(d.name)===r.name);
+   if(!hit)continue;
+   if(d.ok){r.state='confirmed';r.confirmedAt=Date.now();delete r.session;}
+   else delete importState[id];
+  }
+  persistImportState();render();
+ }
+});
+let subs=safeParse('sd-sources',[],Array.isArray)
+ .filter(s=>isPlainObj(s)&&typeof s.url==='string'); // [{url,name,publisher,publicKey,addedAt}]
+function saveSubs(){try{localStorage.setItem('sd-sources',JSON.stringify(subs));}catch(e){}}
 function mirrorURLs(u){
  const m=String(u||'').match(/^https:\/\/(?:raw\.githubusercontent\.com\/xiaoyuzhou21\/stardock-games\/main\/|(?:cdn|fastly|gcore)\.jsdelivr\.net\/gh\/xiaoyuzhou21\/stardock-games@main\/|cdn\.statically\.io\/gh\/xiaoyuzhou21\/stardock-games\/main\/|cdn\.jsdmirror\.com\/gh\/xiaoyuzhou21\/stardock-games@main\/)(.+)$/);
  if(!m)return [String(u||'')];
@@ -421,6 +538,8 @@ async function load(){
  await loadMarks();
  const official=await loadOfficial();
  apps=official.apps;
+ /* 本轮在线成功拉取的源才有资格判定「已下架」；离线缓存/失败源不判定 */
+ catalogFreshSources=new Set(official.online?[RAW]:[]);
  const netHint=official.online&&netPref
   ?(netPrefFirst?' · 首次启动已自动选择较快线路：'+netPref.label+'（约 '+netPref.ms+'ms）'
     :' · 线路：'+netPref.label)
@@ -431,6 +550,7 @@ async function load(){
  for(const sub of subs){
   const r=await loadSub(sub);
   apps=apps.concat(r.apps);
+  if(r.ok)catalogFreshSources.add(sub.url);
   const mark=markFor(sub.url,null);
   srcRows.push({sub,label:(mark&&mark.level==='revoked'?'⚠️ ':'')+esc(sub.name||sub.url)
    +' · '+r.apps.length+' 个'+(r.ok?'':r.cached?' · 离线缓存':' · 加载失败')
@@ -452,6 +572,7 @@ async function load(){
  document.querySelectorAll('[data-unsub]').forEach(b=>b.onclick=()=>{
   subs=subs.filter(s=>s.url!==b.dataset.unsub);saveSubs();load();});
  render();
+ requestProfiles(); /* 宿主有真实配置列表就对账，没有就保持待确认不冒充 */
 }
 function newer(a,b){const pa=String(a).split('.').map(Number),pb=String(b).split('.').map(Number);
  for(let i=0;i<3;i++){if((pa[i]||0)>(pb[i]||0))return true;if((pa[i]||0)<(pb[i]||0))return false;}return false;}
@@ -484,7 +605,23 @@ function badges(a){
   t.push('<span class="tag">📦 已缓存 · 可离线重装</span>');
  return t.join('');
 }
+let catalogFreshSources=new Set();
+/* 已确认导入但目录已移除：如实提示「已下架」，不装作正常；
+ * 只对本轮在线拉取成功的源判定，离线/失败不误报下架。 */
+function renderDelisted(){
+ const el=$('delisted');if(!el)return;
+ const ids=new Set(apps.map(a=>a.id));
+ const gone=Object.keys(importState).filter(id=>{
+  const r=importState[id];
+  return r.state==='confirmed'&&!ids.has(id)
+   &&r.sourceURL&&catalogFreshSources.has(r.sourceURL);});
+ el.innerHTML=gone.map(id=>{const r=importState[id];
+  return '<div class="src" style="margin-bottom:8px">⚠️ '+esc(r.name||id)
+   +' v'+esc(r.version)+' <span class="tag warn">已下架</span>'
+   +' 目录已移除此条目；本地配置不受影响，可在配置列表中删除，删除后此标记随对账清除。</div>';}).join('');
+}
 function render(){
+ renderDelisted();
  const q=$('q').value.trim().toLowerCase();
  const rows=apps.filter(a=>{
   if(filter==='flagship'&&!a.flagship)return false;
@@ -500,7 +637,8 @@ function render(){
  if(!rows.length)$('state').textContent=EN?'No matches':(apps.length?'没有匹配的精选内容'
   :'暂时连不上精选目录（已自动尝试多条镜像线路）。请检查网络，或稍后点「刷新」重试；已导入的内容不受影响，可离线使用。');
  $('list').innerHTML=rows.map(a=>{
-  const inst=installed[a.id],upd=inst&&newer(a.version,inst);
+  const inst=confirmedVersion(a.id),upd=inst&&newer(a.version,inst);
+  const pend=!inst&&pendingThisSession(a.id);
   const revoked=a._mark&&a._mark.level==='revoked';
   return `<article class="card${a._official&&a.flagship?' flag':''}${revoked?' revoked':''}">
   <div class="icon">${a.icon&&String(a.icon).startsWith('https://')?`<img src="${esc(mirrorURL(a.icon))}" onerror="this.parentNode.textContent='⭐'">`:'⭐'}</div>
@@ -508,7 +646,8 @@ function render(){
   <p class="desc">${esc(a.description)}</p>
   <div class="tags">${badges(a)}${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':'<span class="tag">单机</span>'}
   ${(a.permissions||[]).map(p=>`<span class="tag${SENSITIVE.includes(p)?' warn':''}">权限 ${esc(p)}</span>`).join('')}
-  ${inst?`<span class="tag">${upd?'有更新 v'+esc(a.version):'已导入 v'+esc(inst)}</span>`:''}</div>
+  ${inst?`<span class="tag">${upd?'有更新 v'+esc(a.version):'已导入 v'+esc(inst)}</span>`
+   :pend?'<span class="tag warn">⏳ 已交给星坞确认（待确认，未确认前不算已导入）</span>':''}</div>
   <button class="btn" onclick="detail(${apps.indexOf(a)})">${revoked?'查看风险说明':upd?'更新导入':inst?'重新导入':'一键导入'}</button>
   <button class="btn ghost" onclick="shareCard(${apps.indexOf(a)})">${EN?'Share card':'生成分享卡'}</button></article>`;
  }).join('');
@@ -609,7 +748,26 @@ function detail(i){
      try{
       const r=await fetch(u,{signal:ctrl?ctrl.signal:signal});
       if(!r.ok)throw new Error('HTTP '+r.status);
-      const buf=await r.arrayBuffer();
+      /* 流式封顶：超过登记 size（无登记时 64MB 硬顶）立即中止，
+         不把超大响应全量灌进内存后才验大小 */
+      const cap=(Number.isSafeInteger(a.size)&&a.size>0)?a.size:64*1024*1024;
+      const declared=Number((r.headers&&r.headers.get('content-length'))||0);
+      if(declared>cap){lastErr='size';throw new Error('size');}
+      let buf;
+      if(r.body&&r.body.getReader){
+       const reader=r.body.getReader(),chunks=[];let got=0;
+       for(;;){const part=await reader.read();if(part.done)break;
+        got+=part.value.byteLength;
+        if(got>cap){try{await reader.cancel();}catch(e){}
+         lastErr='size';throw new Error('size');}
+        chunks.push(part.value);}
+       const joined=new Uint8Array(got);let off=0;
+       for(const c of chunks){joined.set(c,off);off+=c.byteLength;}
+       buf=joined.buffer;
+      }else{
+       buf=await r.arrayBuffer();
+       if(buf.byteLength>cap){lastErr='size';throw new Error('size');}
+      }
       if(a.size&&buf.byteLength!==a.size){lastErr='size';throw new Error('size');}
       const h=await crypto.subtle.digest('SHA-256',buf);
       const hex=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('');
@@ -623,9 +781,7 @@ function detail(i){
      used=won.value;
     }catch(e){throw new Error(lastErr);}
    }
-   installed[a.id]=a.version;localStorage.setItem('sd-installed',JSON.stringify(installed));
-   installedSrc[a.id]={version:a.version,sourceURL:a._sourceURL,sha256:a.sha256||''};
-   localStorage.setItem('sd-installed-src',JSON.stringify(installedSrc));
+   markPending(a); /* 只记待确认：原生确认前绝不写「已导入」标记 */
    /* 深链带 sha256+size：原生端重新下载后强制比对，网页这遍校验不算数，
       防深链被换包/镜像在两次下载之间被投毒 */
    const link='stardock://import?url='+encodeURIComponent(used)+'&name='+encodeURIComponent(a.name)
@@ -635,7 +791,7 @@ function detail(i){
      {type:'stardock-catalog-import',url:used,name:a.name,sha256:wantSha,size:a.size},
      location.origin&&location.origin!=='null'?location.origin:'*');
    else location.href=link;
-   b.textContent='已交给星坞确认导入';setTimeout(()=>{d.close();render();},900);
+   b.textContent='已交给星坞确认（待确认）';setTimeout(()=>{d.close();render();requestProfiles();},900);
   }catch(e){b.disabled=false;
    b.textContent=e.message==='hash'?'哈希校验失败，已拒绝导入':e.message==='size'?'大小校验失败，已拒绝导入':e.message==='nohash'?'本设备无法校验哈希，已拒绝导入':'下载暂时失败（已自动切换镜像线路重试），请检查网络后点重试';}
  };
@@ -704,5 +860,7 @@ document.querySelectorAll('[data-f]').forEach(b=>b.onclick=()=>{
  document.querySelectorAll('[data-f]').forEach(x=>x.classList.remove('on'));
  b.classList.add('on');filter=b.dataset.f;render();});
 $('q').oninput=render;$('refresh').onclick=load;$('subscribeBtn').onclick=subscribeDialog;
+if(storageWarnings.length)$('storageWarn').innerHTML='<div class="src" style="margin-bottom:8px">⚠️ 本地记录损坏已隔离备份（'
+ +storageWarnings.map(esc).join('、')+'，原值保留在 .corrupt-backup 键），目录已自愈可正常使用。</div>';
 load();
 </script><footer style="text-align:center;opacity:.55;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: <a href="https://github.com/xiaoyuzhou21/htmlshell-ios" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">github.com/xiaoyuzhou21/htmlshell-ios</a> · <a href="https://github.com/xiaoyuzhou21/stardock-games" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">精选仓库</a> · <a href="https://xiaoyuzhou21.github.io/htmlshell-ios/" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">安装页</a> · 公开上传与投稿审核通道已关闭 · 精选仅官方渠道发布</footer></body></html>

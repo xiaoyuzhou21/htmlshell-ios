@@ -37,7 +37,39 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { el.hidden = true; }, 3200);
   }
-  function fail(err) { toast(t('importFailed') + '：' + (err && err.message ? err.message : err)); }
+  const L = (zh, en) => (state.lang === 'en' ? en : zh);
+  /* 剥 Electron IPC 英文包装（Error invoking remote method 'x':
+   * Error: 人话），只留主进程给的人话错误。 */
+  function cleanError(err) {
+    let m = String((err && err.message) || err || '');
+    m = m.replace(/^Error invoking remote method '[^']+':\s*/, '');
+    m = m.replace(/^Error:\s*/, '');
+    return m;
+  }
+  /* 按场景报错：删除/导出/截图等失败绝不误报「导入失败」。 */
+  const FAIL_SCENES = {
+    import: ['导入失败', 'Import failed'],
+    delete: ['删除失败', 'Delete failed'],
+    clear: ['清除数据失败', 'Clear data failed'],
+    export: ['导出失败', 'Export failed'],
+    screenshot: ['截图保存失败', 'Screenshot failed'],
+    rename: ['重命名失败', 'Rename failed'],
+    snapshot: ['快照失败', 'Snapshot failed'],
+    rollback: ['回滚失败', 'Rollback failed'],
+    batch: ['批量操作失败', 'Batch operation failed'],
+    copy: ['复制失败', 'Copy failed'],
+    openLink: ['打开链接失败', 'Could not open link'],
+    lan: ['局域网操作失败', 'LAN operation failed'],
+    skill: ['Skill 操作失败', 'Skill operation failed'],
+    diagnostics: ['诊断读取失败', 'Diagnostics failed'],
+    share: ['分享失败', 'Share failed'],
+    update: ['更新站点失败', 'Site update failed'],
+    generic: ['操作失败', 'Operation failed']
+  };
+  function fail(err, scene) {
+    const label = FAIL_SCENES[scene] || FAIL_SCENES.generic;
+    toast(L(label[0], label[1]) + '：' + cleanError(err));
+  }
 
   /* ---------------- i18n / 主题 ---------------- */
   function applyI18n() {
@@ -119,7 +151,7 @@
   setInterval(() => { freezeIdleBackground().catch(() => {}); }, 30000);
 
   /* 弹窗统一开关：焦点进弹窗、关闭还原、Esc 关闭、Tab 不逃逸 */
-  const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal', 'permission-modal', 'palette-modal', 'handoff-modal'];
+  const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal', 'permission-modal', 'palette-modal', 'handoff-modal', 'catalog-modal', 'skill-modal'];
   let modalReturnFocus = null;
   function openModal(id) {
     modalReturnFocus = document.activeElement || null;
@@ -131,6 +163,9 @@
   }
   function closeModal(id) {
     $(id).hidden = true;
+    if (id === 'catalog-modal' && !perfPolicy().catalogKeepAlive) {
+      $('catalog-frame').removeAttribute('src');
+    }
     if (modalReturnFocus && modalReturnFocus.focus) modalReturnFocus.focus();
     modalReturnFocus = null;
   }
@@ -433,14 +468,21 @@
         toast(t('rollbackDone'));
       } else if (act === 'export') {
         const out = await api.invoke('profiles:export', id);
-        if (out) toast(t('exportDone') + ' ' + out.path);
+        if (out) toast(t('exportDone') + ' ' + out.path +
+          (out.warnings && out.warnings.length
+            ? ' · ⚠️ ' + out.warnings.join('；') : ''));
       } else if (act === 'permissions') {
         await openPermissions(id);
       } else if (act === 'update') {
         const updated = await api.invoke('profiles:update-site', id);
         if (updated) { await refreshProfiles(); reloadProfile(id, true); }
       }
-    } catch (err) { fail(err); }
+    } catch (err) {
+      fail(err, { delete: 'delete', clear: 'clear', export: 'export',
+        rename: 'rename', snapshot: 'snapshot', rollback: 'rollback',
+        share: 'share', update: 'update' }[act] || 'generic');
+      if (act === 'delete') await refreshProfiles().catch(() => {});
+    }
   }
 
   function startRename(id, card) {
@@ -454,7 +496,7 @@
       const name = input.value.trim();
       if (name && name !== p.name) {
         try { await api.invoke('profiles:rename', { id, name }); await refreshProfiles(); }
-        catch (err) { fail(err); renderProfiles(); }
+        catch (err) { fail(err, 'rename'); renderProfiles(); }
       } else renderProfiles();
     };
     input.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') renderProfiles(); });
@@ -498,11 +540,15 @@
         }
       }
       if (action === 'snapshot') state.selected.clear();
+      const warnCount = out.ok.reduce(
+        (n, r) => n + ((r.warnings && r.warnings.length) ? 1 : 0), 0);
       toast(t('batchDone') + '：' + out.ok.length +
+        (warnCount ? ' · ⚠️ ' + warnCount + L(' 个备份不完整（缺 Cookie/IndexedDB 等）',
+          ' backup(s) incomplete (missing cookies/IndexedDB etc.)') : '') +
         (out.failed.length ? ' · ' + t('batchFailed') + ' ' + out.failed.length +
-          '（' + out.failed[0].error + '）' : ''));
+          '（' + cleanError(out.failed[0].error) + '）' : ''));
       await refreshProfiles();
-    } catch (err) { fail(err); }
+    } catch (err) { fail(err, 'batch'); }
   }
   function bindLibrary() {
     let searchTimer = null;
@@ -919,7 +965,7 @@
         '-' + pane.geo.width + 'x' + pane.geo.height;
       const saved = await api.invoke('screenshot:save', { dataUrl: img.toDataURL(), suggestedName: name });
       if (saved) toast(t('savedShot') + '：' + saved);
-    } catch (err) { fail(err); }
+    } catch (err) { fail(err, 'screenshot'); }
   }
 
   /* ---------------- webview 事件：控制台 / LAN 桥 ---------------- */
@@ -1151,7 +1197,7 @@
     $('dev-body').innerHTML = '<p class="muted">' + t('diagLoading') + '</p>';
     try {
       state.diag = await api.invoke('diagnostics:get', {});
-    } catch (err) { fail(err); return; }
+    } catch (err) { fail(err, 'diagnostics'); return; }
     renderDiagnostics();
   }
   function renderDiagnostics() {
@@ -1284,7 +1330,6 @@
    * 设置/交接等动作）。执行全部复用既有按钮与 IPC，不新增通道；
    * 交接包只含名称级状态（见 workspace-core 交接节），导入先
    * 净化展示、用户确认才打开匹配到的配置。 */
-  const L = (zh, en) => (state.lang === 'en' ? en : zh);
   let devpushCache = { projectPath: '', lastPhone: null, hot: false };
   let repushInFlight = false;
   const palette = { items: [], visible: [], index: -1 };
@@ -1358,7 +1403,7 @@
       const r = await api.invoke('devpush:send', {});
       toast(t('devPushDone') + (r && r.name ? ' · ' + r.name : ''));
     } catch (err) {
-      toast(t('devPushFailed') + '：' + (err && err.message ? err.message : err));
+      toast(t('devPushFailed') + '：' + cleanError(err));
     } finally {
       repushInFlight = false;
       refreshDevpushState();
@@ -1373,7 +1418,7 @@
       await refreshProfiles();
       toast(t('imported') + '：' + created.name);
       openProfile(created.id);
-    } catch (err) { fail(err); }
+    } catch (err) { fail(err, 'import'); }
   }
   async function packageRecent() {
     try {
@@ -1385,7 +1430,7 @@
       toast(t('devPushExported') + '：' + r.name +
         (r.encrypted ? ' · 🔒 ' + r.keyPath + ' · ' + t('devPushKeySeparate') : ''));
     } catch (err) {
-      toast(t('devPushFailed') + '：' + (err && err.message ? err.message : err));
+      toast(t('devPushFailed') + '：' + cleanError(err));
     }
   }
 
@@ -1572,8 +1617,8 @@
       case 'skill-center': openSkillCenter('', false); break;
       case 'settings': $('btn-settings').click(); break;
       case 'handoff-copy-instruction':
-        copyHandoffInstruction().catch(fail); break;
-      case 'handoff-export-state': exportHandoffState().catch(fail); break;
+        copyHandoffInstruction().catch((e) => fail(e, 'copy')); break;
+      case 'handoff-export-state': exportHandoffState().catch((e) => fail(e, 'copy')); break;
       case 'handoff-import': openHandoff(); break;
       default: runAction(item.action); break;
     }
@@ -1621,9 +1666,9 @@
     $('btn-handoff-close').addEventListener('click',
       () => closeModal('handoff-modal'));
     $('btn-handoff-copy').addEventListener('click', () =>
-      copyHandoffInstruction(loadedHandoff || undefined).catch(fail));
+      copyHandoffInstruction(loadedHandoff || undefined).catch((e) => fail(e, 'copy')));
     $('btn-handoff-export').addEventListener('click', () =>
-      exportHandoffState().catch(fail));
+      exportHandoffState().catch((e) => fail(e, 'copy')));
     $('btn-handoff-import').addEventListener('click', () =>
       importHandoffText($('handoff-paste').value));
     $('btn-handoff-file').addEventListener('click', () =>
@@ -1760,7 +1805,7 @@
     try {
       const created = await api.invoke('profiles:import-dialog', kind);
       if (created) { await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id); }
-    } catch (err) { fail(err); }
+    } catch (err) { fail(err, 'import'); }
   }
 
   /* ---------------- 事件绑定 ---------------- */
@@ -1786,8 +1831,24 @@
     $('btn-import-backup').addEventListener('click', async () => {
       try {
         const out = await api.invoke('profiles:import-backup');
-        if (out) { await refreshProfiles(); toast(t('imported') + '：' + out.profile.name); openProfile(out.profile.id); }
-      } catch (err) { fail(err); }
+        if (out) {
+          await refreshProfiles();
+          // 恢复报告诚实展示：跳过 Cookie/存储失败/回滚结果不藏
+          const rep = out.report || {};
+          const st = rep.storage || {};
+          let note = '';
+          if (rep.error) note = ' · ⚠️ ' + cleanError(rep.error);
+          else {
+            const skipped = (rep.cookiesSkipped || 0) +
+              (st.cookiesSkipped || st.skippedCookies || 0);
+            if (skipped) note = ' · ⚠️ ' + L('跳过 Cookie ' + skipped + ' 个',
+              skipped + ' cookie(s) skipped');
+            if (st.rolledBack) note += ' · ' + L('已回滚', 'rolled back');
+          }
+          toast(t('imported') + '：' + out.profile.name + note);
+          openProfile(out.profile.id);
+        }
+      } catch (err) { fail(err, 'import'); }
     });
     $('btn-paste').addEventListener('click', () => openModal('paste-modal'));
     $('btn-paste-cancel').addEventListener('click', () => closeModal('paste-modal'));
@@ -1800,7 +1861,7 @@
         closeModal('paste-modal');
         $('paste-code').value = ''; $('paste-name').value = '';
         await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);
-      } catch (err) { fail(err); }
+      } catch (err) { fail(err, 'import'); }
     });
 
     $('btn-back').addEventListener('click', () => { const p = activePane(); try { if (p && p.webview.canGoBack()) p.webview.goBack(); } catch (e) {} });
@@ -1877,13 +1938,26 @@
     $('btn-settings-close').addEventListener('click', () => closeModal('settings-modal'));
     $('permission-close').addEventListener('click', () => closeModal('permission-modal'));
     document.querySelectorAll('[data-github]').forEach((el) =>
-      el.addEventListener('click', () => api.invoke('shell:open-github', el.dataset.github)));
+      el.addEventListener('click', async () => {
+        const ok = await api.invoke('shell:open-github', el.dataset.github)
+          .catch(() => false);
+        if (!ok) toast(L('打开链接失败，请检查默认浏览器设置',
+          'Could not open link — check your default browser'));
+      }));
+    if (api.on) api.on('evt:open-external-failed', () =>
+      toast(L('打开链接失败，请检查默认浏览器设置',
+        'Could not open link — check your default browser')));
     let pendingUpdate = null;
     async function runUpdateCheck(manual) {
       if (manual) $('update-status').textContent = t('checkingUpdate');
       try {
         const r = await api.invoke('update:check');
-        if (!r || r.error) { if (manual) $('update-status').textContent = (r && r.friendly) || t('updateCheckFailed'); return; }
+        if (!r || r.error || !r.latest) {
+          // 无电脑版版本信息绝不显示「已是最新版」假安慰
+          if (manual) $('update-status').textContent =
+            (r && r.friendly) || t('updateCheckFailed');
+          return;
+        }
         const staleNote = r.stale ? '（' + t('updateStale') + '）' : '';
         if (r.hasUpdate) {
           pendingUpdate = r;
@@ -1905,6 +1979,10 @@
       if (pendingUpdate) api.invoke('shell:open-url', pendingUpdate.url);
       $('update-banner').hidden = true;
     });
+    $('btn-update-later').addEventListener('click', () => {
+      // 「稍后」只关横幅，不记忽略版本，下次检查仍会提醒
+      $('update-banner').hidden = true;
+    });
     $('btn-update-dismiss').addEventListener('click', async () => {
       if (pendingUpdate) {
         state.settings = await api.invoke('settings:set', { dismissedUpdateVersion: pendingUpdate.latest });
@@ -1923,28 +2001,54 @@
     };
     $('btn-catalog').addEventListener('click', () => {
       loadCatalog();
-      $('catalog-modal').hidden = false;
+      openModal('catalog-modal');
     });
-    $('btn-catalog-close').addEventListener('click', () => {
-      $('catalog-modal').hidden = true;
-      if (!perfPolicy().catalogKeepAlive) $('catalog-frame').removeAttribute('src');
-    });
+    $('btn-catalog-close').addEventListener('click', () =>
+      closeModal('catalog-modal'));
     state.loadCatalog = loadCatalog;
+    /* 目录页对账回执：只认 catalog iframe 来源。profiles 请求回
+     * 真实配置列表（name + catalogId=manifestId）；导入完成/
+     * 取消/失败发 import-result，目录页据此确认或回滚待确认标记。 */
+    const catalogPost = (msg) => {
+      const frame = $('catalog-frame');
+      if (frame && frame.contentWindow) {
+        frame.contentWindow.postMessage(msg, '*');
+      }
+    };
+    const sendCatalogProfiles = async () => {
+      await refreshProfiles().catch(() => {});
+      catalogPost({ type: 'stardock-catalog-profiles',
+        profiles: state.profiles.map((prof) => ({
+          name: prof.name, catalogId: prof.manifestId || null })) });
+    };
     window.addEventListener('message', async (e) => {
       const d = e.data || {};
-      if (d.type !== 'stardock-catalog-import') return;
       /* 只认精选目录 iframe 本身发来的消息：内容页/其他 frame 伪造
-       * 同 type 的 postMessage 不得触发目录导入（主进程另有白名单
-       * 主机 + sha256 必填校验，这里先把来源钉死）。 */
+       * 同 type 的 postMessage 不得触发目录导入或对账（主进程另有
+       * 来源校验 + sha256 必填，这里先把来源钉死）。 */
       const frame = $('catalog-frame');
       if (!frame || e.source !== frame.contentWindow) return;
+      if (d.type === 'stardock-catalog-profiles-request') {
+        await sendCatalogProfiles();
+        return;
+      }
+      if (d.type !== 'stardock-catalog-import') return;
       $('catalog-modal').hidden = true;
       try {
         const prof = await api.invoke('catalog:import',
           { url: d.url, name: d.name, sha256: d.sha256, size: d.size });
         await refreshProfiles();
+        catalogPost({ type: 'stardock-catalog-import-result',
+          ok: !!(prof && prof.id), name: d.name || (prof && prof.name) || '',
+          sha256: d.sha256 || '',
+          id: (prof && prof.manifestId) || '' });
+        await sendCatalogProfiles();
         if (prof && prof.id) openProfile(prof.id);
-      } catch (err) { status(String(err.message || err)); }
+      } catch (err) {
+        catalogPost({ type: 'stardock-catalog-import-result',
+          ok: false, name: d.name || '', sha256: d.sha256 || '', id: '' });
+        fail(err, 'import');
+      }
     });
 
     /* LAN */
@@ -1964,7 +2068,7 @@
           profileId: state.activeId,
         });
         renderLan();
-      } catch (err) { fail(err); }
+      } catch (err) { fail(err, 'lan'); }
     });
     $('btn-lan-rescan').addEventListener('click', discoverRooms);
     $('btn-lan-manual-join').addEventListener('click', async () => {
@@ -2070,7 +2174,7 @@
           const created = await api.invoke('profiles:import-path', filePath);
           if (!created) continue; // 用户在权限/溯源确认中取消
           await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);
-        } catch (err) { fail(err); }
+        } catch (err) { fail(err, 'import'); }
       }
       const skipped = [];
       if (skippedUnknown) skipped.push(skippedUnknown + ' ' +
@@ -2285,9 +2389,13 @@
               await api.invoke('skill:copy', SK.shareText(sk, state.lang));
               toast(t('skillShareCopied'));
             } else {
-              await api.invoke('skill:open-repo', sk.id);
+              const ok = await api.invoke('skill:open-repo', sk.id);
+              if (!ok) toast(L('打开链接失败，请检查默认浏览器设置',
+                'Could not open link — check your default browser'));
             }
-          } catch (err) { fail(err); }
+          } catch (err) {
+            fail(err, btn.dataset.skillAct === 'repo' ? 'openLink' : 'copy');
+          }
         });
       });
     });
@@ -2309,7 +2417,7 @@
     } else {
       banner.hidden = true;
     }
-    $('skill-modal').hidden = false;
+    openModal('skill-modal');
   }
   function showImportedSkill(pkg) {
     skillImported = pkg;
@@ -2337,26 +2445,29 @@
       $('settings-modal').hidden = true;
       openSkillCenter('', false);
     });
-    $('btn-skill-close').addEventListener('click', () => {
-      $('skill-modal').hidden = true;
-    });
+    $('btn-skill-close').addEventListener('click', () =>
+      closeModal('skill-modal'));
     $('btn-skill-import').addEventListener('click', async () => {
       try {
         const pkg = await api.invoke('skill:import-dialog');
         if (pkg) confirmSkillPackage(pkg);
-      } catch (err) { fail(err); }
+      } catch (err) { fail(err, 'skill'); }
     });
     $('btn-skill-copy-md').addEventListener('click', async () => {
       if (!skillImported) return;
-      await api.invoke('skill:copy', skillImported.markdown);
-      toast(t('skillCopied'));
+      try {
+        await api.invoke('skill:copy', skillImported.markdown);
+        toast(t('skillCopied'));
+      } catch (err) { fail(err, 'copy'); }
     });
     $('btn-skill-share-md').addEventListener('click', async () => {
       if (!skillImported) return;
       const m = skillImported.manifest;
-      await api.invoke('skill:copy',
-        m.name + (m.version ? ' v' + m.version : '') + '\n\n' + skillImported.markdown);
-      toast(t('skillShareCopied'));
+      try {
+        await api.invoke('skill:copy',
+          m.name + (m.version ? ' v' + m.version : '') + '\n\n' + skillImported.markdown);
+        toast(t('skillShareCopied'));
+      } catch (err) { fail(err, 'copy'); }
     });
     if (api.on) {
       api.on('evt:skill-open', (ev) => openSkillCenter(ev && ev.id, true));
@@ -2405,5 +2516,5 @@
     } catch (e) {}
     if (state.settings.updateCheck !== false && state.runUpdateCheck) state.runUpdateCheck(false).catch(() => {});
   }
-  init().catch(fail);
+  init().catch((err) => fail(err, 'generic'));
 })();

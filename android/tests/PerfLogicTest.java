@@ -221,11 +221,34 @@ public class PerfLogicTest {
         check(!Importer.isSafeRelativePath("C:/windows"), "reject drive");
         check(!Importer.isSafeRelativePath(""), "reject empty");
         check(!Importer.isSafeRelativePath(null), "reject null");
+        // Desktop sanitizeEntryPath alignment (audit P2).
+        check(!Importer.isSafeRelativePath("CON.html"),
+                "reject reserved name");
+        check(!Importer.isSafeRelativePath("a/nul"),
+                "reject reserved segment");
+        check(!Importer.isSafeRelativePath("index.html:ads"),
+                "reject ADS colon");
+        check(!Importer.isSafeRelativePath(".. /evil"),
+                "reject trailing-space dotdot");
+        check(!Importer.isSafeRelativePath("a/b. "),
+                "reject trailing dot/space");
+        check(!Importer.isSafeRelativePath("a/\u0001b"),
+                "reject control char");
+        check(Importer.isSafeRelativePath("console.html"),
+                "console is not reserved");
+        check(Importer.MAX_TOTAL_BYTES == 512L * 1024 * 1024
+                && Importer.MAX_HTML_BYTES == 50L * 1024 * 1024
+                && Importer.MAX_FILE_BYTES == 256L * 1024 * 1024,
+                "import caps aligned with desktop");
         check(Importer.isZipBomb(600L << 20, 1L << 20), "zip bomb detected");
         check(!Importer.isZipBomb(100L << 20, 1L << 10),
                 "small high-ratio ok");
         check(!Importer.isZipBomb(600L << 20, 100L << 20),
                 "large normal ratio ok");
+        check(Importer.isZipBomb(200L << 20, 1L << 20),
+                "200MB at 200:1 is a bomb");
+        check(!Importer.isZipBomb(200L << 20, 10L << 20),
+                "200MB at 20:1 ok");
 
         // LocalSite ETag / MIME / charset.
         check(LocalSite.etagOf(100, 200).equals(LocalSite.etagOf(100, 200)),

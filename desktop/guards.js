@@ -162,6 +162,251 @@ function writeJsonAtomic(file, value) {
   }
 }
 
+
+/**
+ * 原子写任意文件：同目录唯一 tmp + fsync + rename + 目录 fsync。
+ * 用户选定的目标文件（备份/截图/分享包/密钥）绝不直写截断——
+ * 崩溃/断电时旧文件原样保留，不留半截文件。opts.mode 给密钥
+ * 文件等敏感落盘（tmp 创建即该权限，rename 前再 chmod 复核）。
+ */
+function writeFileAtomic(file, data, opts) {
+  const o = opts || {};
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = file + '.tmp-' + uniqueSuffix();
+  try {
+    const fd = fs.openSync(tmp, 'wx', o.mode || 0o666);
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    if (o.mode) { try { fs.chmodSync(tmp, o.mode); } catch (e) {} }
+    fs.renameSync(tmp, file);
+    fsyncDir(dir);
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch (_) {}
+    throw e;
+  }
+  return file;
+}
+
+/** 私有/回环/链路本地主机判定（字面 IP + localhost 类域名）。 */
+function isPrivateHost(host) {
+  if (typeof host !== 'string') return false;
+  let h = host.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') ||
+      h.endsWith('.internal') || h.endsWith('.home.arpa')) return true;
+  if (h.startsWith('::ffff:')) h = h.slice(7);
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const o = v4.slice(1).map(Number);
+    if (o.some((n) => n > 255)) return true; // 畸形字面 IP 按不可信处理
+    return o[0] === 0 || o[0] === 10 || o[0] === 127 ||
+      (o[0] === 172 && o[1] >= 16 && o[1] <= 31) ||
+      (o[0] === 192 && o[1] === 168) ||
+      (o[0] === 169 && o[1] === 254) ||
+      (o[0] === 100 && o[1] >= 64 && o[1] <= 127);
+  }
+  if (h.includes(':')) {
+    if (h === '::1' || h === '::') return true;
+    const first = parseInt(h.split(':')[0] || '0', 16);
+    if (Number.isNaN(first)) return true;
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+  }
+  return false;
+}
+
+const CATALOG_MAX_BYTES = 64 * 1024 * 1024;
+function isOfficialCatalogUrl(u) {
+  return ((['cdn.jsdelivr.net', 'fastly.jsdelivr.net',
+        'gcore.jsdelivr.net', 'cdn.jsdmirror.com'].includes(u.hostname) &&
+      u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games@')) ||
+    (u.hostname === 'cdn.statically.io' &&
+      u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games/')) ||
+    (u.hostname === 'raw.githubusercontent.com' &&
+      u.pathname.startsWith('/xiaoyuzhou21/stardock-games/')));
+}
+/**
+ * 精选导入计划（官方 + 第三方源统一校验）：
+ * - 官方：白名单主机+仓库路径（镜像竞速在 main.js）。
+ * - 第三方：用户订阅源的包放行走完整确认流，但只接受公网
+ *   https（无账号/非标端口/私有主机/编码穿越），sha256 必填
+ *   且下载后强制比对，权限确认仍由 profiles:import-path 弹。
+ * 返回 {official, url, host, name, sha256, size}；非法抛人话错误。
+ */
+function catalogImportPlan(arg) {
+  const a = arg && typeof arg === 'object' ? arg : {};
+  let u;
+  try { u = new URL(String(a.url || '')); } catch (e) {
+    throw new Error('精选下载地址不合法，已拒绝导入');
+  }
+  let decodedPath = '';
+  try { decodedPath = decodeURIComponent(u.pathname); } catch (e) {}
+  const pathOk = decodedPath && !decodedPath.includes('\\') &&
+    !decodedPath.split('/').includes('..');
+  if (u.protocol !== 'https:' || !pathOk || u.username || u.password ||
+      (u.port && u.port !== '443')) {
+    throw new Error('精选下载地址不合法（须为公网 https 直链），已拒绝导入');
+  }
+  const official = isOfficialCatalogUrl(u);
+  if (!official && isPrivateHost(u.hostname)) {
+    throw new Error('第三方精选包地址指向本机/局域网，已拒绝导入');
+  }
+  const sha = String(a.sha256 || '').trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sha)) {
+    throw new Error((official ? '官方' : '第三方') +
+      '精选缺 sha256（必填），已拒绝导入');
+  }
+  const size = a.size;
+  if (size !== undefined && size !== null &&
+      (!Number.isSafeInteger(size) || size <= 0 || size > CATALOG_MAX_BYTES)) {
+    throw new Error('精选 size 不合法，已拒绝导入');
+  }
+  return {
+    official, url: u.href, host: u.hostname,
+    name: String(a.name || '星坞精选').slice(0, 80),
+    sha256: sha, size: size == null ? null : size
+  };
+}
+
+/**
+ * 深链导入解析（与 iOS 口径对齐）：sha256=/size= 是完整性钉扎，
+ * 畸形整链拒绝，绝不静默丢弃降级为无钉扎导入；带钉扎只接受
+ * url= 公网下载（text= 内嵌/局域网链接带钉扎一律拒绝）。
+ * 非 import 深链返回 null；import 但不合法抛人话错误（调用方弹窗）。
+ */
+function parseDeepLinkImport(raw) {
+  let u;
+  try { u = new URL(String(raw || '')); } catch (e) { return null; }
+  if (u.protocol !== 'stardock:' || u.hostname !== 'import') return null;
+  const shaParam = (u.searchParams.get('sha256') || '').trim().toLowerCase();
+  let sha256 = null;
+  if (shaParam) {
+    if (!/^[0-9a-f]{64}$/.test(shaParam)) {
+      throw new Error('stardock://import 的 sha256= 必须是 64 位十六进制哈希。链接可能被改过，已拒绝导入。');
+    }
+    sha256 = shaParam;
+  }
+  const sizeParam = (u.searchParams.get('size') || '').trim();
+  let size = null;
+  if (sizeParam) {
+    if (!/^\d+$/.test(sizeParam)) {
+      throw new Error('stardock://import 的 size= 必须是正整数字节数。链接可能被改过，已拒绝导入。');
+    }
+    size = Number(sizeParam);
+    if (!Number.isSafeInteger(size) || size <= 0) {
+      throw new Error('stardock://import 的 size= 必须是正整数字节数。链接可能被改过，已拒绝导入。');
+    }
+    if (size > CATALOG_MAX_BYTES) {
+      throw new Error('深链文件过大（上限 64MB），已拒绝导入。');
+    }
+  }
+  const name = (u.searchParams.get('name') || '').slice(0, 80);
+  const remote = (u.searchParams.get('url') || '').trim();
+  const text = u.searchParams.get('text') || u.searchParams.get('html');
+  if (remote) {
+    let target = null;
+    try { target = remote.length <= 4096 ? new URL(remote) : null; } catch (e) {}
+    const ext = target
+      ? (target.pathname.match(/\.(html?|zip|stardock)$/i) || [])[1] : null;
+    if (!target || !/^https?:$/.test(target.protocol) || !target.host || !ext) {
+      throw new Error('stardock://import?url= 后面要跟 http/https 开头的 .zip、.stardock 或 .html 下载链接（记得对链接做 URL 编码）。');
+    }
+    if ((sha256 || size) && isPrivateHost(target.hostname)) {
+      throw new Error('带 sha256= 的深链只接受公网下载链接，不接受局域网链接。已拒绝导入。');
+    }
+    return { kind: 'url', url: target.href, ext: ext.toLowerCase(),
+      name, sha256, size, host: target.hostname };
+  }
+  if (text) {
+    if (sha256 || size) {
+      throw new Error('带 sha256= 的深链必须用 url= 下载链接，不能用 text= 内嵌代码。已拒绝导入。');
+    }
+    return { kind: 'text', text, name: name || '快捷导入' };
+  }
+  throw new Error('用法：stardock://import?url=下载链接，或 stardock://import?text=HTML代码（参数值要做 URL 编码）。');
+}
+
+/**
+ * 流式封顶下载：边下边计数，超 cap 立即中止（不先 arrayBuffer
+ * 整包驻留再查大小）；重定向逐跳 validateUrl 复验（防跳到
+ * 私有主机/降级协议）；sha256/size 钉扎下载后强制比对。
+ * fetchImpl 注入便于单测；validateUrl(url)->bool 或抛错。
+ */
+async function downloadCapped(fetchImpl, url, opts) {
+  const o = opts || {};
+  const cap = o.cap || CATALOG_MAX_BYTES;
+  const validate = o.validateUrl || (() => true);
+  let current = String(url);
+  for (let hop = 0; hop <= 5; hop++) {
+    if (validate(current) === false) {
+      throw new Error('下载地址未通过安全校验，已拒绝：' + current.slice(0, 200));
+    }
+    const res = await fetchImpl(current,
+      { redirect: 'manual', signal: o.signal });
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const loc = res.headers && typeof res.headers.get === 'function'
+        ? res.headers.get('location') : null;
+      if (!loc) throw new Error('下载失败 ' + res.status);
+      if (hop === 5) throw new Error('下载重定向过多，已拒绝导入');
+      current = new URL(loc, current).href;
+      continue;
+    }
+    if (!res.ok) throw new Error('下载失败 ' + res.status);
+    const len = res.headers && typeof res.headers.get === 'function'
+      ? Number(res.headers.get('content-length')) : NaN;
+    if (Number.isFinite(len) && len > cap) {
+      throw new Error('文件过大（上限 ' + Math.round(cap / 1048576) + 'MB）');
+    }
+    const chunks = [];
+    let received = 0;
+    if (res.body && typeof res.body[Symbol.asyncIterator] === 'function') {
+      for await (const chunk of res.body) {
+        received += chunk.length;
+        if (received > cap) {
+          throw new Error('文件过大（上限 ' + Math.round(cap / 1048576) + 'MB）');
+        }
+        chunks.push(Buffer.from(chunk));
+      }
+    } else {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > cap) {
+        throw new Error('文件过大（上限 ' + Math.round(cap / 1048576) + 'MB）');
+      }
+      chunks.push(buf);
+      received = buf.length;
+    }
+    const buf = Buffer.concat(chunks);
+    if (o.size != null && buf.length !== o.size) {
+      throw new Error('大小校验失败，已取消导入（下载到的包与登记大小不一致）');
+    }
+    if (o.sha256) {
+      const got = crypto.createHash('sha256').update(buf).digest('hex');
+      if (got !== String(o.sha256).toLowerCase()) {
+        throw new Error('SHA256 校验失败，已取消导入（下载到的包与登记哈希不一致，可能被换过）');
+      }
+    }
+    return buf;
+  }
+  throw new Error('下载重定向过多，已拒绝导入');
+}
+
+/** 待清理删除日志净化：[{id, at}]，id 须合规、去重、限量。 */
+function sanitizePendingDeletes(raw) {
+  const out = [];
+  const seen = new Set();
+  if (!Array.isArray(raw)) return out;
+  for (const e of raw) {
+    const id = e && typeof e === 'object' ? e.id : e;
+    if (typeof id !== 'string' || !PROFILE_ID_RE.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, at: (e && typeof e.at === 'number' && e.at > 0) ? e.at : Date.now() });
+    if (out.length >= 500) break;
+  }
+  return out;
+}
+
 /* 注册表读取上限（与 iOS profiles.json 限读 4MiB 对齐）：userData 外部可写，
  * 超大文件不得在启动时整份读入内存；超限按损坏处理走 .bak/fallback。 */
 const MAX_PROFILES_BYTES = 4 * 1024 * 1024;
@@ -964,16 +1209,35 @@ function copyEncryptedFolder(scanned, staging, key, limits, manifest, source) {
   }
 }
 
+/** 文件是否为空/纯空白（分块扫到首个非空白字节即停，大文件不整读）。 */
+function fileIsBlank(file) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(64 * 1024);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) return true;
+      for (let i = 0; i < n; i++) {
+        const b = buf[i];
+        if (b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d &&
+            b !== 0x0b && b !== 0x0c) return false;
+      }
+    }
+  } finally { fs.closeSync(fd); }
+}
+
 /** 在 staging 目录里把来源落盘并校验入口，返回入口相对路径。失败抛错（不动旧站）。 */
 function buildSiteIn(staging, source, limits) {
   fs.mkdirSync(staging, { recursive: true });
   let entry = null;
   if (source.kind === 'html') {
     statRegularFile(source.path, limits.maxHtmlBytes, 'HTML 文件');
+    if (fileIsBlank(source.path)) throw new Error('HTML 文件为空，已拒绝导入');
     fs.copyFileSync(source.path, path.join(staging, 'index.html'));
     entry = 'index.html';
   } else if (source.kind === 'code') {
     const code = String(source.code == null ? '' : source.code);
+    if (!code.trim()) throw new Error('代码为空，已拒绝导入');
     if (Buffer.byteLength(code, 'utf8') > limits.maxCodeBytes) {
       throw new Error('粘贴代码过大（上限 ' + Math.round(limits.maxCodeBytes / 1048576) + 'MB）');
     }
@@ -1040,11 +1304,15 @@ function buildSiteIn(staging, source, limits) {
   } else {
     throw new Error('未知导入来源：' + (source && source.kind));
   }
-  // 入口校验：必须是 staging 内的真实普通文件
+  // 入口校验：必须是 staging 内的真实普通文件，且非空（空入口
+  // 导入成功只会得到白屏配置，ZIP/文件夹同口径拒绝）
   const entryAbs = path.join(staging, ...entry.split('/'));
   if (!isInsideOrEqual(entryAbs, staging) || !fs.existsSync(entryAbs) ||
       !fs.lstatSync(entryAbs).isFile()) {
     throw new Error('入口文件校验失败：' + entry);
+  }
+  if (fileIsBlank(entryAbs)) {
+    throw new Error('入口文件为空，已拒绝导入：' + entry);
   }
   return entry;
 }
@@ -1087,8 +1355,24 @@ function materializeSite(dest, source, limitsOverride) {
  * 绝不无条件删 old。site 在位时 old 才是可删的过期备份。
  * 返回 {cleaned, restored}。
  */
-function cleanupStaleStaging(profilesRoot) {
+function cleanupStaleStaging(profilesRoot, opts) {
   let cleaned = 0, restored = 0;
+  /* 完整备份恢复暂存（dataRoot/backup-restore-* 及 .unpack-tmp）
+   * 崩溃残留同样回收：只在调用方明示 dataRoot（启动期、尚无
+   * 恢复在跑）时清，不误删运行中恢复的暂存。 */
+  const dataRoot = opts && opts.dataRoot;
+  if (dataRoot) {
+    let names = [];
+    try { names = fs.readdirSync(dataRoot); } catch (e) {}
+    for (const name of names) {
+      if (/^backup-restore-/.test(name)) {
+        try {
+          fs.rmSync(path.join(dataRoot, name), { recursive: true, force: true });
+          cleaned++;
+        } catch (e) {}
+      }
+    }
+  }
   let ids;
   try { ids = fs.readdirSync(profilesRoot); } catch (e) { return { cleaned, restored }; }
   for (const id of ids.slice(0, 1000)) {
@@ -1151,7 +1435,9 @@ module.exports = {
   effectivePermissions, profileAllowsPermission, permCore, identity,
   electronPermissionAllowed, requesterIsProfile,
   sanitizeProfiles, sanitizeSettings,
-  writeJsonAtomic, readJsonWithBak, preserveCorruptFile, readFileCapped,
+  writeJsonAtomic, writeFileAtomic, readJsonWithBak, preserveCorruptFile, readFileCapped,
+  isPrivateHost, catalogImportPlan, parseDeepLinkImport, downloadCapped,
+  sanitizePendingDeletes, fileIsBlank, CATALOG_MAX_BYTES,
   parsePackageManifest, peekStardockManifest, peekFolderManifest,
   manifestMatchesConfirmed, compareVersions, requireDecryptionKey,
   scanFolder, listSiteFiles, materializeSite, cleanupStaleStaging,

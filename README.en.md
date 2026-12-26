@@ -30,11 +30,13 @@ a dock where your star of a page can berth and shine.
 
 | | Feature | Details |
 | --- | --- | --- |
-| 📥 | **In-app import** | `.html` / `.htm` / `.zip` whole site / folder (iOS) / URL / clipboard / paste code; automatic `index.html` discovery, Chinese (GBK) filenames, path-traversal protection, staging + rollback so a failed import never breaks the existing site |
-| 🧩 | **Full parsing** | Relative paths, `localStorage`, cookies, fetch, media playback, JS dialogs, file upload / download, camera / mic / location prompts — whole sites run as-is |
-| 🗂️ | **Multi-open profiles, separate storage** | Create / switch / rename / delete profiles inside one app; each profile keeps its own files and web data, fully isolated |
-| 🫧 | **Liquid-glass floating dock** | Native buttons (back / forward / reload / home / import / profiles / settings); exiting via back or home never loses data; auto-hide / always-show / fully-hidden modes, drag to either edge, position remembered, never blocks content |
+| 📥 | **In-app import** | `.html` / `.htm` / `.zip` whole site / folder (iOS) / URL / clipboard / paste code; automatic `index.html` discovery, Chinese (GBK) filenames, path-traversal protection, staging + rollback so a failed import leaves the existing site in place |
+| 🧩 | **Full parsing** | Relative paths, `localStorage`, cookies, fetch, media playback, JS dialogs, file upload / download, camera / mic / location prompts — whole sites run as-is where the platform WebView supports the APIs involved (some browser-only APIs may be unavailable) |
+| 🗂️ | **Multi-open profiles, separate storage** | Create / switch / rename / delete profiles inside one app; each profile keeps its own files and web data in separate storage (isolation strength depends on the platform WebView's storage partitioning) |
+| 🫧 | **Liquid-glass floating dock** | Native buttons (back / forward / reload / home / import / profiles / settings); exiting via back or home keeps persisted data (unpersisted state can still be lost on crash/system reclaim — use full backup for anything important); auto-hide / always-show / fully-hidden modes, drag to either edge, position remembered, designed to stay out of the content's way |
 | 🌐 | **LAN multiplayer (experimental)** | Create/join a room on the same Wi-Fi (4-digit pairing code), sync state across devices, multiplayer mini-game message channel; pages can use the `window.StarDockLAN` API — see [examples/lan-party.html](examples/lan-party.html) and [docs/lan-protocol.en.md](docs/lan-protocol.en.md). ⚠️ LAN v2 encrypted multiplayer (experimental): QR join is verified-encrypted, manual 4-digit code is unverified-encrypted, old peers fall back to labelled plaintext, host can require encryption-only; do not send sensitive data on public Wi-Fi |
+| 🛍️ | **StarDock Picks (in-app)** | Browse the curated library in-app on all three platforms, search/filter, one-tap import (mirror fallback, SHA256 verification, permission confirmation); official picks are encrypted with watermark provenance, ordinary packages unrestricted |
+| 💻 | **Desktop app** | Mac DMG + Windows EXE + Linux AppImage/deb (experimental dev edition, not verified on real Linux hardware, aimed at dev tooling/MCP/CLI/preview debugging): import/multi-profile/suspend preview aligned with mobile, plus phone-interface simulation (Dynamic Island/notch/punch-hole, multiple sizes side by side, portrait/landscape), file-change auto-reload, console, screenshot export, and same-Wi-Fi LAN networking with phones (experimental). Unsigned — see the [desktop guide](docs/desktop-guide.en.md) for first-open steps |
 | 🌏 | **Bilingual UI** | Simplified Chinese (default) + English, follows system language; other system languages fall back to Chinese |
 | ✍️ | **Self-signing friendly** | iOS ships as an unsigned IPA you sign with your own certificate or free Apple ID (see below); Android is a release-signed APK that installs directly (old debug-signed builds need one uninstall/reinstall) |
 
@@ -57,7 +59,7 @@ a dock where your star of a page can berth and shine.
 ## Download & install
 
 Get the latest build from [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
-(current release: **iOS 3.24.2 / Android 1.22.2 / Desktop 1.16.2**, Release `v3.24.2`):
+(current release: **iOS 3.24.3 / Android 1.22.3 / Desktop 1.16.3**, Release `v3.24.3`):
 
 | Platform | Requires | Package | Install |
 | --- | --- | --- | --- |

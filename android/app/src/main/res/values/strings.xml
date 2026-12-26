@@ -41,7 +41,7 @@
     <string name="profile_rename">重命名</string>
     <string name="profile_delete">删除</string>
     <string name="profile_switch_restart">切换配置会短暂重启 App，以保证网页数据完全隔离。</string>
-    <string name="profile_delete_confirm">删除配置「%1$s」及其导入的文件？</string>
+    <string name="profile_delete_confirm">删除配置「%1$s」及其导入的文件？该配置的 Cookie、localStorage、IndexedDB 等网页数据会一并删除（删除当前配置时在切换重启后完成）。</string>
     <string name="profile_default_name">默认配置</string>
     <string name="profile_unnamed">配置 %1$d</string>
     <string name="profile_empty_site">尚未导入站点</string>
@@ -146,7 +146,11 @@
     <string name="import_cancel">取消导入</string>
     <string name="import_cancelled">已取消导入，原站点未受影响。</string>
     <string name="import_too_many">ZIP 内文件太多（超过 20000 个），已拒绝，原站点未受影响。</string>
-    <string name="import_too_large">ZIP 解压后太大（超过 2GB），已拒绝，原站点未受影响。</string>
+    <string name="import_too_large">文件太大（单 HTML 上限 50MB，ZIP 解压总量上限 512MB、单文件上限 256MB），已拒绝，原站点未受影响。</string>
+    <string name="empty_html">这个 HTML 文件是空的，已拒绝导入，原站点未受影响。</string>
+    <string name="clear_failed">清理失败，请重试。</string>
+    <string name="copy_failed">复制失败，请重试。</string>
+    <string name="share_failed">分享失败：没有可用的分享应用。</string>
     <string name="import_zip_bomb">ZIP 压缩比异常（疑似 zip 炸弹），已拒绝，原站点未受影响。</string>
     <string name="import_no_space">手机剩余空间不足，已中止导入，原站点未受影响。</string>
     <string name="download_saved">已保存到下载目录：%1$s</string>

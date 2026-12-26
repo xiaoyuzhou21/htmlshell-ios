@@ -72,17 +72,66 @@ function readMeta(dir) {
   return null;
 }
 
-/** 列出快照（新→旧）；顺带清理崩溃残留的临时目录。 */
+/**
+ * 回滚 rename 窗口冷启恢复：restoreSnapshot 把 site 挪到
+ * .rollback-* 后、staging 换入前被杀时 site 缺失、旧站只剩
+ * .rollback-* 唯一副本——必须先恢复再清理，绝不无条件删。
+ * site 在位时 .rollback-* 才是过期残留可删；site 是文件/链接
+ * 等异常形态时保留不动。返回是否恢复了 site。
+ */
+function recoverRollback(profileDir) {
+  const vd = versionsDir(profileDir);
+  if (!fs.existsSync(vd)) return false;
+  const site = siteDirOf(profileDir);
+  let siteStat = null;
+  try { siteStat = fs.lstatSync(site); } catch (e) { /* 缺失 */ }
+  const rollbacks = fs.readdirSync(vd)
+    .filter((n) => n.startsWith('.rollback-'));
+  if (!rollbacks.length) return false;
+  if (siteStat && siteStat.isDirectory()) {
+    for (const name of rollbacks) {
+      try { fs.rmSync(path.join(vd, name), { recursive: true, force: true }); } catch (e) {}
+    }
+    return false;
+  }
+  if (siteStat) return false; // 异常形态：唯一副本保留
+  const candidates = [];
+  for (const name of rollbacks) {
+    try {
+      const st = fs.lstatSync(path.join(vd, name));
+      if (st.isDirectory()) candidates.push({ name, mtimeMs: st.mtimeMs });
+    } catch (e) {}
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let recovered = null;
+  for (const cand of candidates) {
+    try {
+      fs.renameSync(path.join(vd, cand.name), site);
+      recovered = cand.name;
+      break;
+    } catch (e) { /* 换下一份试 */ }
+  }
+  if (!recovered) return false; // 恢复失败：全部保留
+  for (const name of rollbacks) {
+    if (name === recovered) continue;
+    try { fs.rmSync(path.join(vd, name), { recursive: true, force: true }); } catch (e) {}
+  }
+  return true;
+}
+
+/** 列出快照（新→旧）；先做回滚残留恢复，再清理临时目录。 */
 function listSnapshots(profileDir) {
   const vd = versionsDir(profileDir);
   if (!fs.existsSync(vd)) return [];
+  recoverRollback(profileDir);
   const out = [];
   for (const name of fs.readdirSync(vd)) {
     const full = path.join(vd, name);
-    if (name.startsWith('.tmp-') || name.startsWith('.rollback-')) {
+    if (name.startsWith('.tmp-')) {
       try { fs.rmSync(full, { recursive: true, force: true }); } catch (e) {}
       continue;
     }
+    if (name.startsWith('.rollback-')) continue; // recoverRollback 已处置/保留
     if (!SNAPSHOT_ID_RE.test(name)) continue;
     const meta = readMeta(full);
     if (meta && fs.existsSync(path.join(full, 'site'))) out.push(meta);
@@ -295,5 +344,6 @@ function exportProfileZip(profileDir, opts) {
 module.exports = {
   MAX_SNAPSHOTS, SNAPSHOT_ID_RE,
   listSnapshots, createSnapshot, restoreSnapshot, deleteSnapshot,
+  recoverRollback,
   exportProfileZip, zipStore
 };

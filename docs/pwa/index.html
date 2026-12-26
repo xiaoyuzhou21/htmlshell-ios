@@ -131,10 +131,41 @@ decisionCache=window.StarDockPermissionCache.createDecisionCache(PC,{maxEntries:
  * 结果，save() 同步更新缓存。列表按档位分批渲染（增量窗口），
  * 不再一次性建全部 DOM。 */
 var pagesCache=null,listShown=0;
+var storageWarning='';
+/* 损坏数据隔离：原值备份到 <key>.corrupt-backup（只留首份），
+ * 不静默清空、不写回覆盖；界面如实提示，用户可从备份键找回。 */
+function backupCorrupt(key,raw){
+try{if(localStorage.getItem(key+'.corrupt-backup')===null)
+localStorage.setItem(key+'.corrupt-backup',raw);}catch(e){}
+storageWarning='⚠️ 本地记录损坏，已把原值隔离备份到 '+key+'.corrupt-backup，未静默覆盖；'
++'当前以空列表继续，重要数据请从备份键或完整备份恢复。';
+var st=document.getElementById('status');if(st)st.textContent=storageWarning;}
 function load(){if(pagesCache)return pagesCache;
-try{pagesCache=JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){pagesCache=[]}
+var raw=null;try{raw=localStorage.getItem(KEY);}catch(e){}
+if(raw===null||raw===undefined){pagesCache=[];return pagesCache;}
+try{var v=JSON.parse(raw);
+if(!Array.isArray(v))throw new Error('shape');
+pagesCache=v.filter(function(pg){return pg&&typeof pg==='object'
+&&typeof pg.html==='string';}).map(function(pg){
+return{title:String(pg.title||'未命名页面'),html:pg.html};});
+if(pagesCache.length!==v.length)backupCorrupt(KEY,raw);
+}catch(e){backupCorrupt(KEY,raw);pagesCache=[];}
 return pagesCache;}
-function save(p){pagesCache=p;localStorage.setItem(KEY,JSON.stringify(p))}
+/* 保存配额：localStorage 常见上限约 5MB（UTF-16 计），与 20MB
+ * 导入上限不对齐时先写后改、失败回滚并明确报错，绝不假持久化
+ * （旧版先改内存再 setItem 无 catch，刷新即丢还以为存上了）。 */
+var MAX_STORED_CHARS=4500000;
+var MAX_SAVED_HTML_CHARS=1800000;
+function save(p){
+var text=JSON.stringify(p);
+var oldLen=0;try{oldLen=(localStorage.getItem(KEY)||'').length;}catch(e){}
+if(text.length>MAX_STORED_CHARS&&text.length>oldLen){
+var err=new Error('已保存内容超过浏览器本地存储上限（约 5MB），未保存。'
++'请先删除旧页面，或装星坞 App 保存大文件。');err.code='quota';throw err;}
+try{localStorage.setItem(KEY,text);}
+catch(e){var err2=new Error('保存失败：浏览器本地存储空间不足，未保存。'
++'请先删除旧页面，或装星坞 App 保存大文件。');err2.code='quota';throw err2;}
+pagesCache=p;}
 function render(){var pages=load(),list=document.getElementById('list');list.innerHTML='';
 document.getElementById('empty').style.display=pages.length?'none':'block';
 var win=PF.listWindow(pages.length,listShown,perfPolicy().listPageSize);
@@ -145,7 +176,11 @@ var o=document.createElement('button');o.textContent='打开';o.onclick=function
 var pb=document.createElement('button');pb.className='del';pb.textContent='权限';
 pb.onclick=async function(){showPermPanel(await appKeyFor(p.html,null),p.title)};d.appendChild(pb);
 var x=document.createElement('button');x.className='del';x.textContent='删除';
-x.onclick=function(){var a=load();a.splice(i,1);save(a);render()};d.appendChild(x);list.appendChild(d);});
+x.onclick=function(){
+if(!confirm('删除「'+p.title+'」？删除后不可恢复。'))return;
+var a=load().slice();a.splice(i,1);
+try{save(a);}catch(e){alert(e.message);render();return;}
+render();};d.appendChild(x);list.appendChild(d);});
 if(win.hasMore){var more=document.createElement('button');more.className='btn ghost';
 more.textContent='显示更多（已显示 '+win.renderCount+' / '+pages.length+'）';
 more.onclick=function(){listShown=win.nextShown;render();};list.appendChild(more);}}
@@ -196,20 +231,42 @@ async function injectAPI(html,appKey,manifest,token){
     +'})();<\/scr'+'ipt>';
   return boot+html;
 }
+var viewerHistoryPushed=false;
+function closeViewer(){currentToken=null;currentAppKey=null;
+document.getElementById('viewer').style.display='none';
+document.getElementById('closeBtn').style.display='none';
+document.getElementById('frame').srcdoc='';
+if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=null;}
 async function open(html,title,manifest){
   await ensureApi();
   currentAppKey=await appKeyFor(html,manifest);
   currentLabel=title||(manifest&&manifest.name)||'未命名页面';
   currentToken=newBridgeToken();
   document.getElementById('frame').srcdoc=await injectAPI(html,currentAppKey,manifest,currentToken);
-  document.getElementById('viewer').style.display='block';document.getElementById('closeBtn').style.display='block';}
+  document.getElementById('viewer').style.display='block';document.getElementById('closeBtn').style.display='block';
+  /* 查看器入历史栈：系统返回/浏览器后退先关查看器，不直接退出 PWA */
+  if(!viewerHistoryPushed){try{history.pushState({sdViewer:true},'');
+  viewerHistoryPushed=true;}catch(e){}}}
 function openPrepared(prep,title){if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=prep;
   open(prep.html,title||(prep.manifest&&prep.manifest.name)||'试玩内容',prep.manifest);}
 function setStatus(t){document.getElementById('status').textContent=t||'';}
-function add(title,html){var a=load();a.unshift({title:title||'未命名页面',html:html});save(a);render();open(html,title||'未命名页面',null);}
-document.getElementById('closeBtn').onclick=function(){currentToken=null;currentAppKey=null;document.getElementById('viewer').style.display='none';
-this.style.display='none';document.getElementById('frame').srcdoc='';
-if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=null;};
+function add(title,html){
+var name=title||'未命名页面';
+if(String(html||'').length>MAX_SAVED_HTML_CHARS){
+alert('这个页面超过 PWA 本地保存上限（约 1.8MB 文本，浏览器存储约 5MB），'
++'只能临时打开、不会保存；装星坞 App 可保存大文件。');
+open(html,name,null);setStatus('临时打开（未保存）：'+name);return;}
+var a=load().slice();a.unshift({title:name,html:html});
+try{save(a);}
+catch(e){alert(e.message);render();
+open(html,name,null);setStatus('打开但未保存（存储不足）：'+name);return;}
+render();open(html,name,null);}
+document.getElementById('closeBtn').onclick=function(){
+if(viewerHistoryPushed){viewerHistoryPushed=false;history.back();}
+else closeViewer();};
+window.addEventListener('popstate',function(){
+if(document.getElementById('viewer').style.display==='block'){
+viewerHistoryPushed=false;closeViewer();}});
 document.getElementById('importBtn').onclick=function(){document.getElementById('file').click()};
 document.getElementById('file').onchange=async function(){var f=this.files[0];this.value='';if(!f)return;
 if(f.size>20*1024*1024){alert('文件超过 20MB，PWA 试玩上限；请装星坞导入。');return}
@@ -217,16 +274,28 @@ try{await ensurePlay();var prep=await StarDockPlay.prepareBuffer(await f.arrayBu
 if(/\.(zip|stardock)$/i.test(f.name)){openPrepared(prep);setStatus('已打开 '+f.name+'（试玩不保存进度，装星坞可保存）');}
 else add(document.getElementById('title').value||f.name.replace(/\.html?$/i,''),prep.html);
 }catch(e){alert('没打开这个文件：'+(e&&e.message||'格式不支持')+'。加密包请装星坞打开。');}};
-document.getElementById('saveBtn').onclick=function(){var t=document.getElementById('code').value.trim();
-if(!t){alert('先粘贴 HTML 代码');return}add(document.getElementById('title').value,t);};
+document.getElementById('saveBtn').onclick=async function(){var t=document.getElementById('code').value.trim();
+if(!t){alert('先粘贴 HTML 代码');return}
+try{await ensurePlay();t=StarDockPlay.validateHTML(t);}
+catch(e){alert('没保存：'+(e&&e.message||'内容不像 HTML'));return}
+add(document.getElementById('title').value,t);};
 /* StarDock API v2 + 细粒度权限（PWA）：记录存 localStorage，
  * 内容页在沙箱 iframe 里经 postMessage 向外壳请求授权；浏览器
  * 自身的相机/定位等权限仍由浏览器弹窗，外壳只做声明∩开关、
  * 时效、域名白名单（fetch 包装，尽力而为）、日志与撤销。 */
 var PERM_KEY='stardock-pwa-permissions';
 var PERM_LABELS={network:'联网',lan:'局域网联机',storage:'本地存储',camera:'相机',microphone:'麦克风',location:'定位',clipboard:'剪贴板',downloads:'下载',notifications:'通知',sensors:'运动传感器',bluetooth:'蓝牙',nfc:'NFC',secureStore:'加密存储',backgroundSync:'后台同步',files:'文件选取',photos:'相册'};
-function loadPerms(){try{return JSON.parse(localStorage.getItem(PERM_KEY)||'{}')}catch(e){return{}}}
-function savePerms(o){try{localStorage.setItem(PERM_KEY,JSON.stringify(o))}catch(e){}}
+function loadPerms(){
+var raw=null;try{raw=localStorage.getItem(PERM_KEY);}catch(e){}
+if(raw===null||raw===undefined)return{};
+try{var v=JSON.parse(raw);
+if(!v||typeof v!=='object'||Array.isArray(v))throw new Error('shape');
+return v;}
+catch(e){backupCorrupt(PERM_KEY,raw);return{};}}
+function savePerms(o){
+try{localStorage.setItem(PERM_KEY,JSON.stringify(o));return true;}
+catch(e){setStatus('⚠️ 权限记录保存失败（浏览器存储空间不足），本次变更可能未持久化。');
+return false;}}
 function permRecord(appKey,manifest){
   var all=loadPerms(),rec=all[appKey];
   var declared=manifest?PC.normalizeList(manifest.permissions):null;
@@ -258,6 +327,7 @@ function permRecord(appKey,manifest){
 }
 function updatePerm(appKey,fn){var all=loadPerms();var rec=all[appKey];if(!rec)return null;fn(rec);all[appKey]=rec;savePerms(all);return rec;}
 var sessionApproved={};
+var hostCallApproved={},hostCallGateAt={};
 window.addEventListener('message',function(e){
   var d=e.data||{};if(!d.sd||!currentAppKey||!PC||!ID)return;
   var frame=document.getElementById('frame');
@@ -270,7 +340,29 @@ window.addEventListener('message',function(e){
   function reply(v){if(frame.contentWindow)frame.contentWindow.postMessage({sdReply:true,id:d.id,value:v,sdToken:currentToken},'*');}
   if(d.sd==='log'){updatePerm(currentAppKey,function(rec){rec.accessLog=PC.appendLog(rec.accessLog,{type:'use',perm:d.perm,host:d.host,result:d.result});});return;}
   if(d.sd==='hostCall'){
-    var action=d.action,payload=d.payload||{};
+    var action=d.action;
+    var payload=(d.payload&&typeof d.payload==='object'&&!Array.isArray(d.payload))
+      ?d.payload:{};
+    /* action 非字符串/未知动作一律明确回复 false，不抛错无回复 */
+    if(typeof action!=='string'||!action){reply(false);return;}
+    /* updateWidget/addShortcut 无 manifest 权限项（能力表 perm=null），
+     * 外壳侧加用户确认门：每应用每动作本次运行确认一次 + 限频，
+     * 防内容页绕过 API guard 直接 postMessage 刷弹窗/改小组件。 */
+    if(action==='updateWidget'||action==='addShortcut'){
+      var gateKey=currentAppKey+':'+action;
+      var nowMs=Date.now();
+      if(nowMs-(hostCallGateAt[gateKey]||0)<3000){reply(false);return;}
+      hostCallGateAt[gateKey]=nowMs;
+      if(!hostCallApproved[gateKey]){
+        var okGate=confirm('「'+(currentLabel||'未命名页面')+'」请求'
+          +(action==='updateWidget'?'更新小组件':'添加快捷方式')
+          +'。允许吗？（本次运行内不再询问）');
+        updatePerm(currentAppKey,function(r){r.accessLog=PC.appendLog(r.accessLog,
+          {type:okGate?'grant':'use',perm:action,result:okGate?'allow':'deny'});});
+        if(!okGate){reply(false);return;}
+        hostCallApproved[gateKey]=true;
+      }
+    }
     if(action.indexOf('backgroundSync')===0){
       var rec0=permRecord(currentAppKey,null);
       var eff0=PC.effective(rec0);
@@ -365,7 +457,8 @@ function sdWidgetCard(title,text){
       url:new URL('./',location.href).href}]};
 }
 async function sdHostAction(action,payload){
-  payload=payload||{};
+  if(typeof action!=='string'||!action)return false;
+  payload=(payload&&typeof payload==='object'&&!Array.isArray(payload))?payload:{};
   if(action==='updateWidget'){
     if(!(await sdWidgetSupported()))return false;
     var reg=await navigator.serviceWorker.ready;
@@ -579,7 +672,8 @@ document.getElementById('backupFile').onchange=async function(){
     if(manifest.sourcePlatform!=='pwa'){
       var entry='www/'+(manifest.profile.entry||'index.html');
       if(files.has(entry)){
-        var a=load();a.unshift({title:manifest.profile.name||'恢复的备份',html:dec.decode(files.get(entry))});save(a);
+        var a=load().slice();a.unshift({title:manifest.profile.name||'恢复的备份',html:dec.decode(files.get(entry))});
+        try{save(a);}catch(saveErr){alert(saveErr.message);}
       }
     }
     render();

@@ -98,6 +98,21 @@ public class Profiles {
      */
     public final boolean registryCorrupt;
 
+    /**
+     * True when the readable registry was only a SUBSET of what
+     * was on disk: parseFile dropped/truncated entries (over
+     * MAX_PROFILES, empty/duplicate/colliding ids, broken
+     * entries). The dropped profiles' directories then look
+     * like orphans, so orphan cleanup must skip this launch
+     * entirely (audit P1: subset registry + orphan GC deleted
+     * real sites). Set during load(); save() is still allowed
+     * (the subset is the best readable truth), only deletion
+     * of unknown directories is withheld.
+     */
+    public boolean registrySubset;
+    /** Entries dropped while parsing the winning registry file. */
+    public int registryDropped;
+
     /** profiles.json cap: metadata for a sane profile count is
      *  far below this; larger means corruption/bloat and the
      *  .bak copy gets its chance instead of an OOM at startup. */
@@ -247,7 +262,9 @@ public class Profiles {
      *  look like an orphan and be deleted. */
     public List<File> orphanProfileDirs() {
         List<File> orphans = new ArrayList<>();
-        if (registryCorrupt) return orphans;
+        // 子集注册表守卫：净化丢弃/截断过条目时，被丢配置的
+        // 目录不在 live 集里，删它就是删真站。本轮整体跳过。
+        if (registryCorrupt || registrySubset) return orphans;
         try {
             Set<String> live = new HashSet<>();
             for (Profile p : list) live.add(sanitize(p.id));
@@ -372,12 +389,18 @@ public class Profiles {
      */
     private boolean load() {
         List<Profile> fromMeta = parseFile(metaFile);
+        int metaDropped = lastParseDropped;
         if (fromMeta != null && !fromMeta.isEmpty()) {
+            registryDropped = metaDropped;
+            registrySubset = metaDropped > 0;
             list.addAll(fromMeta);
             return false;
         }
         List<Profile> fromBackup = parseFile(backupFile);
+        int backupDropped = lastParseDropped;
         if (fromBackup != null && !fromBackup.isEmpty()) {
+            registryDropped = backupDropped;
+            registrySubset = backupDropped > 0;
             // Recovered from the backup; keep the unreadable main
             // file as evidence instead of letting the next save
             // silently overwrite it.
@@ -386,6 +409,11 @@ public class Profiles {
             return false;
         }
         if (fromMeta != null || fromBackup != null) {
+            // Readable-but-empty with dropped entries (e.g. all
+            // ids invalid): still a subset -- orphan dirs may be
+            // the dropped profiles' real sites.
+            registryDropped = Math.max(metaDropped, backupDropped);
+            registrySubset = registryDropped > 0;
             return false; // readable empty registry, not corruption
         }
         boolean corrupt = isRegistryCorrupt(false, false,
@@ -474,8 +502,12 @@ public class Profiles {
         }
     }
 
+    /** Dropped-entry count of the most recent parseFile call. */
+    private int lastParseDropped;
+
     /** Returns null when the file is missing/unparseable as a whole. */
     private List<Profile> parseFile(File file) {
+        lastParseDropped = 0;
         try {
             if (file == null || !file.exists() || file.length() == 0
                     || file.length() > MAX_META_BYTES) {
@@ -493,12 +525,22 @@ public class Profiles {
             JSONArray arr = new JSONArray(new String(buf, StandardCharsets.UTF_8));
             List<Profile> out = new ArrayList<>();
             Set<String> seen = new HashSet<>();
-            for (int i = 0; i < arr.length()
-                    && out.size() < MAX_PROFILES; i++) {
+            Set<String> seenDirs = new HashSet<>();
+            for (int i = 0; i < arr.length(); i++) {
+                if (out.size() >= MAX_PROFILES) {
+                    // 截断：剩余条目全部计入 dropped，触发子集
+                    // 守卫，绝不让 orphan 清理删它们的站点本体。
+                    lastParseDropped += arr.length() - i;
+                    break;
+                }
                 try {
                     JSONObject o = arr.getJSONObject(i);
                     String id = o.optString("id", "");
-                    if (id.isEmpty() || !seen.add(id)) continue; // skip broken/dup
+                    if (id.isEmpty() || !seen.add(id)
+                            || !seenDirs.add(sanitize(id))) {
+                        lastParseDropped++; // broken/dup/colliding
+                        continue;
+                    }
                     Profile profile = new Profile(
                             id,
                             o.has("name") && !o.isNull("name")
@@ -521,7 +563,10 @@ public class Profiles {
                     }
                     out.add(profile);
                 } catch (Exception ignored) {
-                    // One broken entry must not drop every other profile.
+                    // One broken entry must not drop every other
+                    // profile -- but it does make this registry a
+                    // subset, so orphan cleanup stands down.
+                    lastParseDropped++;
                 }
             }
             // A valid empty array is a readable (empty) registry --
@@ -542,8 +587,10 @@ public class Profiles {
      * symlinks are deleted as links, never followed into their
      * target tree.
      */
-    public static void deleteRecursive(File f) {
-        if (f == null) return;
+    /** Returns true only when f is really gone afterwards. */
+    public static boolean deleteRecursive(File f) {
+        if (f == null) return true;
+        boolean ok = true;
         java.util.ArrayDeque<File> stack = new java.util.ArrayDeque<>();
         java.util.ArrayDeque<File> dirs = new java.util.ArrayDeque<>();
         stack.push(f);
@@ -557,14 +604,14 @@ public class Profiles {
                 if (kids != null) {
                     for (File k : kids) stack.push(k);
                 }
-            } else {
-                //noinspection ResultOfMethodCallIgnored
-                cur.delete();
+            } else if (cur.exists() && !cur.delete()) {
+                ok = false;
             }
         }
         while (!dirs.isEmpty()) {
-            //noinspection ResultOfMethodCallIgnored
-            dirs.pop().delete();
+            File dir = dirs.pop();
+            if (dir.exists() && !dir.delete()) ok = false;
         }
+        return ok && !f.exists();
     }
 }

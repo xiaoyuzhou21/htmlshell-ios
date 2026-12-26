@@ -122,12 +122,24 @@ const MANIFEST = {
     }, FAST));
     assert.strictEqual(r.latest, '1.2.4');
   });
-  await ok('全部可达但无桌面版本 → 回退可达结果，不抛错不误报', async () => {
+  await ok('全部可达但无桌面版本 → 抛错，绝不回「已是最新版」假安慰', async () => {
+    await assert.rejects(
+      updates.checkForUpdate('1.2.2', Object.assign({
+        fetchJson: async () => ({ tag: 'v3.9.4' })
+      }, FAST)),
+      (e) => e.noDesktopVersion === true &&
+        /未提供电脑版版本信息/.test(e.friendly));
+  });
+  await ok('无桌面版本但有缓存 → 回 stale 缓存并标注，不冒充最新', async () => {
+    const now = Date.now();
     const r = await updates.checkForUpdate('1.2.2', Object.assign({
-      fetchJson: async () => ({ tag: 'v3.9.4' })
+      fetchJson: async () => ({ tag: 'v3.9.4' }),
+      readCache: () => ({ latest: '1.2.4', tag: 'v3.9.4', at: now - 3600000 }),
+      now
     }, FAST));
-    assert.strictEqual(r.latest, null);
-    assert.strictEqual(r.hasUpdate, false);
+    assert.strictEqual(r.stale, true);
+    assert.strictEqual(r.latest, '1.2.4');
+    assert.ok(/可能已过期/.test(r.friendly));
   });
   await ok('弱网整轮失败退避重试一轮成功', async () => {
     let n = 0;

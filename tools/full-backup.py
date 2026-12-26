@@ -136,6 +136,19 @@ def cmd_pack(args):
         "cookies": [], "enumeration": "unavailable"})
     cookies = load_json(args.cookies, storage.get("cookies") or [],
                         cap=MAX_COOKIES_BYTES)
+    # Cookie 过期统一 expires 毫秒：桌面 Electron 的 expirationDate
+    # 是秒，入包前转掉（与 api/backup-core.js normalizeCookie 同口径）
+    for c in cookies if isinstance(cookies, list) else []:
+        if not isinstance(c, dict):
+            continue
+        exp = c.get("expires")
+        if not (isinstance(exp, (int, float)) and exp > 0):
+            ed = c.get("expirationDate")
+            if isinstance(ed, (int, float)) and ed > 0:
+                c["expires"] = int(ed) if ed > 1e11 else int(round(ed * 1000))
+            else:
+                c["expires"] = None
+        c.pop("expirationDate", None)
     idb_records = sum(
         len(s.get("records") or [])
         for d in storage.get("indexedDB") or []
@@ -156,15 +169,23 @@ def cmd_pack(args):
             "indexedDBEnumeration": storage.get("enumeration",
                                                 "unavailable"),
         },
+        # completeness 如实标注：枚举不可用/仅已知名单时 IndexedDB
+        # 不算完整；Cookie 只有显式 --cookies 全量文件才算完整，
+        # storage 里顺带的可见 Cookie 不冒充全量。
         "completeness": {
             "site": True,
             "localStorage": bool(args.storage),
-            "indexedDB": bool(args.storage),
-            "cookies": bool(args.cookies or storage.get("cookies")),
+            "indexedDB": bool(args.storage)
+                and storage.get("enumeration") == "databases()",
+            "cookies": bool(args.cookies),
             "config": True,
         },
         "notes": ([] if args.storage else
-                  ["未提供 --storage，localStorage/IndexedDB 未包含"]),
+                  ["未提供 --storage，localStorage/IndexedDB 未包含"])
+            + ([] if storage.get("enumeration") == "databases()" else
+               ["IndexedDB 数据库枚举不可用或仅已知名单，可能未完整导出"])
+            + ([] if args.cookies else
+               ["未提供 --cookies，Cookie 未全量采集（HttpOnly 等可能缺失）"]),
     }
     if os.path.islink(args.output):
         sys.exit(f"输出路径是符号链接，已拒绝跟随写入: {args.output}")
