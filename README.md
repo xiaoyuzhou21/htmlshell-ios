@@ -73,7 +73,7 @@ GitHub 在国内可能不稳定，镜像与下载加速说明见 [docs/china-acc
 不想自签可用 [PWA 轻量版](https://xiaoyuzhou21.github.io/htmlshell-ios/pwa/)。
 分发渠道与 Android 正式签名注意事项见 [docs/distribution.md](docs/distribution.md)。
 
-到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.22.0 / Android 1.20.0 / 电脑版 1.14.0**，对应 Release `v3.22.0`）：
+到 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 下载最新版（当前 **iOS 3.23.0 / Android 1.21.0 / 电脑版 1.15.0**，对应 Release `v3.23.0`）：
 
 | 平台 | 系统要求 | 安装包 | 安装方式 |
 | --- | --- | --- | --- |

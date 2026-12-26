@@ -3,7 +3,7 @@
 > 给你的 HTML，在手机上一个停靠的坞。
 > 本页记录已交付、进行中与下一阶段候选。候选不等于承诺；标注「需拍板」的大件在维护者确认前不启动。
 > English summary at the bottom. 更新日志见 [CHANGELOG.md](../CHANGELOG.md)。
-> 当前版本：iOS 3.22.0 / Android 1.20.0 / 电脑版 1.14.0（Release `v3.22.0`）。
+> 当前版本：iOS 3.23.0 / Android 1.21.0 / 电脑版 1.15.0（Release `v3.23.0`）。
 
 ## 已完成：五版路线（2026-12-25）
 

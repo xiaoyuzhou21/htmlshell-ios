@@ -1,6 +1,6 @@
 ---
 name: stardock-desktop
-description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windows EXE, desktop 1.14.0 in release v3.22.0) and develop for it — one-click import/run of HTML/ZIP/folders (unrestricted; .stardock is the official default delivery/sharing format and required for official curated listing), phone-interface simulation preview, the v3.19 modular five pipelines (render/storage/network/permission/toolchain), performance modes 性能/均衡/节能 with smart thermal throttling, full backup/restore (.sdbackup.zip), StarDock API v2 (window.StarDock), LAN multiplayer via window.StarDockLAN (LAN v2 tiered encryption), the experimental dev-to-phone pipeline, the AI creation loop via tools/stardock-cli and the MCP server tools/stardock-mcp (20 tools), update checks, and troubleshooting Gatekeeper/SmartScreen/firewall/AP-isolation/perf-throttling/backup/MCP. Use when the user mentions 星坞, StarDock, running local HTML as an app, .stardock packages, LAN联机, 性能模式/温控, 完整备份, MCP接入, or pushing a page from computer to phone with StarDock. Chinese by default; English on request.
+description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windows EXE, desktop 1.15.0 in release v3.23.0) and develop for it — one-click import/run of HTML/ZIP/folders (unrestricted; .stardock is the official default delivery/sharing format and required for official curated listing), phone-interface simulation preview, the v3.19 modular five pipelines (render/storage/network/permission/toolchain), performance modes 性能/均衡/节能 with smart thermal throttling, full backup/restore (.sdbackup.zip), StarDock API v2 (window.StarDock), LAN multiplayer via window.StarDockLAN (LAN v2 tiered encryption), the experimental dev-to-phone pipeline, the AI creation loop via tools/stardock-cli and the MCP server tools/stardock-mcp (20 tools), update checks, and troubleshooting Gatekeeper/SmartScreen/firewall/AP-isolation/perf-throttling/backup/MCP. Use when the user mentions 星坞, StarDock, running local HTML as an app, .stardock packages, LAN联机, 性能模式/温控, 完整备份, MCP接入, or pushing a page from computer to phone with StarDock. Chinese by default; English on request.
 ---
 > 聊天 AI（豆包/Kimi/通义/DeepSeek 等）不适配 Skill 时，用万能指令包 `skills/universal-prompt.md` 粘贴替代，见 `docs/ai-compat.md`。
 
@@ -12,8 +12,8 @@ description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windo
 源码开放（source-available，非 OSI 开源）非商业许可：个人自用免费，
 商业使用须联系作者书面授权。公开上传/投稿审核已关闭，精选仅官方渠道
 发布；普通包导入与分享不受限（见 §3）。
-当前版本锚点：Release `v3.22.0`（iOS 3.22.0 / Android 1.20.0 /
-桌面 1.14.0）；版本真相源是仓库根 `version.json`，回答版本问题先核对它，
+当前版本锚点：Release `v3.23.0`（iOS 3.23.0 / Android 1.21.0 /
+桌面 1.15.0）；版本真相源是仓库根 `version.json`，回答版本问题先核对它，
 不要凭本文写死的数字断言「最新版」。
 
 - 官网/安装页：https://xiaoyuzhou21.github.io/htmlshell-ios/
