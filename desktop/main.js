@@ -126,6 +126,7 @@ const path = require('path');
 const crypto = require('crypto');
 const shared = require('./shared.js');
 const guards = require('./guards.js');
+const netCore = require('./net-core.js');
 const cryptoPkg = require('./crypto-package.js');
 const profileSnapshots = require('./profile-snapshots.js');
 const fullBackup = require('./full-backup.js');
@@ -177,7 +178,10 @@ const updates = lazyModule(() => require('./updates.js'), {
   LINKS: { repo: 'https://github.com/xiaoyuzhou21/htmlshell-ios',
     releases: 'https://github.com/xiaoyuzhou21/htmlshell-ios/releases',
     issues: 'https://github.com/xiaoyuzhou21/htmlshell-ios/issues',
-    source: 'https://github.com/xiaoyuzhou21/htmlshell-ios/archive/refs/heads/main.zip' },
+    source: 'https://github.com/xiaoyuzhou21/htmlshell-ios/archive/refs/heads/main.zip',
+    games: 'https://github.com/xiaoyuzhou21/stardock-games',
+    install: 'https://xiaoyuzhou21.github.io/htmlshell-ios/',
+    mirror: 'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/README.md' },
   checkForUpdate: async () => { throw new Error('更新模块不可用'); }
 });
 const devpush = lazyModule(() => require('./devpush.js'), (() => {
@@ -1554,8 +1558,20 @@ const handlers = {
     };
   },
   'update:check': async () => {
-    try { return await updates.checkForUpdate(app.getVersion()); }
-    catch (e) { return { current: app.getVersion(), latest: null, hasUpdate: false, error: String(e && e.message || e), url: updates.LINKS.releases }; }
+    // 离线缓存 + 优选线路记忆落 userData/update-cache.json：
+    // 首次启动竞速测出的较快镜像下次优先；断网回上次结果。
+    const cacheFile = path.join(dataDir(), 'update-cache.json');
+    try {
+      return await updates.checkForUpdate(app.getVersion(), {
+        readCache: () => { try { return JSON.parse(fs.readFileSync(cacheFile, 'utf8')); } catch (e) { return null; } },
+        writeCache: (c) => { try { guards.writeJsonAtomic(cacheFile, c); } catch (e) {} }
+      });
+    } catch (e) {
+      return { current: app.getVersion(), latest: null, hasUpdate: false,
+        error: String(e && e.message || e),
+        friendly: (e && e.friendly) || netCore.friendlyNetError('update'),
+        url: updates.LINKS.releases };
+    }
   },
   'shell:open-github': (key) => {
     const k = String(key || '');
@@ -1565,7 +1581,11 @@ const handlers = {
   },
   'shell:open-url': (url) => {
     const u = String(url || '');
-    if (/^https:\/\/github\.com\/xiaoyuzhou21\/htmlshell-ios(\/|$)/.test(u)) { safeOpenExternal(u); return true; }
+    if (/^https:\/\/github\.com\/xiaoyuzhou21\/(htmlshell-ios|stardock-games)(\/|$)/.test(u)
+        || /^https:\/\/xiaoyuzhou21\.github\.io\/htmlshell-ios(\/|$)/.test(u)
+        || /^https:\/\/cdn\.jsdelivr\.net\/gh\/xiaoyuzhou21\/(htmlshell-ios|stardock-games)@/.test(u)) {
+      safeOpenExternal(u); return true;
+    }
     return false;
   },
   'profiles:list': () => profiles.map(publicProfile),
@@ -2160,8 +2180,11 @@ const handlers = {
 handlers['catalog:import'] = async (arg) => {
   const url = String((arg && arg.url) || '');
   const u = new URL(url);
-  const okHost = (u.hostname === 'cdn.jsdelivr.net' &&
+  const okHost = (['cdn.jsdelivr.net', 'fastly.jsdelivr.net',
+        'gcore.jsdelivr.net'].includes(u.hostname) &&
       u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games@')) ||
+    (u.hostname === 'cdn.statically.io' &&
+      u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games/')) ||
     (u.hostname === 'raw.githubusercontent.com' &&
       u.pathname.startsWith('/xiaoyuzhou21/stardock-games/'));
   // 编码穿越（%2e%2e%2f / %5c）会在镜像端解码成 ../ 逃出官方
@@ -2191,24 +2214,70 @@ handlers['catalog:import'] = async (arg) => {
     defaultId: 0, cancelId: 1, message: '导入精选「' + name + '」？',
     detail: '将下载 .stardock 包并校验 SHA256，导入前仍会确认权限。' });
   if (r.response !== 0) return null;
-  const res = await fetch(u.href);
-  if (!res.ok) throw new Error('下载失败 ' + res.status);
-  // 流式封顶：先全量 arrayBuffer 再查大小，超大响应已撑爆内存。
-  const cap = Math.min(64 * 1024 * 1024,
-    size !== undefined && size !== null ? size : 64 * 1024 * 1024);
-  const chunks = [];
-  let received = 0;
-  for await (const chunk of res.body) {
-    received += chunk.length;
-    if (received > cap) throw new Error('精选包过大');
-    chunks.push(Buffer.from(chunk));
+  /* 已下载包离线缓存：按 sha256 存 userData/catalog-cache/，
+   * 命中先复验大小+哈希再用（缓存被改过就删掉重下），断网可重装。
+   * 淘汰：最多 20 件 / 256MB，最久未用先删。 */
+  const cacheDir = path.join(dataDir(), 'catalog-cache');
+  const cacheFile = path.join(cacheDir, sha + '.stardock');
+  const verifyBuf = (buf) => {
+    if (size !== undefined && size !== null && buf.length !== size) return 'size';
+    return crypto.createHash('sha256').update(buf).digest('hex') === sha ? 'ok' : 'hash';
+  };
+  let buf = null;
+  try {
+    const cached = fs.readFileSync(cacheFile);
+    if (verifyBuf(cached) === 'ok') {
+      buf = cached;
+      try { const now = new Date(); fs.utimesSync(cacheFile, now, now); } catch (e) {}
+    } else { try { fs.rmSync(cacheFile, { force: true }); } catch (e) {} }
+  } catch (e) {}
+  if (!buf) {
+    /* 多源竞速下载：镜像优先 hedged 发出，慢/失败自动切换备用
+     * 线路，首个大小+SHA256 双校验通过的胜出；整轮失败退避重试。
+     * 流式封顶防超大响应撑爆内存（每条线路各自封顶）。 */
+    const cap = Math.min(64 * 1024 * 1024,
+      size !== undefined && size !== null ? size : 64 * 1024 * 1024);
+    const prefFile = path.join(dataDir(), 'update-cache.json');
+    let pref = null;
+    try { pref = (JSON.parse(fs.readFileSync(prefFile, 'utf8')) || {}).pref || null; } catch (e) {}
+    const candidates = netCore.orderByPref(netCore.mirrorCandidates(u.href), pref);
+    let sawHashMismatch = false;
+    try {
+      const won = await netCore.raceWithRetry(candidates, async (cand, signal) => {
+        const res = await fetch(cand, { signal });
+        if (!res.ok) throw new Error('下载失败 ' + res.status);
+        const chunks = [];
+        let received = 0;
+        for await (const chunk of res.body) {
+          received += chunk.length;
+          if (received > cap) throw new Error('精选包过大');
+          chunks.push(Buffer.from(chunk));
+        }
+        const b = Buffer.concat(chunks);
+        const v = verifyBuf(b);
+        if (v !== 'ok') { sawHashMismatch = true; throw new Error(v === 'size' ? '大小校验失败' : 'SHA256 校验失败'); }
+        return b;
+      }, { staggerMs: 2500, timeoutMs: 60000, rounds: 2 });
+      buf = won.value;
+    } catch (e) {
+      throw new Error(sawHashMismatch
+        ? 'SHA256 校验失败，已取消导入（各镜像线路的包与目录登记不一致，可能被换过，请稍后从精选重新导入）'
+        : netCore.friendlyNetError('package'));
+    }
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+      const tmpCache = cacheFile + '.tmp-' + process.pid;
+      fs.writeFileSync(tmpCache, buf, { mode: 0o600 });
+      fs.renameSync(tmpCache, cacheFile);
+      const entries = fs.readdirSync(cacheDir)
+        .filter((f) => /^[0-9a-f]{64}\.stardock$/.test(f))
+        .map((f) => { const st = fs.statSync(path.join(cacheDir, f));
+          return { key: f, size: st.size, at: st.mtimeMs }; });
+      for (const f of netCore.cacheEvictions(entries, 20, 256 * 1024 * 1024)) {
+        try { fs.rmSync(path.join(cacheDir, f), { force: true }); } catch (e) {}
+      }
+    } catch (e) {}
   }
-  const buf = Buffer.concat(chunks);
-  if (size !== undefined && size !== null && buf.length !== size) {
-    throw new Error('精选包大小校验失败，已取消导入');
-  }
-  const got = crypto.createHash('sha256').update(buf).digest('hex');
-  if (got !== sha) throw new Error('SHA256 校验失败，已取消导入');
   // 随机临时目录 + wx 创建：可预测路径会被预置符号链接写穿。
   const tmpDir = fs.mkdtempSync(path.join(app.getPath('temp'),
     'stardock-catalog-'));

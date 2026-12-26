@@ -257,7 +257,7 @@
     <string name="about_links_title">链接与更新</string>
     <string name="update_check">检查更新</string>
     <string name="update_check_desc">查看 GitHub 上是否有新版 Android 版</string>
-    <string name="link_github_repo">GitHub 仓库</string>
+    <string name="link_github_repo">主仓库 GitHub</string>
     <string name="link_github_repo_desc">源码、说明与社区测试</string>
     <string name="link_latest_release">最新 Release</string>
     <string name="link_latest_release_desc">下载最新版安装包</string>
@@ -272,7 +272,7 @@
     <string name="link_open_failed">无法打开链接：没有可用的浏览器。</string>
     <string name="update_checking">正在检查更新…</string>
     <string name="update_up_to_date">已是最新版（%1$s）</string>
-    <string name="update_check_failed">检查更新失败，请检查网络后重试。</string>
+    <string name="update_check_failed">暂时连不上更新服务器（已自动尝试多条镜像线路）。请检查网络后稍后再试，已导入的内容不受影响。</string>
     <string name="update_available_title">发现新版本</string>
     <string name="update_available_body">Android 版 %1$s 已发布（当前 %2$s）。前往 Release 页下载新版安装包覆盖安装，数据保留。</string>
     <string name="update_download">去下载</string>
@@ -539,4 +539,12 @@
     <string name="dev_source_file">文件</string>
     <string name="dev_source_folder">文件夹</string>
     <string name="dev_source_other">导入</string>
+    <string name="update_up_to_date_stale">网络暂时不通，按上次检查结果：已是最新版（%1$s）</string>
+    <string name="download_mirror_failed">下载暂时失败（已自动切换镜像线路重试）。请检查网络后重试；已缓存的包可离线重装。</string>
+    <string name="repo_links_title">官方仓库与安装</string>
+    <string name="link_games_repo">精选仓库</string>
+    <string name="link_games_repo_desc">github.com/xiaoyuzhou21/stardock-games · 星坞精选内容</string>
+    <string name="link_mirror_repo">国内镜像</string>
+    <string name="link_mirror_repo_short">国内镜像</string>
+    <string name="link_mirror_repo_desc">打不开 GitHub 时经国内镜像看仓库说明</string>
 </resources>

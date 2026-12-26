@@ -512,7 +512,6 @@
 "联机 · 重连中…" = "LAN · reconnecting…";
 
 /* v3.6.1 GitHub links + update self-check */
-"GitHub 仓库" = "GitHub Repository";
 "最新 Release（下载）" = "Latest Release (Download)";
 "反馈问题（Issue）" = "Report an Issue";
 "复制安装源地址" = "Copy Install Source URL";
@@ -520,7 +519,7 @@
 "检查更新" = "Check for Updates";
 "正在检查更新…" = "Checking for Updates…";
 "已是最新版本（%@）" = "You're on the latest version (%@)";
-"检查更新失败，请检查网络后重试" = "Update check failed. Check your connection and try again.";
+"检查更新失败，请检查网络后重试" = "Could not reach the update server (mirror routes were tried automatically). Check your network and try again later; imported content is unaffected.";
 "安装源地址已复制" = "Install source URL copied";
 "发现新版本 %@" = "New version %@ available";
 "当前版本 %@，新版本 %@ 已发布。去 GitHub Release 页下载最新安装包，覆盖安装即可升级（数据保留）。" = "You're on %@. Version %@ is available. Download the latest package from the GitHub Release page and install over the current app to upgrade (your data is kept).";
@@ -980,3 +979,8 @@
 "深链导入 SHA256 校验失败" = "Deep-link import SHA256 check failed";
 "深链导入 SHA256 校验通过" = "Deep-link import SHA256 check passed";
 "深链导入大小校验失败 期望=%@ 实际=%llu" = "Deep-link import size check failed expected=%@ actual=%llu";
+"网络暂时不通，按上次检查结果：已是最新版本（%@）" = "Offline — by the last check result, you are up to date (%@)";
+"下载暂时失败（已自动切换镜像线路重试），请检查网络后重试；已缓存的包可离线重装。" = "Download failed for now (mirror routes were retried automatically). Check your network and try again; cached packages can be reinstalled offline.";
+"主仓库 GitHub" = "Main repo (GitHub)";
+"精选仓库（星坞精选内容）" = "Picks repo (StarDock Picks content)";
+"国内镜像（打不开 GitHub 时）" = "Mirror (if GitHub is unreachable)";

@@ -3318,8 +3318,9 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 // v3.6.1 update self-check (manual=NO is the silent launch check)
 - (void)checkForUpdateManual:(BOOL)manual
                   completion:(void (^)(void))completion;
-// Mirror fallback chain: fetch source N, finish (or fall through
-// to source N+1 on failure) in finishUpdateCheckWithData:.
+// Mirror-first race: sources launch staggered, results collect
+// in finishUpdateCheckWithData:, highest version in the grace
+// window wins in finishUpdateRaceStale:.
 - (void)fetchUpdateCheckSource:(NSUInteger)sourceIndex
                 currentVersion:(NSString *)currentVersion;
 - (void)finishUpdateCheckWithData:(NSData *)data
@@ -3327,6 +3328,10 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
                             error:(NSError *)error
                       sourceIndex:(NSUInteger)sourceIndex
                    currentVersion:(NSString *)currentVersion;
+- (void)startUpdateRaceRound:(NSUInteger)round
+              currentVersion:(NSString *)currentVersion;
+- (void)finishUpdateRaceStale:(BOOL)stale;
+- (void)settleUpdateRace;
 - (void)applyDockSettings;
 // v3.5 screen adaptation: per profile x orientation (spec §4).
 // Flat dict: mode/allowIntrusion/dockAutoFade (per profile) +
@@ -3564,40 +3569,131 @@ static NSString * const kHSGitHubIssuesURL =
     @"https://github.com/xiaoyuzhou21/htmlshell-ios/issues";
 static NSString * const kHSInstallSourceURL =
     @"https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json";
+static NSString * const kHSGamesRepoURL =
+    @"https://github.com/xiaoyuzhou21/stardock-games";
+static NSString * const kHSMirrorReadmeURL =
+    @"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/README.md";
 static NSString * const kHSInstallPageURL =
     @"https://xiaoyuzhou21.github.io/htmlshell-ios/";
 static NSString * const kHSGitHubLatestReleaseAPIURL =
     @"https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest";
 // Mirror copies of the repo-root version.json ({"tag","ios",
-// "android","desktop","releaseUrl",...}), tried in order when the
-// GitHub API is unreachable / unparseable (e.g. api.github.com
-// blocked or rate-limited while a CDN still answers). jsDelivr
-// first (CDN, usually reachable where GitHub is not), then raw.
+// "android","desktop","releaseUrl",...}). 国内便利：镜像优先竞速
+// (jsDelivr 三节点 + Statically), raw 与 GitHub API 殿后；
+// api.github.com 在国内常慢/不通，不再让用户先等它超时。
 static NSString * const kHSVersionJSONJSDelivrURL =
     @"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+static NSString * const kHSVersionJSONFastlyURL =
+    @"https://fastly.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+static NSString * const kHSVersionJSONGcoreURL =
+    @"https://gcore.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+static NSString * const kHSVersionJSONStaticallyURL =
+    @"https://cdn.statically.io/gh/xiaoyuzhou21/htmlshell-ios/main/version.json";
 static NSString * const kHSVersionJSONRawURL =
     @"https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json";
+// 优选线路 + 更新离线缓存（首启竞速测速，7 天有效）
+static NSString * const kHSNetPrefHost = @"net.prefHost";
+static NSString * const kHSNetPrefMs = @"net.prefMs";
+static NSString * const kHSNetPrefAt = @"net.prefAt";
+static NSString * const kHSUpdateCacheCandidate = @"update.cacheCandidate";
+static NSString * const kHSUpdateCacheTag = @"update.cacheTag";
+static NSString * const kHSUpdateCacheURL = @"update.cacheURL";
+static NSString * const kHSUpdateCacheAt = @"update.cacheAt";
+static NSString *HSRouteIDForURLString(NSString *url) {
+    if ([url containsString:@"fastly.jsdelivr.net"]) return @"jsdelivr-fastly";
+    if ([url containsString:@"gcore.jsdelivr.net"]) return @"jsdelivr-gcore";
+    if ([url containsString:@"cdn.jsdelivr.net"]) return @"jsdelivr";
+    if ([url containsString:@"cdn.statically.io"]) return @"statically";
+    if ([url containsString:@"raw.githubusercontent.com"]) return @"raw";
+    if ([url containsString:@"api.github.com"]) return @"github-api";
+    return @"other";
+}
+// 官方精选包镜像候选（任一镜像形态进、镜像优先出）；非官方原样。
+static NSArray<NSURL *> *HSMirrorCandidateURLs(NSURL *url) {
+    NSString *u = url.absoluteString ?: @"";
+    NSArray<NSString *> *prefixes = @[
+        @"https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/",
+        @"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+        @"https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+        @"https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+        @"https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/",
+    ];
+    for (NSString *prefix in prefixes) {
+        if ([u hasPrefix:prefix]) {
+            NSString *path = [u substringFromIndex:prefix.length];
+            NSMutableArray<NSURL *> *out = [NSMutableArray array];
+            for (NSString *base in @[
+                    @"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+                    @"https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+                    @"https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+                    @"https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/",
+                    @"https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/"]) {
+                NSURL *cand = [NSURL URLWithString:
+                    [base stringByAppendingString:path]];
+                if (cand) [out addObject:cand];
+            }
+            // 优选线路排最前（7 天内测速结果）
+            NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+            NSString *pref = [defs stringForKey:kHSNetPrefHost];
+            NSTimeInterval prefAt = [defs doubleForKey:kHSNetPrefAt];
+            if (pref.length && NSDate.date.timeIntervalSince1970 - prefAt
+                    <= 7 * 24 * 3600) {
+                for (NSUInteger i = 1; i < out.count; i++) {
+                    if ([HSRouteIDForURLString(out[i].absoluteString)
+                            isEqualToString:pref]) {
+                        NSURL *hit = out[i];
+                        [out removeObjectAtIndex:i];
+                        [out insertObject:hit atIndex:0];
+                        break;
+                    }
+                }
+            }
+            return out;
+        }
+    }
+    return url ? @[url] : @[];
+}
 // Tag the user chose "don't remind me about this version" for; the
 // silent launch check stays quiet for exactly that tag (a manual
 // check still shows it, and a newer tag reminds again).
 static NSString * const kUpdateIgnoredTag = @"update.ignoredTag";
 
-// Update-check fallback chain, in order. The first source that
-// returns a valid payload wins; a source is only skipped past on
-// failure (network error, non-2xx, unparseable payload) -- never
-// because it reported "no update". GitHub API stays primary
-// because the mirrors can lag (CDN cache on @main): a stale
-// mirror must not override a live answer, it only rescues a
-// check that would otherwise fail outright.
+// Update-check race order: mirrors first, GitHub API last.
+// Mirrors can lag (CDN cache on @main), so the race keeps a
+// grace window after the first answer and the highest version
+// wins -- a stale mirror cannot hide a live update, and a dead
+// api.github.com no longer blocks mainland users up front.
+// The remembered fastest route (first-launch probe) goes first.
 static NSArray<NSDictionary *> *HSUpdateCheckSources(void) {
-    return @[
-        @{@"name": @"github-api",
-          @"url": kHSGitHubLatestReleaseAPIURL, @"kind": @"github"},
+    NSMutableArray<NSDictionary *> *sources = [@[
         @{@"name": @"jsdelivr",
           @"url": kHSVersionJSONJSDelivrURL, @"kind": @"version"},
+        @{@"name": @"jsdelivr-fastly",
+          @"url": kHSVersionJSONFastlyURL, @"kind": @"version"},
+        @{@"name": @"jsdelivr-gcore",
+          @"url": kHSVersionJSONGcoreURL, @"kind": @"version"},
+        @{@"name": @"statically",
+          @"url": kHSVersionJSONStaticallyURL, @"kind": @"version"},
         @{@"name": @"raw",
           @"url": kHSVersionJSONRawURL, @"kind": @"version"},
-    ];
+        @{@"name": @"github-api",
+          @"url": kHSGitHubLatestReleaseAPIURL, @"kind": @"github"},
+    ] mutableCopy];
+    NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+    NSString *pref = [defs stringForKey:kHSNetPrefHost];
+    NSTimeInterval prefAt = [defs doubleForKey:kHSNetPrefAt];
+    if (pref.length && NSDate.date.timeIntervalSince1970 - prefAt
+            <= 7 * 24 * 3600) {
+        for (NSUInteger i = 1; i < sources.count; i++) {
+            if ([sources[i][@"name"] isEqualToString:pref]) {
+                NSDictionary *hit = sources[i];
+                [sources removeObjectAtIndex:i];
+                [sources insertObject:hit atIndex:0];
+                break;
+            }
+        }
+    }
+    return sources;
 }
 
 static void HSOpenExternalURLString(NSString *urlString,
@@ -4634,6 +4730,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSString *_lastScreenSignature; // dedupe CSS-var pushes to page
     BOOL _updateCheckInProgress; // v3.6.1 shared update request
     NSMutableArray<NSDictionary *> *_updateCheckWaiters;
+    // 国内便利更新竞速状态（镜像优先/宽限取最高/弱网重试）
+    NSMutableArray<NSDictionary *> *_updateRaceResults;
+    NSUInteger _updateRacePending;
+    NSUInteger _updateRaceRound;
+    NSUInteger _updateRaceGeneration;
+    NSString *_updateRaceCurrent;
+    BOOL _updateRaceGraceArmed;
     NSTimeInterval _lastPackageDenyToast; // v3.7 deny-toast throttle
     BOOL _sdKeepAwake;              // v3.12 window.StarDock.keepAwake
     NSTimeInterval _sdLastHaptic;   // haptics/vibrate rate limits
@@ -9407,17 +9510,85 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 
 #pragma mark Update self-check (v3.6.1)
 
-// Handle one source's result in the fallback chain (see
-// HSUpdateCheckSources). A failed source with sources remaining
-// just fetches the next one -- waiters stay queued, completions
-// do not fire, no UI. Only a valid payload, or failure of the
-// last source, finishes the check for every waiter (the silent
-// launch check and/or a manual Settings check share a single
-// in-flight chain). Silent: only a newer, not-ignored version
-// pops a reminder; failure/parse errors stay quiet, so no
-// network never false-alarms. Manual: also reports "already
-// latest" / "check failed", and shows the update even for a tag
-// the user previously chose to ignore.
+// 国内便利更新竞速：镜像优先交错启动（0.7s 间隔叠加），失败的
+// 线路不阻塞其余线路；首个有效答案后留 1.2s 宽限收集慢线路，
+// 取最高版本（防 CDN 缓存滞后漏报）。整轮全失败弱网退避重试
+// 一轮；仍失败回 7 天内离线缓存（标 stale，中文说明）。首启
+// 竞速即测速：最快线路记为优选，下次优先。Silent 只弹新版
+// 提醒；Manual 如实报最新/失败/上次结果。Waiters 共用一轮竞速。
+- (void)startUpdateRaceRound:(NSUInteger)round
+              currentVersion:(NSString *)currentVersion {
+    _updateRaceRound = round;
+    _updateRaceCurrent = currentVersion;
+    _updateRaceResults = [NSMutableArray array];
+    _updateRaceGraceArmed = NO;
+    NSArray<NSDictionary *> *sources = HSUpdateCheckSources();
+    _updateRacePending = sources.count;
+    NSUInteger generation = ++_updateRaceGeneration;
+    for (NSUInteger i = 0; i < sources.count; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(i * 0.7 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+            if (generation != _updateRaceGeneration
+                    || !_updateCheckInProgress) return;
+            // 已有有效答案且宽限将满：不再新发慢线路
+            if (_updateRaceGraceArmed && _updateRaceResults.count) {
+                if (_updateRacePending > 0) _updateRacePending--;
+                return;
+            }
+            [self fetchUpdateCheckSource:i
+                          currentVersion:currentVersion];
+        });
+    }
+    // 硬截止：竞速不无限拖（单源 8s 超时 + 交错 + 宽限）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(20 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+        if (generation == _updateRaceGeneration
+                && _updateCheckInProgress) {
+            [self settleUpdateRace];
+        }
+    });
+}
+
+- (void)settleUpdateRace {
+    if (_updateRaceResults.count) {
+        [self finishUpdateRaceStale:NO];
+        return;
+    }
+    if (_updateRaceRound == 0) {
+        // 弱网重试：退避后整轮再来一次
+        NSString *current = _updateRaceCurrent;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)(0.7 * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+            if (_updateCheckInProgress) {
+                [self startUpdateRaceRound:1
+                            currentVersion:current];
+            }
+        });
+        return;
+    }
+    // 离线缓存回退（7 天内）：断网也能提醒已知新版
+    NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+    NSString *cached = [defs stringForKey:kHSUpdateCacheCandidate];
+    NSTimeInterval at = [defs doubleForKey:kHSUpdateCacheAt];
+    if (cached.length && HSVersionComponents(cached)
+            && NSDate.date.timeIntervalSince1970 - at
+                    <= 7 * 24 * 3600) {
+        _updateRaceResults = [NSMutableArray arrayWithObject:@{
+            @"candidate": cached,
+            @"tag": [defs stringForKey:kHSUpdateCacheTag] ?: @"",
+            @"releaseURL": [defs stringForKey:kHSUpdateCacheURL]
+                ?: kHSGitHubLatestReleaseURL,
+            @"name": @"cache", @"ms": @0,
+        }];
+        [self finishUpdateRaceStale:YES];
+        return;
+    }
+    [self finishUpdateRaceStale:NO];
+}
+
 - (void)finishUpdateCheckWithData:(NSData *)data
                          response:(NSURLResponse *)response
                             error:(NSError *)error
@@ -9426,17 +9597,14 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSArray<NSDictionary *> *sources = HSUpdateCheckSources();
     NSDictionary *source = sourceIndex < sources.count
         ? sources[sourceIndex] : nil;
-    // Parse per source kind, all type-checked.
     NSString *tag = nil;
-    NSString *candidate = nil; // version compared against current
+    NSString *candidate = nil;
     NSString *releaseURL = kHSGitHubLatestReleaseURL;
     BOOL parsed = NO;
     NSInteger status = [response isKindOfClass:NSHTTPURLResponse.class]
         ? ((NSHTTPURLResponse *)response).statusCode : 0;
     if (!error && data.length && data.length <= 1024 * 1024 && status >= 200 && status < 300) {
         if ([source[@"kind"] isEqualToString:@"version"]) {
-            // Mirror version.json: ios field is the candidate,
-            // tag is the reminder identity (strict parse).
             NSDictionary *info = HSUpdateInfoFromVersionJSONData(data);
             if (info) {
                 tag = info[@"tag"];
@@ -9445,13 +9613,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                 parsed = YES;
             }
         } else {
-            // GitHub API: tag_name + assets + html_url.
             id json = HSParseJSONData(data);
             if ([json isKindOfClass:NSDictionary.class]) {
                 NSDictionary *release = (NSDictionary *)json;
                 tag = HSStringValue(release[@"tag_name"], 64);
-                // Prefer the iOS asset version; fall back to the
-                // repo-level tag only when no iOS asset is present.
                 candidate = HSIOSVersionFromReleaseAssets(release[@"assets"]);
                 if (!candidate && tag) {
                     NSString *stripped = ([tag hasPrefix:@"v"] ||
@@ -9466,16 +9631,39 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             }
         }
     }
-    if (!parsed && sourceIndex + 1 < sources.count) {
-        HSLog(@"update check source %@ failed (status %ld, error %@), "
-              @"trying %@",
+    if (_updateRacePending > 0) _updateRacePending--;
+    if (parsed && candidate.length) {
+        [_updateRaceResults addObject:@{
+            @"candidate": candidate, @"tag": tag ?: @"",
+            @"releaseURL": releaseURL ?: kHSGitHubLatestReleaseURL,
+            @"name": source[@"name"] ?: @"?",
+            @"ms": @((long long)(NSDate.date.timeIntervalSince1970
+                    * 1000)),
+        }];
+        if (!_updateRaceGraceArmed) {
+            _updateRaceGraceArmed = YES;
+            NSUInteger generation = _updateRaceGeneration;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(1.2 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                if (generation == _updateRaceGeneration
+                        && _updateCheckInProgress) {
+                    [self settleUpdateRace];
+                }
+            });
+        }
+    } else {
+        HSLog(@"update check route %@ failed (status %ld, error %@), "
+              @"other routes continue",
               source[@"name"] ?: @"?", (long)status,
-              error.localizedDescription ?: @"parse",
-              sources[sourceIndex + 1][@"name"]);
-        [self fetchUpdateCheckSource:sourceIndex + 1
-                      currentVersion:currentVersion];
-        return;
+              error.localizedDescription ?: @"parse");
     }
+    if (_updateRacePending == 0) [self settleUpdateRace];
+}
+
+- (void)finishUpdateRaceStale:(BOOL)stale {
+    if (!_updateCheckInProgress) return;
+    _updateRaceGeneration++; // 作废在途竞速回调
     NSArray<NSDictionary *> *waiters = [_updateCheckWaiters copy];
     [_updateCheckWaiters removeAllObjects];
     _updateCheckInProgress = NO;
@@ -9486,14 +9674,18 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         if (completion && completion != NSNull.null)
             ((void (^)(void))completion)();
     }
-    // A valid payload with an unparseable local version is a
-    // failure, not a reason to try more sources.
-    BOOL ok = parsed && HSVersionComponents(currentVersion) != nil;
+    NSString *currentVersion = _updateRaceCurrent ?: @"";
+    NSDictionary *best = nil;
+    for (NSDictionary *r in _updateRaceResults) {
+        if (!best || HSCompareVersions(r[@"candidate"],
+                best[@"candidate"]) == NSOrderedDescending) {
+            best = r;
+        }
+    }
+    BOOL ok = best && HSVersionComponents(currentVersion) != nil;
     if (!ok) {
-        HSLog(@"update check failed on all sources (last %@, "
-              @"status %ld, error %@)",
-              source[@"name"] ?: @"?", (long)status,
-              error.localizedDescription ?: @"parse");
+        HSLog(@"update check failed on all routes (round %lu)",
+              (unsigned long)_updateRaceRound);
         if (anyManual) {
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:NSLocalizedString(@"检查更新", nil)
@@ -9506,17 +9698,44 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         }
         return;
     }
+    NSString *candidate = best[@"candidate"];
+    NSString *tag = best[@"tag"];
+    NSString *releaseURL = best[@"releaseURL"];
+    if (!stale) {
+        // 成功落盘：离线缓存 + 优选线路（首启测速记忆）
+        NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
+        NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+        [defs setObject:candidate forKey:kHSUpdateCacheCandidate];
+        [defs setObject:tag ?: @"" forKey:kHSUpdateCacheTag];
+        [defs setObject:releaseURL ?: kHSGitHubLatestReleaseURL
+                 forKey:kHSUpdateCacheURL];
+        [defs setDouble:now forKey:kHSUpdateCacheAt];
+        // 优选线路 = 最快到达的有效线路（首个结果），非最高版本者
+        NSString *route = _updateRaceResults.firstObject[@"name"];
+        if (route.length && ![route isEqualToString:@"cache"]
+                && ![route isEqualToString:@"other"]) {
+            NSString *pref = [defs stringForKey:kHSNetPrefHost];
+            NSTimeInterval prefAt = [defs doubleForKey:kHSNetPrefAt];
+            if (!pref.length || now - prefAt > 7 * 24 * 3600
+                    || [pref isEqualToString:route]) {
+                [defs setObject:route forKey:kHSNetPrefHost];
+                [defs setDouble:now forKey:kHSNetPrefAt];
+            }
+        }
+    }
     BOOL hasUpdate = HSCompareVersions(candidate, currentVersion)
         == NSOrderedDescending;
-    HSLog(@"update check: current %@, latest %@ (tag %@, via %@)%@",
-          currentVersion, candidate, tag, source[@"name"] ?: @"?",
+    HSLog(@"update check: current %@, latest %@ (tag %@, via %@%@)%@",
+          currentVersion, candidate, tag, best[@"name"] ?: @"?",
+          stale ? @", stale cache" : @"",
           hasUpdate ? @" -- update available" : @"");
     if (!hasUpdate) {
         if (anyManual) {
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:NSLocalizedString(@"检查更新", nil)
                                  message:[NSString stringWithFormat:
-                    NSLocalizedString(@"已是最新版本（%@）", nil),
+                    stale ? NSLocalizedString(@"网络暂时不通，按上次检查结果：已是最新版本（%@）", nil)
+                          : NSLocalizedString(@"已是最新版本（%@）", nil),
                     currentVersion]
                           preferredStyle:UIAlertControllerStyleAlert];
             [alert addAction:[UIAlertAction
@@ -9529,11 +9748,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSString *ignored = [NSUserDefaults.standardUserDefaults
         stringForKey:kUpdateIgnoredTag];
     if (!anyManual && [ignored isEqualToString:tag]) return;
-    // Never pop the silent reminder over a backgrounded app; the
-    // next launch checks again.
     if (!anyManual && UIApplication.sharedApplication.applicationState
             != UIApplicationStateActive) return;
-    // Nor over the document picker; next launch checks again.
     if (!anyManual && [[self topmostViewController]
             isKindOfClass:UIDocumentPickerViewController.class]) return;
     UIAlertController *alert = [UIAlertController
@@ -9563,9 +9779,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     [self presentAlertQueued:alert];
 }
 
-// Fetch one chain source (8s timeout each, so a manual check on
-// a dead network waits out all three before reporting failure).
-// Result handling / fallthrough to the next source lives in
+// Fetch one race source (8s timeout each; routes run in
+// parallel staggered, so a dead route no longer serializes
+// the whole check). Collection lives in
 // finishUpdateCheckWithData:.
 - (void)fetchUpdateCheckSource:(NSUInteger)sourceIndex
                 currentVersion:(NSString *)currentVersion {
@@ -9582,6 +9798,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     [request setValue:[source[@"kind"] isEqualToString:@"github"]
             ? @"application/vnd.github+json" : @"application/json"
         forHTTPHeaderField:@"Accept"];
+    NSUInteger generation = _updateRaceGeneration;
     __weak typeof(self) weakSelf = self;
     NSURLSessionDataTask *task = [NSURLSession.sharedSession
         dataTaskWithRequest:request
@@ -9589,7 +9806,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                               NSError *error) {
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) self2 = weakSelf;
-            if (!self2) return;
+            if (!self2 || generation != self2->_updateRaceGeneration
+                    || !self2->_updateCheckInProgress) return;
             [self2 finishUpdateCheckWithData:data response:response
                                        error:error
                                  sourceIndex:sourceIndex
@@ -9599,11 +9817,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     [task resume];
 }
 
-// One shared in-flight chain: concurrent callers (silent launch
+// One shared in-flight race: concurrent callers (silent launch
 // check + manual tap) join as waiters instead of double-fetching
-// or double-alerting, including while a fallback source is being
-// tried; completions fire once, when the chain settles. Failure
-// on every source is a quiet no-op for the silent path.
+// or double-alerting; completions fire once, when the race
+// settles. Failure on every route is quiet for the silent path.
 - (void)checkForUpdateManual:(BOOL)manual
                   completion:(void (^)(void))completion {
     if (!_updateCheckWaiters) _updateCheckWaiters = [NSMutableArray array];
@@ -9615,7 +9832,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     _updateCheckInProgress = YES;
     NSString *current = NSBundle.mainBundle
         .infoDictionary[@"CFBundleShortVersionString"] ?: @"";
-    [self fetchUpdateCheckSource:0 currentVersion:current];
+    [self startUpdateRaceRound:0 currentVersion:current];
 }
 
 #pragma mark KVO
@@ -11170,8 +11387,181 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [fm removeItemAtPath:[www stringByAppendingPathComponent:entry] error:nil];
     }
 }
-// Download a URL to a temp file with progress, then hand to the engine.
+// 国内便利包下载入口：已下载包按 sha256 离线缓存（命中复验
+// 大小+哈希，断网可重装）；未命中镜像优先候选逐条下载（目录页
+// 已多源竞速，原生二次下载失败自动切换备用镜像），整轮失败
+// 弱网退避重试一轮。哈希/大小不符换下一条镜像，全部不符才
+// 按校验失败拒绝——镜像只送达，可信靠深链 pin，不回退。
+- (NSString *)catalogCachePathForSHA256:(NSString *)sha {
+    if (sha.length != 64) return nil;
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
+    if ([sha rangeOfCharacterFromSet:hex.invertedSet].location
+            != NSNotFound) return nil;
+    NSString *caches = NSSearchPathForDirectoriesInDomains(
+        NSCachesDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *dir = [caches stringByAppendingPathComponent:
+        @"catalog-cache"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+        withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:
+        [sha.lowercaseString stringByAppendingString:@".stardock"]];
+}
+- (void)storeCatalogCacheFromPath:(NSString *)path
+                           sha256:(NSString *)sha {
+    NSString *cachePath = [self catalogCachePathForSHA256:sha];
+    if (!cachePath || !path) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *tmp = [cachePath stringByAppendingString:@".tmp"];
+    [fm removeItemAtPath:tmp error:nil];
+    if (![fm copyItemAtPath:path toPath:tmp error:nil]) return;
+    [fm removeItemAtPath:cachePath error:nil];
+    if (![fm moveItemAtPath:tmp toPath:cachePath error:nil]) {
+        [fm removeItemAtPath:tmp error:nil];
+        return;
+    }
+    // 淘汰：最多 20 件 / 256MB，最久未用先删
+    NSString *dir = cachePath.stringByDeletingLastPathComponent;
+    NSArray<NSString *> *files = [fm contentsOfDirectoryAtPath:dir
+                                                         error:nil];
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+    for (NSString *f in files) {
+        if (![f hasSuffix:@".stardock"] || f.length != 74) continue;
+        NSString *full = [dir stringByAppendingPathComponent:f];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:full
+                                                   error:nil];
+        [entries addObject:@{@"path": full,
+            @"size": attrs[NSFileSize] ?: @0,
+            @"at": attrs[NSFileModificationDate] ?: NSDate.distantPast}];
+    }
+    [entries sortUsingComparator:^NSComparisonResult(
+            NSDictionary *a, NSDictionary *b) {
+        return [b[@"at"] compare:a[@"at"]];
+    }];
+    unsigned long long total = 0;
+    for (NSUInteger i = 0; i < entries.count; i++) {
+        total += [entries[i][@"size"] unsignedLongLongValue];
+        if (i >= 20 || total > 256ULL * 1024 * 1024) {
+            [fm removeItemAtPath:entries[i][@"path"] error:nil];
+        }
+    }
+}
 - (void)downloadAndImportURL:(NSURL *)remoteURL
+                     options:(NSDictionary *)options
+                         job:(ImportJob *)job
+                   presenter:(UIViewController *)presenter
+                  completion:(void (^)(BOOL, NSDictionary *, NSError *))completion {
+    NSString *expectedSHA256 = options[@"expectedSHA256"];
+    NSNumber *expectedSize = options[@"expectedSize"];
+    if ([expectedSHA256 isKindOfClass:NSString.class]
+            && expectedSHA256.length == 64) {
+        NSString *cachePath =
+            [self catalogCachePathForSHA256:expectedSHA256];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        if (cachePath && [fm fileExistsAtPath:cachePath]) {
+            unsigned long long size = [[fm
+                attributesOfItemAtPath:cachePath error:nil]
+                [NSFileSize] unsignedLongLongValue];
+            BOOL ok = (![expectedSize isKindOfClass:NSNumber.class]
+                    || size == expectedSize.unsignedLongLongValue)
+                && [HSFileSHA256Hex(cachePath) isEqualToString:
+                        expectedSHA256.lowercaseString];
+            if (ok) {
+                [fm setAttributes:@{NSFileModificationDate: NSDate.date}
+                     ofItemAtPath:cachePath error:nil];
+                NSString *name = remoteURL.lastPathComponent;
+                if (!name.length) name = @"package.stardock";
+                NSString *tmp = [NSTemporaryDirectory()
+                    stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"shell-import-%@-%@",
+                         [NSUUID.UUID.UUIDString substringToIndex:8],
+                         name]];
+                [fm removeItemAtPath:tmp error:nil];
+                if ([fm copyItemAtPath:cachePath toPath:tmp
+                                 error:nil]) {
+                    HSLog(@"catalog package cache hit (offline)");
+                    __weak typeof(self) weakSelf = self;
+                    [self runImportWithSourceURL:
+                            [NSURL fileURLWithPath:tmp]
+                        options:options job:job presenter:presenter
+                        completion:^(BOOL ok2, NSDictionary *report,
+                                     NSError *err) {
+                        [NSFileManager.defaultManager
+                            removeItemAtPath:tmp error:nil];
+                        (void)weakSelf;
+                        completion(ok2, report, err);
+                    }];
+                    return;
+                }
+            } else {
+                [fm removeItemAtPath:cachePath error:nil];
+            }
+        }
+    }
+    NSArray<NSURL *> *candidates = HSMirrorCandidateURLs(remoteURL);
+    [self downloadAndImportCandidates:candidates index:0 round:0
+        options:options job:job presenter:presenter
+        completion:completion];
+}
+- (void)downloadAndImportCandidates:(NSArray<NSURL *> *)candidates
+                              index:(NSUInteger)index
+                              round:(NSUInteger)round
+                            options:(NSDictionary *)options
+                                job:(ImportJob *)job
+                          presenter:(UIViewController *)presenter
+                         completion:(void (^)(BOOL, NSDictionary *, NSError *))completion {
+    if (index >= candidates.count) {
+        if (round == 0 && candidates.count && !job.cancelled) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.7 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                [weakSelf downloadAndImportCandidates:candidates
+                    index:0 round:1 options:options job:job
+                    presenter:presenter completion:completion];
+            });
+            return;
+        }
+        completion(NO, nil, ShellError(NSLocalizedString(@"下载暂时失败（已自动切换镜像线路重试），请检查网络后重试；已缓存的包可离线重装。", nil)));
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [self downloadAndImportOnceURL:candidates[index] options:options
+        job:job presenter:presenter
+        completion:^(BOOL ok, NSDictionary *report, NSError *error) {
+        if (ok || job.cancelled
+                || [error.userInfo[@"hsImportStage"] boolValue]) {
+            if (error && [error.userInfo[@"hsImportStage"] boolValue]) {
+                error = ShellError(error.localizedDescription);
+            }
+            completion(ok, report, error);
+            return;
+        }
+        HSLog(@"package download route %@ failed, switching",
+              HSRouteIDForURLString(candidates[index].absoluteString));
+        // 校验失败也换下一条镜像（防单镜像投毒），全失败才拒绝；
+        // 最终错误由 downloadAndImportCandidates 统一中文提示，
+        // 但校验类错误保留原文以便用户知晓包可能被换过。
+        BOOL isVerifyError = [error.localizedDescription
+                containsString:@"SHA256"]
+            || [error.localizedDescription containsString:@"\u5927\u5c0f\u6821\u9a8c"]
+            || [error.localizedDescription
+                    containsString:@"\u5927\u5c0f\u4e0e\u6df1\u94fe"];
+        if (index + 1 < candidates.count || round == 0) {
+            [weakSelf downloadAndImportCandidates:candidates
+                index:index + 1 round:round options:options job:job
+                presenter:presenter completion:completion];
+        } else if (isVerifyError) {
+            completion(NO, nil, error);
+        } else {
+            [weakSelf downloadAndImportCandidates:candidates
+                index:index + 1 round:round options:options job:job
+                presenter:presenter completion:completion];
+        }
+    }];
+}
+// Download a URL to a temp file with progress, then hand to the engine.
+- (void)downloadAndImportOnceURL:(NSURL *)remoteURL
                      options:(NSDictionary *)options
                          job:(ImportJob *)job
                    presenter:(UIViewController *)presenter
@@ -11252,6 +11642,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 }
                 HSLog(NSLocalizedString(@"深链导入 SHA256 校验通过", nil));
             }
+            // 校验通过入离线缓存（按 pin 的 sha256），断网可重装
+            if ([expectedSHA256 isKindOfClass:NSString.class]
+                    && expectedSHA256.length == 64) {
+                [weakSelf storeCatalogCacheFromPath:location.path
+                                             sha256:expectedSHA256];
+            }
             // Suggested filenames are server-controlled: strip any
             // path components, cap the length, whitelist the type.
             NSString *name = response.suggestedFilename.lastPathComponent;
@@ -11296,6 +11692,15 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                                       completion:^(BOOL ok, NSDictionary *report,
                                                    NSError *err) {
                     [NSFileManager.defaultManager removeItemAtPath:tmp error:nil];
+                    // 标记导入阶段错误：包装层不得换镜像重试
+                    // （用户取消确认等绝不能重弹确认框）
+                    if (!ok && err) {
+                        err = [NSError errorWithDomain:@"HTMLShell"
+                            code:2 userInfo:@{
+                            NSLocalizedDescriptionKey:
+                                err.localizedDescription ?: @"",
+                            @"hsImportStage": @YES}];
+                    }
                     completion(ok, report, err);
                 }];
             });
@@ -18151,8 +18556,12 @@ static UILabel *HSSectionTitle(NSString *title) {
     [card5 addSubview:self.updateCheckButton];
     cy += 46 + 10;
     NSArray<NSArray<NSString *> *> *linkButtons = @[
-        @[NSLocalizedString(@"GitHub 仓库", nil),
+        @[NSLocalizedString(@"主仓库 GitHub", nil),
           @"chevron.left.forwardslash.chevron.right", @"githubRepoTapped"],
+        @[NSLocalizedString(@"精选仓库（星坞精选内容）", nil),
+          @"star.circle", @"gamesRepoTapped"],
+        @[NSLocalizedString(@"国内镜像（打不开 GitHub 时）", nil),
+          @"globe.asia.australia", @"mirrorRepoTapped"],
         @[NSLocalizedString(@"最新 Release（下载）", nil),
           @"arrow.down.circle", @"latestReleaseTapped"],
         @[NSLocalizedString(@"反馈问题（Issue）", nil),
@@ -18711,6 +19120,8 @@ static UILabel *HSSectionTitle(NSString *title) {
     });
 }
 - (void)githubRepoTapped { [self openSettingsLink:kHSGitHubRepoURL]; }
+- (void)gamesRepoTapped { [self openSettingsLink:kHSGamesRepoURL]; }
+- (void)mirrorRepoTapped { [self openSettingsLink:kHSMirrorReadmeURL]; }
 - (void)latestReleaseTapped {
     [self openSettingsLink:kHSGitHubLatestReleaseURL];
 }

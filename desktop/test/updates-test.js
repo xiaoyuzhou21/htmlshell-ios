@@ -1,7 +1,7 @@
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
 'use strict';
-/* 更新自检兜底链自测：GitHub API → jsDelivr version.json → raw version.json。
- * 全部用注入的假 fetch，不访问真实网络。 */
+/* 更新自检自测：镜像优先竞速（jsDelivr 三节点→Statically→raw→API）、
+ * 宽限取最高版本、弱网重试、离线缓存。假 fetch，不联网。 */
 const assert = require('assert');
 const updates = require('../updates.js');
 
@@ -37,15 +37,6 @@ const MANIFEST = {
 };
 
 (async () => {
-  console.log('兜底链顺序与地址');
-  await ok('三源顺序为 GitHub API → jsDelivr → raw，地址精确', () => {
-    assert.deepStrictEqual(updates.UPDATE_SOURCES, [
-      { id: 'github-api', url: 'https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest' },
-      { id: 'jsdelivr', url: 'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json' },
-      { id: 'raw', url: 'https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json' }
-    ]);
-  });
-
   console.log('version.json 解析');
   await ok('desktop 字段提取与版本对比（有更新/已最新/本地更新）', () => {
     assert.strictEqual(updates.desktopVersionFromManifest(MANIFEST), '1.2.4');
@@ -69,84 +60,111 @@ const MANIFEST = {
     assert.strictEqual(updates.evaluateManifest('1.2.2', noUrl).url, updates.LINKS.releases);
   });
 
-  console.log('兜底行为');
-  await ok('① GitHub API 成功即停，不请求镜像', async () => {
-    const calls = [];
-    const r = await updates.checkForUpdate('1.2.2', { fetchJson: fakeFetch({ 'api.github.com': RELEASE }, calls) });
-    assert.strictEqual(calls.length, 1);
-    assert.strictEqual(r.source, 'github-api');
-    assert.strictEqual(r.latest, '1.2.4');
-    assert.strictEqual(r.hasUpdate, true);
+  console.log('镜像优先竞速');
+  const FAST = { staggerMs: 5, graceMs: 30, rounds: 1, sleep: () => Promise.resolve(), rand: () => 0 };
+  await ok('六源顺序为镜像优先、GitHub API 殿后，地址精确', () => {
+    assert.deepStrictEqual(updates.UPDATE_SOURCES.map((x) => x.id),
+      ['jsdelivr', 'jsdelivr-fastly', 'jsdelivr-gcore', 'statically', 'raw', 'github-api']);
+    assert.strictEqual(updates.UPDATE_SOURCES[0].url,
+      'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json');
+    assert.strictEqual(updates.UPDATE_SOURCES[5].url,
+      'https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest');
   });
-  await ok('② API 失败（限流/无网）→ jsDelivr version.json 兜底', async () => {
+  await ok('① 首选镜像成功即胜（宽限内无更高版本）', async () => {
     const calls = [];
-    const r = await updates.checkForUpdate('1.2.2', {
-      fetchJson: fakeFetch({ 'api.github.com': new Error('HTTP 403'), 'cdn.jsdelivr.net': MANIFEST }, calls)
-    });
-    assert.strictEqual(calls.length, 2);
+    const r = await updates.checkForUpdate('1.2.2',
+      Object.assign({ fetchJson: fakeFetch({ 'cdn.jsdelivr.net': MANIFEST }, calls) }, FAST));
     assert.strictEqual(r.source, 'jsdelivr');
     assert.strictEqual(r.latest, '1.2.4');
     assert.strictEqual(r.hasUpdate, true);
+    assert.strictEqual(r.stale, false);
   });
-  await ok('③ API 与 jsDelivr 都失败 → raw 兜底', async () => {
+  await ok('② 镜像失败自动切换备用线路', async () => {
     const calls = [];
-    const r = await updates.checkForUpdate('1.2.4', {
+    const r = await updates.checkForUpdate('1.2.2', Object.assign({
       fetchJson: fakeFetch({
-        'api.github.com': new Error('timeout'),
-        'cdn.jsdelivr.net': new Error('HTTP 404'),
-        'raw.githubusercontent.com': MANIFEST
+        'cdn.jsdelivr.net': new Error('down'),
+        'fastly.jsdelivr.net': new Error('down'),
+        'gcore.jsdelivr.net': MANIFEST
       }, calls)
-    });
-    assert.strictEqual(calls.length, 3);
-    assert.strictEqual(r.source, 'raw');
-    assert.strictEqual(r.hasUpdate, false);
+    }, FAST));
+    assert.strictEqual(r.source, 'jsdelivr-gcore');
+    assert.strictEqual(r.latest, '1.2.4');
   });
-  await ok('镜像内容损坏（无 desktop）继续往下问，不误报', async () => {
-    const calls = [];
-    const r = await updates.checkForUpdate('1.2.2', {
+  await ok('③ 镜像缓存滞后时宽限内取源站更高版本，不漏报', async () => {
+    const staleManifest = Object.assign({}, MANIFEST, { desktop: '1.2.3' });
+    const fetchJson = async (url) => {
+      if (url.includes('cdn.jsdelivr.net')) return staleManifest;
+      if (url.includes('raw.githubusercontent.com')) {
+        await new Promise((res) => setTimeout(res, 10));
+        return MANIFEST;
+      }
+      throw new Error('down');
+    };
+    const r = await updates.checkForUpdate('1.2.3',
+      Object.assign({ fetchJson }, FAST, { graceMs: 80 }));
+    assert.strictEqual(r.latest, '1.2.4');
+    assert.strictEqual(r.hasUpdate, true);
+  });
+  await ok('镜像内容损坏（无 desktop）继续问其余线路，不误报', async () => {
+    const r = await updates.checkForUpdate('1.2.2', Object.assign({
       fetchJson: fakeFetch({
-        'api.github.com': new Error('HTTP 403'),
         'cdn.jsdelivr.net': { tag: 'v3.9.4' },
-        'raw.githubusercontent.com': MANIFEST
-      }, calls)
-    });
-    assert.strictEqual(calls.length, 3);
-    assert.strictEqual(r.source, 'raw');
-    assert.strictEqual(r.latest, '1.2.4');
-  });
-  await ok('API 可达但无桌面资产（纯移动端 Release）→ 问镜像拿桌面版本', async () => {
-    const calls = [];
-    const mobileOnly = { tag_name: 'v3.9.4', html_url: RELEASE.html_url, assets: [{ name: 'htmlshell-ios-3.9.4.ipa' }] };
-    const r = await updates.checkForUpdate('1.2.2', {
-      fetchJson: fakeFetch({ 'api.github.com': mobileOnly, 'cdn.jsdelivr.net': MANIFEST }, calls)
-    });
-    assert.strictEqual(r.source, 'jsdelivr');
-    assert.strictEqual(r.latest, '1.2.4');
-  });
-  await ok('API 可达无桌面资产且镜像全挂 → 回退可达结果，不抛错不误报', async () => {
-    const mobileOnly = { tag_name: 'v3.9.4', html_url: RELEASE.html_url, assets: [] };
-    const r = await updates.checkForUpdate('1.2.2', {
-      fetchJson: fakeFetch({
-        'api.github.com': mobileOnly,
-        'cdn.jsdelivr.net': new Error('HTTP 404'),
-        'raw.githubusercontent.com': new Error('timeout')
+        'fastly.jsdelivr.net': MANIFEST
       }, [])
-    });
-    assert.strictEqual(r.source, 'github-api');
+    }, FAST));
+    assert.strictEqual(r.latest, '1.2.4');
+  });
+  await ok('全部可达但无桌面版本 → 回退可达结果，不抛错不误报', async () => {
+    const r = await updates.checkForUpdate('1.2.2', Object.assign({
+      fetchJson: async () => ({ tag: 'v3.9.4' })
+    }, FAST));
     assert.strictEqual(r.latest, null);
     assert.strictEqual(r.hasUpdate, false);
   });
-  await ok('全部失败才抛错，错误信息含三源原因', async () => {
+  await ok('弱网整轮失败退避重试一轮成功', async () => {
+    let n = 0;
+    const fetchJson = async (url) => {
+      if (!url.includes('cdn.jsdelivr.net')) throw new Error('down');
+      if (++n === 1) throw new Error('weak');
+      return MANIFEST;
+    };
+    const r = await updates.checkForUpdate('1.2.2',
+      Object.assign({ fetchJson }, FAST, { rounds: 2 }));
+    assert.strictEqual(r.latest, '1.2.4');
+  });
+  await ok('全部失败且无缓存才抛错，带中文友好提示', async () => {
     await assert.rejects(
-      updates.checkForUpdate('1.2.2', {
-        fetchJson: fakeFetch({
-          'api.github.com': new Error('HTTP 403'),
-          'cdn.jsdelivr.net': new Error('HTTP 404'),
-          'raw.githubusercontent.com': new Error('getaddrinfo ENOTFOUND')
-        }, [])
-      }),
-      /github-api: HTTP 403; jsdelivr: HTTP 404; raw: getaddrinfo ENOTFOUND/
-    );
+      updates.checkForUpdate('1.2.2',
+        Object.assign({ fetchJson: async () => { throw new Error('ENOTFOUND'); } }, FAST)),
+      (e) => /update check failed/.test(e.message) && e.friendly.includes('镜像线路'));
+  });
+  await ok('全部失败回离线缓存（stale 标注），成功写缓存与优选线路', async () => {
+    const now = Date.now();
+    const cache = { latest: '1.2.4', tag: 'v3.9.4', url: MANIFEST.releaseUrl,
+      source: 'jsdelivr', at: now - 3600000, pref: { host: 'jsdelivr', ms: 120, at: now - 3600000 } };
+    const r = await updates.checkForUpdate('1.2.2', Object.assign({
+      fetchJson: async () => { throw new Error('offline'); },
+      readCache: () => cache, now
+    }, FAST));
+    assert.strictEqual(r.stale, true);
+    assert.strictEqual(r.latest, '1.2.4');
+    assert.strictEqual(r.hasUpdate, true);
+    let written = null;
+    const r2 = await updates.checkForUpdate('1.2.2', Object.assign({
+      fetchJson: fakeFetch({ 'cdn.jsdelivr.net': MANIFEST }, []),
+      readCache: () => null, writeCache: (c) => { written = c; }
+    }, FAST));
+    assert.strictEqual(r2.stale, false);
+    assert.strictEqual(written.latest, '1.2.4');
+    assert.strictEqual(written.pref.host, 'jsdelivr');
+  });
+  await ok('过期缓存不回退（防陈旧误报）', async () => {
+    const now = Date.now();
+    await assert.rejects(updates.checkForUpdate('1.2.2', Object.assign({
+      fetchJson: async () => { throw new Error('offline'); },
+      readCache: () => ({ latest: '9.9.9', at: now - 8 * 24 * 3600000 }), now
+    }, FAST)), /update check failed/);
   });
 
   console.log('\nupdates-test: ' + passed + ' passed');

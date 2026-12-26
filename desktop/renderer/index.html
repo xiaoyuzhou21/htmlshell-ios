@@ -86,6 +86,12 @@
     </div>
 
     <button id="btn-catalog" class="btn btn-glass lan-entry">⭐ <span data-i18n="catalog">星坞精选</span></button>
+    <nav class="repo-links" aria-label="官方仓库与安装" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
+      <button class="btn btn-glass btn-sm" data-github="repo" data-i18n="githubRepo">主仓库 GitHub</button>
+      <button class="btn btn-glass btn-sm" data-github="games" data-i18n="gamesRepo">精选仓库</button>
+      <button class="btn btn-glass btn-sm" data-github="install" data-i18n="installPage">安装页</button>
+      <button class="btn btn-glass btn-sm" data-github="mirror" data-i18n="mirrorLink">国内镜像</button>
+    </nav>
     <button id="btn-devpush" class="btn btn-glass lan-entry"><span data-i18n="sendToPhone">发送到手机</span></button>
     <button id="btn-lan" class="btn btn-glass lan-entry">
       <span class="lan-dot" id="lan-dot"></span><span data-i18n="lan">局域网联机</span>
@@ -231,9 +237,12 @@
       <small data-i18n="autoUpdateCheckHint">只查 GitHub 公开 Release，不上传任何数据；可随时关闭</small></span>
     </label>
     <div class="github-links">
-      <button class="btn" data-github="repo" data-i18n="githubRepo">GitHub 仓库</button>
+      <button class="btn" data-github="repo" data-i18n="githubRepo">主仓库 GitHub</button>
       <button class="btn" data-github="releases" data-i18n="githubReleases">发布页 Releases</button>
       <button class="btn" data-github="issues" data-i18n="githubIssues">反馈 Issues</button>
+      <button class="btn" data-github="games" data-i18n="gamesRepo">精选仓库</button>
+      <button class="btn" data-github="install" data-i18n="installPage">安装页</button>
+      <button class="btn" data-github="mirror" data-i18n="mirrorLink">国内镜像（打不开 GitHub 时）</button>
       <button class="btn" data-github="source" data-i18n="githubSource">源码下载（安装源）</button>
       <button class="btn" id="btn-check-update" data-i18n="checkUpdate">检查更新</button>
       <button class="btn" id="btn-skill-center" data-i18n="skillCenter">Skill 中心</button>

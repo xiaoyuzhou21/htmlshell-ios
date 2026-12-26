@@ -362,6 +362,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // check always reports what it found (see UpdateCheck).
     private static final String KEY_IGNORED_UPDATE_VERSION =
             "ignored_update_version";
+    // 国内便利：优选镜像线路 + 更新检查离线缓存（首启竞速测速）
+    private static final String KEY_NET_PREF_HOST = "net_pref_host";
+    private static final String KEY_NET_PREF_MS = "net_pref_ms";
+    private static final String KEY_NET_PREF_AT = "net_pref_at";
+    private static final String KEY_UPDATE_CACHE_LATEST =
+            "update_cache_latest";
+    private static final String KEY_UPDATE_CACHE_TAG =
+            "update_cache_tag";
+    private static final String KEY_UPDATE_CACHE_URL =
+            "update_cache_url";
+    private static final String KEY_UPDATE_CACHE_AT =
+            "update_cache_at";
     private boolean updateCheckInFlight = false;
     /** A manual check tapped while the silent one is still in
      *  flight upgrades that result to manual feedback. */
@@ -2457,6 +2469,40 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 getString(R.string.catalog_title));
         catalogBtn.setOnClickListener(v -> showCatalog());
         col.addView(catalogBtn, matchWrap(0, 0, 0, dp(12)));
+
+        // 官方仓库链接（首页可见，不藏设置里）：主仓库/精选仓库/
+        // 安装页/国内镜像，系统浏览器打开。
+        TextView repoTitle = text(getString(R.string.repo_links_title),
+                13, ink2());
+        repoTitle.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        col.addView(repoTitle, matchWrap(dp(4), dp(4), 0, dp(8)));
+        LinearLayout repoRow1 = new LinearLayout(this);
+        repoRow1.setOrientation(LinearLayout.HORIZONTAL);
+        Button repoBtn = bigButton("⌂  "
+                + getString(R.string.link_github_repo), false);
+        repoBtn.setOnClickListener(v ->
+                openExternalUrl(UpdateCheck.REPO_URL));
+        repoRow1.addView(repoBtn, gridLp(false));
+        Button gamesBtn = bigButton("⭐  "
+                + getString(R.string.link_games_repo), false);
+        gamesBtn.setOnClickListener(v ->
+                openExternalUrl(UpdateCheck.GAMES_REPO_URL));
+        repoRow1.addView(gamesBtn, gridLp(true));
+        col.addView(repoRow1, matchWrap(0, 0, 0, dp(12)));
+        LinearLayout repoRow2 = new LinearLayout(this);
+        repoRow2.setOrientation(LinearLayout.HORIZONTAL);
+        Button installBtn = bigButton("⬇  "
+                + getString(R.string.link_install_page), false);
+        installBtn.setOnClickListener(v ->
+                openExternalUrl(UpdateCheck.INSTALL_PAGE_URL));
+        repoRow2.addView(installBtn, gridLp(false));
+        Button mirrorBtn = bigButton("◎  "
+                + getString(R.string.link_mirror_repo_short), false);
+        mirrorBtn.setOnClickListener(v ->
+                openExternalUrl(UpdateCheck.MIRROR_README_URL));
+        repoRow2.addView(mirrorBtn, gridLp(true));
+        col.addView(repoRow2, matchWrap(0, 0, 0, dp(12)));
 
         // 1.5 experimental LAN multiplayer entry (also in Settings).
         Button lanBtn = bigButton("◎  "
@@ -4644,7 +4690,148 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void importFromUrl(final String url,
                                final String expectedSha256,
                                final long expectedSize) {
-        beginStagedImport("url " + url, () -> {
+        beginStagedImport("url " + url, () ->
+                downloadStagedWithMirrors(url, expectedSha256,
+                        expectedSize));
+    }
+
+    /**
+     * 国内便利包下载：已下载包按 sha256 离线缓存（命中复验大小+
+     * 哈希，断网可重装；缓存被改过删掉重下）；未命中按镜像优先
+     * 候选逐条下载（目录页已多源竞速选过线路，原生二次下载失败
+     * 自动切换备用镜像），整轮失败弱网退避重试一轮。哈希/大小
+     * 不符的镜像跳过换下一条，全部不符才按校验失败拒绝——镜像
+     * 只送达，可信靠深链 pin 的 sha256+size，不回退。
+     */
+    private StagedImport downloadStagedWithMirrors(
+            String url, String expectedSha256, long expectedSize)
+            throws Exception {
+        boolean pinned = expectedSha256 != null
+                && expectedSha256.matches("[0-9a-fA-F]{64}");
+        File cacheFile = null;
+        if (pinned) {
+            File dir = new File(getCacheDir(), "catalog-cache");
+            cacheFile = new File(dir,
+                    expectedSha256.toLowerCase(Locale.ROOT)
+                            + ".stardock");
+            if (cacheFile.isFile()) {
+                boolean ok = (expectedSize <= 0
+                        || cacheFile.length() == expectedSize)
+                        && expectedSha256.equalsIgnoreCase(
+                                sha256Hex(cacheFile));
+                if (ok) {
+                    cacheFile.setLastModified(
+                            System.currentTimeMillis());
+                    StagedImport staged = new StagedImport();
+                    try (InputStream in =
+                                 new FileInputStream(cacheFile)) {
+                        staged.file = copyToImportTemp(in);
+                    }
+                    String name = Uri.parse(url)
+                            .getLastPathSegment();
+                    staged.displayName = name == null ? "" : name;
+                    staged.stardock = QuickConnect
+                            .isStardockFileName(staged.displayName);
+                    staged.archive = true;
+                    log("catalog package cache hit (offline)");
+                    return staged;
+                }
+                //noinspection ResultOfMethodCallIgnored
+                cacheFile.delete();
+            }
+        }
+        String[] candidates = UpdateCheck.mirrorCandidates(url);
+        // 优选线路（首启测速记忆）排最前
+        String prefHost = prefString(KEY_NET_PREF_HOST, null);
+        long prefAt = prefs.getLong(KEY_NET_PREF_AT, 0);
+        if (prefHost != null && System.currentTimeMillis() - prefAt
+                <= UpdateCheck.NET_PREF_TTL_MS) {
+            for (int i = 1; i < candidates.length; i++) {
+                if (UpdateCheck.hostIdOf(candidates[i])
+                        .equals(prefHost)) {
+                    String hit = candidates[i];
+                    System.arraycopy(candidates, 0, candidates, 1, i);
+                    candidates[0] = hit;
+                    break;
+                }
+            }
+        }
+        Exception last = null;
+        boolean sawMismatch = false;
+        for (int round = 0; round < 2; round++) {
+            for (String candidate : candidates) {
+                try {
+                    StagedImport staged = downloadStagedOnce(
+                            candidate, expectedSha256, expectedSize);
+                    if (cacheFile != null) {
+                        storeCatalogCache(cacheFile, staged.file);
+                    }
+                    return staged;
+                } catch (Exception e) {
+                    last = e;
+                    String msg = String.valueOf(e.getMessage());
+                    if (msg.contains("SHA256")
+                            || msg.contains("大小与深链")) {
+                        sawMismatch = true;
+                    }
+                    log("package download route failed "
+                            + UpdateCheck.hostIdOf(candidate)
+                            + " round " + round + ": " + msg);
+                }
+            }
+            if (round == 0 && candidates.length > 0) {
+                try {
+                    Thread.sleep(UpdateCheck.retryDelayMs(0));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        if (sawMismatch && last != null) throw last;
+        throw new Exception(getString(
+                R.string.download_mirror_failed));
+    }
+
+    /** Verified package into the offline cache; prune to
+     *  20 files / 256MB, oldest first. Best-effort. */
+    private void storeCatalogCache(File cacheFile, File staged) {
+        try {
+            File dir = cacheFile.getParentFile();
+            if (dir != null && !dir.isDirectory()) dir.mkdirs();
+            File tmp = new File(dir, cacheFile.getName() + ".tmp");
+            try (InputStream in = new FileInputStream(staged);
+                 OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            }
+            if (!tmp.renameTo(cacheFile)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                return;
+            }
+            File[] files = dir.listFiles((d, name) ->
+                    name.matches("[0-9a-f]{64}\\.stardock"));
+            if (files == null) return;
+            java.util.Arrays.sort(files, (a, b) ->
+                    Long.compare(b.lastModified(), a.lastModified()));
+            long total = 0;
+            for (int i = 0; i < files.length; i++) {
+                total += files[i].length();
+                if (i >= 20 || total > 256L * 1024 * 1024) {
+                    //noinspection ResultOfMethodCallIgnored
+                    files[i].delete();
+                }
+            }
+        } catch (Exception e) {
+            log("catalog cache store failed " + e);
+        }
+    }
+
+    private StagedImport downloadStagedOnce(
+            final String url, final String expectedSha256,
+            final long expectedSize) throws Exception {
             String current = url;
             HttpURLConnection conn = null;
             try {
@@ -4753,7 +4940,6 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 activeImportConn = null;
                 if (conn != null) conn.disconnect();
             }
-        });
     }
 
     /** Streaming SHA-256 hex of a staged download. */
@@ -9034,6 +9220,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 R.string.link_github_repo_desc,
                 () -> openExternalUrl(UpdateCheck.REPO_URL)),
                 matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("↗", R.string.link_games_repo,
+                R.string.link_games_repo_desc,
+                () -> openExternalUrl(UpdateCheck.GAMES_REPO_URL)),
+                matchWrap(0, 0, 0, dp(8)));
+        col.addView(aboutLinkRow("↗", R.string.link_mirror_repo,
+                R.string.link_mirror_repo_desc,
+                () -> openExternalUrl(UpdateCheck.MIRROR_README_URL)),
+                matchWrap(0, 0, 0, dp(8)));
         col.addView(aboutLinkRow("↗", R.string.link_latest_release,
                 R.string.link_latest_release_desc,
                 () -> openExternalUrl(UpdateCheck.RELEASES_LATEST_URL)),
@@ -9173,22 +9367,19 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // ------------------------------------- 1.5.1 update self-check
 
     /**
-     * Check for a newer Android build, walking the fallback
-     * chain in UpdateCheck.UPDATE_SOURCE_URLS: GitHub API first,
-     * then the version.json mirrors (jsDelivr, then raw) for
-     * networks where api.github.com is unreachable. A source
-     * that fails to fetch or yields no Android version falls
-     * through to the next; the check only fails when every
-     * source fails. Manual (About → 检查更新） always reports
-     * back: new version dialog, 已是最新， unknown-version
-     * pointer to the Release page, or a failure toast. Silent
-     * (startup) only ever shows the new-version dialog —
-     * offline, unknown and up-to-date are all quiet, so no
-     * network never turns into a false "update available" (or
-     * a failure nag). The repo tag (v3.x) is never compared
-     * against the Android version; UpdateCheck reads the
-     * Android version from the release asset name / notes, or
-     * version.json's "android" field, instead.
+     * Check for a newer Android build, mirror-first racing:
+     * version.json mirrors (jsDelivr nodes, Statically) launch
+     * first, raw and the GitHub API staggered behind; failures
+     * switch routes immediately, the highest version seen in
+     * the grace window wins (CDN lag must not hide an update),
+     * a failed round retries once after backoff （弱网）, and a
+     * total failure falls back to the last successful result
+     * (7 days, marked stale). First launch doubles as the
+     * route probe: the fastest mirror is remembered and tried
+     * first next time. Manual always reports back in Chinese;
+     * silent only ever shows the new-version dialog. The repo
+     * tag (v3.x) is never compared against the Android
+     * version — only the asset name / version.json "android".
      */
     private void checkForUpdate(final boolean manual) {
         if (updateCheckInFlight) {
@@ -9212,35 +9403,81 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             String sourceUsed = null;
             String error = null;
             boolean fetchedAny = false;
-            for (String url : UpdateCheck.UPDATE_SOURCE_URLS) {
-                try {
-                    String body = fetchUpdateSource(url, current);
-                    fetchedAny = true;
-                    UpdateCheck.UpdateInfo parsed =
-                            UpdateCheck.parseUpdateSource(url, body);
-                    if (parsed != null
-                            && parsed.androidVersion != null) {
-                        info = parsed;
-                        sourceUsed = url;
+            boolean stale = false;
+            for (int round = 0; round < 2 && info == null
+                    || (round < 2 && info != null
+                            && info.androidVersion == null
+                            && !fetchedAny); round++) {
+                if (round > 0) {
+                    try {
+                        Thread.sleep(UpdateCheck.retryDelayMs(0));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
                         break;
                     }
-                    // Fetched but no Android version in it: keep
-                    // the first such answer (its release-page
-                    // pointer serves the manual "unknown" dialog
-                    // if nothing better turns up) and fall
-                    // through to the next source.
-                    if (info == null) info = parsed;
-                    log("update check source gave no android"
-                            + " version " + url);
-                } catch (Exception e) {
-                    error = url + " " + e;
-                    log("update check source failed " + error);
+                }
+                Object[] raced = raceUpdateSources(current);
+                UpdateCheck.UpdateInfo best =
+                        (UpdateCheck.UpdateInfo) raced[0];
+                UpdateCheck.UpdateInfo reachable =
+                        (UpdateCheck.UpdateInfo) raced[1];
+                if (best != null) {
+                    info = best;
+                    sourceUsed = (String) raced[2];
+                    fetchedAny = true;
+                    long ms = (Long) raced[3];
+                    long now = System.currentTimeMillis();
+                    String host = UpdateCheck.hostIdOf(sourceUsed);
+                    if (UpdateCheck.shouldRecordPref(
+                            prefString(KEY_NET_PREF_HOST, null),
+                            prefs.getLong(KEY_NET_PREF_MS, Long.MAX_VALUE),
+                            prefs.getLong(KEY_NET_PREF_AT, 0),
+                            host, ms, now)) {
+                        prefs.edit()
+                                .putString(KEY_NET_PREF_HOST, host)
+                                .putLong(KEY_NET_PREF_MS, ms)
+                                .putLong(KEY_NET_PREF_AT, now)
+                                .apply();
+                    }
+                    prefs.edit()
+                            .putString(KEY_UPDATE_CACHE_LATEST,
+                                    best.androidVersion)
+                            .putString(KEY_UPDATE_CACHE_TAG, best.tag)
+                            .putString(KEY_UPDATE_CACHE_URL,
+                                    best.releaseUrl)
+                            .putLong(KEY_UPDATE_CACHE_AT, now)
+                            .apply();
+                    break;
+                }
+                if (reachable != null) {
+                    fetchedAny = true;
+                    if (info == null) info = reachable;
+                }
+                error = (String) raced[4];
+            }
+            if (!fetchedAny) {
+                // Offline fallback: last successful check within
+                // 7 days, clearly marked stale to the UI.
+                long at = prefs.getLong(KEY_UPDATE_CACHE_AT, 0);
+                String cachedLatest = prefString(
+                        KEY_UPDATE_CACHE_LATEST, null);
+                if (cachedLatest != null
+                        && System.currentTimeMillis() - at
+                                <= UpdateCheck.NET_PREF_TTL_MS) {
+                    info = new UpdateCheck.UpdateInfo(cachedLatest,
+                            prefString(KEY_UPDATE_CACHE_URL,
+                                    UpdateCheck.RELEASES_LATEST_URL),
+                            prefString(KEY_UPDATE_CACHE_TAG, null));
+                    fetchedAny = true;
+                    stale = true;
+                    sourceUsed = "cache";
                 }
             }
             final UpdateCheck.UpdateInfo resultInfo = info;
             final String resultSource = sourceUsed;
             final String resultError = error;
             final boolean resultFetchedAny = fetchedAny;
+            final boolean resultStale = stale;
             runOnUiThread(() -> {
                 updateCheckInFlight = false;
                 boolean effectiveManual = manual
@@ -9249,11 +9486,127 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (destroyed || isFinishing()) return;
                 onUpdateCheckResult(effectiveManual, current,
                         resultInfo, resultSource,
-                        resultFetchedAny, resultError);
+                        resultFetchedAny, resultError, resultStale);
             });
         }, "stardock-update-check");
         thread.setDaemon(true);
         thread.start();
+    }
+
+    /**
+     * One racing round: mirror-first sources launch staggered
+     * (700ms apart, failure launches the next immediately);
+     * after the first determinate version, a 1200ms grace
+     * window collects slower routes and the highest version
+     * wins. Returns {best, reachableFallback, sourceUrl,
+     * bestMs, lastError}.
+     */
+    private Object[] raceUpdateSources(String current) {
+        String[] sources = UpdateCheck.orderedSources(
+                prefString(KEY_NET_PREF_HOST, null),
+                prefs.getLong(KEY_NET_PREF_AT, 0),
+                System.currentTimeMillis());
+        final List<UpdateCheck.UpdateInfo> results =
+                Collections.synchronizedList(new ArrayList<>());
+        final Map<UpdateCheck.UpdateInfo, String> sourceOf =
+                Collections.synchronizedMap(new HashMap<>());
+        final Map<UpdateCheck.UpdateInfo, Long> msOf =
+                Collections.synchronizedMap(new HashMap<>());
+        final String[] lastError = {null};
+        final int[] launched = {0};
+        final int[] finished = {0};
+        final long[] firstBestAt = {0};
+        Object lock = new Object();
+        for (int i = 0; i < sources.length; i++) {
+            final String url = sources[i];
+            final int index = i;
+            Thread t = new Thread(() -> {
+                // Stagger: later routes only launch if earlier
+                // ones have not already produced a version, or
+                // after their stagger delay (hedged request).
+                synchronized (lock) {
+                    long deadline = System.currentTimeMillis()
+                            + index * 700L;
+                    while (System.currentTimeMillis() < deadline
+                            && firstBestAt[0] == 0
+                            && finished[0] < index) {
+                        try {
+                            lock.wait(Math.max(1,
+                                    deadline - System
+                                            .currentTimeMillis()));
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (firstBestAt[0] != 0
+                            && System.currentTimeMillis()
+                                    - firstBestAt[0] > 1200) {
+                        finished[0]++;
+                        lock.notifyAll();
+                        return;
+                    }
+                    launched[0]++;
+                }
+                long started = System.currentTimeMillis();
+                try {
+                    String body = fetchUpdateSource(url, current);
+                    UpdateCheck.UpdateInfo parsed =
+                            UpdateCheck.parseUpdateSource(url, body);
+                    if (parsed != null) {
+                        results.add(parsed);
+                        sourceOf.put(parsed, url);
+                        msOf.put(parsed, System.currentTimeMillis()
+                                - started);
+                        synchronized (lock) {
+                            if (parsed.androidVersion != null
+                                    && firstBestAt[0] == 0) {
+                                firstBestAt[0] = System
+                                        .currentTimeMillis();
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    synchronized (lock) {
+                        lastError[0] = url + " " + e;
+                    }
+                    log("update check route failed "
+                            + UpdateCheck.hostIdOf(url) + " " + e);
+                } finally {
+                    synchronized (lock) {
+                        finished[0]++;
+                        lock.notifyAll();
+                    }
+                }
+            }, "stardock-update-route-" + i);
+            t.setDaemon(true);
+            t.start();
+        }
+        synchronized (lock) {
+            long hardDeadline = System.currentTimeMillis() + 20000;
+            while (finished[0] < sources.length) {
+                long now = System.currentTimeMillis();
+                if (firstBestAt[0] != 0
+                        && now - firstBestAt[0] >= 1200) break;
+                if (now >= hardDeadline) break;
+                try {
+                    lock.wait(100);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+        }
+        UpdateCheck.UpdateInfo best = UpdateCheck.pickBest(results);
+        UpdateCheck.UpdateInfo reachable = null;
+        for (UpdateCheck.UpdateInfo r : results) {
+            if (reachable == null) reachable = r;
+        }
+        String sourceUsed = best == null ? null : sourceOf.get(best);
+        long bestMs = best == null || msOf.get(best) == null
+                ? 0 : msOf.get(best);
+        return new Object[]{best, reachable, sourceUsed, bestMs,
+                lastError[0]};
     }
 
     /** One update source's body, 8s timeouts, capped at 512KB
@@ -9299,7 +9652,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                      UpdateCheck.UpdateInfo info,
                                      String sourceUsed,
                                      boolean fetchedAny,
-                                     String error) {
+                                     String error, boolean stale) {
         if (!fetchedAny) {
             // Every source failed (offline, blocked, HTTP
             // errors). Silent stays silent — no network is not
@@ -9341,7 +9694,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             showUpdateDialog(current, latest, info.releaseUrl);
         } else if (manual) {
             Toast.makeText(this,
-                    getString(R.string.update_up_to_date, current),
+                    getString(stale
+                            ? R.string.update_up_to_date_stale
+                            : R.string.update_up_to_date, current),
                     Toast.LENGTH_LONG).show();
         }
     }
@@ -15647,6 +16002,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (u.startsWith("stardock://")) {
                     if (holder[0] != null) holder[0].dismiss();
                     handleDeepLinkText(u);
+                    return true;
+                }
+                if (u.startsWith("https://") || u.startsWith("http://")) {
+                    // 官方链接（主仓库/精选仓库/安装页/镜像）走
+                    // 系统浏览器，不在目录页内嵌打开顶掉目录。
+                    openExternalUrl(u);
                     return true;
                 }
                 return false;

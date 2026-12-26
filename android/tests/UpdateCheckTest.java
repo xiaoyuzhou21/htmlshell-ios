@@ -55,6 +55,13 @@ public class UpdateCheckTest {
         checkEq(UpdateCheck.APPS_JSON_URL,
                 "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json",
                 "apps.json url");
+        checkEq(UpdateCheck.GAMES_REPO_URL,
+                "https://github.com/xiaoyuzhou21/stardock-games",
+                "games repo url");
+        checkEq(UpdateCheck.MIRROR_README_URL,
+                "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/"
+                        + "htmlshell-ios@main/README.md",
+                "mirror readme url");
         checkEq(UpdateCheck.INSTALL_PAGE_URL,
                 "https://xiaoyuzhou21.github.io/htmlshell-ios/",
                 "install page url");
@@ -67,18 +74,54 @@ public class UpdateCheckTest {
         checkEq(UpdateCheck.VERSION_JSON_RAW_URL,
                 "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json",
                 "version.json raw url");
-        // Fallback chain order: API, then jsDelivr, then raw.
-        check(UpdateCheck.UPDATE_SOURCE_URLS.length == 3,
-                "three update sources");
+        // Mirror-first race order: jsDelivr nodes, Statically,
+        // raw, GitHub API last (mainland-friendly).
+        check(UpdateCheck.UPDATE_SOURCE_URLS.length == 6,
+                "six update sources");
         checkEq(UpdateCheck.UPDATE_SOURCE_URLS[0],
-                UpdateCheck.LATEST_RELEASE_API_URL,
-                "source 1 is github api");
-        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[1],
                 UpdateCheck.VERSION_JSON_JSDELIVR_URL,
-                "source 2 is jsdelivr mirror");
-        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[2],
-                UpdateCheck.VERSION_JSON_RAW_URL,
-                "source 3 is raw mirror");
+                "source 1 is jsdelivr mirror");
+        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[5],
+                UpdateCheck.LATEST_RELEASE_API_URL,
+                "github api last");
+        // Preferred route first; expired pref ignored.
+        long now = System.currentTimeMillis();
+        checkEq(UpdateCheck.orderedSources("statically", now, now)[0],
+                UpdateCheck.VERSION_JSON_STATICALLY_URL,
+                "preferred route first");
+        checkEq(UpdateCheck.orderedSources("statically",
+                        now - UpdateCheck.NET_PREF_TTL_MS - 1, now)[0],
+                UpdateCheck.VERSION_JSON_JSDELIVR_URL,
+                "expired pref ignored");
+        check(UpdateCheck.shouldRecordPref(null, 0, 0, "jsdelivr",
+                300, now), "first probe records pref");
+        check(!UpdateCheck.shouldRecordPref("jsdelivr", 300, now,
+                "raw", 250, now), "slightly faster does not flap");
+        check(UpdateCheck.shouldRecordPref("jsdelivr", 300, now,
+                "raw", 100, now), "clearly faster switches pref");
+        check(UpdateCheck.retryDelayMs(2)
+                > UpdateCheck.retryDelayMs(0), "retry backoff grows");
+        // Race winner is the highest version (CDN lag safe).
+        java.util.List<UpdateCheck.UpdateInfo> race =
+                java.util.Arrays.asList(
+                        new UpdateCheck.UpdateInfo("1.2.3", "u", "t"),
+                        new UpdateCheck.UpdateInfo(null, "u", "t"),
+                        new UpdateCheck.UpdateInfo("1.2.4", "u", "t"));
+        checkEq(UpdateCheck.pickBest(race).androidVersion, "1.2.4",
+                "pickBest highest version");
+        // Official package mirror candidates, mirror-first.
+        String[] cand = UpdateCheck.mirrorCandidates(
+                "https://raw.githubusercontent.com/xiaoyuzhou21/"
+                        + "stardock-games/main/packages/a.stardock");
+        check(cand.length == 5
+                        && cand[0].startsWith(
+                                "https://cdn.jsdelivr.net/")
+                        && cand[4].startsWith(
+                                "https://raw.githubusercontent.com/"),
+                "mirror candidates mirror-first");
+        check(UpdateCheck.mirrorCandidates(
+                        "https://example.com/a.stardock").length == 1,
+                "third-party url not mirrored");
 
         // Version parsing / comparison.
         check(UpdateCheck.parseVersion("1.5.1") != null, "parse 1.5.1");

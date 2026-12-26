@@ -1,27 +1,34 @@
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
 // PolyForm Noncommercial License 1.0.0 — personal use free, commercial use requires the author's written permission.
 'use strict';
-/* updates.js — 更新自检（零依赖，带镜像兜底）
- * 兜底链依次尝试，任一拿到可用的电脑版版本号即停：
- *   ① GitHub API 最新 Release，从桌面安装包资产名提取版本号
- *   ② jsDelivr 镜像仓库根 version.json，解析 desktop 字段
- *   ③ raw.githubusercontent.com 同路径 version.json
- * 全部失败才抛错（调用方据此提示检查失败）；无网时 hasUpdate 恒为
- * false，绝不误报有更新。只访问公开接口，不带任何令牌。 */
+/* updates.js — 更新自检（镜像优先 + 多源竞速 + 弱网重试 + 离线缓存）
+ * 国内直连 api.github.com 常慢/不通：先发 jsDelivr 镜像 version.json，
+ * 慢了自动叠加备用镜像/源站/API 竞速，首个可用结果后留短暂宽限
+ * 收集其余线路、取最高版本（防 CDN 缓存滞后漏报）。整轮失败退避
+ * 重试一轮；仍失败且有上次成功缓存（7 天内）时回缓存并标 stale，
+ * 调用方据此中文提示「显示上次检查结果」。无缓存才抛错。
+ * 只访问公开接口，不带任何令牌；hasUpdate 绝不凭空误报。 */
 const https = require('https');
+const netCore = require('./net-core.js');
 
 const REPO = 'xiaoyuzhou21/htmlshell-ios';
 const LINKS = {
   repo: 'https://github.com/' + REPO,
   releases: 'https://github.com/' + REPO + '/releases',
   issues: 'https://github.com/' + REPO + '/issues',
-  source: 'https://github.com/' + REPO + '/archive/refs/heads/main.zip'
+  source: 'https://github.com/' + REPO + '/archive/refs/heads/main.zip',
+  games: 'https://github.com/xiaoyuzhou21/stardock-games',
+  install: 'https://xiaoyuzhou21.github.io/htmlshell-ios/',
+  mirror: 'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/README.md'
 };
 /* version.json 格式：{"tag":"v3.9.4","ios":"3.9.4","android":"1.7.4","desktop":"1.2.4","releaseUrl":"..."} */
 const UPDATE_SOURCES = [
-  { id: 'github-api', url: 'https://api.github.com/repos/' + REPO + '/releases/latest' },
   { id: 'jsdelivr', url: 'https://cdn.jsdelivr.net/gh/' + REPO + '@main/version.json' },
-  { id: 'raw', url: 'https://raw.githubusercontent.com/' + REPO + '/main/version.json' }
+  { id: 'jsdelivr-fastly', url: 'https://fastly.jsdelivr.net/gh/' + REPO + '@main/version.json' },
+  { id: 'jsdelivr-gcore', url: 'https://gcore.jsdelivr.net/gh/' + REPO + '@main/version.json' },
+  { id: 'statically', url: 'https://cdn.statically.io/gh/' + REPO + '/main/version.json' },
+  { id: 'raw', url: 'https://raw.githubusercontent.com/' + REPO + '/main/version.json' },
+  { id: 'github-api', url: 'https://api.github.com/repos/' + REPO + '/releases/latest' }
 ];
 
 function parseVersion(v) {
@@ -112,39 +119,128 @@ function fetchJson(url, timeoutMs, redirectsLeft, getImpl) {
 }
 /* 兼容旧测试/调用面：只问 GitHub API 最新 Release。 */
 function fetchLatestRelease(timeoutMs, getImpl) {
-  return fetchJson(UPDATE_SOURCES[0].url, timeoutMs, 3,
+  return fetchJson(UPDATE_SOURCES[UPDATE_SOURCES.length - 1].url, timeoutMs, 3,
     getImpl ? (url, opts, cb) => getImpl(opts, cb) : null);
 }
-/* 依次尝试兜底链：拿到可用桌面版本号即返回；某源可达但无桌面版本信息
- * （如纯移动端 Release 无桌面资产）则继续问下一源，全都问不到时回退到
- * 该可达结果（latest=null、不误报）；全部不可达/不可用才抛错。
- * opts.fetchJson / opts.timeoutMs 仅供测试注入。 */
+/* 竞速一轮：镜像优先 hedged 发出（staggerMs 间隔叠加），某源失败
+ * 立即补发下一源；首个拿到桌面版本后 graceMs 内继续收集，取最高
+ * 版本（镜像 CDN 缓存可能滞后，源站/API 的更新答案不能被漏掉）。
+ * 可达但无桌面版本的结果只作兜底（不误报）。全失败抛聚合错误。 */
+function raceUpdateRound(currentVersion, fetch, opts) {
+  const staggerMs = opts.staggerMs == null ? 700 : opts.staggerMs;
+  const graceMs = opts.graceMs == null ? 1200 : opts.graceMs;
+  const pref = opts.pref || null;
+  const ordered = netCore.orderByPref(UPDATE_SOURCES.map((x) => x.url), pref, opts.now)
+    .map((url) => UPDATE_SOURCES.find((x) => x.url === url));
+  return new Promise((resolve, reject) => {
+    let next = 0, settled = false, inFlight = 0;
+    let best = null, reachableFallback = null, graceTimer = null, staggerTimer = null;
+    const errors = [];
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (graceTimer) clearTimeout(graceTimer);
+      if (staggerTimer) clearTimeout(staggerTimer);
+      if (best) return resolve(best);
+      if (reachableFallback) return resolve(reachableFallback);
+      const err = new Error('update check failed (' + errors.join('; ') + ')');
+      err.errors = errors;
+      err.friendly = netCore.friendlyNetError('update');
+      reject(err);
+    };
+    const maybeFinish = () => {
+      if (settled) return;
+      if (best && graceMs === 0) return finish();
+      if (best && next >= ordered.length && inFlight === 0) return finish();
+      if (!best && next >= ordered.length && inFlight === 0) return finish();
+    };
+    const launch = () => {
+      if (settled || next >= ordered.length) return;
+      const source = ordered[next++];
+      inFlight++;
+      const started = Date.now();
+      Promise.resolve().then(() => fetch(source.url)).then((data) => {
+        inFlight--;
+        const result = source.id === 'github-api'
+          ? evaluateUpdate(currentVersion, data)
+          : evaluateManifest(currentVersion, data);
+        result.source = source.id;
+        result.ms = Date.now() - started;
+        if (result.latest) {
+          if (!best || compareVersions(result.latest, best.latest) > 0) best = result;
+          if (!graceTimer && graceMs > 0) {
+            graceTimer = setTimeout(finish, graceMs);
+          }
+        } else {
+          if (!reachableFallback) reachableFallback = result;
+          errors.push(source.id + ': no desktop version');
+          if (!best && next < ordered.length) launch();
+        }
+        maybeFinish();
+      }, (e) => {
+        inFlight--;
+        errors.push(source.id + ': ' + String((e && e.message) || e));
+        if (!best && next < ordered.length) launch(); // 失败自动切换
+        maybeFinish();
+      });
+      if (staggerTimer) clearTimeout(staggerTimer);
+      if (next < ordered.length && staggerMs > 0) {
+        staggerTimer = setTimeout(launch, staggerMs);
+      }
+    };
+    launch();
+  });
+}
+/* opts: {fetchJson, timeoutMs, staggerMs, graceMs, rounds, sleep,
+ * pref（优选线路）, readCache/writeCache（离线缓存与线路记忆落盘）}。
+ * 成功写缓存 {latest,tag,url,source,at,pref}；失败回 7 天内缓存
+ * （stale:true），无缓存抛错（err.friendly 为中文友好提示）。 */
 async function checkForUpdateOnce(currentVersion, opts) {
   if (typeof opts === 'function') {
-    // 旧调用面：注入的 fetch 直接返回 Release JSON，只问一次。
     return evaluateUpdate(currentVersion, await opts());
   }
-  const fetch = (opts && opts.fetchJson) || ((url) => fetchJson(url, opts && opts.timeoutMs));
-  const errors = [];
-  let reachableFallback = null;
-  for (const source of UPDATE_SOURCES) {
-    let result;
+  const o = opts || {};
+  const fetch = o.fetchJson || ((url) => fetchJson(url, o.timeoutMs));
+  let cache = null;
+  try { cache = o.readCache ? await o.readCache() : null; } catch (e) {}
+  const raceOpts = Object.assign({}, o, { pref: o.pref || (cache && cache.pref) || null });
+  const rounds = o.rounds == null ? 2 : o.rounds;
+  const sleep = o.sleep || ((ms) => new Promise((r) => setTimeout(r, ms)));
+  let lastErr = null;
+  for (let round = 0; round < rounds; round++) {
     try {
-      const data = await fetch(source.url);
-      result = source.id === 'github-api'
-        ? evaluateUpdate(currentVersion, data)
-        : evaluateManifest(currentVersion, data);
+      const result = await raceUpdateRound(currentVersion, fetch, raceOpts);
+      result.checkedAt = (o.now || Date.now());
+      result.stale = false;
+      if (result.latest && o.writeCache) {
+        const pref = netCore.shouldRecordPref(raceOpts.pref, result.source, result.ms, result.checkedAt)
+          ? { host: result.source, ms: result.ms, at: result.checkedAt }
+          : raceOpts.pref;
+        try {
+          await o.writeCache({
+            latest: result.latest, tag: result.tag, url: result.url,
+            source: result.source, at: result.checkedAt, pref: pref || null
+          });
+        } catch (e) {}
+      }
+      return result;
     } catch (e) {
-      errors.push(source.id + ': ' + String((e && e.message) || e));
-      continue;
+      lastErr = e;
+      if (round + 1 < rounds) await sleep(netCore.retryDelayMs(round, o.rand));
     }
-    result.source = source.id;
-    if (result.latest) return result;
-    if (!reachableFallback) reachableFallback = result;
-    errors.push(source.id + ': no desktop version');
   }
-  if (reachableFallback) return reachableFallback;
-  throw new Error('update check failed (' + errors.join('; ') + ')');
+  if (cache && cache.latest && parseVersion(cache.latest)
+      && (o.now || Date.now()) - (cache.at || 0) <= netCore.PREF_TTL_MS) {
+    return {
+      current: currentVersion, latest: cache.latest, tag: cache.tag || '',
+      url: /^https:\/\/github\.com\/xiaoyuzhou21\/htmlshell-ios(\/|$)/.test(cache.url || '')
+        ? cache.url : LINKS.releases,
+      hasUpdate: compareVersions(cache.latest, currentVersion) > 0,
+      source: cache.source || 'cache', stale: true, checkedAt: cache.at,
+      friendly: '网络暂时不通，显示上次检查结果（已自动尝试多条镜像线路）。'
+    };
+  }
+  throw lastErr;
 }
 /* 单飞：并发检查共用在途请求，避免重复打限额（轮审修复保留）。 */
 let inFlight = null;

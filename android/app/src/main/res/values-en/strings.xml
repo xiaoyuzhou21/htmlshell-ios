@@ -257,7 +257,7 @@
     <string name="about_links_title">Links &amp; updates</string>
     <string name="update_check">Check for updates</string>
     <string name="update_check_desc">See whether a newer Android build is on GitHub</string>
-    <string name="link_github_repo">GitHub repository</string>
+    <string name="link_github_repo">Main repo (GitHub)</string>
     <string name="link_github_repo_desc">Source code, docs and community testing</string>
     <string name="link_latest_release">Latest release</string>
     <string name="link_latest_release_desc">Download the newest install package</string>
@@ -272,7 +272,7 @@
     <string name="link_open_failed">Could not open the link: no browser available.</string>
     <string name="update_checking">Checking for updates…</string>
     <string name="update_up_to_date">Already on the latest version (%1$s)</string>
-    <string name="update_check_failed">Update check failed — check your network and try again.</string>
+    <string name="update_check_failed">Could not reach the update server (mirror routes were tried automatically). Check your network and try again later; imported content is unaffected.</string>
     <string name="update_available_title">New version available</string>
     <string name="update_available_body">Android version %1$s is out (you have %2$s). Download it from the release page and install over this version — your data is kept.</string>
     <string name="update_download">Download</string>
@@ -539,4 +539,12 @@
     <string name="dev_source_file">file</string>
     <string name="dev_source_folder">folder</string>
     <string name="dev_source_other">import</string>
+    <string name="update_up_to_date_stale">Offline — by the last check result you are up to date (%1$s)</string>
+    <string name="download_mirror_failed">Download failed for now (mirror routes were retried automatically). Check your network and try again; cached packages can be reinstalled offline.</string>
+    <string name="repo_links_title">Official repos & install</string>
+    <string name="link_games_repo">Picks repo</string>
+    <string name="link_games_repo_desc">github.com/xiaoyuzhou21/stardock-games · StarDock Picks content</string>
+    <string name="link_mirror_repo">Mirror</string>
+    <string name="link_mirror_repo_short">Mirror</string>
+    <string name="link_mirror_repo_desc">Read the repo via a mirror if GitHub is unreachable</string>
 </resources>

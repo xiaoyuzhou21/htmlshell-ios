@@ -1879,17 +1879,18 @@
       if (manual) $('update-status').textContent = t('checkingUpdate');
       try {
         const r = await api.invoke('update:check');
-        if (!r || r.error) { if (manual) $('update-status').textContent = t('updateCheckFailed'); return; }
+        if (!r || r.error) { if (manual) $('update-status').textContent = (r && r.friendly) || t('updateCheckFailed'); return; }
+        const staleNote = r.stale ? '（' + t('updateStale') + '）' : '';
         if (r.hasUpdate) {
           pendingUpdate = r;
-          const msg = t('updateAvailable') + '：' + r.latest + '（' + t('version') + ' ' + r.current + '）';
+          const msg = t('updateAvailable') + '：' + r.latest + '（' + t('version') + ' ' + r.current + '）' + staleNote;
           if (manual) $('update-status').textContent = msg;
           if (r.latest !== state.settings.dismissedUpdateVersion) {
             $('update-banner-text').textContent = msg;
             $('update-banner').hidden = false;
           }
         } else if (manual) {
-          $('update-status').textContent = t('upToDate') + '（' + r.current + '）';
+          $('update-status').textContent = t('upToDate') + '（' + r.current + '）' + staleNote;
         }
       } catch (err) {
         if (manual) $('update-status').textContent = t('updateCheckFailed');

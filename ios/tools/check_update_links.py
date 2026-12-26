@@ -37,6 +37,8 @@ URLS = [
     'https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json',
     'https://xiaoyuzhou21.github.io/htmlshell-ios/',
     'https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest',
+    'https://github.com/xiaoyuzhou21/stardock-games',
+    'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/README.md',
 ]
 for url in URLS:
     check(f'@"{url}"' in main, f'URL constant present: {url}')
@@ -44,7 +46,9 @@ for url in URLS:
 # About rows: button titles + selector names wired, methods defined.
 for title, selector in [
         ('检查更新', 'checkUpdateTapped'),
-        ('GitHub 仓库', 'githubRepoTapped'),
+        ('主仓库 GitHub', 'githubRepoTapped'),
+        ('精选仓库（星坞精选内容）', 'gamesRepoTapped'),
+        ('国内镜像（打不开 GitHub 时）', 'mirrorRepoTapped'),
         ('最新 Release（下载）', 'latestReleaseTapped'),
         ('反馈问题（Issue）', 'githubIssuesTapped'),
         ('复制安装源地址', 'copyInstallSourceTapped'),
@@ -104,7 +108,8 @@ check('[self.shell checkForUpdateManual:YES completion:restore]' in main,
 for lang in ('zh-Hans', 'en'):
     table = (ROOT / f'{lang}.lproj' / 'Localizable.strings').read_text(
         encoding='utf-8')
-    missing = [k for k in ['检查更新', 'GitHub 仓库', '最新 Release（下载）',
+    missing = [k for k in ['检查更新', '主仓库 GitHub', '精选仓库（星坞精选内容）',
+                           '国内镜像（打不开 GitHub 时）', '最新 Release（下载）',
                            '反馈问题（Issue）', '复制安装源地址', '安装页',
                            '正在检查更新…', '已是最新版本（%@）',
                            '检查更新失败，请检查网络后重试',
@@ -171,6 +176,32 @@ check(ios_asset_version([{'name': 'StarDock-9.9.9.dmg'}]) is None,
 check(ios_asset_version([
         {'name': 'StarDock1-3.7.0-unsigned.ipa'}]) is None,
       'mirror: clone IPA does not count as main iOS asset')
+
+# 国内便利：镜像优先竞速 + 离线缓存 + 优选线路 + 包缓存
+for marker in ['fastly.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json',
+               'gcore.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json',
+               'cdn.statically.io/gh/xiaoyuzhou21/htmlshell-ios/main/version.json',
+               'startUpdateRaceRound', 'finishUpdateRaceStale',
+               'kHSNetPrefHost', 'kHSUpdateCacheCandidate',
+               'HSMirrorCandidateURLs', 'catalogCachePathForSHA256',
+               'storeCatalogCacheFromPath', 'hsImportStage']:
+    check(marker in main, f'net-convenience marker: {marker}')
+sources_seg = main[main.index('HSUpdateCheckSources(void) {'):]
+check(sources_seg.index('jsdelivr-fastly')
+      < sources_seg.index('github-api'),
+      'mirror-first: jsdelivr nodes before github-api')
+check(main.index('@"name": @"jsdelivr"')
+      < main.index('@"name": @"github-api"'),
+      'mirror-first race order in source table')
+
+guide = (ROOT / 'www/index.html').read_text(encoding='utf-8')
+catalog = (ROOT / 'www/catalog.html').read_text(encoding='utf-8')
+for name, text in [('guide home', guide), ('catalog', catalog)]:
+    for url in ['https://github.com/xiaoyuzhou21/htmlshell-ios',
+                'https://github.com/xiaoyuzhou21/stardock-games',
+                'https://xiaoyuzhou21.github.io/htmlshell-ios/',
+                'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/README.md']:
+        check(url in text, f'{name} visible link: {url}')
 
 print('\nALL UPDATE/LINK CHECKS OK' if not failures
       else f'\n{len(failures)} FAILURE(S)')

@@ -24,13 +24,15 @@ import java.util.regex.Pattern;
  * release notes. If neither is present the answer is "unknown"
  * (null) — never a guess from the tag.
  *
- * Mirror fallback: api.github.com is unreachable or rate-limited
- * for some users, so when the API yields no Android version the
- * check falls back to version.json on the repo's main branch —
- * first via the jsDelivr CDN mirror, then raw.githubusercontent.
- * version.json carries an explicit per-platform field
- * ({"tag":"v3.9.4","ios":"3.9.4","android":"1.7.4",...}); only
- * its "android" field is ever compared, never "tag" or "ios".
+ * Mirror-first racing: api.github.com is slow/unreachable for
+ * many mainland users, so version.json mirrors (jsDelivr nodes,
+ * Statically) race first, raw and the GitHub API last; the
+ * highest version seen in the grace window wins (CDN cache lag
+ * must not hide an update). version.json carries an explicit
+ * per-platform field ({"tag":"v3.9.4","ios":"3.9.4",
+ * "android":"1.7.4",...}); only its "android" field is ever
+ * compared, never "tag" or "ios". Mirrors only deliver bytes —
+ * releaseUrl is still pinned to this repo (see below).
  */
 final class UpdateCheck {
 
@@ -43,26 +45,133 @@ final class UpdateCheck {
     static final String ISSUES_URL = REPO_URL + "/issues";
     static final String APPS_JSON_URL =
             "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json";
+    static final String GAMES_REPO_URL =
+            "https://github.com/xiaoyuzhou21/stardock-games";
+    static final String MIRROR_README_URL =
+            "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/README.md";
     static final String INSTALL_PAGE_URL =
             "https://xiaoyuzhou21.github.io/htmlshell-ios/";
     static final String LATEST_RELEASE_API_URL =
             "https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest";
-    /** version.json mirrors, tried in this order when the GitHub
-     *  API fails or yields no Android version: jsDelivr CDN first
-     *  (reachable where api.github.com is not), then raw. */
+    /** version.json mirrors, mirror-first: jsDelivr's three CDN
+     *  nodes + Statically, then raw, GitHub API last. */
     static final String VERSION_JSON_JSDELIVR_URL =
             "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+    static final String VERSION_JSON_FASTLY_URL =
+            "https://fastly.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+    static final String VERSION_JSON_GCORE_URL =
+            "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
+    static final String VERSION_JSON_STATICALLY_URL =
+            "https://cdn.statically.io/gh/xiaoyuzhou21/htmlshell-ios/main/version.json";
     static final String VERSION_JSON_RAW_URL =
             "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json";
 
-    /** Update-check sources in fallback order. The first source
-     *  that yields a determinate Android version wins; the check
-     *  only fails when every source fails. */
+    /** Update-check sources in mirror-first race order. */
     static final String[] UPDATE_SOURCE_URLS = {
-            LATEST_RELEASE_API_URL,
             VERSION_JSON_JSDELIVR_URL,
+            VERSION_JSON_FASTLY_URL,
+            VERSION_JSON_GCORE_URL,
+            VERSION_JSON_STATICALLY_URL,
             VERSION_JSON_RAW_URL,
+            LATEST_RELEASE_API_URL,
     };
+
+    /** Preferred-route / offline-cache validity: 7 days. */
+    static final long NET_PREF_TTL_MS = 7L * 24 * 3600 * 1000;
+
+    /** Stable route id for a source URL (pref persistence). */
+    static String hostIdOf(String url) {
+        if (url == null) return "other";
+        if (url.contains("fastly.jsdelivr.net")) return "jsdelivr-fastly";
+        if (url.contains("gcore.jsdelivr.net")) return "jsdelivr-gcore";
+        if (url.contains("cdn.jsdelivr.net")) return "jsdelivr";
+        if (url.contains("cdn.statically.io")) return "statically";
+        if (url.contains("raw.githubusercontent.com")) return "raw";
+        if (url.contains("api.github.com")) return "github-api";
+        return "other";
+    }
+
+    /** Sources with the remembered fastest route first (when the
+     *  first-launch probe result is still fresh). */
+    static String[] orderedSources(String prefHost, long prefAt,
+                                   long now) {
+        String[] out = UPDATE_SOURCE_URLS.clone();
+        if (prefHost == null || now - prefAt > NET_PREF_TTL_MS) {
+            return out;
+        }
+        for (int i = 1; i < out.length; i++) {
+            if (hostIdOf(out[i]).equals(prefHost)) {
+                String hit = out[i];
+                System.arraycopy(out, 0, out, 1, i);
+                out[0] = hit;
+                break;
+            }
+        }
+        return out;
+    }
+
+    /** Record a new preferred route only on first probe, expiry,
+     *  or a clearly faster route (avoid flapping). */
+    static boolean shouldRecordPref(String prefHost, long prefMs,
+                                    long prefAt, String host,
+                                    long ms, long now) {
+        if (host == null || "other".equals(host) || ms < 0) {
+            return false;
+        }
+        if (prefHost == null || now - prefAt > NET_PREF_TTL_MS) {
+            return true;
+        }
+        if (prefHost.equals(host)) return ms < prefMs;
+        return ms < prefMs * 0.7;
+    }
+
+    /** Weak-network retry backoff (ms), capped. */
+    static long retryDelayMs(int attempt) {
+        long base = 600L << Math.min(4, Math.max(0, attempt));
+        return Math.min(8000L, base);
+    }
+
+    /** Highest-version winner among race results (null-safe);
+     *  results without a version never win over one with. */
+    static UpdateInfo pickBest(java.util.List<UpdateInfo> results) {
+        UpdateInfo best = null;
+        if (results == null) return null;
+        for (UpdateInfo r : results) {
+            if (r == null || r.androidVersion == null) continue;
+            if (best == null || compareVersions(r.androidVersion,
+                    best.androidVersion) > 0) {
+                best = r;
+            }
+        }
+        return best;
+    }
+
+    /** Official catalog package mirrors for a stardock-games URL
+     *  (any mirror form in, mirror-first candidates out);
+     *  non-official URLs return just themselves. */
+    static String[] mirrorCandidates(String url) {
+        if (url == null) return new String[0];
+        String[] prefixes = {
+            "https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/",
+            "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+            "https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+            "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+            "https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/",
+        };
+        for (String prefix : prefixes) {
+            if (url.startsWith(prefix)) {
+                String path = url.substring(prefix.length());
+                return new String[]{
+                    "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
+                    "https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
+                    "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
+                    "https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/" + path,
+                    "https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/" + path,
+                };
+            }
+        }
+        return new String[]{url};
+    }
 
     /** StarDock-android-1.6.0-debug.apk (also matches the same name
      *  inside browser_download_url). Two to four numeric components;
