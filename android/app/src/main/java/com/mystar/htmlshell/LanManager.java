@@ -1015,9 +1015,11 @@ final class LanManager {
             String devicePub = hello.optString("devicePub").trim();
             boolean proofBound = conn.peerCaps.contains(
                     "device-proof") && !devicePub.isEmpty();
-            String pubFingerprint = proofBound
-                    ? LanProtocol.deviceFingerprintForPublicB64(
-                            devicePub) : "";
+            // Also computed for legacy claims so a blocked
+            // device cannot evade by dropping the cap.
+            String pubFingerprint = devicePub.isEmpty() ? ""
+                    : LanProtocol.deviceFingerprintForPublicB64(
+                            devicePub);
             if (proofBound && pubFingerprint.isEmpty()) {
                 reject(conn, "bad_hello");
                 return;
@@ -1096,9 +1098,6 @@ final class LanManager {
             // approve, trusted, resume), matched on both the
             // proven fingerprint and the legacy claimed one, and
             // is checked before any seat is claimed/consumed.
-            String pubFingerprint = devicePub.isEmpty() ? ""
-                    : LanProtocol.deviceFingerprintForPublicB64(
-                            devicePub);
             if (blockedDevices.contains(conn.fingerprint)
                     || blockedDevices.contains(
                             conn.legacyFingerprint)
