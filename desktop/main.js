@@ -1043,6 +1043,9 @@ async function dpSendTo(target, hot) {
   const result = await devpush.pushToPhone(target, pkg, {
     sender: settings.deviceName, hot: !!hot,
     pairTokenStore: dpTokenStore(),
+    // 手动推送是用户显式重新配对：手机轮换的新令牌可覆盖旧令牌；
+    // 热推 done 轮换则必须先过 pair-auth-v2 双向证明才落盘。
+    allowPairTokenOverwrite: !hot,
     onProgress: (sent, total) => dpEmit({ kind: 'progress', sent, total })
   });
   const prevPhone = settings.lastPhone, prevPath = settings.lastProjectPath;
@@ -2218,13 +2221,21 @@ handlers['capability:action'] = async (arg) => {
   }
   if (a.action === 'discoverLAN') {
     /* 页面只见净化后的 peers/state 摘要：配对码、邀请链接、
-     * 二维码、secret、peer 地址绝不进内容页；且只有房间绑定
-     * 的应用（或未绑定时）可见，别的 lan 应用探不到房间。 */
-    if (!identity.lanBoundAllows(lanBoundProfileId, profile && profile.id)) {
-      return fail;
-    }
+     * 二维码、secret、peer 地址绝不进内容页。只有房间已绑定且
+     * 正是本应用时才披露房间名/成员；未绑定或绑定他应用一律回
+     * 空摘要（与无房间不可区分，不做存在性 oracle，也不让首个
+     * 探测的应用认领/探知房间）。 */
     try {
-      return done(identity.sanitizeLanSnapshotForGuest(lanSnapshot()));
+      const snap = lanSnapshot();
+      const bound = !!(profile && lanBoundProfileId &&
+        lanBoundProfileId === profile.id);
+      if (!bound || !snap.state || !snap.state.connected) {
+        return done(identity.sanitizeLanSnapshotForGuest(
+          { state: { connected: false }, peers: [] }));
+      }
+      // 先剥离敏感字段再净化：双保险，净化口径将来漂移也不泄码/secret
+      return done(identity.sanitizeLanSnapshotForGuest(
+        { state: snap.state, peers: snap.peers }));
     } catch (e) { return fail; }
   }
   if (a.action === 'updateWidget') {

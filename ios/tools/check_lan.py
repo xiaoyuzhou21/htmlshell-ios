@@ -44,8 +44,8 @@ header = (ROOT / 'HSLAN.h').read_text(encoding='utf-8')
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.17.1'
-      and info['CFBundleVersion'] == '3171', 'version 3.17.1 (3171)')
+check(info['CFBundleShortVersionString'] == '3.17.2'
+      and info['CFBundleVersion'] == '3172', 'version 3.17.2 (3172)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged (in-place upgrade keeps data)')
 check('_stardock._tcp' in info.get('NSBonjourServices', []),
@@ -140,12 +140,14 @@ check('sendDictionary' not in lan and 'Writes happen on main' not in lan,
       'HSLAN.m: no synchronous main-queue socket writes remain')
 
 # Welcome must carry v/id/room/peers with host flags (P0-1 vector).
-welcome = re.search(r'@"t": @"welcome".*?\}\];', lan, re.S)
+welcome = re.search(
+    r'welcomePacketForConn:.*?\n\}', lan, re.S)
 check(bool(welcome)
+      and '@"t": @"welcome"' in welcome.group(0)
       and '@"v": @1' in welcome.group(0)
       and '@"id": self.selfID' in welcome.group(0)
       and '@"room":' in welcome.group(0)
-      and '@"peers": self.peers' in welcome.group(0)
+      and '@"peers": peers' in welcome.group(0)
       and '@"resumeToken":' in welcome.group(0),
       'HSLAN.m: welcome carries v=1/id/room/peers/resumeToken '
       '[handshake.welcome-must-carry-v]')
@@ -252,6 +254,112 @@ check('encryptionOnly' in header and 'encAuth' in header,
 check('params[@"secret"]' in main,
       'main.m: deep link passes QR secret to join')
 check('⚠明文' in main, 'main.m: pill labels plaintext sessions')
+
+# --- Sec2 LAN admission hardening ------------------------------
+# approve rate-limit / trusted impersonation / QR proof /
+# resume hijack / block bypass / replay history / role
+# self-select / bounded spectator delay. Structural checks pin
+# the ordering that makes each fix real (gate before admission,
+# proof before authed, replay only on a resumed seat).
+def _slice(start, end):
+    i = lan.find(start)
+    j = lan.find(end, i + 1) if i >= 0 else -1
+    return lan[i:j] if 0 <= i < j else ''
+
+
+hello_gate = _slice(
+    '- (void)handleHostPacket:(NSDictionary *)packet\n'
+    '              fromClient:(HSLANConnection *)conn\n'
+    '                    type:(NSString *)type {',
+    '- (void)deliverMessage:')
+admit = _slice('- (void)admitPendingClient:(HSLANConnection *)conn\n'
+               '               proofPacket:(NSDictionary *)proofPacket {',
+               '- (void)handleHostPacket:(NSDictionary *)packet')
+assigned = _slice('static NSString *HSLANAssignedRole',
+                  'static NSString *HSLANDeviceFingerprint')
+for needle, msg in [
+    # Device identity: signed, Keychain-held, session-bound.
+    ('devicePub', 'hello carries devicePub'),
+    ('@"device-proof"', 'device-proof cap advertised'),
+    ('deviceProof', 'enc-ack carries deviceProof'),
+    ('HSLANVerifyDeviceProof', 'host verifies deviceProof'),
+    ('HSLANSignDeviceProof', 'client signs deviceProof'),
+    ('conn.proofRequired', 'welcome withheld for device-proof'),
+    ('registerTrustAfterProof', 'trust registration deferred to proof'),
+    ('SecKeyVerifySignature', 'ECDSA verify for device identity'),
+    ('kSecKeyAlgorithmECDSASignatureMessageX962SHA256',
+     'device identity P-256 ECDSA-SHA256'),
+    ('kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly',
+     'device private key this-device-only in Keychain'),
+    ('stardock-lan-device-proof/v1|', 'device-proof transcript domain'),
+    ('conn.proofRequired &&\n                    [self.trustedSet',
+     'trusted auto-join requires proof-bound identity'),
+    ('conn.registerTrustAfterProof =',
+     'trust persists only after deviceProof verifies'),
+    # Approve cannot bypass the pairing-code limiter.
+    ('kLANMaxPendingApprovals = 8', 'pending approvals capped'),
+    ('denyJoinRequest:requestId recordFailure:YES',
+     'denied approvals count toward limiter'),
+    ('approval_timeout', 'approval timeout reason kept'),
+    # Proof before admission.
+    ('kLANProofTimeout = 10.0', 'proof window bounded 10s'),
+    ('conn.proofPending = YES', 'enc join starts proof-pending'),
+    ('admitPendingClient:conn', 'first sealed frame admits'),
+    ('kLANMaxProofPendingPerIP = 4', 'proof-pending per-IP cap'),
+    # Resume binding + rotation, block on every path.
+    ('identityMatch', 'resume bound to seat device identity'),
+    ('seat[@"token"] = pending[@"reservedToken"]',
+     'resume token rotates on admission'),
+    ('@"id_in_use"', 'live/away seat claim refused id_in_use'),
+    # Role assignment + bounded spectator delay.
+    ('HSLANAssignedRole', 'host assigns role'),
+    ('kLANMaxSpectatorDelay = 30.0', 'spectator delay clamped'),
+    ('kLANDelayedMaxBytesPerConn = 4 * 1024 * 1024',
+     'spectator queue per-conn byte cap'),
+    ('kLANDelayedMaxBytesTotal = 16 * 1024 * 1024',
+     'spectator queue global byte cap'),
+    ('spectator_lag', 'spectator overflow signals lag'),
+    ('enqueueMsg:relay toClient:', 'relay/host msgs use delay path'),
+]:
+    check(needle in lan, f'sec2: {msg}')
+
+check(hello_gate.find('reason:@"blocked"') >= 0 and
+      hello_gate.find('reason:@"blocked"') <
+      hello_gate.find('if (!tokenOK && !conn.approvedJoin)'),
+      'sec2: blocked refused before code/approve/resume gate')
+check(hello_gate.find('codeCooldownActiveForIP') >= 0 and
+      hello_gate.find('codeCooldownActiveForIP') <
+      hello_gate.find('_pendingApprovals[requestId] ='),
+      'sec2: cooldown checked before approval prompt (no bypass)')
+check('duplicate' in hello_gate and
+      'other.remoteAddress' in hello_gate,
+      'sec2: one pending approval per IP/device')
+check(lan.count('conn.authed = YES') == 1 and
+      'conn.authed = YES' in admit,
+      'sec2: authed set exactly once, inside admission')
+check(admit.find('conn.authed = YES') <
+      admit.find('[self broadcastPeers]'),
+      'sec2: peers broadcast only after admission')
+check('if (tokenOK && [caps containsObject:@"replay-log"]' in admit,
+      'sec2: replay history is resume-only')
+check('loggedAt' in admit and 'enqueueMsg:replay' in admit,
+      'sec2: replay honours spectator delay from loggedAt')
+check(hello_gate.find('conn.proofPending = YES') <
+      hello_gate.find('welcomePacketForConn:conn'),
+      'sec2: proof-pending set before provisional welcome')
+check('seatBound' in hello_gate and 'authOK' in hello_gate,
+      'sec2: resume token bound to seat device + auth level')
+check('[role isEqualToString:@"controller"]) role = @"player"'
+      in assigned and 'seatRole' in assigned and
+      'hostApproved' in assigned,
+      'sec2: controller downgraded, seat/host role wins')
+check('specDelay' not in lan,
+      'sec2: unbounded per-msg dispatch_after delay removed')
+check(lan.count('enqueueMsg:') >= 5,
+      'sec2: relay/directed/host/replay share delay path')
+check('verified' in header and
+      'first valid sealed frame' in header,
+      'sec2: header documents verified identity + proof')
 
 # --- LAN v2 crypto known-answer vectors, executed --------------
 # Extract the marked pure-C core, shim CommonCrypto onto

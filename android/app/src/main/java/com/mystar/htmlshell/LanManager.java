@@ -5,6 +5,7 @@
 package com.mystar.htmlshell;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
 import android.net.wifi.WifiManager;
@@ -52,7 +53,8 @@ import java.util.concurrent.TimeUnit;
  *    256KB per line (LanProtocol.MAX_LINE_BYTES).
  *  - Client first packet:
  *      {"t":"hello","v":1,"code":"1234","name":"...","id":"uuid",
- *       "caps":["resume","sync-hook","bye-reason"],
+ *       "caps":["resume","sync-hook","bye-reason",...],
+ *       "devicePub":"..." (device-proof cap),
  *       "resumeToken":"..." (reconnect only)}
  *    Host replies {"t":"welcome","v":1,"id":..,"name":..,
  *    "room":..,"peers":[{"id":..,"name":..,"host":bool,
@@ -218,6 +220,10 @@ final class LanManager {
         default void onLanJoinRequest(String requestId, String id,
                                       String name, String role,
                                       String fingerprint) {}
+
+        /** Trusted-device set changed (registration happens only
+         *  after the enc-ack deviceProof verifies). */
+        default void onLanTrustChanged() {}
     }
 
     /**
@@ -262,16 +268,36 @@ final class LanManager {
         volatile String role = "player";
         volatile String trust = "code";
         volatile String fingerprint = "";
+        /** Self-claimed legacy fingerprint (deviceKey/id hash):
+         *  block-list matching only, never trusted. */
+        volatile String legacyFingerprint = "";
+        /** device-proof state: identity key presented in hello,
+         *  proof required before activation, welcome withheld
+         *  until the sealed enc-ack proof verifies. */
+        volatile String devicePub = "";
+        volatile boolean proofRequired = false;
+        volatile boolean proofVerified = false;
+        volatile boolean proofFirst = false;
+        volatile boolean registerTrustAfterProof = false;
+        volatile boolean welcomeSent = false;
+        volatile String clientNonceB64 = "";
+        volatile String hostNonceB64 = "";
+        /** Room seq at first activation (replay floor). */
+        volatile long joinSeq = -1;
         volatile LanProtocol.ResumeSeats.Seat claimedSeat;
         final Set<String> peerCaps = Collections.newSetFromMap(
                 new java.util.concurrent.ConcurrentHashMap<>());
-        final LanProtocol.ChunkAssembler chunkAssembler =
-                new LanProtocol.ChunkAssembler();
+        final LanProtocol.ChunkAssembler chunkAssembler;
+        final LanProtocol.SpectatorDelayQueue delayQueue =
+                new LanProtocol.SpectatorDelayQueue();
         private final java.util.concurrent.atomic.AtomicLong
                 chunkSeq = new java.util.concurrent.atomic
                 .AtomicLong(0);
 
-        Conn(Socket socket) throws IOException {
+        Conn(Socket socket, LanProtocol.ChunkBudget chunkBudget)
+                throws IOException {
+            this.chunkAssembler =
+                    new LanProtocol.ChunkAssembler(chunkBudget);
             this.socket = socket;
             this.in = new BufferedInputStream(
                     socket.getInputStream(), 32 * 1024);
@@ -417,6 +443,10 @@ final class LanManager {
         }
 
         void closeNow() {
+            // Release chunk-budget reservations + delayed
+            // spectator messages held for this connection.
+            chunkAssembler.clear();
+            delayQueue.clear();
             synchronized (writeQueue) {
                 open = false;
                 writeQueue.clear();
@@ -453,6 +483,18 @@ final class LanManager {
     private int unauthenticatedConns = 0;
     private final LanProtocol.CodeRateLimiter codeLimiter =
             new LanProtocol.CodeRateLimiter();
+    private final LanProtocol.ApproveRateLimiter approveLimiter =
+            new LanProtocol.ApproveRateLimiter();
+    /** One chunk-reassembly budget for every connection this
+     *  manager holds (host members and our link to a host). */
+    private final LanProtocol.ChunkBudget chunkBudget =
+            new LanProtocol.ChunkBudget(
+                    LanProtocol.CHUNK_GLOBAL_BUDGET_BYTES);
+    /** Single scheduler draining spectator-delay queues;
+     *  bounded queues bound the scheduled tasks too. */
+    private volatile ScheduledExecutorService delayScheduler;
+    /** Persistent device identity keypair (device-proof). */
+    private volatile java.security.KeyPair deviceIdentity;
     private final LanProtocol.ResumeSeats seats =
             new LanProtocol.ResumeSeats();
     // Client side.
@@ -499,13 +541,20 @@ final class LanManager {
         final String requestId; final String peerId;
         final String name; final String role;
         final String fingerprint;
+        /** Identity key presented: only proof-bound devices
+         *  may be remembered as trusted (a legacy fingerprint
+         *  is self-claimed and trivially impersonated). */
+        final boolean proofBound;
         final java.util.concurrent.CountDownLatch latch =
                 new java.util.concurrent.CountDownLatch(1);
         volatile boolean approved = false;
+        volatile boolean trustRequested = false;
         PendingApproval(String r, String id, String n,
-                        String role, String fp) {
+                        String role, String fp,
+                        boolean proofBound) {
             requestId = r; peerId = id; name = n;
             this.role = role; fingerprint = fp;
+            this.proofBound = proofBound;
         }
     }
     private final Map<String, PendingApproval> pendingApprovals =
@@ -538,11 +587,50 @@ final class LanManager {
     void setBlockedDevices(java.util.Collection<String> fps) {
         blockedDevices.clear();
         if (fps != null) blockedDevices.addAll(fps);
+        for (String fp : new ArrayList<>(blockedDevices)) {
+            enforceBlocked(fp);
+        }
+    }
+
+    /** Kick/deny/unseat everything matching a blocked
+     *  fingerprint (proven or legacy-claimed). */
+    private void enforceBlocked(String fingerprint) {
+        seats.removeByFingerprint(fingerprint);
+        for (PendingApproval pend : new ArrayList<>(
+                pendingApprovals.values())) {
+            if (fingerprint.equals(pend.fingerprint)) {
+                denyJoin(pend.requestId);
+            }
+        }
+        synchronized (this) {
+            for (Conn c : new ArrayList<>(clients.values())) {
+                if (fingerprint.equals(c.fingerprint)
+                        || fingerprint.equals(
+                                c.legacyFingerprint)) {
+                    c.closeNow();
+                }
+            }
+            for (Conn c : new ArrayList<>(pendingAck)) {
+                if (fingerprint.equals(c.fingerprint)
+                        || fingerprint.equals(
+                                c.legacyFingerprint)) {
+                    c.closeNow();
+                }
+            }
+        }
     }
     boolean approveJoin(String requestId, boolean trust) {
         PendingApproval pend = pendingApprovals.remove(requestId);
         if (pend == null) return false;
-        if (trust) trustedDevices.add(pend.fingerprint);
+        if (blockedDevices.contains(pend.fingerprint)) {
+            pend.approved = false;
+            pend.latch.countDown();
+            return false;
+        }
+        // Trust registration is deferred until the enc-ack
+        // deviceProof verifies (host thread + activation); a
+        // claimed fingerprint alone never enters the trusted set.
+        pend.trustRequested = trust && pend.proofBound;
         pend.approved = true;
         pend.latch.countDown();
         return true;
@@ -560,19 +648,7 @@ final class LanManager {
         }
         blockedDevices.add(fingerprint);
         trustedDevices.remove(fingerprint);
-        for (PendingApproval pend : new ArrayList<>(
-                pendingApprovals.values())) {
-            if (fingerprint.equals(pend.fingerprint)) {
-                denyJoin(pend.requestId);
-            }
-        }
-        synchronized (this) {
-            for (Conn c : new ArrayList<>(clients.values())) {
-                if (fingerprint.equals(c.fingerprint)) {
-                    c.closeNow();
-                }
-            }
-        }
+        enforceBlocked(fingerprint);
         return true;
     }
     /** Host reassigns a member role; pushes {t:role} + peers. */
@@ -809,6 +885,7 @@ final class LanManager {
         clients.clear();
         seats.clear();
         codeLimiter.clear(); // fresh room, fresh pairing code
+        approveLimiter.clear();
         try {
             serverSocket = new ServerSocket(0);
             serverSocket.setReuseAddress(true);
@@ -894,7 +971,7 @@ final class LanManager {
                     socket.close();
                     return;
                 }
-                conn = new Conn(socket);
+                conn = new Conn(socket, chunkBudget);
                 hostConns.add(conn);
                 unauthenticatedConns++;
                 counted = true;
@@ -931,6 +1008,25 @@ final class LanManager {
             String peerName = LanProtocol.sanitizeName(
                     hello.optString("name"), "StarDock");
             parseCaps(hello.optJSONArray("caps"), conn.peerCaps);
+            // device-proof: identity key in hello, possession
+            // proven later in the sealed enc-ack. A malformed /
+            // off-curve key is a hard failure, never a silent
+            // fall-back to the self-claimed legacy fingerprint.
+            String devicePub = hello.optString("devicePub").trim();
+            boolean proofBound = conn.peerCaps.contains(
+                    "device-proof") && !devicePub.isEmpty();
+            String pubFingerprint = proofBound
+                    ? LanProtocol.deviceFingerprintForPublicB64(
+                            devicePub) : "";
+            if (proofBound && pubFingerprint.isEmpty()) {
+                reject(conn, "bad_hello");
+                return;
+            }
+            if (proofBound) {
+                conn.devicePub = devicePub;
+                conn.proofRequired = true;
+                conn.proofFirst = true;
+            }
 
             // v2 encryption negotiation. A present-but-malformed
             // enc block is a hard failure (bad_enc), never a
@@ -951,7 +1047,19 @@ final class LanManager {
                     reject(conn, "bad_enc");
                     return;
                 }
+                if ("qr".equals(auth) && roomSecret == null) {
+                    // Never label a join QR-verified when this
+                    // room has no QR secret to verify against.
+                    reject(conn, "bad_enc");
+                    return;
+                }
                 handshake = new LanProtocol.EncHandshake(random);
+                byte[] clientNonceRaw = LanProtocol.unb64(
+                        encBlock.optString("nonce"));
+                conn.clientNonceB64 = clientNonceRaw == null
+                        ? encBlock.optString("nonce")
+                        : LanProtocol.b64(clientNonceRaw);
+                conn.hostNonceB64 = handshake.nonceBase64();
                 try {
                     conn.enc = handshake.finish(
                             encBlock.optString("eph"),
@@ -967,32 +1075,78 @@ final class LanManager {
             } else {
                 conn.legacy = !conn.peerCaps.contains("enc");
                 conn.auth = "none";
-                if (encOnly) {
+                if (encOnly || proofBound) {
+                    // Proof rides the sealed enc-ack; a
+                    // device-proof join without enc cannot prove
+                    // possession and must not be admitted on the
+                    // strength of the claimed key alone.
                     reject(conn, "enc_required");
                     return;
                 }
             }
 
             long now = System.currentTimeMillis();
-            // Resume first: a valid token reclaims the held seat
-            // without the pairing code and bypasses code
-            // throttling. An invalid/expired token falls through
-            // to the code path (the client also sends its code).
+            String deviceKey = hello.optString("deviceKey");
+            conn.legacyFingerprint = LanProtocol
+                    .deviceFingerprint(deviceKey.isEmpty()
+                            ? peerId : deviceKey);
+            conn.fingerprint = proofBound ? pubFingerprint
+                    : conn.legacyFingerprint;
+            // Block list applies to EVERY join path (code, QR,
+            // approve, trusted, resume), matched on both the
+            // proven fingerprint and the legacy claimed one, and
+            // is checked before any seat is claimed/consumed.
+            String pubFingerprint = devicePub.isEmpty() ? ""
+                    : LanProtocol.deviceFingerprintForPublicB64(
+                            devicePub);
+            if (blockedDevices.contains(conn.fingerprint)
+                    || blockedDevices.contains(
+                            conn.legacyFingerprint)
+                    || (!pubFingerprint.isEmpty()
+                            && blockedDevices.contains(
+                                    pubFingerprint))) {
+                reject(conn, "blocked");
+                return;
+            }
+            // Resume: a valid token reclaims the held seat
+            // without the pairing code. A seat bound to a proven
+            // device identity additionally requires that same
+            // identity (proof verified at activation), so a
+            // sniffed token alone cannot hijack it; an unbound
+            // claim attempt leaves the seat untouched and falls
+            // through to the code/approve path.
             String offeredToken =
                     hello.optString("resumeToken").trim();
-            LanProtocol.ResumeSeats.Seat claimed = offeredToken
-                    .isEmpty() ? null
-                    : seats.claim(peerId, offeredToken, now);
+            LanProtocol.ResumeSeats.Seat held = offeredToken
+                    .isEmpty() ? null : seats.live(peerId, now);
+            LanProtocol.ResumeSeats.Seat claimed = null;
+            if (held != null && (held.fingerprint.isEmpty()
+                    || (proofBound && held.fingerprint.equals(
+                            pubFingerprint)))) {
+                claimed = seats.claim(peerId, offeredToken, now,
+                        proofBound ? pubFingerprint : null);
+            }
             boolean resumed = claimed != null;
-            conn.role = conn.peerCaps.contains("roles")
+            String requestedRole = conn.peerCaps.contains("roles")
                     ? LanProtocol.normalizeRole(
                             hello.optString("role")) : "player";
+            // Roles are granted, not self-selected: resume
+            // restores the seat role; fresh joins may only
+            // self-select read-only roles (controller needs
+            // host consent, see grantedJoinRole / setRole).
+            conn.role = resumed ? claimed.role
+                    : LanProtocol.grantedJoinRole(
+                            requestedRole, false);
             conn.trust = resumed ? "resume"
                     : "qr".equals(auth) ? "qr" : "code";
-            String deviceKey = hello.optString("deviceKey");
-            conn.fingerprint = LanProtocol.deviceFingerprint(
-                    deviceKey.isEmpty() ? peerId : deviceKey);
             if (!resumed) {
+                // Pairing-code cooldown covers approve/trusted
+                // too: flipping approve=true must not bypass
+                // throttling earned by wrong-code guessing.
+                if (codeLimiter.isCoolingDown(remoteIp, now)) {
+                    reject(conn, "rate_limited");
+                    return;
+                }
                 boolean codeOk = LanProtocol.codeEquals(code,
                         hello.optString("code"));
                 boolean approveReq = !codeOk
@@ -1003,13 +1157,18 @@ final class LanManager {
                         reject(conn, "approve_disabled");
                         return;
                     }
-                    if (blockedDevices.contains(
-                            conn.fingerprint)) {
-                        reject(conn, "blocked");
+                    if (!approveLimiter.tryAcquire(
+                            remoteIp, now)) {
+                        reject(conn, "rate_limited");
                         return;
                     }
-                    if (trustedDevices.contains(
-                            conn.fingerprint)) {
+                    if (proofBound && trustedDevices.contains(
+                            pubFingerprint)) {
+                        // Auto-admit only a proven identity;
+                        // activation still waits for the
+                        // deviceProof in enc-ack. A legacy
+                        // self-claimed fingerprint never matches
+                        // here, however it was trusted before.
                         conn.trust = "trusted";
                     } else {
                         if (pendingApprovals.size()
@@ -1018,13 +1177,25 @@ final class LanManager {
                             reject(conn, "rate_limited");
                             return;
                         }
+                        // One prompt per peerId: a repeat request
+                        // replaces (denies) the stale one instead
+                        // of stacking prompts on the host.
+                        for (PendingApproval stale
+                                : new ArrayList<>(
+                                        pendingApprovals
+                                                .values())) {
+                            if (peerId.equals(stale.peerId)) {
+                                denyJoin(stale.requestId);
+                            }
+                        }
                         String requestId = Long.toHexString(
                                 random.nextLong());
                         PendingApproval pend =
                                 new PendingApproval(requestId,
                                         peerId, peerName,
-                                        conn.role,
-                                        conn.fingerprint);
+                                        requestedRole,
+                                        conn.fingerprint,
+                                        proofBound);
                         pendingApprovals.put(requestId, pend);
                         JSONObject pending = new JSONObject();
                         pending.put("t", "pending");
@@ -1032,7 +1203,7 @@ final class LanManager {
                                 "awaiting_approval");
                         conn.sendPlain(pending);
                         listener.onLanJoinRequest(requestId,
-                                peerId, peerName, conn.role,
+                                peerId, peerName, requestedRole,
                                 conn.fingerprint);
                         boolean decided;
                         try {
@@ -1054,26 +1225,29 @@ final class LanManager {
                             return;
                         }
                         conn.trust = "approve";
+                        conn.registerTrustAfterProof =
+                                pend.trustRequested;
+                        // Approved join keeps its requested
+                        // read-only/player role. Controller is
+                        // still not granted here: the approval
+                        // prompt does not distinguish it from
+                        // player, so consent would not be
+                        // informed — host setRole assigns it.
+                        conn.role = LanProtocol.grantedJoinRole(
+                                requestedRole, false);
                     }
-                    seats.remove(peerId);
                 } else if (!codeOk) {
-                    if (codeLimiter.isCoolingDown(remoteIp, now)) {
-                        reject(conn, "rate_limited");
-                        return;
-                    }
                     boolean cooling = codeLimiter.recordFailure(
                             remoteIp, now);
                     reject(conn, cooling
                             ? "rate_limited" : "bad_code");
                     return;
                 } else {
-                    if (codeLimiter.isCoolingDown(remoteIp, now)) {
-                        reject(conn, "rate_limited");
-                        return;
-                    }
                     codeLimiter.recordSuccess(remoteIp);
-                    seats.remove(peerId);
                 }
+                // Any away seat for this id is dropped only at
+                // activation (activateClient), never on the
+                // strength of an unproven hello.
             }
             String newToken =
                     LanProtocol.generateResumeToken(random);
@@ -1093,7 +1267,11 @@ final class LanManager {
                     conn.closeNow();
                     return;
                 }
-                int people = 1 + seats.size(now);
+                int people = 1;
+                for (LanProtocol.ResumeSeats.Seat seat
+                        : seats.seats(now)) {
+                    if (!seat.id.equals(peerId)) people++;
+                }
                 int spectators = 0;
                 for (Conn c : clients.values()) {
                     if (LanProtocol.isReadonlyRole(c.role)) {
@@ -1112,7 +1290,11 @@ final class LanManager {
                 boolean full = LanProtocol.isReadonlyRole(conn.role)
                         ? spectators >= LanProtocol.MAX_SPECTATORS
                         : people >= LanProtocol.MAX_ROOM_PEOPLE;
-                if (!clients.containsKey(peerId) && full) {
+                boolean replacing = clients.containsKey(peerId);
+                for (Conn c : pendingAck) {
+                    if (peerId.equals(c.id)) replacing = true;
+                }
+                if (!replacing && full) {
                     if (claimed != null) seats.reserve(claimed);
                     conn.claimedSeat = null;
                     reject(conn, "room_full");
@@ -1138,11 +1320,21 @@ final class LanManager {
                     conn.cleanBye = true;
                     return;
                 }
-                JSONObject welcome = welcomeJson(conn, helloV);
-                if (!conn.send(welcome)) {
-                    conn.cleanBye = true; // never welcomed
-                    return;
+                if (!conn.proofFirst) {
+                    // Legacy enc peer: welcome now, activation
+                    // on first sealed frame (existing dialect).
+                    JSONObject welcome = welcomeJson(conn, helloV);
+                    if (!conn.send(welcome)) {
+                        conn.cleanBye = true; // never welcomed
+                        return;
+                    }
+                    conn.welcomeSent = true;
                 }
+                // device-proof peer: enc-hello only. Welcome
+                // (roster, resumeToken, seq, trust label) and
+                // replay are withheld until the sealed enc-ack
+                // proves QR-secret / device-key possession;
+                // activateClient sends the welcome then.
                 readLoop(conn, true);
                 return;
             }
@@ -1190,14 +1382,21 @@ final class LanManager {
                                                     + LanProtocol
                                                     .RESUME_SEAT_MS,
                                             conn.enc != null,
-                                            conn.auth, conn.legacy));
+                                            conn.auth, conn.legacy,
+                                            conn.proofVerified
+                                                    ? conn.fingerprint
+                                                    : "",
+                                            conn.role,
+                                            Math.max(0,
+                                                    conn.joinSeq)));
                         }
                         rebuildRosterLocked();
                     } else if (conn.claimedSeat != null
-                            && state == State.HOSTING
-                            && !conn.cleanBye) {
-                        // Encrypted join never proved itself:
-                        // hand the held seat back untouched.
+                            && state == State.HOSTING) {
+                        // Never activated (unproven, rejected or
+                        // a plaintext bye from an unauthenticated
+                        // connection): hand the held seat back
+                        // untouched, token and expiry included.
                         seats.reserve(conn.claimedSeat);
                     }
                     conn.claimedSeat = null;
@@ -1268,11 +1467,23 @@ final class LanManager {
      */
     private boolean activateClient(Conn conn, int helloV,
                                    boolean sendWelcome) {
+        if (conn.proofRequired && !conn.proofVerified) {
+            return false; // proof gate, defence in depth
+        }
         synchronized (seqLock) {
             synchronized (this) {
                 if (state != State.HOSTING) return false;
                 Conn old = clients.get(conn.id);
                 if (old != null && old != conn) old.closeNow();
+                // Duplicate pre-activation connections for the
+                // same id lose to the one that proved itself.
+                for (Conn dup : new ArrayList<>(pendingAck)) {
+                    if (dup != conn
+                            && conn.id.equals(dup.id)) {
+                        pendingAck.remove(dup);
+                        dup.closeNow();
+                    }
+                }
                 clients.put(conn.id, conn);
                 if (!conn.authenticated) {
                     conn.authenticated = true;
@@ -1280,7 +1491,16 @@ final class LanManager {
                 }
                 pendingAck.remove(conn);
                 conn.activated = true;
+                if (conn.resumedJoin
+                        && conn.claimedSeat != null) {
+                    conn.joinSeq = conn.claimedSeat.joinSeq;
+                } else if (conn.joinSeq < 0) {
+                    conn.joinSeq = replayLog.currentSeq();
+                }
                 conn.claimedSeat = null;
+                // Authenticated now: any away seat under this
+                // id is superseded by the live member.
+                seats.remove(conn.id);
                 rebuildRosterLocked();
             }
             try {
@@ -1288,6 +1508,7 @@ final class LanManager {
                         && !conn.send(welcomeJson(conn, helloV))) {
                     return false;
                 }
+                if (sendWelcome) conn.welcomeSent = true;
                 replayTo(conn);
             } catch (Exception e) {
                 return false;
@@ -1304,11 +1525,26 @@ final class LanManager {
         if (!conn.peerCaps.contains("replay-log")) {
             return;
         }
-        long lastSeq = conn.joinLastSeq;
-        if (lastSeq < 0 && !conn.resumedJoin) return;
-        if (lastSeq < 0) lastSeq = 0;
+        long floor = LanProtocol.replayFromSeq(
+                conn.resumedJoin, conn.joinSeq, conn.joinLastSeq);
+        if (floor < 0) {
+            // Fresh join: no pre-join history, ever. Answer
+            // need_snapshot when it asked with a lastSeq so its
+            // dedup floor advances; the sync hook snapshot is
+            // its source of current state.
+            if (conn.joinLastSeq >= 0) {
+                JSONObject need = new JSONObject();
+                try {
+                    need.put("t", "need_snapshot");
+                    need.put("seq", replayLog.currentSeq());
+                } catch (Exception ignored) {
+                }
+                conn.send(need);
+            }
+            return;
+        }
         List<LanProtocol.ReplayLog.Entry> missed =
-                replayLog.since(lastSeq, conn.id);
+                replayLog.since(floor, conn.id);
         if (missed == null) {
             JSONObject need = new JSONObject();
             try {
@@ -1321,15 +1557,19 @@ final class LanManager {
         }
         for (LanProtocol.ReplayLog.Entry e : missed) {
             JSONObject env = parseObject(e.envelope);
+            String json;
             if (env != null) {
                 try {
                     env.put("replay", true);
                 } catch (Exception ignored) {
                 }
-                conn.sendEnvelope(env.toString());
+                json = env.toString();
             } else {
-                conn.sendEnvelope(e.envelope);
+                json = e.envelope;
             }
+            // Spectator delay covers replay too: reconnecting
+            // must not become a live-feed bypass.
+            deliver(conn, json);
         }
     }
 
@@ -1387,6 +1627,96 @@ final class LanManager {
         return env;
     }
 
+
+    /**
+     * Persistent device identity for device-proof joins. The
+     * private key stays in app-private preferences; only the
+     * public key (hello.devicePub) and per-session signatures
+     * ever leave the device. Regenerated when stored material
+     * is missing/corrupt (trusted/blocked entries for the old
+     * identity then simply stop matching — fail safe).
+     */
+    private java.security.KeyPair ensureDeviceIdentity() {
+        java.security.KeyPair cached = deviceIdentity;
+        if (cached != null) return cached;
+        synchronized (this) {
+            if (deviceIdentity != null) return deviceIdentity;
+            try {
+                SharedPreferences prefs = appContext
+                        .getSharedPreferences(
+                                "lan-device-identity",
+                                Context.MODE_PRIVATE);
+                String privB64 = prefs.getString("priv", null);
+                String pubB64 = prefs.getString("pub", null);
+                if (privB64 != null && pubB64 != null) {
+                    byte[] privRaw = LanProtocol.unb64(privB64);
+                    byte[] pubRaw = LanProtocol.unb64(pubB64);
+                    java.security.PrivateKey priv =
+                            java.security.KeyFactory
+                                    .getInstance("EC")
+                                    .generatePrivate(
+                                            new java.security.spec
+                                                    .PKCS8EncodedKeySpec(
+                                                            privRaw));
+                    java.security.PublicKey pub =
+                            LanProtocol.decodePublicKey(pubRaw);
+                    // Self-test: stored pair must actually match.
+                    byte[] probe = LanProtocol
+                            .deviceProofTranscript(
+                                    selfId, "probe", "probe");
+                    String sig = LanProtocol.signDeviceProof(
+                            priv, probe);
+                    if (LanProtocol.verifyDeviceProof(
+                            pubB64, probe, sig)) {
+                        deviceIdentity =
+                                new java.security.KeyPair(pub, priv);
+                        return deviceIdentity;
+                    }
+                }
+                java.security.KeyPair fresh = LanProtocol
+                        .generateDeviceKeyPair(random);
+                prefs.edit()
+                        .putString("priv", LanProtocol.b64(
+                                fresh.getPrivate().getEncoded()))
+                        .putString("pub", LanProtocol
+                                .devicePublicB64(fresh.getPublic()))
+                        .apply();
+                deviceIdentity = fresh;
+                return fresh;
+            } catch (Throwable e) {
+                try {
+                    deviceIdentity = LanProtocol
+                            .generateDeviceKeyPair(random);
+                } catch (Throwable ignored) {
+                    deviceIdentity = null;
+                }
+                return deviceIdentity;
+            }
+        }
+    }
+
+    /** Sealed enc-ack proving enc keys (+ device identity). */
+    private boolean sendEncAck(Conn conn,
+                               LanProtocol.EncHandshake handshake,
+                               String hostNonceB64,
+                               long lastSeq) {
+        try {
+            JSONObject ack = new JSONObject();
+            ack.put("t", "enc-ack");
+            ack.put("lastSeq", lastSeq);
+            java.security.KeyPair identity = deviceIdentity;
+            if (identity != null) {
+                ack.put("deviceProof", LanProtocol.signDeviceProof(
+                        identity.getPrivate(),
+                        LanProtocol.deviceProofTranscript(selfId,
+                                handshake.nonceBase64(),
+                                hostNonceB64)));
+            }
+            return conn.send(ack);
+        } catch (Throwable e) {
+            return false;
+        }
+    }
 
     // --------------------------------------------------------- client
 
@@ -1524,6 +1854,8 @@ final class LanManager {
     private Attempt attemptConnect(int gen, boolean reconnecting) {
         Conn conn = null;
         boolean welcomed = false;
+        boolean ackSent = false;
+        String hostNonceB64 = "";
         try {
             InetAddress addr = InetAddress.getByName(joinHost);
             String ip = addr.getHostAddress();
@@ -1535,7 +1867,7 @@ final class LanManager {
             socket.connect(new java.net.InetSocketAddress(
                     addr, joinPort), CONNECT_TIMEOUT_MS);
             socket.setTcpNoDelay(true);
-            conn = new Conn(socket);
+            conn = new Conn(socket, chunkBudget);
             pendingConn = conn;
             boolean hadPriorSession = !resumeToken.isEmpty()
                     || seqDedup.last() > 0;
@@ -1551,9 +1883,14 @@ final class LanManager {
             hello.put("id", selfId);
             hello.put("caps", capsJson());
             hello.put("role", joinRole);
+            java.security.KeyPair identity =
+                    ensureDeviceIdentity();
+            if (identity != null) {
+                hello.put("devicePub", LanProtocol
+                        .devicePublicB64(identity.getPublic()));
+            }
             if (joinApprove) {
                 hello.put("approve", true);
-                hello.put("deviceKey", selfId);
             }
             hello.put("enc", encBlockJson(handshake, auth));
             if (hadPriorSession) {
@@ -1613,6 +1950,23 @@ final class LanManager {
                             "enc_failed");
                 }
                 conn.auth = auth;
+                byte[] hostNonceRaw = LanProtocol.unb64(
+                        encBlock.optString("nonce"));
+                hostNonceB64 = hostNonceRaw == null
+                        ? encBlock.optString("nonce")
+                        : LanProtocol.b64(hostNonceRaw);
+                if (hostCaps.contains("device-proof")) {
+                    // Proof-first host withholds welcome until
+                    // this sealed ack verifies; send it now.
+                    long ackSeq = hadPriorSession
+                            ? seqDedup.last() : -1;
+                    if (!sendEncAck(conn, handshake,
+                            hostNonceB64, ackSeq)) {
+                        return attemptFailed(gen, reconnecting,
+                                "enc_failed");
+                    }
+                    ackSent = true;
+                }
                 JSONObject sealed = readHandshakeFrame(conn,
                         socket, deadline);
                 if (sealed == null
@@ -1688,19 +2042,18 @@ final class LanManager {
                 state = State.CONNECTED;
             }
             welcomed = true;
-            if (!hadPriorSession && encryptedSession) {
+            if (!hadPriorSession) {
                 // Fresh join: history before the welcome is the
                 // sync snapshot's job, not replay's.
                 seqDedup.advanceTo(welcomeSeq);
             }
-            if (encryptedSession) {
-                // Prove key (and QR secret) possession; the host
-                // activates the seat and replays from lastSeq.
-                JSONObject ack = new JSONObject();
-                ack.put("t", "enc-ack");
-                ack.put("lastSeq", hadPriorSession
-                        ? seqDedup.last() : welcomeSeq);
-                if (!conn.send(ack)) {
+            if (encryptedSession && !ackSent) {
+                // Legacy host: prove key (and QR secret)
+                // possession after welcome; the host activates
+                // the seat and replays from lastSeq.
+                if (!sendEncAck(conn, handshake, hostNonceB64,
+                        hadPriorSession
+                                ? seqDedup.last() : welcomeSeq)) {
                     return sessionEnded(gen, conn);
                 }
             }
@@ -1948,9 +2301,15 @@ final class LanManager {
         String t = obj.optString("t");
         if (asHost && conn.enc != null && !conn.activated
                 && !"enc-ack".equals(t) && !"bye".equals(t)) {
+            if (conn.proofRequired && !conn.proofVerified) {
+                // device-proof peer must prove identity in
+                // enc-ack first; no other frame activates it.
+                return false;
+            }
             // First valid sealed frame = proof of key/secret
             // possession (some platforms send no enc-ack).
-            if (!activateClient(conn, PROTOCOL_V, false)) {
+            if (!activateClient(conn, PROTOCOL_V,
+                    !conn.welcomeSent)) {
                 conn.cleanBye = true;
                 return false;
             }
@@ -1961,6 +2320,7 @@ final class LanManager {
         }
         switch (t) {
             case "chunk": {
+                if (!conn.open) return false;
                 final String complete;
                 try {
                     complete = conn.chunkAssembler.accept(
@@ -1984,11 +2344,30 @@ final class LanManager {
             }
             case "enc-ack": {
                 if (!asHost || conn.activated) return true;
+                if (conn.proofRequired && !conn.proofVerified) {
+                    byte[] transcript = LanProtocol
+                            .deviceProofTranscript(conn.id,
+                                    conn.clientNonceB64,
+                                    conn.hostNonceB64);
+                    if (!LanProtocol.verifyDeviceProof(
+                            conn.devicePub, transcript,
+                            obj.optString("deviceProof"))) {
+                        return false; // impersonation attempt
+                    }
+                    conn.proofVerified = true;
+                    if (conn.registerTrustAfterProof) {
+                        conn.registerTrustAfterProof = false;
+                        if (trustedDevices.add(conn.fingerprint)) {
+                            listener.onLanTrustChanged();
+                        }
+                    }
+                }
                 if (obj.has("lastSeq")) {
                     long ackSeq = obj.optLong("lastSeq", -1);
                     if (ackSeq >= 0) conn.joinLastSeq = ackSeq;
                 }
-                if (!activateClient(conn, PROTOCOL_V, false)) {
+                if (!activateClient(conn, PROTOCOL_V,
+                        !conn.welcomeSent)) {
                     conn.cleanBye = true;
                     return false;
                 }
@@ -2090,22 +2469,79 @@ final class LanManager {
      * delivery order always matches seq order and resume replay
      * cannot interleave with live traffic.
      */
-    /** Spectator delay (anti screen-peek) for app messages. */
+    /**
+     * Spectator delay (anti screen-peek) for app messages,
+     * live and replayed alike. Delayed messages sit in the
+     * member's bounded queue (drop on overflow) drained by one
+     * shared scheduler thread — never a thread per message,
+     * so a message flood cannot exhaust threads or memory.
+     */
     private void deliver(Conn c, String json) {
         if ("spectator".equals(c.role) && spectatorDelayMs > 0) {
-            Thread t = new Thread(() -> {
-                try {
-                    Thread.sleep(spectatorDelayMs);
-                } catch (InterruptedException e) {
-                    return;
-                }
-                if (c.open) c.sendEnvelope(json);
-            }, "lan-spec-delay");
-            t.setDaemon(true);
-            t.start();
+            long now = System.currentTimeMillis();
+            long due = c.delayQueue.offer(
+                    json, now, spectatorDelayMs);
+            if (due < 0) return; // queue bound: drop
+            ScheduledExecutorService scheduler =
+                    ensureDelayScheduler();
+            if (scheduler == null) {
+                c.delayQueue.clear();
+                return;
+            }
+            try {
+                scheduler.schedule(() -> drainDelayed(c),
+                        Math.max(0, due - now),
+                        TimeUnit.MILLISECONDS);
+            } catch (Throwable e) {
+                c.delayQueue.clear();
+            }
             return;
         }
         c.sendEnvelope(json);
+    }
+
+    private void drainDelayed(Conn c) {
+        for (LanProtocol.SpectatorDelayQueue.Entry e
+                : c.delayQueue.pollDue(
+                        System.currentTimeMillis())) {
+            if (c.open) c.sendEnvelope(e.json);
+        }
+        long nextDue = c.delayQueue.nextDueMs();
+        if (nextDue >= 0 && c.open) {
+            ScheduledExecutorService scheduler =
+                    ensureDelayScheduler();
+            if (scheduler != null) {
+                try {
+                    scheduler.schedule(() -> drainDelayed(c),
+                            Math.max(0, nextDue
+                                    - System.currentTimeMillis()),
+                            TimeUnit.MILLISECONDS);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private ScheduledExecutorService ensureDelayScheduler() {
+        ScheduledExecutorService scheduler = delayScheduler;
+        if (scheduler != null && !scheduler.isShutdown()) {
+            return scheduler;
+        }
+        synchronized (this) {
+            if (state != State.HOSTING) return null;
+            scheduler = delayScheduler;
+            if (scheduler == null || scheduler.isShutdown()) {
+                scheduler = Executors
+                        .newSingleThreadScheduledExecutor(r -> {
+                            Thread t = new Thread(
+                                    r, "lan-spec-delay");
+                            t.setDaemon(true);
+                            return t;
+                        });
+                delayScheduler = scheduler;
+            }
+            return scheduler;
+        }
     }
 
     private void routeFromHost(JSONObject env, String to,
@@ -2261,6 +2697,13 @@ final class LanManager {
     /** Leave/close the room. Discovery keeps its own on/off. */
     synchronized void disconnect() {
         joinGen++; // cancel any join/reconnect attempt
+        ScheduledExecutorService scheduler = delayScheduler;
+        delayScheduler = null;
+        if (scheduler != null) scheduler.shutdownNow();
+        for (String rid : new ArrayList<>(
+                pendingApprovals.keySet())) {
+            denyJoin(rid);
+        }
         Thread t = clientThread;
         if (t != null) t.interrupt();
         if (state == State.HOSTING) {
@@ -2856,10 +3299,19 @@ final class LanManager {
             if (!"qr".equals(peerAuth) && !"code".equals(peerAuth)) {
                 peerAuth = "none";
             }
+            String peerTrust = o.optString("trust", "code");
+            if (!"code".equals(peerTrust)
+                    && !"qr".equals(peerTrust)
+                    && !"approve".equals(peerTrust)
+                    && !"trusted".equals(peerTrust)
+                    && !"resume".equals(peerTrust)) {
+                peerTrust = "code";
+            }
             list.add(new Peer(id, LanProtocol.sanitizeName(
                     o.optString("name"), "StarDock"),
                     host, o.optBoolean("away", false),
-                    peerEncrypted, peerAuth, peerLegacy));
+                    peerEncrypted, peerAuth, peerLegacy,
+                    o.optString("role", "player"), peerTrust));
         }
         // Older hosts omitted the wire host flag; the roster is
         // host-first by convention, so infer it.
@@ -2867,7 +3319,8 @@ final class LanManager {
             Peer first = list.get(0);
             list.set(0, new Peer(first.id, first.name,
                     true, first.away, first.encrypted,
-                    first.auth, first.legacy));
+                    first.auth, first.legacy,
+                    first.role, first.trust));
         }
         return list;
     }
@@ -2910,6 +3363,8 @@ final class LanManager {
             o.put("encOnly", encOnly);
             o.put("lastSeq", state == State.HOSTING
                     ? replayLog.currentSeq() : seqDedup.last());
+            o.put("selfRole", state == State.HOSTING
+                    ? "player" : selfRole);
         } catch (Exception ignored) {
         }
         return o.toString();
@@ -2929,6 +3384,8 @@ final class LanManager {
                 o.put("encrypted", p.encrypted);
                 o.put("auth", p.auth);
                 o.put("legacy", p.legacy);
+                o.put("role", p.role);
+                o.put("trust", p.trust);
             } catch (Exception ignored) {
             }
             arr.put(o);

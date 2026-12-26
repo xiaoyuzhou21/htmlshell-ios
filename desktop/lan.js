@@ -55,10 +55,16 @@ const MDNS_GROUP = '224.0.0.251';
 const MDNS_PORT = 5353;
 
 // 参数总表（docs/lan-protocol.md §2，MUST）：三端常量必须与此一致。
-const CAPS = ['resume', 'clock', 'sync-hook', 'bye-reason', 'enc', 'replay-log', 'chunk', 'approve', 'roles']; // v1.1+v2+社交增补（只增不改，旧端忽略未知 cap）
+const CAPS = ['resume', 'clock', 'sync-hook', 'bye-reason', 'enc', 'replay-log', 'chunk', 'approve', 'roles', 'device-proof']; // v1.1+v2+社交增补（只增不改，旧端忽略未知 cap）
 const ROLES = ['player', 'spectator', 'display', 'controller'];
 const READONLY_ROLES = ['spectator', 'display'];
 function normalizeRole(r) { return ROLES.includes(r) ? r : 'player'; }
+function clampSpectatorDelay(ms, opts) {
+  const cap = opts && Number.isFinite(opts.maxSpectatorDelayMs)
+    ? Math.max(0, opts.maxSpectatorDelayMs) : DEFAULTS.maxSpectatorDelayMs;
+  const n = Number(ms);
+  return Number.isFinite(n) ? Math.min(cap, Math.max(0, n)) : 0;
+}
 const ENC_SUITE = 'P256-AES256GCM';
 const ENC_INFO = 'stardock-lan-v2'; // HKDF info 前缀 + GCM AAD
 const ENC_AUTHS = ['qr', 'code', 'none'];
@@ -94,6 +100,19 @@ const DEFAULTS = {
   approveTimeoutMs: 30000, // 房主批准等待上限
   maxPendingApprovals: 8, // 同时待批准申请上限
   spectatorDelayMs: 0, // 观战延迟（防窥屏报点，模板可设 10–30s）
+  maxSpectatorDelayMs: 120000, // 观战延迟硬上限，防超长 timer 囤积帧
+  maxDelayedFrames: 1024, // 全房观战延迟 timer 总数上限
+  maxDelayedBytes: 16 * 1024 * 1024, // 全房观战延迟帧字节总上限
+  maxDelayedFramesPerMember: 256,
+  maxDelayedBytesPerMember: 4 * 1024 * 1024,
+  chunkGlobalBytes: 32 * 1024 * 1024, // 全连接 chunk 重组字节总预算
+  chunkPerConnectionBytes: 16 * 1024 * 1024, // 单连接 chunk 重组字节上限
+  maxChunkAssemblies: 4, // 单连接并发重组上限
+  approveAttemptsPerMinute: 5, // 单 IP approve 申请上限（含被拒/拉黑/未开启）
+  approveGlobalPerMinute: 60, // 全房 approve 申请上限（防多 IP 轮换刷提示）
+  deviceProofTimeoutMs: 10000, // device-proof 持有证明等待上限
+  qrProofTimeoutMs: 10000, // QR 临时席位证明等待上限
+  blockIpMs: 10 * 60 * 1000, // 拉黑时同 IP 临时封禁（0=关；防换 id/换钥匙绕过）
 };
 
 /* ---------------- 小工具 ---------------- */
@@ -347,6 +366,83 @@ function normalizeSecret(secret) {
   return null;
 }
 
+/* ---------------- 设备身份：device-proof（三端统一语义） ----------------
+ * cap "device-proof"：hello 带 devicePub（b64 65B P-256 公钥），房主只回
+ * enc-hello 并扣留 welcome/roster/resumeToken/replay，加入端在密封
+ * enc-ack 里带 deviceProof = ECDSA-P256-SHA256(DER) 签名，transcript
+ * "stardock-lan-device-proof/v1|<peerId>|<clientNonceB64>|<hostNonceB64>"
+ * （nonce 为标准 base64）。验过才入席/登记信任/resume 绑席；指纹 =
+ * SHA-256(设备公钥) 前 32 hex。自报指纹/公钥本身不构成凭据；无 cap 的
+ * 旧端降级配对码/QR/房主手动批准，永不自动信任、信任不登记。
+ * deviceKey 仅作本地种子派生私钥
+ * （同种子同身份，供宿主持久化种子时跨会话稳定）；未给种子则每 Lan
+ * 实例随机生成，重启后需房主重新批准（安全降级，不冒充旧设备）。 */
+const P256_ORDER = BigInt('0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551');
+function makeDeviceIdentity(deviceKey) {
+  const ecdh = crypto.createECDH('prime256v1');
+  if (deviceKey != null && String(deviceKey)) {
+    const seed = crypto.createHash('sha256')
+      .update('stardock-device-key-v1\0' + String(deviceKey)).digest();
+    const scalar = (BigInt('0x' + seed.toString('hex')) % (P256_ORDER - 1n)) + 1n;
+    ecdh.setPrivateKey(Buffer.from(scalar.toString(16).padStart(64, '0'), 'hex'));
+  } else {
+    ecdh.generateKeys();
+  }
+  const pub = ecdh.getPublicKey(null, 'uncompressed');
+  return {
+    ecdh, pub,
+    fingerprint: crypto.createHash('sha256').update(pub).digest('hex').slice(0, 32),
+  };
+}
+function parseDevicePub(value) {
+  if (typeof value !== 'string' || value.length > 128) return null;
+  let pub;
+  try { pub = Buffer.from(value, 'base64'); } catch (_) { return null; }
+  if (pub.length !== 65 || pub[0] !== 0x04) return null;
+  // 验点在曲线上：用临时 ECDH computeSecret 探活，畸形点直接拒
+  try { const probe = crypto.createECDH('prime256v1'); probe.generateKeys(); probe.computeSecret(pub); }
+  catch (_) { return null; }
+  return pub;
+}
+function deviceFingerprint(pub) {
+  return crypto.createHash('sha256').update(pub).digest('hex').slice(0, 32);
+}
+function deviceProofTranscript(peerId, clientNonceB64, hostNonceB64) {
+  return Buffer.from('stardock-lan-device-proof/v1|' + (peerId || '') + '|' +
+    (clientNonceB64 || '') + '|' + (hostNonceB64 || ''), 'utf8');
+}
+function signDeviceProof(identity, peerId, clientNonceB64, hostNonceB64) {
+  const signer = crypto.createSign('sha256');
+  signer.update(deviceProofTranscript(peerId, clientNonceB64, hostNonceB64));
+  signer.end();
+  const key = crypto.createPrivateKey({
+    key: { kty: 'EC', crv: 'P-256',
+      x: identity.pub.subarray(1, 33).toString('base64url'),
+      y: identity.pub.subarray(33, 65).toString('base64url'),
+      d: identity.ecdh.getPrivateKey().toString('base64url') },
+    format: 'jwk',
+  });
+  return signer.sign({ key, dsaEncoding: 'der' });
+}
+function verifyDeviceProof(pub, peerId, clientNonceB64, hostNonceB64, sigB64) {
+  if (typeof sigB64 !== 'string' || sigB64.length > 256) return false;
+  let sig;
+  try { sig = Buffer.from(sigB64, 'base64'); } catch (_) { return false; }
+  if (sig.length < 64 || sig.length > 128) return false;
+  try {
+    const key = crypto.createPublicKey({
+      key: { kty: 'EC', crv: 'P-256',
+        x: pub.subarray(1, 33).toString('base64url'),
+        y: pub.subarray(33, 65).toString('base64url') },
+      format: 'jwk',
+    });
+    const verifier = crypto.createVerify('sha256');
+    verifier.update(deviceProofTranscript(peerId, clientNonceB64, hostNonceB64));
+    verifier.end();
+    return verifier.verify({ key, dsaEncoding: 'der' }, sig);
+  } catch (_) { return false; }
+}
+
 /* ---------------- v2 chunk：传输层分片重组 ---------------- */
 
 /**
@@ -354,39 +450,70 @@ function normalizeSecret(secret) {
  * 未完成/畸形返回 null。id 同连接内唯一；重复 idx 忽略；总量/片数有界；
  * 未完成重组超时清理，防恶意对端占内存。
  */
-function makeChunkReassembler(opts) {
+/** 全连接共享的 chunk 字节预算：多连接合谋也不能突破总上限。 */
+function makeChunkBudget(limit) {
+  return {
+    limit: Number.isFinite(limit) && limit > 0 ? limit : DEFAULTS.chunkGlobalBytes,
+    used: 0,
+    tryAcquire(n) {
+      if (this.used + n > this.limit) return false;
+      this.used += n;
+      return true;
+    },
+    release(n) { this.used = Math.max(0, this.used - n); },
+  };
+}
+
+function makeChunkReassembler(opts, budget) {
   const pending = new Map(); // id -> {total, parts:Map, bytes, timer}
+  let connBytes = 0;
+  const perConnLimit = opts.chunkPerConnectionBytes || DEFAULTS.chunkPerConnectionBytes;
+  const maxAssemblies = opts.maxChunkAssemblies || DEFAULTS.maxChunkAssemblies;
   const drop = (id) => {
     const entry = pending.get(id);
-    if (entry) { clearTimeout(entry.timer); pending.delete(id); }
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    pending.delete(id);
+    connBytes -= entry.bytes;
+    if (budget) budget.release(entry.bytes);
   };
   return {
+    get pendingBytes() { return connBytes; },
+    get pendingCount() { return pending.size; },
     add(frame) {
       if (!frame || typeof frame.id !== 'string' || !frame.id || frame.id.length > 64 ||
           !Number.isInteger(frame.idx) || !Number.isInteger(frame.total) ||
           frame.total < 1 || frame.total > opts.maxChunkTotal ||
           frame.idx < 0 || frame.idx >= frame.total ||
           typeof frame.data !== 'string') return null;
+      // 解码前先按 base64 长度封顶，防超大字符串先占内存再被拒
+      const maxDataChars = Math.ceil(opts.chunkFragmentBytes / 3) * 4 + 4;
+      if (frame.data.length > maxDataChars) return null;
       let part;
       try { part = Buffer.from(frame.data, 'base64'); } catch (_) { return null; }
-      if (part.length > opts.chunkFragmentBytes * 2) return null; // 单片异常大直接丢
+      if (!part.length || part.length > opts.chunkFragmentBytes) return null;
       let entry = pending.get(frame.id);
       if (!entry) {
-        if (pending.size >= 8) return null; // 并发重组上限
+        if (pending.size >= maxAssemblies) return null; // 并发重组上限
         entry = { total: frame.total, parts: new Map(), bytes: 0, timer: null };
         entry.timer = setTimeout(() => drop(frame.id), opts.chunkReassemblyTimeoutMs);
         if (entry.timer.unref) entry.timer.unref();
         pending.set(frame.id, entry);
       }
       if (entry.total !== frame.total) { drop(frame.id); return null; }
-      if (entry.parts.has(frame.idx)) return null; // 重复分片忽略
+      if (entry.parts.has(frame.idx)) return null; // 重复分片忽略，不重复计预算
+      if (entry.bytes + part.length > opts.maxChunkedBytes ||
+          connBytes + part.length > perConnLimit) {
+        drop(frame.id); return null;
+      }
+      if (budget && !budget.tryAcquire(part.length)) { drop(frame.id); return null; }
       entry.bytes += part.length;
-      if (entry.bytes > opts.maxChunkedBytes) { drop(frame.id); return null; }
+      connBytes += part.length;
       entry.parts.set(frame.idx, part);
       if (entry.parts.size < entry.total) return null;
       const ordered = [];
       for (let i = 0; i < entry.total; i++) ordered.push(entry.parts.get(i));
-      drop(frame.id);
+      drop(frame.id); // 释放预算后再拼接（拼接产物本身 ≤maxChunkedBytes）
       return Buffer.concat(ordered).toString('utf8');
     },
     clear() {
@@ -410,6 +537,7 @@ function makeReplayLog(opts) {
       lastSeq += 1;
       const entry = {
         seq: lastSeq,
+        ts: Date.now(),
         frame: { ...frame, seq: lastSeq },
         audience: new Set(audience),
         bytes: Buffer.byteLength(JSON.stringify(frame), 'utf8'),
@@ -434,6 +562,10 @@ function makeReplayLog(opts) {
     /** 取 fromSeq 之后、受众含 memberId 的条目（按 seq 升序）。 */
     since(fromSeq, memberId) {
       return entries.filter((e) => e.seq > fromSeq && e.audience.has(memberId));
+    },
+    /** 成员被移除/拉黑后抹掉其受众资格：同 id 后来者不得补看其历史。 */
+    forget(memberId) {
+      for (const e of entries) e.audience.delete(memberId);
     },
     clear() { entries = []; totalBytes = 0; lastSeq = 0; },
   };
@@ -779,13 +911,29 @@ class Lan extends EventEmitter {
     this._selfRole = 'player';
     this._template = null;
     this._allowApprove = !!this.opts.allowApprove;
-    this._spectatorDelayMs = Math.max(0, this.opts.spectatorDelayMs || 0);
+    this._spectatorDelayMs = clampSpectatorDelay(this.opts.spectatorDelayMs, this.opts);
     this._pendingApprovals = new Map(); // requestId -> pending
     this._approveAttempts = new Map(); // ip -> [ts]
-    this._trustedDevices = new Set(options.trustedDevices || []); // TOFU 指纹（仅本地）
-    this._blockedDevices = new Set(options.blockedDevices || []);
+    this._trustedDevices = new Set(options.trustedDevices || []); // 已证明持有的设备公钥指纹
+    // 拉黑名单可含指纹与 'id:<memberId>' 两类（后者防换钥匙后同 id 回房）
+    this._blockedDevices = new Set();
+    this._blockedIds = new Set();
+    for (const entry of options.blockedDevices || []) {
+      if (typeof entry !== 'string' || !entry) continue;
+      if (entry.startsWith('id:')) this._blockedIds.add(entry.slice(3));
+      else this._blockedDevices.add(entry);
+    }
+    this._blockedIps = new Map(); // ip -> 解封时间（拉黑时临时封禁）
     this._onTrustChange = typeof options.onTrustChange === 'function' ? options.onTrustChange : null;
-    this._deviceKey = options.deviceKey || null; // 持久设备标识材料（指纹源，不进 TXT）
+    this._deviceKey = options.deviceKey || null; // 本地种子（绝不发送）；派生设备身份密钥对
+    this._identity = makeDeviceIdentity(this._deviceKey);
+    this._allowedRoles = Array.isArray(options.allowedRoles)
+      ? ROLES.filter((r) => options.allowedRoles.includes(r)) : null;
+    this._defaultRole = ROLES.includes(options.defaultRole) ? options.defaultRole : 'player';
+    this._chunkBudget = makeChunkBudget(this.opts.chunkGlobalBytes);
+    this._approveGlobalAttempts = [];
+    this._provisional = new Set(); // QR 未证明临时席位（不在 _members 内）
+    this._delayBytes = 0;
     this._recording = null; // {startedAt, events:[], peers, room, template}
     this._delayTimers = new Set();
   }
@@ -869,6 +1017,11 @@ class Lan extends EventEmitter {
       if (!plain) {
         session.failures += 1;
         this._emitError('enc_decrypt_failed');
+        // 证明期首帧解不开 = QR 秘密/密钥不符，立即断开让加入端
+        // 快速 enc_failed，不等证明超时
+        if (conn.proofRequired && !session.verified) {
+          return { fatal: true, reason: 'enc_failed' };
+        }
         return session.failures >= this.opts.maxEncFailures ? { fatal: true } : null;
       }
       session.failures = 0;
@@ -876,9 +1029,12 @@ class Lan extends EventEmitter {
       let inner;
       try { inner = JSON.parse(plain.toString('utf8')); } catch (_) { return null; }
       if (!inner || typeof inner !== 'object' || typeof inner.t !== 'string') return null;
-      if (!session.verified && session.auth === 'qr' && conn.markVerified) {
-        session.verified = true; // 对端能发合法 enc 帧 = 持有二维码秘密
-        conn.markVerified();
+      if (!session.verified && conn.markVerified &&
+          (session.auth === 'qr' || conn.proofRequired)) {
+        // 首个合法 enc 帧：QR 证明持有秘密；device-proof 还须
+        // enc-ack 内 deviceProof 验过（markVerified 返回 false 断开）
+        if (conn.markVerified(inner) === false) return { fatal: true };
+        session.verified = true;
       }
       return this._unwrapFrame(inner, conn, true); // 解密所得内层帧可信（含 chunk）
     }
@@ -1004,10 +1160,20 @@ class Lan extends EventEmitter {
     this._encOnly = opts.encOnly !== undefined ? !!opts.encOnly : !!this.opts.encOnly;
     this._template = typeof opts.template === 'string' ? opts.template.slice(0, 32) : null;
     this._allowApprove = opts.allowApprove !== undefined ? !!opts.allowApprove : !!this.opts.allowApprove;
-    this._spectatorDelayMs = Math.max(0, opts.spectatorDelayMs !== undefined
-      ? opts.spectatorDelayMs : (this.opts.spectatorDelayMs || 0));
+    this._spectatorDelayMs = clampSpectatorDelay(
+      opts.spectatorDelayMs !== undefined ? opts.spectatorDelayMs : this.opts.spectatorDelayMs,
+      this.opts);
+    if (Array.isArray(opts.allowedRoles)) {
+      this._allowedRoles = ROLES.filter((r) => opts.allowedRoles.includes(r));
+    }
+    if (ROLES.includes(opts.defaultRole)) this._defaultRole = opts.defaultRole;
     if (Number.isInteger(opts.maxPeers)) this.opts.maxPeers = opts.maxPeers;
     if (Number.isInteger(opts.resumeSeatMs)) this.opts.resumeSeatMs = opts.resumeSeatMs;
+    if (Number.isInteger(opts.blockIpMs)) this.opts.blockIpMs = opts.blockIpMs;
+    for (const k of ['qrProofTimeoutMs', 'deviceProofTimeoutMs',
+      'approveAttemptsPerMinute', 'approveGlobalPerMinute']) {
+      if (Number.isInteger(opts[k]) && opts[k] > 0) this.opts[k] = opts[k];
+    }
     this._pendingApprovals.clear();
     this._recording = null;
     this._replayLog.clear();
@@ -1067,14 +1233,18 @@ class Lan extends EventEmitter {
     };
     socket.setNoDelay(true);
     const remoteIp = socket.remoteAddress || 'unknown';
-    let member = null; // 握手成功后赋值
+    let member = null; // 握手成功后赋值（含 QR 未证明临时席位）
+    let helloSeen = false; // 一条连接只许一个 hello，防流水线猜码/刷申请
     let badJson = 0;
     const bucket = makeTokenBucket(this.opts.maxMsgsPerSecond, this.opts.msgBurst);
-    // v2 每连接解包状态：encSession 握手成功后由 _handleHello 填入
+    // v2 每连接解包状态：encSession 握手成功后由 _handleHello 填入；
+    // reassembler 共享全房 chunk 预算（见 makeChunkBudget）
     const conn = {
       encSession: null,
-      reassembler: makeChunkReassembler(this.opts),
+      reassembler: makeChunkReassembler(this.opts, this._chunkBudget),
       markVerified: () => this._broadcastPeers(), // qr 验证完成 → 更新成员 enc 标识
+      proofRequired: false, // device-proof 未验：首帧须 enc-ack+deviceProof
+      approvalPending: false,
     };
 
     // hello 5s 绝对时限：连接建立即起算，滴漏字节不重置（§2 MUST）
@@ -1105,12 +1275,18 @@ class Lan extends EventEmitter {
         }
 
         if (!member) {
-          // 握手前只能是 hello（§5.5）
-          if (msg.t !== 'hello') { socket.destroy(); return; }
+          // 等待房主批准期间不收任何帧（尤其第二个 hello 刷申请/猜码）
+          if (conn.approvalPending) {
+            if (msg.t === 'hello') socket.destroy();
+            return;
+          }
+          // 握手前只能是 hello，且只能一个（§5.5 + 防流水线）
+          if (msg.t !== 'hello' || helloSeen) { socket.destroy(); return; }
+          helloSeen = true;
           const result = this._handleHello(socket, remoteIp, msg, reject, conn,
             settlePending, (m) => { member = m; });
           if (result === 'pending') {
-            clearTimeout(helloTimer); // 等待房主批准（approveTimeoutMs 兜底），pending 名额继续占用防洪水
+            clearTimeout(helloTimer); // 等待批准/证明（各自超时兜底），pending 名额继续占用防洪水
           } else if (result) {
             member = result;
             clearTimeout(helloTimer); settlePending();
@@ -1118,12 +1294,20 @@ class Lan extends EventEmitter {
           return;
         }
         if (member.socket !== socket) return; // 已被同 id 新连接替换的旧连接
+        if (msg.t === 'hello') { socket.destroy(); return; }
 
-        // v2 解包：enc 解密/防重放、chunk 重组；enc 会话的明文帧丢弃
+        // v2 解包：enc 解密/防重放、chunk 重组；enc 会话的明文帧丢弃。
+        // QR 临时席位在此收到首个合法 enc 帧时由 markVerified 晋升为正式成员，
+        // 晋升发生在处理本帧之前，证明帧本身（ping/msg）不丢失。
         const inner = this._unwrapFrame(msg, conn);
         if (!inner) return;
-        if (inner.fatal) { socket.destroy(); return; }
+        if (inner.fatal) {
+          if (inner.reason) reject(inner.reason);
+          else socket.destroy();
+          return;
+        }
         msg = inner;
+        if (member.provisional) return; // 未证明（理论上 enc 帧已晋升）：不处理任何业务帧
         member.lastSeenAt = Date.now();
         switch (msg.t) {
           case 'msg':
@@ -1154,12 +1338,88 @@ class Lan extends EventEmitter {
       settlePending();
       conn.reassembler.clear();
       this._connectionCount -= 1;
-      if (member && !member.replaced && member.socket === socket) {
+      if (member && member.provisional) {
+        this._dropProvisional(member); // 未证明即断开：不留席位、不广播
+      } else if (member && !member.replaced && member.socket === socket) {
         if (member.explicitBye) this._removeMember(member, true, 'left');
         else this._memberAway(member); // 意外断开：保留席位 90s（resume-capable 时）
       }
     });
     socket.on('error', () => { /* close 随后触发，统一清理 */ });
+  }
+
+  _emitTrustChange() {
+    if (!this._onTrustChange) return;
+    try {
+      this._onTrustChange([...this._trustedDevices],
+        [...this._blockedDevices,
+          ...[...this._blockedIds].map((id) => 'id:' + id)]);
+    } catch (_) {}
+  }
+
+  /** 拉黑判定（所有入房路径共用）：指纹 / 旧指纹 / 成员 id / 临时封禁 IP。 */
+  _isBlocked({ id, fingerprint, legacyFingerprint, pubFingerprint, remoteIp }) {
+    if (id && this._blockedIds.has(id)) return true;
+    if (fingerprint && this._blockedDevices.has(fingerprint)) return true;
+    if (legacyFingerprint && this._blockedDevices.has(legacyFingerprint)) return true;
+    if (pubFingerprint && this._blockedDevices.has(pubFingerprint)) return true;
+    if (remoteIp) {
+      const until = this._blockedIps.get(remoteIp);
+      if (until && until > Date.now()) return true;
+      if (until) this._blockedIps.delete(remoteIp);
+    }
+    return false;
+  }
+
+  _noteCodeFailure(remoteIp) {
+    const now = Date.now();
+    let rec = this._failures.get(remoteIp);
+    if (rec && rec.cooldownUntil && rec.cooldownUntil <= now) {
+      this._failures.delete(remoteIp); rec = null;
+    }
+    rec = rec || { fails: 0, cooldownUntil: 0 };
+    rec.fails += 1;
+    if (rec.fails >= this.opts.rateLimitFails) {
+      rec.cooldownUntil = now + this.opts.rateLimitCooldownMs;
+      rec.fails = 0;
+    }
+    // 失败表有界：多 IP 轮换不能撑大内存（淘汰最旧条目）
+    if (!this._failures.has(remoteIp) && this._failures.size >= 1024) {
+      this._failures.delete(this._failures.keys().next().value);
+    }
+    this._failures.set(remoteIp, rec);
+  }
+
+  /** approve 申请计数：先计数后判定，未开启/拉黑/熟设备同样占额。 */
+  _noteApproveAttempt(remoteIp) {
+    const now = Date.now();
+    const prune = (arr) => arr.filter((t) => now - t < 60000);
+    this._approveGlobalAttempts = prune(this._approveGlobalAttempts);
+    let attempts = prune(this._approveAttempts.get(remoteIp) || []);
+    if (attempts.length >= this.opts.approveAttemptsPerMinute ||
+        this._approveGlobalAttempts.length >= this.opts.approveGlobalPerMinute) {
+      this._approveAttempts.set(remoteIp, attempts);
+      return false;
+    }
+    attempts.push(now);
+    this._approveGlobalAttempts.push(now);
+    if (!this._approveAttempts.has(remoteIp) && this._approveAttempts.size >= 1024) {
+      this._approveAttempts.delete(this._approveAttempts.keys().next().value);
+    }
+    this._approveAttempts.set(remoteIp, attempts);
+    return true;
+  }
+
+  /** 角色裁决：已有席位保原角色（防 resume/重连自选升权）；新席位自选受房主 allowedRoles 约束。 */
+  _resolveRole(msg, caps, existing, hostApproved) {
+    if (existing && existing.role) return existing.role;
+    const wanted = caps.includes('roles') ? normalizeRole(msg.role) : this._defaultRole;
+    if (hostApproved) return wanted; // 房主在批准时已看到申请角色
+    if (this._allowedRoles && !this._allowedRoles.includes(wanted)) {
+      return this._allowedRoles.includes(this._defaultRole)
+        ? this._defaultRole : (this._allowedRoles[0] || 'player');
+    }
+    return wanted;
   }
 
   /** 校验 hello；成功返回 member 并发 welcome+广播 peers，失败发 reject 返回 null。 */
@@ -1186,111 +1446,166 @@ class Lan extends EventEmitter {
     const existing = this._members.get(msg.id);
     const now = Date.now();
 
-    // resume 免码恢复：token 与席位匹配且未过期（v1.1，旧端无 token 走配对码）
-    let resumed = false;
-    if (existing && typeof msg.resumeToken === 'string' && msg.resumeToken &&
-        existing.resumeToken &&
-        timingSafeEqualStr(msg.resumeToken, existing.resumeToken) &&
-        (!existing.away || now - (existing.awaySince || 0) <= this.opts.resumeSeatMs)) {
-      resumed = true;
+    // 设备身份（device-proof 统一语义）：cap+devicePub 才算 proofBound，
+    // 指纹为公钥指纹且入席前须在 enc-ack 证明持有；无 cap 的旧端即使
+    // 带 devicePub 也按 legacy 自报指纹处理（仅拉黑匹配，永不信任）。
+    // 畸形公钥直接拒，不留模糊身份。
+    let devicePub = null;
+    if (msg.devicePub !== undefined) {
+      devicePub = parseDevicePub(msg.devicePub);
+      if (!devicePub) { reject('bad_hello'); return null; }
     }
-
-    let trust = resumed ? 'resume' : 'code';
-    const fingerprint = crypto.createHash('sha256')
+    const proofBound = !!(devicePub && caps.includes('device-proof'));
+    if (proofBound && !encOffer) { reject('enc_required'); return null; }
+    const pubFingerprint = devicePub ? deviceFingerprint(devicePub) : null;
+    const legacyFingerprint = crypto.createHash('sha256')
       .update(String(typeof msg.deviceKey === 'string' && msg.deviceKey ? msg.deviceKey : msg.id))
       .digest('hex').slice(0, 32);
-    if (!resumed) {
-      // 配对码冷却期内一律 rate_limited（正确码也不例外，§2 MUST）
-      const coolRec = this._failures.get(remoteIp);
-      if (coolRec && coolRec.cooldownUntil > now && !(msg.approve === true && caps.includes('approve'))) {
-        reject('rate_limited'); return null;
-      }
-      const codeOk = typeof msg.code === 'string' && timingSafeEqualStr(msg.code, this._code);
-      if (!codeOk && msg.approve === true && caps.includes('approve')) {
-        // 附近一键入房：无码申请，房主批准（或熟设备 TOFU 免码）。默认关。
-        if (!this._allowApprove) { reject('approve_disabled'); return null; }
-        if (this._blockedDevices.has(fingerprint)) { reject('blocked'); return null; }
-        const attempts = (this._approveAttempts.get(remoteIp) || [])
-          .filter((t) => now - t < 60000);
-        if (attempts.length >= 5) { reject('rate_limited'); return null; }
-        attempts.push(now);
-        this._approveAttempts.set(remoteIp, attempts);
-        if (this._trustedDevices.has(fingerprint)) {
-          trust = 'trusted';
-        } else {
-          if (this._pendingApprovals.size >= this.opts.maxPendingApprovals) {
-            reject('rate_limited'); return null;
-          }
-          for (const [rid, pend] of this._pendingApprovals) {
-            if (pend.msg.id === msg.id) { clearTimeout(pend.timer); this._pendingApprovals.delete(rid); pend.settlePending(); try { pend.socket.destroy(); } catch (_) {} }
-          }
-          const requestId = crypto.randomBytes(8).toString('hex');
-          const pend = {
-            requestId, socket, remoteIp, msg, caps, encOffer, existing,
-            fingerprint, reject, conn, settlePending, onAdmit,
-            name: sanitizeName(msg.name, '未知设备'),
-            role: caps.includes('roles') ? normalizeRole(msg.role) : 'player',
-            timer: null,
-          };
-          pend.timer = setTimeout(() => {
-            if (this._pendingApprovals.delete(requestId)) {
-              reject('approval_timeout'); settlePending();
-            }
-          }, this.opts.approveTimeoutMs);
-          if (pend.timer.unref) pend.timer.unref();
-          this._pendingApprovals.set(requestId, pend);
-          this._write(socket, { t: 'pending', reason: 'awaiting_approval' });
-          this.emit('join-request', {
-            requestId, id: msg.id, name: pend.name, role: pend.role, fingerprint,
-          });
-          socket.once('close', () => {
-            if (this._pendingApprovals.delete(requestId)) {
-              clearTimeout(pend.timer); settlePending();
-            }
-          });
-          return 'pending';
-        }
-      } else if (!codeOk) {
-        if (typeof msg.code !== 'string') { reject('bad_hello'); return null; }
-        let rec = this._failures.get(remoteIp);
-        if (rec && rec.cooldownUntil > now) { reject('rate_limited'); return null; }
-        if (rec && rec.cooldownUntil && rec.cooldownUntil <= now) {
-          this._failures.delete(remoteIp); rec = null;
-        }
-        rec = rec || { fails: 0, cooldownUntil: 0 };
-        rec.fails += 1;
-        if (rec.fails >= this.opts.rateLimitFails) {
-          rec.cooldownUntil = now + this.opts.rateLimitCooldownMs;
-          rec.fails = 0;
-        }
-        this._failures.set(remoteIp, rec);
+    const fingerprint = proofBound ? pubFingerprint : legacyFingerprint;
+    if (!proofBound) devicePub = null;
+
+    // 拉黑全路径生效：code/qr/resume/approve/trusted 无一例外
+    if (this._isBlocked({ id: msg.id, fingerprint, legacyFingerprint,
+        pubFingerprint, remoteIp })) {
+      reject('blocked'); return null;
+    }
+
+    // resume 免码恢复：仅 away 保留席位 + token 匹配 + 未过期。
+    // 在线成员不许被 resume 顶替；在线重连须走配对码/批准等正常认证。
+    let resumed = false;
+    if (existing && existing.away && typeof msg.resumeToken === 'string' &&
+        msg.resumeToken && existing.resumeToken &&
+        timingSafeEqualStr(msg.resumeToken, existing.resumeToken) &&
+        now <= (existing.resumeExpiresAt ||
+          (existing.awaySince || 0) + this.opts.resumeSeatMs) &&
+        // 席位绑了已证明设备时，token 单独不够：须同设备 device-proof
+        (!existing.proofBound ||
+          (proofBound && fingerprint === existing.fingerprint))) {
+      resumed = true;
+    }
+    if (resumed) {
+      return this._admitMember(socket, msg, reject, conn, {
+        caps, encOffer, existing, resumed, trust: 'resume',
+        fingerprint, legacyFingerprint, devicePub, proofBound, remoteIp,
+      });
+    }
+
+    // 配对码冷却期内一律 rate_limited：approve/trusted 不豁免（防绕冷却刷申请）
+    const coolRec = this._failures.get(remoteIp);
+    if (coolRec && coolRec.cooldownUntil > now) {
+      reject('rate_limited'); return null;
+    }
+
+    const hasCode = typeof msg.code === 'string' && msg.code.length > 0;
+    if (msg.code !== undefined && typeof msg.code !== 'string') {
+      reject('bad_hello'); return null;
+    }
+    if (hasCode) {
+      // 带了码就验码：错码计失败并拒绝，approve 标志不能把猜码变成
+      // 不计失败的 oracle（正确入房/错误走批准的差异即泄露结果）。
+      if (!timingSafeEqualStr(msg.code, this._code)) {
+        this._noteCodeFailure(remoteIp);
         reject('bad_code');
         return null;
-      } else {
-        this._failures.delete(remoteIp);
-        if (encOffer && encOffer.auth === 'qr') trust = 'qr';
       }
+      this._failures.delete(remoteIp);
+      const trust = encOffer && encOffer.auth === 'qr' ? 'qr' : 'code';
+      return this._admitMember(socket, msg, reject, conn, {
+        caps, encOffer, existing, resumed: false, trust,
+        fingerprint, legacyFingerprint, devicePub, proofBound, remoteIp,
+      });
     }
-    return this._admitMember(socket, msg, reject, conn, {
-      caps, encOffer, existing, resumed, trust, fingerprint,
+
+    if (!(msg.approve === true && caps.includes('approve'))) {
+      this._noteCodeFailure(remoteIp);
+      reject('bad_code');
+      return null;
+    }
+
+    // 附近一键入房：无码申请。先占申请配额，再判开启/信任/待批上限。
+    if (!this._noteApproveAttempt(remoteIp)) { reject('rate_limited'); return null; }
+    if (!this._allowApprove) { reject('approve_disabled'); return null; }
+    if (existing && !existing.away) { reject('id_in_use'); return null; }
+
+    // 熟设备免码：指纹命中只是候选，入席仍扣留到 enc-ack
+    // deviceProof 验过；无 cap 旧端降级房主批准，不按自报指纹放行。
+    if (proofBound && this._trustedDevices.has(fingerprint)) {
+      const member = this._admitMember(socket, msg, reject, conn, {
+        caps, encOffer, existing: this._members.get(msg.id),
+        resumed: false, trust: 'trusted',
+        fingerprint, legacyFingerprint, devicePub, proofBound, remoteIp,
+      });
+      if (member && onAdmit) onAdmit(member);
+      return member;
+    }
+
+    if (this._pendingApprovals.size >= this.opts.maxPendingApprovals) {
+      reject('rate_limited'); return null;
+    }
+    // 同 id 已有待批申请：新申请拒绝，不顶掉先到者（防冒充 id 踢掉真申请）
+    for (const pend of this._pendingApprovals.values()) {
+      if (pend.msg.id === msg.id) { reject('approval_pending'); return null; }
+    }
+    const requestId = crypto.randomBytes(8).toString('hex');
+    const pend = {
+      requestId, socket, remoteIp, msg, caps, encOffer, existing,
+      fingerprint, legacyFingerprint, devicePub, proofBound, reject, conn,
+      settlePending, onAdmit,
+      name: sanitizeName(msg.name, '未知设备'),
+      role: this._resolveRole(msg, caps, existing, true),
+      timer: null,
+    };
+    pend.timer = setTimeout(() => {
+      if (this._pendingApprovals.delete(requestId)) {
+        conn.approvalPending = false;
+        reject('approval_timeout'); settlePending();
+      }
+    }, this.opts.approveTimeoutMs);
+    if (pend.timer.unref) pend.timer.unref();
+    this._pendingApprovals.set(requestId, pend);
+    conn.approvalPending = true;
+    this._write(socket, { t: 'pending', reason: 'awaiting_approval' });
+    this.emit('join-request', {
+      requestId, id: msg.id, name: pend.name, role: pend.role, fingerprint,
+      proofBound, verified: proofBound,
     });
+    socket.once('close', () => {
+      if (this._pendingApprovals.delete(requestId)) {
+        clearTimeout(pend.timer);
+        conn.approvalPending = false;
+        settlePending();
+      }
+    });
+    return 'pending';
   }
 
-  /** 房主批准附近申请；trust=true 时记住设备指纹（TOFU），下次免码。 */
+  /**
+   * 房主批准附近申请。trust=true 且申请 proofBound 时，信任登记
+   * 延后到 enc-ack deviceProof 验过（晋升时）才落盘；无 cap 旧端
+   * 可入席但不登记信任（下次仍需批准）。
+   */
   approveJoin(requestId, opts = {}) {
     const pend = this._pendingApprovals.get(requestId);
     if (!pend || this.role !== 'host') return false;
     this._pendingApprovals.delete(requestId);
     clearTimeout(pend.timer);
-    if (opts.trust !== false) {
-      this._trustedDevices.add(pend.fingerprint);
-      if (this._onTrustChange) {
-        try { this._onTrustChange([...this._trustedDevices], [...this._blockedDevices]); } catch (_) {}
-      }
+    pend.conn.approvalPending = false;
+    if (!this._allowApprove) { pend.reject('approve_disabled'); pend.settlePending(); return false; }
+    if (this._isBlocked({ id: pend.msg.id, fingerprint: pend.fingerprint,
+        legacyFingerprint: pend.legacyFingerprint, remoteIp: pend.remoteIp })) {
+      pend.reject('blocked'); pend.settlePending(); return false;
+    }
+    const existing = this._members.get(pend.msg.id);
+    if (existing && !existing.away) {
+      pend.reject('id_in_use'); pend.settlePending(); return false;
     }
     const member = this._admitMember(pend.socket, pend.msg, pend.reject, pend.conn, {
-      caps: pend.caps, encOffer: pend.encOffer, existing: pend.existing,
+      caps: pend.caps, encOffer: pend.encOffer, existing,
       resumed: false, trust: 'approve', fingerprint: pend.fingerprint,
+      legacyFingerprint: pend.legacyFingerprint, devicePub: pend.devicePub,
+      proofBound: pend.proofBound,
+      registerTrust: opts.trust !== false && !!pend.proofBound,
+      remoteIp: pend.remoteIp, hostApproved: true,
     });
     pend.settlePending();
     if (member && pend.onAdmit) pend.onAdmit(member);
@@ -1302,130 +1617,185 @@ class Lan extends EventEmitter {
     if (!pend) return false;
     this._pendingApprovals.delete(requestId);
     clearTimeout(pend.timer);
+    pend.conn.approvalPending = false;
     pend.reject('approval_denied');
     pend.settlePending();
     return true;
   }
 
-  /** 拉黑设备指纹（本地名单）：拒绝其申请并踢出现有成员。 */
+  /**
+   * 拉黑设备：指纹 + 同指纹成员/申请的 id 一并封禁，并临时封禁其 IP，
+   * 换 id、换钥匙、改走配对码/resume 都不能绕过（IP 封禁到期自动解除）。
+   */
   blockDevice(fingerprint) {
-    if (!fingerprint) return false;
+    if (!fingerprint || typeof fingerprint !== 'string') return false;
     this._blockedDevices.add(fingerprint);
     this._trustedDevices.delete(fingerprint);
-    if (this._onTrustChange) {
-      try { this._onTrustChange([...this._trustedDevices], [...this._blockedDevices]); } catch (_) {}
-    }
+    const blockIp = (ip) => {
+      if (ip && this.opts.blockIpMs > 0) {
+        this._blockedIps.set(ip, Date.now() + this.opts.blockIpMs);
+      }
+    };
     for (const [rid, pend] of [...this._pendingApprovals]) {
-      if (pend.fingerprint === fingerprint) this.denyJoin(rid);
+      if (pend.fingerprint === fingerprint ||
+          pend.legacyFingerprint === fingerprint) {
+        this._blockedIds.add(pend.msg.id);
+        blockIp(pend.remoteIp);
+        this.denyJoin(rid);
+      }
+    }
+    for (const m of [...this._provisional]) {
+      if (m.fingerprint === fingerprint || m.legacyFingerprint === fingerprint) {
+        this._blockedIds.add(m.id);
+        blockIp(m.remoteIp);
+        this._dropProvisional(m);
+        try { m.socket.destroy(); } catch (_) {}
+      }
     }
     for (const m of [...this._members.values()]) {
-      if (m.fingerprint === fingerprint) {
-        if (m.socket && !m.away) { this._writeMember(m, { t: 'bye', reason: 'blocked' }); m.socket.end(); }
+      if (m.fingerprint === fingerprint || m.legacyFingerprint === fingerprint) {
+        this._blockedIds.add(m.id);
+        blockIp(m.remoteIp);
+        if (m.socket && !m.away) {
+          this._writeMember(m, { t: 'bye', reason: 'blocked' });
+          m.socket.end();
+        }
         this._removeMember(m, true, 'blocked');
       }
     }
+    this._emitTrustChange();
     return true;
   }
 
   pendingApprovals() {
     return [...this._pendingApprovals.values()].map((p) => ({
-      requestId: p.requestId, id: p.msg.id, name: p.name, role: p.role, fingerprint: p.fingerprint,
+      requestId: p.requestId, id: p.msg.id, name: p.name, role: p.role, fingerprint: p.fingerprint, proofBound: !!p.proofBound,
     }));
   }
 
-  /** 认证通过后的入席：配额（玩家/观战分开）、席位替换、enc、welcome、补发。 */
-  _admitMember(socket, msg, reject, conn, { caps, encOffer, existing, resumed, trust, fingerprint }) {
-    const now = Date.now();
-    const role = caps.includes('roles') ? normalizeRole(msg.role)
-      : (existing && existing.role) || 'player';
-    // 配额：玩家+手柄占 maxPeers（含房主）；观战+大屏独立 maxSpectators 名额。
-    // 已有席位（重连/恢复）不占新名额。
-    if (!existing) {
-      let players = 1; let spectators = 0;
-      for (const m of this._members.values()) {
-        if (READONLY_ROLES.includes(m.role || 'player')) spectators += 1; else players += 1;
-      }
-      const full = READONLY_ROLES.includes(role)
-        ? spectators >= this.opts.maxSpectators
-        : players >= this.opts.maxPeers;
-      if (full) { reject('room_full'); return null; }
+  _quotaFull(role, excludeId) {
+    let players = 1; let spectators = 0;
+    const count = (m) => {
+      if (m.id === excludeId) return;
+      if (READONLY_ROLES.includes(m.role || 'player')) spectators += 1;
+      else players += 1;
+    };
+    for (const m of this._members.values()) count(m);
+    for (const m of this._provisional) count(m); // 临时席位预占名额
+    return READONLY_ROLES.includes(role)
+      ? spectators >= this.opts.maxSpectators
+      : players >= this.opts.maxPeers;
+  }
+
+  _clearDelayQueue(member) {
+    if (!member || !member.delayTimers) return;
+    for (const rec of member.delayTimers) {
+      clearTimeout(rec.timer);
+      this._delayTimers.delete(rec.timer);
+      this._delayBytes -= rec.bytes;
     }
-    // 同 id 重连替换旧连接 / away 席位恢复（§4.2）
-    let member = existing;
-    if (member) {
-      if (member.awayTimer) { clearTimeout(member.awayTimer); member.awayTimer = null; }
-      if (member.socket && member.socket !== socket && !member.socket.destroyed) {
-        // 通知旧连接已被同 id 新连接替换，避免旧端自动重连互相踢下线
-        // （旧连接若已加密，bye 同样加密发出）
-        const old = member.socket;
-        this._writeMember(member, { t: 'bye', reason: 'replaced' });
+    member.delayTimers.clear();
+    member.delayBytes = 0;
+    if (this._delayBytes < 0) this._delayBytes = 0;
+  }
+
+  _dropProvisional(member) {
+    if (!member || !this._provisional.has(member)) return;
+    this._provisional.delete(member);
+    if (member.proofTimer) { clearTimeout(member.proofTimer); member.proofTimer = null; }
+    member.provisional = false;
+  }
+
+  /**
+   * QR 证明完成：临时席位晋升正式成员。此刻才替换同 id 旧连接、
+   * 广播 peers、触发 sync 与 replay 补发——证明前不接纳、不顶替。
+   */
+  _promoteProvisional(member) {
+    if (!this._provisional.has(member)) return false;
+    const ctx = member._admitCtx || {};
+    this._dropProvisional(member);
+    if (this._isBlocked({ id: member.id, fingerprint: member.fingerprint,
+        legacyFingerprint: member.legacyFingerprint, remoteIp: member.remoteIp })) {
+      try { member.socket.destroy(); } catch (_) {}
+      return false;
+    }
+    const existing = this._members.get(member.id);
+    if (!existing && this._quotaFull(member.role, member.id)) {
+      this._writeMember(member, { t: 'bye', reason: 'room_full' });
+      try { member.socket.end(); } catch (_) {}
+      return false;
+    }
+    if (existing && existing !== member) {
+      // 角色以已有席位为准（防借重连自选升权）；旧连接通知 replaced
+      member.role = existing.role || member.role;
+      this._clearDelayQueue(existing);
+      if (existing.awayTimer) clearTimeout(existing.awayTimer);
+      if (existing.socket && existing.socket !== member.socket &&
+          !existing.socket.destroyed) {
+        const old = existing.socket;
+        this._writeMember(existing, { t: 'bye', reason: 'replaced' });
         try { old.end(); } catch (_) {}
         setTimeout(() => { try { old.destroy(); } catch (_) {} }, 200).unref();
       }
-      member.socket = socket;
-      member.name = sanitizeName(msg.name, member.name || '未知设备');
-      member.away = false;
-      member.awaySince = 0;
-      member.explicitBye = false;
-      member.replaced = false;
-      member.lastSeenAt = now;
-      member.caps = caps;
-      member.role = role;
-      member.trust = trust;
-      member.fingerprint = fingerprint;
-      member.encSession = null; // 新连接重新协商（下方按 encOffer 重建）
-    } else {
-      member = {
-        id: msg.id,
-        name: sanitizeName(msg.name, '未知设备'), // 名字截断 32
-        socket,
-        lastSeenAt: now,
-        replaced: false,
-        away: false,
-        awaySince: 0,
-        awayTimer: null,
-        explicitBye: false,
-        caps,
-        resumeToken: null,
-        encSession: null,
-        role,
-        trust,
-        fingerprint,
-      };
-      this._members.set(member.id, member);
     }
-    // resumeToken 仅在协商到 resume cap 时下发；每次 welcome 轮换新 token
-    member.resumeToken = caps.includes('resume')
-      ? crypto.randomBytes(24).toString('base64url') : null;
-    // v2 enc：welcome 前先回 enc-hello（明文，同结构），此后 welcome 起全部加密。
-    // auth=qr 时 psk=房间二维码秘密：不知道秘密的加入端解不开 welcome（即验证）；
-    // 房主侧 verified 待收到该成员首个合法 enc 帧后置 true（conn.markVerified）。
-    if (encOffer) {
-      try {
-        const hostEph = generateEph();
-        const hostNonce = crypto.randomBytes(16);
-        const keys = deriveEncKeys(hostEph.ecdh, encOffer.eph,
-          encOffer.auth === 'qr' ? this._roomSecret : null,
-          encOffer.nonce, hostNonce);
-        member.encSession = makeEncSession(keys.h2c, keys.c2h, encOffer.auth);
-        conn.encSession = member.encSession;
-        this._write(socket, {
-          t: 'enc-hello',
-          enc: encHelloField(hostEph.pub, hostNonce, encOffer.auth),
-        });
-      } catch (_) {
-        // eph 不在曲线上等：撤销席位并拒绝，绝不降明文
-        this._members.delete(member.id);
-        reject('bad_enc');
-        return null;
+    this._members.set(member.id, member);
+    if (ctx.registerTrust && member.proofBound) {
+      this._trustedDevices.add(member.fingerprint);
+      this._emitTrustChange();
+    }
+    if (ctx.withholdWelcome) this._sendWelcome(member, ctx);
+    this._finishAdmission(member, ctx);
+    return true;
+  }
+
+  /** 正式入席后的收尾：replay 补发（仅 resume）、广播、sync 钩子。 */
+  _finishAdmission(member, { msg, caps, resumed }) {
+    let needSnapshot = false;
+    if (caps.includes('replay-log') && Number.isSafeInteger(msg.lastSeq) &&
+        msg.lastSeq >= 0) {
+      if (resumed && this._replayLog.canReplay(msg.lastSeq)) {
+        for (const entry of this._replayLog.since(msg.lastSeq, member.id)) {
+          // 补发同样走观战延迟，不许借重连绕过延迟看实时局势
+          this._deliverMember(member, { ...entry.frame, replay: true });
+        }
+      } else {
+        // 非 resume 不补历史（冒充 id 也看不到其受众消息）；只对齐 seq 基线
+        needSnapshot = !!resumed;
+        this._writeMember(member, { t: 'need_snapshot', seq: this._replayLog.lastSeq });
       }
+    }
+    this._broadcastPeers();
+    this.emit('sync', {
+      kind: resumed ? 'peer-resumed' : 'peer-joined',
+      peer: { id: member.id, name: member.name, host: false, away: false, role: member.role },
+      peers: this.peers(),
+    });
+    if (needSnapshot) {
+      this.emit('sync', {
+        kind: 'need-snapshot',
+        peer: { id: member.id, name: member.name, host: false, away: false, role: member.role },
+        peers: this.peers(),
+      });
+    }
+  }
+
+  /** welcome 帧（proofBound 扣留到证明验过后由晋升路径发送）。 */
+  _sendWelcome(member, ctx) {
+    const { caps, resumed } = ctx;
+    const peerList = this.peers();
+    if (member.provisional && !peerList.some((x) => x.id === member.id)) {
+      peerList.push({
+        id: member.id, name: member.name, host: false, away: false,
+        enc: member.encSession ? member.encSession.auth : 'plain',
+        encVerified: false, role: member.role, trust: member.trust,
+      });
     }
     const welcome = {
       t: 'welcome',
-      v: PROTOCOL_VERSION, // P0-1：Android 加入端要求 welcome.v==1
+      v: PROTOCOL_VERSION,
       id: member.id,
       room: this.room,
-      peers: this.peers(), // 每项含 id/name/host/away/enc，恰一个 host:true
+      peers: peerList,
       host: { id: this.deviceId, name: this.deviceName },
       caps,
       role: member.role,
@@ -1439,47 +1809,177 @@ class Lan extends EventEmitter {
     }
     if (caps.includes('replay-log')) welcome.seq = this._replayLog.lastSeq;
     this._writeMember(member, welcome);
-    // v2 replay-log：hello 带 lastSeq 时补发缺口（replay:true），缺口超出日志
-    // 回 need_snapshot 并触发 sync 钩子（房主页面据此定向发 snapshot，可 chunk 分片）
-    let needSnapshot = false;
-    if (caps.includes('replay-log') && Number.isSafeInteger(msg.lastSeq) && msg.lastSeq >= 0) {
-      if (this._replayLog.canReplay(msg.lastSeq)) {
-        for (const entry of this._replayLog.since(msg.lastSeq, member.id)) {
-          this._writeMember(member, { ...entry.frame, replay: true });
-        }
-      } else {
-        needSnapshot = true;
-        this._writeMember(member, { t: 'need_snapshot', seq: this._replayLog.lastSeq });
+  }
+
+  /** 认证通过后的入席：配额、席位替换、enc、welcome、补发。
+   *  QR 未证明与 device-proof 未验都只给临时席位：不进成员表、
+   *  不替换旧连接、不广播、不补发；device-proof 另扣留 welcome
+   *  （roster/resumeToken/seq/trust 标签）到 enc-ack 证明验过。
+   *  QR 旧端 welcome 仍以二维码秘密密封下发，首个 enc 帧晋升。 */
+  _admitMember(socket, msg, reject, conn, ctx) {
+    const { caps, encOffer, existing, resumed, trust, fingerprint,
+      legacyFingerprint, devicePub, proofBound, registerTrust,
+      remoteIp, hostApproved } = ctx;
+    const now = Date.now();
+    if (this._isBlocked({ id: msg.id, fingerprint, legacyFingerprint, remoteIp })) {
+      reject('blocked'); return null;
+    }
+    const role = this._resolveRole(msg, caps, existing, hostApproved);
+    if (!existing && this._quotaFull(role, msg.id)) {
+      reject('room_full'); return null;
+    }
+    const provisional = !!((encOffer && encOffer.auth === 'qr') || proofBound);
+    let member;
+    if (existing && !provisional) {
+      member = existing;
+      if (member.awayTimer) { clearTimeout(member.awayTimer); member.awayTimer = null; }
+      this._clearDelayQueue(member);
+      if (member.socket && member.socket !== socket && !member.socket.destroyed) {
+        const old = member.socket;
+        this._writeMember(member, { t: 'bye', reason: 'replaced' });
+        try { old.end(); } catch (_) {}
+        setTimeout(() => { try { old.destroy(); } catch (_) {} }, 200).unref();
+      }
+      member.socket = socket;
+      member.name = sanitizeName(msg.name, member.name || '未知设备');
+      member.away = false;
+      member.awaySince = 0;
+      member.resumeExpiresAt = 0;
+      member.explicitBye = false;
+      member.replaced = false;
+      member.lastSeenAt = now;
+      member.caps = caps;
+      member.role = role;
+      member.trust = trust;
+      member.fingerprint = fingerprint;
+      member.legacyFingerprint = legacyFingerprint;
+      member.devicePub = devicePub || null;
+      member.proofBound = !!proofBound;
+      member.remoteIp = remoteIp;
+      member.encSession = null; // 新连接重新协商（下方按 encOffer 重建）
+    } else {
+      member = {
+        id: msg.id,
+        name: sanitizeName(msg.name, '未知设备'),
+        socket,
+        lastSeenAt: now,
+        replaced: false,
+        away: false,
+        awaySince: 0,
+        awayTimer: null,
+        resumeExpiresAt: 0,
+        explicitBye: false,
+        caps,
+        resumeToken: null,
+        encSession: null,
+        role,
+        trust,
+        fingerprint,
+        legacyFingerprint,
+        devicePub: devicePub || null,
+        proofBound: !!proofBound,
+        remoteIp,
+        provisional,
+        proofTimer: null,
+        delayTimers: new Set(),
+        delayBytes: 0,
+        _admitCtx: null,
+      };
+      if (!provisional) this._members.set(member.id, member);
+    }
+    if (!member.delayTimers) { member.delayTimers = new Set(); member.delayBytes = 0; }
+    // resumeToken 仅在协商到 resume cap 时下发；每次 welcome 轮换。
+    // 临时席位 token 晋升前不进正式席位，welcome 扣留时更不外泄。
+    member.resumeToken = caps.includes('resume')
+      ? crypto.randomBytes(24).toString('base64url') : null;
+    let hostNonceB64 = null;
+    if (encOffer) {
+      try {
+        const hostEph = generateEph();
+        const hostNonce = crypto.randomBytes(16);
+        hostNonceB64 = hostNonce.toString('base64');
+        const keys = deriveEncKeys(hostEph.ecdh, encOffer.eph,
+          encOffer.auth === 'qr' ? this._roomSecret : null,
+          encOffer.nonce, hostNonce);
+        member.encSession = makeEncSession(keys.h2c, keys.c2h, encOffer.auth);
+        conn.encSession = member.encSession;
+        this._write(socket, {
+          t: 'enc-hello',
+          caps: CAPS.slice(),
+          enc: encHelloField(hostEph.pub, hostNonce, encOffer.auth),
+        });
+      } catch (_) {
+        if (this._members.get(member.id) === member) this._members.delete(member.id);
+        reject('bad_enc');
+        return null;
       }
     }
-    this._broadcastPeers();
-    // sync 钩子：房主页面据此向新成员/恢复成员定向发 snapshot（§7 模式二）
-    this.emit('sync', {
-      kind: resumed ? 'peer-resumed' : 'peer-joined',
-      peer: { id: member.id, name: member.name, host: false, away: false, role: member.role },
-      peers: this.peers(),
-    });
-    if (needSnapshot) {
-      this.emit('sync', {
-        kind: 'need-snapshot',
-        peer: { id: member.id, name: member.name, host: false, away: false, role: member.role },
-        peers: this.peers(),
-      });
+    const admitCtx = { msg, caps, resumed,
+      registerTrust: !!registerTrust, withholdWelcome: !!proofBound };
+    if (provisional) {
+      member._admitCtx = admitCtx;
+      this._provisional.add(member);
+      conn.proofRequired = !!proofBound;
+      const clientNonceB64 = encOffer ? encOffer.nonce.toString('base64') : '';
+      conn.markVerified = (inner) => {
+        if (proofBound) {
+          if (!inner || inner.t !== 'enc-ack' ||
+              !verifyDeviceProof(devicePub, msg.id, clientNonceB64,
+                hostNonceB64, inner.deviceProof)) {
+            return false; // 冒充/无证明：断开，绝不入席
+          }
+        }
+        return this._promoteProvisional(member);
+      };
+      if (!proofBound) this._sendWelcome(member, admitCtx); // QR 旧端
+      member.proofTimer = setTimeout(() => {
+        if (this._provisional.has(member)) {
+          this._dropProvisional(member);
+          try { socket.destroy(); } catch (_) {}
+        }
+      }, proofBound ? this.opts.deviceProofTimeoutMs
+        : this.opts.qrProofTimeoutMs);
+      if (member.proofTimer.unref) member.proofTimer.unref();
+      return member;
     }
+    this._sendWelcome(member, admitCtx);
+    this._finishAdmission(member, admitCtx);
     return member;
   }
 
-  /** 写应用消息帧给成员；观战延迟时延后投递（peers/welcome 不延迟）。 */
+  /**
+   * 写应用消息帧给成员；观战/大屏延迟投递（peers/welcome 不延迟，
+   * replay 补发同样延迟）。延迟队列全房与单成员双重有界：超限丢帧
+   * 并报 spectator_delay_overflow，timer 不无界囤积。
+   */
   _deliverMember(member, frame) {
-    if (member.role === 'spectator' && this._spectatorDelayMs > 0 && !frame.replay) {
-      const timer = setTimeout(() => {
-        this._delayTimers.delete(timer);
+    if (READONLY_ROLES.includes(member.role) && this._spectatorDelayMs > 0) {
+      let bytes = 0;
+      try { bytes = Buffer.byteLength(JSON.stringify(frame), 'utf8'); }
+      catch (_) { return false; }
+      if (!member.delayTimers) { member.delayTimers = new Set(); member.delayBytes = 0; }
+      if (this._delayTimers.size >= this.opts.maxDelayedFrames ||
+          this._delayBytes + bytes > this.opts.maxDelayedBytes ||
+          member.delayTimers.size >= this.opts.maxDelayedFramesPerMember ||
+          member.delayBytes + bytes > this.opts.maxDelayedBytesPerMember) {
+        this._emitError('spectator_delay_overflow', { to: member.id });
+        return false;
+      }
+      const rec = { timer: null, bytes };
+      rec.timer = setTimeout(() => {
+        member.delayTimers.delete(rec);
+        member.delayBytes -= bytes;
+        this._delayTimers.delete(rec.timer);
+        this._delayBytes -= bytes;
         if (this._members.get(member.id) === member && !member.away) {
           this._writeMember(member, frame);
         }
       }, this._spectatorDelayMs);
-      if (timer.unref) timer.unref();
-      this._delayTimers.add(timer);
+      if (rec.timer.unref) rec.timer.unref();
+      member.delayTimers.add(rec);
+      member.delayBytes += bytes;
+      this._delayTimers.add(rec.timer);
+      this._delayBytes += bytes;
       return true;
     }
     return this._writeMember(member, frame);
@@ -1527,6 +2027,7 @@ class Lan extends EventEmitter {
     if (this.role !== 'host' || !ROLES.includes(role)) return false;
     const m = this._members.get(peerId);
     if (!m) return false;
+    this._clearDelayQueue(m); // 角色变更后旧延迟帧作废，防乱序/绕延迟
     m.role = role;
     this._writeMember(m, { t: 'role', role });
     this._broadcastPeers();
@@ -1606,9 +2107,11 @@ class Lan extends EventEmitter {
       this._removeMember(member, true, 'disconnected');
       return;
     }
+    this._clearDelayQueue(member);
     member.socket = null;
     member.away = true;
     member.awaySince = Date.now();
+    member.resumeExpiresAt = member.awaySince + this.opts.resumeSeatMs;
     if (member.awayTimer) clearTimeout(member.awayTimer);
     member.awayTimer = setTimeout(() => {
       this._removeMember(member, true, 'resume_expired');
@@ -1625,7 +2128,9 @@ class Lan extends EventEmitter {
   _removeMember(member, broadcast, reason) {
     if (this._members.get(member.id) !== member) return; // 已被替换/移除
     if (member.awayTimer) { clearTimeout(member.awayTimer); member.awayTimer = null; }
+    this._clearDelayQueue(member);
     this._members.delete(member.id);
+    this._replayLog.forget(member.id); // 离开/被踢后历史受众资格作废
     if (broadcast && this.role === 'host') {
       this._broadcastPeers();
       this.emit('sync', {
@@ -1667,6 +2172,7 @@ class Lan extends EventEmitter {
     }
     this._leaving = false;
     this._hostByeReason = null;
+    if (deviceKey) this._identity = makeDeviceIdentity(deviceKey);
     this._selfRole = normalizeRole(role);
     this._joinTarget = {
       host, port, code: String(code == null ? '' : code),
@@ -1720,9 +2226,10 @@ class Lan extends EventEmitter {
       const clientNonce = crypto.randomBytes(16);
       const conn = {
         encSession: null,
-        reassembler: makeChunkReassembler(this.opts),
+        reassembler: makeChunkReassembler(this.opts, this._chunkBudget),
         markVerified: null,
       };
+      let qrResolve = null; // QR 加入等房主晋升确认（peers 帧）后再 resolve
       const fail = (reason, message) => {
         if (settled) return;
         settled = true;
@@ -1749,10 +2256,9 @@ class Lan extends EventEmitter {
           enc: encHelloField(clientEph.pub, clientNonce, auth),
           role: this._joinTarget.role || 'player',
         };
-        if (this._joinTarget.approve) {
-          hello.approve = true;
-          hello.deviceKey = String(this._joinTarget.deviceKey || this.deviceId).slice(0, 512);
-        }
+        // 只带设备公钥（指纹源），私钥种子绝不发送；持有证明走 enc-ack deviceProof
+        hello.devicePub = this._identity.pub.toString('base64');
+        if (this._joinTarget.approve) hello.approve = true;
         if (this._resumeToken) hello.resumeToken = this._resumeToken;
         if (this._lastSeq > 0) hello.lastSeq = this._lastSeq; // replay-log 补发基线
         this._write(socket, hello);
@@ -1766,7 +2272,6 @@ class Lan extends EventEmitter {
           return;
         }
         welcomed = true;
-        settled = true;
         clearTimeout(timer);
         this._socket = socket;
         this._attemptSocket = null;
@@ -1796,7 +2301,19 @@ class Lan extends EventEmitter {
           this.emit('sync', { kind: 'reconnected', peers: this.peers() });
         }
         this._flushSendQueue();
-        resolve(this.state());
+        if (auth === 'qr') {
+          // 房主在证明前只给临时席位：等晋升后的 peers 广播确认正式入席
+          // 再 resolve，避免调用方立刻发消息/房主立刻广播时落在窗口期。
+          // 旧房主不广播则超时兜底 resolve（不挂死加入）。
+          const fallback = setTimeout(() => {
+            if (qrResolve) { const r = qrResolve; qrResolve = null; settled = true; r(this.state()); }
+          }, 3000);
+          if (fallback.unref) fallback.unref();
+          qrResolve = (st) => { clearTimeout(fallback); resolve(st); };
+        } else {
+          settled = true;
+          resolve(this.state());
+        }
       };
 
       attachLineReader(socket, this.opts,
@@ -1821,6 +2338,21 @@ class Lan extends EventEmitter {
                 const keys = deriveEncKeys(clientEph.ecdh, parsed.eph,
                   auth === 'qr' ? secret : null, clientNonce, parsed.nonce);
                 conn.encSession = makeEncSession(keys.c2h, keys.h2c, auth);
+                const hostCaps = Array.isArray(msg.caps) ? msg.caps : [];
+                if (hostCaps.includes('device-proof')) {
+                  // device-proof 房主扣留 welcome：立即密封 enc-ack
+                  // 带 deviceProof 证明设备私钥持有（兼 QR 秘密证明）
+                  const sig = signDeviceProof(this._identity,
+                    this.deviceId, clientNonce.toString('base64'),
+                    parsed.nonce.toString('base64'));
+                  this._writeFrame(socket, {
+                    t: 'enc-ack', deviceProof: sig.toString('base64'),
+                  }, { encSession: conn.encSession, chunkCap: false });
+                } else if (auth === 'qr') {
+                  // 旧房主：立即发证明帧，房主据此晋升临时席位
+                  this._writeFrame(socket, { t: 'ping', ts: Date.now() },
+                    { encSession: conn.encSession, chunkCap: false });
+                }
               } catch (_) {
                 fail('bad_enc');
                 socket.destroy();
@@ -1839,6 +2371,7 @@ class Lan extends EventEmitter {
             if (msg.t === 'enc') {
               // 加密 welcome：解不开 = 秘密不符/伪房主，join 失败不降明文
               const inner = conn.encSession ? this._unwrapFrame(msg, conn) : null;
+              if (inner && (inner.t === 'pong' || inner.t === 'peers')) return;
               if (!inner || inner.t !== 'welcome') {
                 fail('enc_failed');
                 socket.destroy();
@@ -1892,6 +2425,10 @@ class Lan extends EventEmitter {
               if (Array.isArray(msg.peers)) {
                 this._peers = sanitizePeers(msg.peers, this.opts.maxPeers + this.opts.maxSpectators);
                 this._emitStateAndPeers();
+                if (qrResolve && this._peers.some((x) => x.id === this.deviceId)) {
+                  const r = qrResolve; qrResolve = null; settled = true;
+                  r(this.state());
+                }
               }
               break;
             case 'role': // 房主调整我的角色
@@ -1933,8 +2470,11 @@ class Lan extends EventEmitter {
         clearTimeout(timer);
         conn.reassembler.clear();
         if (this._attemptSocket === socket) this._attemptSocket = null;
+        if (qrResolve) { qrResolve = null; fail('closed', 'connection closed before qr promotion'); }
         if (!welcomed) {
-          fail('closed', 'connection closed before welcome');
+          // enc-hello 后被关 = 证明/秘密验不过（房主扣留 welcome）
+          fail(conn.encSession ? 'enc_failed' : 'closed',
+            'connection closed before welcome');
           return;
         }
         if (this._socket === socket) {
@@ -2163,6 +2703,11 @@ class Lan extends EventEmitter {
       for (const rid of [...this._pendingApprovals.keys()]) this.denyJoin(rid);
       for (const t of this._delayTimers) clearTimeout(t);
       this._delayTimers.clear();
+      this._delayBytes = 0;
+      for (const m of [...this._provisional]) {
+        this._dropProvisional(m);
+        try { m.socket.destroy(); } catch (_) {}
+      }
       this._recording = null;
       for (const m of this._members.values()) {
         if (m.awayTimer) clearTimeout(m.awayTimer);
@@ -2406,22 +2951,36 @@ class Lan extends EventEmitter {
     const ingest = (pkt, rinfo) => {
       for (const r of [...pkt.answers, ...pkt.additionals]) {
         if (r.ttl === 0) continue; // goodbye
+        if (typeof r.name !== 'string' || r.name.length > 255) continue;
+        // 发现表有界：伪造实例洪水不能撑大内存
+        const roomFor = (map, key) => map.has(key) || map.size < 128;
         if (r.type === DNS_TYPE.PTR && r.name.toLowerCase() === SERVICE_TYPE && r.target) {
-          if (!found.has(r.target)) {
+          if (typeof r.target !== 'string' || r.target.length > 255) continue;
+          if (!found.has(r.target) && roomFor(found, r.target)) {
             found.set(r.target, { instance: r.target, addresses: new Set(), txt: {}, source: rinfo.address });
           }
         } else if (r.type === DNS_TYPE.SRV) {
+          if (!roomFor(found, r.name)) continue;
+          if (!Number.isInteger(r.port) || r.port < 1 || r.port > 65535) continue;
           const e = found.get(r.name) || { instance: r.name, addresses: new Set(), txt: {}, source: rinfo.address };
           e.port = r.port;
-          e.target = r.target;
+          e.target = typeof r.target === 'string' ? r.target.slice(0, 255) : '';
           found.set(r.name, e);
         } else if (r.type === DNS_TYPE.TXT && r.txt) {
+          if (!roomFor(found, r.name)) continue;
           const e = found.get(r.name) || { instance: r.name, addresses: new Set(), txt: {}, source: rinfo.address };
-          e.txt = r.txt;
+          // TXT 只留协议展示键：伪造的 code/secret 等键不透传给 UI/页面
+          const clean = {};
+          for (const k of ['v', 'room', 'host', 'caps', 'tpl', 'approve']) {
+            if (typeof r.txt[k] === 'string') clean[k] = r.txt[k].slice(0, 255);
+          }
+          e.txt = clean;
           found.set(r.name, e);
         } else if ((r.type === DNS_TYPE.A || r.type === DNS_TYPE.AAAA) && r.address) {
+          if (!isPrivateLanAddress(r.address)) continue; // 公网地址不进发现表
+          if (!hostAddrs.has(r.name) && !roomFor(hostAddrs, r.name)) continue;
           if (!hostAddrs.has(r.name)) hostAddrs.set(r.name, new Set());
-          hostAddrs.get(r.name).add(r.address);
+          if (hostAddrs.get(r.name).size < 8) hostAddrs.get(r.name).add(r.address);
         }
       }
     };
@@ -2488,7 +3047,7 @@ class Lan extends EventEmitter {
       if (e.target && hostAddrs.has(e.target)) {
         for (const a of hostAddrs.get(e.target)) addrs.add(a);
       }
-      if (!addrs.size && e.source) addrs.add(e.source);
+      if (!addrs.size && e.source && isPrivateLanAddress(e.source)) addrs.add(e.source);
       const addresses = [...addrs];
       const v = e.txt && e.txt.v ? Number(e.txt.v) : null;
       rooms.push({
@@ -2541,6 +3100,9 @@ module.exports = {
     // v2 向量：密钥派生 / enc 帧 / chunk 重组 / replay 日志 / 秘密归一化
     generateEph, encHelloField, parseEncField, deriveEncKeys, encSeal, encOpen,
     encNonce, makeEncSession, normalizeSecret, makeChunkReassembler, makeReplayLog,
+    makeChunkBudget, makeDeviceIdentity, parseDevicePub, deviceFingerprint,
+    deviceProofTranscript, signDeviceProof, verifyDeviceProof,
+    clampSpectatorDelay,
   },
   // 供测试/调试的内部编解码（非协议 API）
   _dns: { buildPacket, parsePacket, encodeName, decodeName, encodeTxt, DNS_TYPE },

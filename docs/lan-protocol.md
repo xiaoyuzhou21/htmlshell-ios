@@ -13,7 +13,7 @@
 - **SHOULD（应）**：默认照做，偏离须记录理由。**MAY（可）**：可选。
 - 三个版本号各管一件事：
   - 协议大版本 `v`（整数，TXT `v` + `hello.v` + `welcome.v`）：破坏性变更才升；不兼容时回 `bad_version`，不静默错乱。
-  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+ `enc`、`replay-log`、`chunk`（v2，§12）+ `approve`、`roles`（社交增补，§12.8）。
+  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+ `enc`、`replay-log`、`chunk`（v2，§12）+ `approve`、`roles`（社交增补，§12.8）+ `device-proof`（设备身份证明，§12.9）。
   - 应用版本 `app`（v1.1 新增，`hello.app{platform,version}`）：仅排障，不参与协商判定。
 - 字段只增不删不改义；删字段/改义 = 升 `v`。功能增补走 caps，永不靠偷偷改字段。
 - 未知 `t`、未知字段：忽略，不回错误、不断线（向前兼容）。
@@ -59,7 +59,7 @@
 | 服务类型 | `_stardock._tcp`（域 `local.`） |
 | 实例名 | `StarDock-<短id>`（冲突时按 mDNS 规则自动改名） |
 | 端口 | 主机 TCP 监听端口（以 SRV 记录为准） |
-| TXT 记录 | `v=1`、`room=<房间名>`、`host=<主机设备名>`、`caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk,approve,roles`（可选；v2 端宣告全集） |
+| TXT 记录 | `v=1`、`room=<房间名>`、`host=<主机设备名>`、`caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk,approve,roles,device-proof`（可选；v2 端宣告全集） |
 
 规则（MUST）：
 
@@ -429,15 +429,16 @@ window.addEventListener('stardock-lan', (e) => {
 cap 与未知字段，行为不变；加密分级不因新 cap 降级）。
 
 **approve（附近一键入房）**：房主默认关闭、显式开启「允许附近申请」后，
-加入者 `hello` 可带 `approve:true` + `deviceKey`（持久设备标识材料）而不带
-正确配对码。房主回 `{"t":"pending","reason":"awaiting_approval"}` 并弹
-批准请求（显示名/角色/设备指纹 = SHA-256(deviceKey) 前 32 hex，指纹绝不进
-mDNS TXT）；批准后照常走 enc 协商与 `welcome`（`trust:"approve"`，UI 标注
-「房主批准」，不与扫码已验证混称），拒绝回 `reject approval_denied`，
-30s 未决回 `approval_timeout`，未开启回 `approve_disabled`，拉黑设备回
-`blocked`。批准时可记住指纹（TOFU 熟设备，`trust:"trusted"`，下次免码
-直入；仅存房主本地、可撤销/拉黑）。申请限流：同来源 5 次/分钟、同时待批
-≤8。TXT 可带非秘密 `approve=1` 与 `tpl=<模板id>` 供附近列表展示。
+加入者 `hello` 可带 `approve:true` 而不带正确配对码。房主回
+`{"t":"pending","reason":"awaiting_approval"}` 并弹批准请求（显示名/角色/
+设备指纹，指纹绝不进 mDNS TXT；指纹口径见 §12.9）；批准后照常走 enc
+协商与 `welcome`（`trust:"approve"`，UI 标注「房主批准」，不与扫码已验证
+混称），拒绝回 `reject approval_denied`，30s 未决回 `approval_timeout`，
+未开启回 `approve_disabled`，拉黑设备回 `blocked`。批准并信任只对
+device-proof 已证明设备登记（TOFU 熟设备，`trust:"trusted"`，下次免批准；
+仅存房主本地、可撤销/拉黑），旧端批准入房但不登记信任。申请限流：
+同来源 5 次/分钟、同时待批 ≤8。TXT 可带非秘密 `approve=1` 与
+`tpl=<模板id>` 供附近列表展示。
 
 **roles（玩家/观战/大屏/手柄）**：`hello.role` ∈
 `player|spectator|display|controller`（无 roles cap 时房主按 player）；
@@ -462,3 +463,34 @@ spectator/display 只读在原生层强制：其 `msg` 被房主拒绝并回
 消息流回放非录像，页面只读重放）。排行榜分房内实时榜（包内）与本机
 历史榜（按模板本地累计，设备 id 为身份、房主权威计分，不联网、无全球榜）。
 断线重连沿用 resume + replay-log；模板可声明更长席位（课堂/桌游 10 分钟）。
+
+
+### 12.9 device-proof：设备身份持有证明（三端统一）
+
+现行 cap 全集再增 `device-proof`（wire `v=1` 不变）。三端同一语义，
+不再有各端自有变体（旧桌面 trust-challenge、旧 iOS hello deviceSig
+均已移除；旧端按下方降级规则互通）。
+
+- **身份**：每设备持久 P-256 密钥对（私钥不出设备）；指纹 =
+  SHA-256(65B 未压缩公钥) 前 32 hex。`hello` 带
+  `devicePub:"<base64 65B 公钥>"` 且 caps 含 `device-proof` 时为
+  proofBound；公钥畸形/不在曲线上回 `reject bad_hello`，proofBound
+  无 enc 回 `reject enc_required`（证明必须走密封信道）。
+- **证明**：房主只回明文 `enc-hello`（带 `caps` 全集），**扣留**
+  `welcome`/成员表/resumeToken/replay；加入端立即回密封
+  `{"t":"enc-ack","deviceProof":"<base64 DER 签名>"}`，签名为
+  ECDSA-P256-SHA256，transcript 为 UTF-8 文本
+  `stardock-lan-device-proof/v1|<peerId>|<clientNonceB64>|<hostNonceB64>`
+  （nonce 为标准 base64 的 16B 握手 nonce）。验过才入席并下发
+  welcome；验不过/超时（10s）断开，绝不按自报指纹放行。
+  QR/code/approve/trusted/resume 全部路径同此门控；QR 秘密证明与
+  设备证明在同一 enc-ack 完成。
+- **信任与席位**：熟设备免批准只认已登记指纹 + 本次证明验过；
+  批准并信任的登记延后到证明验过才落盘。resume 席位绑已证明
+  指纹时，resumeToken 单独不够，须同设备证明；角色以席位为准。
+  拉黑对全部路径生效（已证明指纹、旧自报指纹、公钥指纹、id/IP
+  临时封禁任一命中即 `blocked`）。
+- **旧端降级**：无 `device-proof` cap 的旧端（即使带 devicePub）
+  按未验证处理：可走配对码/QR/房主手动批准入房，永不自动信任、
+  信任不登记；其 welcome 时序保持旧方言（先 welcome 后首个密封
+  帧入席）。新端连旧房主同理降级批准/手动，不冒充已验证。

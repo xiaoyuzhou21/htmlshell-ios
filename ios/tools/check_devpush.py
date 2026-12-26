@@ -30,8 +30,8 @@ main = (ROOT / 'main.m').read_text(encoding='utf-8')
 build = (ROOT / 'build.sh').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.17.1'
-      and info['CFBundleVersion'] == '3171', 'version 3.17.1 (3171)')
+check(info['CFBundleShortVersionString'] == '3.17.2'
+      and info['CFBundleVersion'] == '3172', 'version 3.17.2 (3172)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged (in-place upgrade keeps data)')
 check('_stardock-dev._tcp' in info.get('NSBonjourServices', []),
@@ -70,7 +70,12 @@ for needle, msg in [
     ('@"type": @"reject"', 'reject reply'),
     ('@"type": @"done"', 'done reply'),
     ('user_rejected', 'reject reason user_rejected'),
-    ('isAutoSyncAuthorizedForHeader', 'hot-sync authorisation gate'),
+    ('pairAuthTokenHashForHeader', 'pair-auth-v2 authorisation gate'),
+    ('auth-challenge', 'pair-auth-v2 challenge reply'),
+    ('auth-proof', 'pair-auth-v2 proof reply'),
+    ('HSDevPushPairAuthProof', 'pair-auth-v2 HMAC proof'),
+    ('pairing_required', 'expired grant fails hot closed'),
+    ('pairTokenExpiresAt', 'token expiry issued in done'),
     ('devpush.authorized', 'authorised pairs persisted'),
     ('revokeAuthorizedAtIndex', 'authorisation revocable'),
     ('refreshBroadcast', 'foreground re-broadcast'),
@@ -91,7 +96,7 @@ check(dev.index('dispatch_semaphore_wait(\n            conn.decisionSemaphore')
       < dev.index('@"type": @"accept"')
       < dev.index('[self receiveBody:conn'),
       'confirm decision precedes accept precedes body receive')
-check('permissions have not grown' in dev or 'not grown beyond' in dev,
+check('permissions within approved set' in dev,
       'auto-sync blocked when permissions grow')
 # Pairing token (round-2 R2-P1-1): issued in done reply, hash-only
 # storage, required for auto-accept, stripped before shell.
@@ -101,14 +106,13 @@ for needle, msg in [
      'pairing token issued in done reply'),
     ('@"tokenHash": HSDevPushSHA256Hex(token)',
      'only token hash persisted'),
-    ('HSDevPushPairTokenValue(header[@"pairToken"])',
-     'auto-sync gate reads header pairToken'),
+    ('pairAuthClientNonce', 'pair-auth nonce parsed + stripped'),
     ('removeObjectForKey:@"pairToken"',
      'token stripped before shell/UI/logs'),
     ('arc4random_buf', 'token from CSPRNG'),
 ]:
     check(needle in dev, f'HSDevPush: {msg}')
-check('pairToken' in devh, 'pairing token documented in HSDevPush.h')
+check('pair-auth-v2' in devh, 'pair-auth-v2 documented in HSDevPush.h')
 
 # Resume （断点续传）: header resume/offset hint, authoritative
 # accept offset, partial cache keyed by sha256 (24h, bounded),

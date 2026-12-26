@@ -699,6 +699,207 @@ public class LanProtocolTest {
         check(LanProtocol.MAX_SPECTATORS == 32,
                 "spectator quota separate from players");
 
+        // ---- security batch 2: approve limiter / roles / replay
+        check(java.util.Arrays.asList(LanProtocol.CAPS_V2)
+                .contains("device-proof"),
+                "device-proof cap advertised");
+        LanProtocol.ApproveRateLimiter approveLimiter =
+                new LanProtocol.ApproveRateLimiter();
+        boolean approveOk = true;
+        for (int i = 0; i < LanProtocol.APPROVE_LIMIT; i++) {
+            approveOk &= approveLimiter.tryAcquire(
+                    "10.0.0.9", t0 + i);
+        }
+        check(approveOk, "approve requests within limit pass");
+        check(!approveLimiter.tryAcquire("10.0.0.9", t0 + 100),
+                "approve request over 5/min refused");
+        check(approveLimiter.tryAcquire("10.0.0.10", t0 + 100),
+                "approve limit is per-address");
+        check(approveLimiter.tryAcquire("10.0.0.9",
+                t0 + LanProtocol.APPROVE_WINDOW_MS),
+                "approve window slides open again");
+
+        check("spectator".equals(LanProtocol.grantedJoinRole(
+                "spectator", false)),
+                "spectator may self-select (read-only)");
+        check("display".equals(LanProtocol.grantedJoinRole(
+                "display", false)),
+                "display may self-select (read-only)");
+        check("player".equals(LanProtocol.grantedJoinRole(
+                "controller", false)),
+                "controller never self-granted");
+        check("controller".equals(LanProtocol.grantedJoinRole(
+                "controller", true)),
+                "controller with informed host consent");
+        check("player".equals(LanProtocol.grantedJoinRole(
+                "hacker", true)), "unknown role still player");
+
+        check(LanProtocol.replayFromSeq(false, 0, 0) == -1,
+                "fresh join lastSeq=0 gets no replay");
+        check(LanProtocol.replayFromSeq(false, 5, 9) == -1,
+                "fresh join never replays pre-join history");
+        check(LanProtocol.replayFromSeq(true, 40, 0) == 40,
+                "resume replay floored at first-join seq");
+        check(LanProtocol.replayFromSeq(true, 40, 55) == 55,
+                "resume replay from member lastSeq");
+        check(LanProtocol.replayFromSeq(true, 40, -1) == 40,
+                "resume without lastSeq uses join floor");
+
+        // ---- device identity proof
+        java.security.KeyPair deviceA = LanProtocol
+                .generateDeviceKeyPair(rnd);
+        java.security.KeyPair deviceB = LanProtocol
+                .generateDeviceKeyPair(rnd);
+        String pubA = LanProtocol.devicePublicB64(
+                deviceA.getPublic());
+        String fpA = LanProtocol
+                .deviceFingerprintForPublicB64(pubA);
+        check(fpA.length() == 32 && fpA.equals(LanProtocol
+                .deviceFingerprintForPublicB64(pubA)),
+                "devicePub fingerprint stable 32 hex");
+        check(!fpA.equals(LanProtocol
+                .deviceFingerprintForPublicB64(LanProtocol
+                        .devicePublicB64(deviceB.getPublic()))),
+                "different devices, different fingerprints");
+        check(LanProtocol.deviceFingerprintForPublicB64(
+                "not-base64!!").isEmpty(),
+                "malformed devicePub has no fingerprint");
+        byte[] offCurvePub = LanProtocol.unb64(pubA);
+        offCurvePub[64] ^= 1;
+        check(LanProtocol.deviceFingerprintForPublicB64(
+                LanProtocol.b64(offCurvePub)).isEmpty(),
+                "off-curve devicePub has no fingerprint");
+        byte[] transcript = LanProtocol.deviceProofTranscript(
+                "u1", "clientNonce", "hostNonce");
+        String proof = LanProtocol.signDeviceProof(
+                deviceA.getPrivate(), transcript);
+        check(LanProtocol.verifyDeviceProof(
+                pubA, transcript, proof),
+                "device proof verifies for owner");
+        check(!LanProtocol.verifyDeviceProof(
+                LanProtocol.devicePublicB64(deviceB.getPublic()),
+                transcript, proof),
+                "device proof fails for impersonator key");
+        check(!LanProtocol.verifyDeviceProof(pubA,
+                LanProtocol.deviceProofTranscript(
+                        "u1", "clientNonce", "otherHostNonce"),
+                proof),
+                "device proof bound to handshake nonces");
+        check(!LanProtocol.verifyDeviceProof(
+                pubA, transcript, "AAAA"),
+                "garbage device proof rejected");
+
+        // ---- resume seat device binding
+        LanProtocol.ResumeSeats boundSeats =
+                new LanProtocol.ResumeSeats();
+        boundSeats.reserve(new LanProtocol.ResumeSeats.Seat(
+                "u9", "小明", token, t0 + 90_000, true, "qr",
+                false, fpA, "spectator", 40));
+        check(boundSeats.claim("u9", token, t0, "0".repeat(32))
+                == null,
+                "stolen token + wrong device cannot claim seat");
+        check(boundSeats.size(t0) == 1,
+                "failed bound claim leaves seat untouched");
+        check(boundSeats.claim("u9", token, t0, null) == null,
+                "bound seat refuses token-only claim");
+        LanProtocol.ResumeSeats.Seat boundClaim =
+                boundSeats.claim("u9", token, t0, fpA);
+        check(boundClaim != null
+                && "spectator".equals(boundClaim.role)
+                && boundClaim.joinSeq == 40,
+                "bound seat claims with device, role/floor kept");
+        boundSeats.reserve(new LanProtocol.ResumeSeats.Seat(
+                "u10", "x", token, t0 + 90_000, true, "code",
+                false, fpA, "player", 7));
+        boundSeats.removeByFingerprint(fpA);
+        check(boundSeats.size(t0) == 0,
+                "block list drops bound resume seats");
+
+        // ---- spectator delay queue bounds/order
+        LanProtocol.SpectatorDelayQueue delayQueue =
+                new LanProtocol.SpectatorDelayQueue();
+        long due1 = delayQueue.offer("{\"i\":1}", t0, 10_000);
+        long due2 = delayQueue.offer("{\"i\":2}", t0 + 5, 10_000);
+        check(due1 == t0 + 10_000 && due2 >= due1,
+                "spectator delay due times monotonic FIFO");
+        check(delayQueue.pollDue(t0 + 9_999).isEmpty(),
+                "spectator messages held until due");
+        java.util.List<LanProtocol.SpectatorDelayQueue.Entry>
+                drained = delayQueue.pollDue(t0 + 20_000);
+        check(drained.size() == 2
+                && drained.get(0).json.contains("1")
+                && drained.get(1).json.contains("2"),
+                "spectator delay drains in order");
+        LanProtocol.SpectatorDelayQueue floodQueue =
+                new LanProtocol.SpectatorDelayQueue();
+        int accepted = 0;
+        for (int i = 0; i
+                < LanProtocol.SPECTATOR_DELAY_MAX_MSGS + 50; i++) {
+            if (floodQueue.offer("{\"i\":" + i + "}", t0,
+                    15_000) >= 0) {
+                accepted++;
+            }
+        }
+        check(accepted == LanProtocol.SPECTATOR_DELAY_MAX_MSGS,
+                "spectator delay queue message bound enforced");
+        char[] delayBig = new char[1024 * 1024];
+        Arrays.fill(delayBig, 'y');
+        LanProtocol.SpectatorDelayQueue byteQueue =
+                new LanProtocol.SpectatorDelayQueue();
+        int byteAccepted = 0;
+        for (int i = 0; i < 8; i++) {
+            if (byteQueue.offer(new String(delayBig), t0,
+                    15_000) >= 0) {
+                byteAccepted++;
+            }
+        }
+        check(byteAccepted == 4
+                && byteQueue.queuedBytes()
+                <= LanProtocol.SPECTATOR_DELAY_MAX_BYTES,
+                "spectator delay queue byte bound enforced");
+
+        // ---- chunk global budget across assemblers
+        LanProtocol.ChunkBudget sharedBudget =
+                new LanProtocol.ChunkBudget(1024);
+        LanProtocol.ChunkAssembler assemblerA =
+                new LanProtocol.ChunkAssembler(sharedBudget);
+        LanProtocol.ChunkAssembler assemblerB =
+                new LanProtocol.ChunkAssembler(sharedBudget);
+        assemblerA.accept(new LanProtocol.Chunk("a", 0, 2,
+                LanProtocol.b64(new byte[600])), t0);
+        check(sharedBudget.reservedBytes() == 600,
+                "chunk budget reserved on accept");
+        boolean budgetThrew = false;
+        try {
+            assemblerB.accept(new LanProtocol.Chunk("b", 0, 2,
+                    LanProtocol.b64(new byte[600])), t0);
+        } catch (IllegalArgumentException e) {
+            budgetThrew = true;
+        }
+        check(budgetThrew && sharedBudget.reservedBytes() == 600,
+                "chunk global budget caps across connections");
+        String completedA = assemblerA.accept(
+                new LanProtocol.Chunk("a", 1, 2,
+                        LanProtocol.b64(new byte[400])), t0);
+        check(completedA != null
+                && sharedBudget.reservedBytes() == 0,
+                "chunk budget released on completion");
+        assemblerB.accept(new LanProtocol.Chunk("b", 0, 2,
+                LanProtocol.b64(new byte[600])), t0);
+        assemblerB.purgeExpired(
+                t0 + LanProtocol.CHUNK_ASSEMBLY_TTL_MS + 1);
+        check(sharedBudget.reservedBytes() == 0,
+                "chunk budget released on expiry");
+        assemblerA.accept(new LanProtocol.Chunk("c", 0, 2,
+                LanProtocol.b64(new byte[10])), t0);
+        assemblerA.clear();
+        check(sharedBudget.reservedBytes() == 0
+                && assemblerA.reservedBytes() == 0,
+                "chunk budget released on close/clear");
+        check(LanProtocol.CHUNK_GLOBAL_BUDGET_BYTES
+                == 32 * 1024 * 1024,
+                "chunk global budget is 32MB");
+
         System.out.println("LanProtocolTest: " + passed + " passed");
     }
 }

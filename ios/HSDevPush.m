@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <string.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <CommonCrypto/CommonHMAC.h>
 
 NSString * const HSDevPushStateChangedNotification = @"HSDevPushStateChanged";
 const long long HSDevPushMaxBytes = 200LL * 1024 * 1024;
@@ -66,19 +67,22 @@ static const NSUInteger kDevPushPartialMaxFiles = 8;
 static BOOL HSDevPushBoolValue(id value) {
     return [value isKindOfClass:NSNumber.class] && [value boolValue];
 }
-// Pairing token (round-2 R2-P1-1): auto-sync used to trust the
-// self-reported sender+projectId alone, so anyone on the Wi-Fi
-// could impersonate an authorised computer and silently overwrite
-// its profile. Now, when the user picks "remember auto-sync" and
-// the import succeeds, the phone issues a 256-bit random token in
-// the {"type":"done"} reply and stores only its SHA-256 hash. A
-// later hot push auto-accepts only if its header carries that
-// token (pairToken). No/invalid token (including every pre-token
-// legacy record and senders that do not support the field yet)
-// falls back to the manual confirmation dialog, so the import
-// flow itself never breaks. Residual: the channel is plaintext
-// LAN, so a passive sniffer could capture and replay a token;
-// that needs a future HMAC challenge-response protocol revision.
+// Pairing token + pair-auth-v2: auto-sync used to trust the
+// self-reported sender+projectId, then a bearer pairToken on
+// the wire (sniffable/replayable on plaintext LAN). Now the
+// token (256-bit random, only its SHA-256 stored, 90-day
+// expiry) is never sent again: a hot header carries
+// pairAuth{v:2,clientNonce}; we reply auth-challenge
+// {serverNonce,proof} and the desktop answers auth-proof, both
+// HMAC-SHA256 keyed by SHA-256(pairToken) over
+// "stardock-pair-auth-v2\n<role>\n<clientNonce>\n<serverNonce>
+// \n<sender>\n<projectId>\n<sha256>\n<size>". Mutual proof
+// precedes accept/body; every authorised success rotates the
+// token. Expired/legacy grants fail hot closed (manual
+// re-pair); a legacy bearer pairToken header is ignored and
+// downgraded to manual confirmation.
+static const NSTimeInterval kDevPushPairTokenTTL =
+    90.0 * 24 * 3600;
 static NSString *HSDevPushSHA256Hex(NSString *text) {
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
@@ -121,6 +125,49 @@ static BOOL HSDevPushConstantTimeEqual(NSString *a, NSString *b) {
         diff |= (uint8_t)(ca ^ cb);
     }
     return diff == 0;
+}
+static BOOL HSDevPushIsPairAuthNonce(id value) {
+    if (![value isKindOfClass:NSString.class]) return NO;
+    NSString *nonce = value;
+    if (nonce.length < 16 || nonce.length > 128) return NO;
+    NSCharacterSet *bad = [[NSCharacterSet
+        characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"]
+        invertedSet];
+    return [nonce rangeOfCharacterFromSet:bad].location ==
+        NSNotFound;
+}
+// pair-auth-v2 proof hex, keyed by the stored tokenHash bytes.
+static NSString *HSDevPushPairAuthProof(NSString *tokenHash,
+                                        NSString *role,
+                                        NSString *clientNonce,
+                                        NSString *serverNonce,
+                                        NSString *sender,
+                                        NSString *projectId,
+                                        NSString *sha256,
+                                        long long size) {
+    NSString *hash = HSDevPushPairTokenValue(tokenHash);
+    if (!hash.length) return @"";
+    uint8_t key[CC_SHA256_DIGEST_LENGTH];
+    for (NSUInteger i = 0; i < sizeof(key); i++) {
+        unsigned int byte = 0;
+        [[NSScanner scannerWithString:
+            [hash substringWithRange:NSMakeRange(i * 2, 2)]]
+            scanHexInt:&byte];
+        key[i] = (uint8_t)byte;
+    }
+    NSString *msg = [NSString stringWithFormat:
+        @"stardock-pair-auth-v2\n%@\n%@\n%@\n%@\n%@\n%@\n%lld",
+        role ?: @"", clientNonce ?: @"", serverNonce ?: @"",
+        sender ?: @"", projectId ?: @"", sha256 ?: @"", size];
+    NSData *data = [msg dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t mac[CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, key, sizeof(key), data.bytes,
+           data.length, mac);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:64];
+    for (NSUInteger i = 0; i < sizeof(mac); i++)
+        [hex appendFormat:@"%02x", mac[i]];
+    return hex;
 }
 static NSString *HSDevPushSanitized(NSString *s, NSUInteger maxLen) {
     if (![s isKindOfClass:NSString.class]) return @"";
@@ -408,6 +455,10 @@ static NSString *HSDevPushLocalIP(void) {
             // SHA-256 of the pairing token; @"" for legacy records
             // (those no longer auto-sync until re-authorised).
             @"tokenHash": HSDevPushPairTokenValue(item[@"tokenHash"]),
+            // Epoch ms; 0 for legacy records (hot fails closed).
+            @"expiresAt": [item[@"expiresAt"]
+                isKindOfClass:NSNumber.class]
+                ? item[@"expiresAt"] : @0,
         }];
         if (out.count >= 64) break; // bounded record table
     }
@@ -424,8 +475,20 @@ static NSString *HSDevPushLocalIP(void) {
 - (NSString *)authorizeSender:(NSString *)sender
                     projectId:(NSString *)projectId
                          name:(NSString *)name
-                  permissions:(NSArray<NSString *> *)permissions {
+                  permissions:(NSArray<NSString *> *)permissions
+                    expiresAt:(long long)expiresAt {
     NSMutableArray *records = [[self authorizedRecords] mutableCopy];
+    // Rotation preserves the approved permission set; a first
+    // authorisation records the claimed set.
+    NSArray<NSString *> *effectivePermissions = permissions;
+    for (NSDictionary *record in records) {
+        if ([record[@"sender"] isEqualToString:sender] &&
+            [record[@"projectId"] isEqualToString:projectId] &&
+            [record[@"permissions"] count]) {
+            effectivePermissions = record[@"permissions"];
+            break;
+        }
+    }
     [records removeObjectsAtIndexes:
         [records indexesOfObjectsPassingTest:
             ^BOOL(NSDictionary *r, NSUInteger i, BOOL *stop) {
@@ -433,7 +496,7 @@ static NSString *HSDevPushLocalIP(void) {
                        [r[@"projectId"] isEqualToString:projectId];
             }]];
     NSMutableArray<NSString *> *cleanPermissions = [NSMutableArray array];
-    for (id perm in permissions ?: @[]) {
+    for (id perm in effectivePermissions ?: @[]) {
         NSString *clean = HSDevPushSanitized(perm, 40);
         if (clean.length && cleanPermissions.count < 32 &&
             ![cleanPermissions containsObject:clean])
@@ -446,6 +509,7 @@ static NSString *HSDevPushLocalIP(void) {
         @"name": HSDevPushSanitized(name, 120),
         @"permissions": cleanPermissions,
         @"tokenHash": HSDevPushSHA256Hex(token),
+        @"expiresAt": @(expiresAt),
     }];
     while (records.count > 64) [records removeObjectAtIndex:0];
     [self saveAuthorizedRecords:records];
@@ -460,19 +524,20 @@ static NSString *HSDevPushLocalIP(void) {
 - (void)revokeAllAuthorized {
     [self saveAuthorizedRecords:@[]];
 }
-// Auto-accept only an authorised sender+project that proves
-// pairing with the issued token and whose declared permissions
-// have not grown beyond what the user approved. sender/projectId
-// alone are self-reported (mDNS-visible) and prove nothing.
-- (BOOL)isAutoSyncAuthorizedForHeader:(NSDictionary *)header {
+// pair-auth-v2 gate: stored tokenHash for this sender+project
+// when a hot push may proceed to the HMAC challenge (switch on,
+// unexpired grant, permissions within approved set), else nil
+// = fail hot closed. The bearer token is never accepted.
+- (NSString *)pairAuthTokenHashForHeader:(NSDictionary *)header {
     if (!self.autoSyncEnabled || !HSDevPushBoolValue(header[@"hot"]))
-        return NO;
-    NSString *token = HSDevPushPairTokenValue(header[@"pairToken"]);
-    if (!token.length) return NO; // no token: manual confirmation
-    NSString *tokenHash = HSDevPushSHA256Hex(token);
+        return nil;
+    if (!HSDevPushIsPairAuthNonce(header[@"pairAuthClientNonce"]))
+        return nil;
     NSArray<NSString *> *permissions =
         [header[@"manifestPermissions"] isKindOfClass:NSArray.class]
             ? header[@"manifestPermissions"] : @[];
+    long long nowMs = (long long)(
+        NSDate.date.timeIntervalSince1970 * 1000.0);
     for (NSDictionary *record in [self authorizedRecords]) {
         if (![record[@"sender"] isEqualToString:header[@"sender"]] ||
             ![record[@"projectId"] isEqualToString:header[@"projectId"]])
@@ -485,14 +550,17 @@ static NSString *HSDevPushLocalIP(void) {
         }
         for (id perm in permissions) {
             if (![perm isKindOfClass:NSString.class] ||
-                ![approved containsObject:perm]) return NO;
+                ![approved containsObject:perm]) return nil;
         }
         NSString *recordHash =
             HSDevPushPairTokenValue(record[@"tokenHash"]);
-        return recordHash.length &&
-               HSDevPushConstantTimeEqual(tokenHash, recordHash);
+        long long expiresAt = [record[@"expiresAt"]
+            isKindOfClass:NSNumber.class]
+            ? [record[@"expiresAt"] longLongValue] : 0;
+        if (!recordHash.length || expiresAt <= nowMs) return nil;
+        return recordHash;
     }
-    return NO;
+    return nil;
 }
 
 #pragma mark Listen / publish lifecycle
@@ -577,6 +645,7 @@ static NSString *HSDevPushLocalIP(void) {
         @"app": HSDevPushTXTData(@"StarDock"),
         @"v": HSDevPushTXTData(@"1"),
         @"resume": HSDevPushTXTData(@"1"),
+        @"pairAuth": HSDevPushTXTData(@"2"),
     };
     [_publishedService setTXTRecordData:
         [NSNetService dataFromTXTRecordDictionary:txt]];
@@ -823,6 +892,20 @@ static NSString *HSDevPushLocalIP(void) {
         }
         offsetHint = (long long)offsetValue;
     }
+    // pair-auth-v2 challenge nonce; malformed = hard reject.
+    NSString *pairAuthClientNonce = @"";
+    if (raw[@"pairAuth"]) {
+        NSDictionary *pairAuth = [raw[@"pairAuth"]
+            isKindOfClass:NSDictionary.class] ? raw[@"pairAuth"] : nil;
+        if (!pairAuth ||
+            ![pairAuth[@"v"] isKindOfClass:NSNumber.class] ||
+            [pairAuth[@"v"] integerValue] != 2 ||
+            !HSDevPushIsPairAuthNonce(pairAuth[@"clientNonce"])) {
+            *reasonOut = @"bad_pair_auth";
+            return nil;
+        }
+        pairAuthClientNonce = pairAuth[@"clientNonce"];
+    }
     NSString *name = HSDevPushSanitized(raw[@"name"], 120);
     if (!name.length)
         name = HSDevPushSanitized(manifest[@"name"], 120);
@@ -835,9 +918,11 @@ static NSString *HSDevPushLocalIP(void) {
         @"sha256": sha,
         @"sender": HSDevPushSanitized(raw[@"sender"], 80),
         @"hot": @(HSDevPushBoolValue(raw[@"hot"])),
-        // Pairing token for auto-sync; stripped before the header
-        // reaches the shell/UI/logs (see runConnection:).
+        // Legacy bearer token: parsed only to strip it, never
+        // accepted as proof. pairAuth nonce likewise stripped
+        // after the challenge (see runConnection:).
         @"pairToken": HSDevPushPairTokenValue(raw[@"pairToken"]),
+        @"pairAuthClientNonce": pairAuthClientNonce,
         @"resume": @(resume),
         @"offset": @(offsetHint),
         @"manifest": manifest ?: [NSNull null],
@@ -917,11 +1002,62 @@ static NSString *HSDevPushLocalIP(void) {
         }
         return;
     }
-    BOOL autoSync = [self isAutoSyncAuthorizedForHeader:header];
-    // The token has done its job; never let it reach the confirm
-    // dialog, import options or logs via the header dictionary.
+    // pair-auth-v2 mutual proof before accept/body. Hot with a
+    // challenge nonce but no/expired grant fails closed (manual
+    // re-pair); legacy hot without pairAuth downgrades to the
+    // manual confirmation below, bearer ignored.
+    BOOL autoSync = NO;
+    NSString *clientNonce = header[@"pairAuthClientNonce"];
+    if (HSDevPushBoolValue(header[@"hot"]) && clientNonce.length) {
+        NSString *tokenHash =
+            [self pairAuthTokenHashForHeader:header];
+        if (!tokenHash.length || prefix.length) {
+            [conn sendDictionary:@{@"type": @"reject",
+                @"reason": tokenHash.length
+                    ? @"auth_failed" : @"pairing_required"}];
+            return;
+        }
+        NSString *serverNonce = HSDevPushNewPairToken();
+        NSString *serverProof = HSDevPushPairAuthProof(
+            tokenHash, @"server", clientNonce, serverNonce,
+            header[@"sender"], header[@"projectId"],
+            header[@"sha256"], [header[@"size"] longLongValue]);
+        if (![conn sendDictionary:@{
+                @"type": @"auth-challenge",
+                @"serverNonce": serverNonce,
+                @"proof": serverProof}])
+            return;
+        NSData *proofPrefix = nil;
+        NSData *proofLine = [self readHeaderLine:conn
+                                          prefix:&proofPrefix];
+        id proofParsed = proofLine.length &&
+                HSDevPushJSONDepthOK(proofLine, 100)
+            ? [NSJSONSerialization JSONObjectWithData:proofLine
+                                              options:0 error:nil]
+            : nil;
+        NSString *clientProof = @"";
+        if ([proofParsed isKindOfClass:NSDictionary.class] &&
+            [proofParsed[@"type"] isEqualToString:@"auth-proof"])
+            clientProof =
+                HSDevPushPairTokenValue(proofParsed[@"proof"]);
+        NSString *expected = HSDevPushPairAuthProof(
+            tokenHash, @"client", clientNonce, serverNonce,
+            header[@"sender"], header[@"projectId"],
+            header[@"sha256"], [header[@"size"] longLongValue]);
+        if (proofPrefix.length || !clientProof.length ||
+            !HSDevPushConstantTimeEqual(clientProof, expected)) {
+            [conn sendDictionary:@{@"type": @"reject",
+                @"reason": @"auth_failed"}];
+            return;
+        }
+        autoSync = YES;
+        prefix = nil;
+    }
+    // Bearer/nonce have done their job; never let them reach
+    // the confirm dialog, import options or logs.
     NSMutableDictionary *shellHeader = [header mutableCopy];
     [shellHeader removeObjectForKey:@"pairToken"];
+    [shellHeader removeObjectForKey:@"pairAuthClientNonce"];
     header = shellHeader;
     conn.header = header;
     if (!autoSync) {
@@ -1187,20 +1323,28 @@ static NSString *HSDevPushLocalIP(void) {
         return;
     }
     if (conn.importOK) {
+        // Rotate on every authorised success: manual remember
+        // (first pairing) and silent hot alike, 90-day expiry.
         NSString *issuedToken = nil;
-        if (conn.rememberAfterImport) {
+        long long issuedExpiresAt = (long long)(
+            (NSDate.date.timeIntervalSince1970 +
+             kDevPushPairTokenTTL) * 1000.0);
+        if (conn.rememberAfterImport || autoSync) {
             issuedToken = [self authorizeSender:header[@"sender"]
                                       projectId:header[@"projectId"]
                                            name:header[@"name"]
-                                    permissions:header[@"manifestPermissions"]];
+                                    permissions:header[@"manifestPermissions"]
+                                      expiresAt:issuedExpiresAt];
         }
         NSMutableDictionary *done =
             [@{@"type": @"done", @"ok": @YES} mutableCopy];
-        // Desktop stores this per phone+project and presents it as
-        // header pairToken on later hot pushes. Senders that do
-        // not understand the field simply keep getting the manual
-        // confirmation dialog (no flow breakage).
-        if (issuedToken.length) done[@"pairToken"] = issuedToken;
+        // Desktop stores this per sender+project and proves
+        // possession via pair-auth-v2 HMAC on later hot pushes;
+        // the token itself is never sent again.
+        if (issuedToken.length) {
+            done[@"pairToken"] = issuedToken;
+            done[@"pairTokenExpiresAt"] = @(issuedExpiresAt);
+        }
         if (offset > 0) done[@"resumedFrom"] = @(offset);
         [conn sendDictionary:done];
         [self setEvent:[NSString stringWithFormat:

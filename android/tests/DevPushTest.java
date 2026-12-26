@@ -359,11 +359,13 @@ public class DevPushTest {
                 .contains(token),
                 "done failure never carries a token");
 
-        // ---- hot-sync grant decision
+        // ---- pair-auth-v2 grant decision + HMAC proofs
         java.util.List<String> approved =
                 java.util.Arrays.asList("camera", "lan");
+        long now = System.currentTimeMillis();
+        long expires = now + DevPush.PAIR_TOKEN_TTL_MS;
         Set<String> grants = DevPush.updatedGrants(null, "Mac",
-                "proj-1", tokenHash, approved);
+                "proj-1", tokenHash, approved, expires);
         check(grants.size() == 1
                 && !grants.iterator().next().contains(token),
                 "grant record stores hash, never the token");
@@ -372,76 +374,68 @@ public class DevPushTest {
         check(decoded != null && "Mac".equals(decoded.sender)
                 && "proj-1".equals(decoded.projectId)
                 && tokenHash.equals(decoded.tokenHash)
+                && decoded.expiresAt == expires
                 && decoded.permissions.equals(approved),
-                "grant record round-trips");
-        check(DevPush.shouldAutoAccept(true, true, grants, "Mac",
-                "proj-1", token, approved),
-                "hot + granted + token auto-accepts");
-        check(DevPush.shouldAutoAccept(true, true, grants, "Mac",
-                "proj-1", token,
-                java.util.Collections.singletonList("camera")),
-                "declared permissions subset auto-accepts");
-        check(DevPush.shouldAutoAccept(true, true, grants, "Mac",
-                "proj-1", token, null),
-                "no declared permissions auto-accepts");
-        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
-                "proj-1", null, approved),
-                "no token confirms (impersonation blocked)");
-        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
-                "proj-1", DevPush.newPairToken(), approved),
-                "wrong token confirms");
-        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
-                "proj-1", "junk", approved),
-                "malformed token confirms");
-        check(!DevPush.shouldAutoAccept(true, true, grants, "Mac",
-                "proj-1", token,
-                java.util.Arrays.asList("camera", "storage")),
-                "permissions beyond approved confirm");
-        check(!DevPush.shouldAutoAccept(false, true, grants,
-                "Mac", "proj-1", token, approved),
-                "cold push always confirms");
-        check(!DevPush.shouldAutoAccept(true, false, grants,
-                "Mac", "proj-1", token, approved),
-                "global auto-sync off confirms");
-        check(!DevPush.shouldAutoAccept(true, true, grants,
-                "OtherPC", "proj-1", token, approved),
-                "other sender confirms");
-        check(!DevPush.shouldAutoAccept(true, true, grants,
-                "Mac", "proj-2", token, approved),
-                "other project confirms");
-        check(!DevPush.shouldAutoAccept(true, true, null, "Mac",
-                "proj-1", token, approved), "no grants confirms");
+                "grant record round-trips with expiry");
+        check(tokenHash.equals(DevPush.grantTokenHashFor(true, true,
+                grants, "Mac", "proj-1", approved, now)),
+                "hot + granted + unexpired proceeds to challenge");
+        check(tokenHash.equals(DevPush.grantTokenHashFor(true, true,
+                grants, "Mac", "proj-1",
+                java.util.Collections.singletonList("camera"), now)),
+                "declared permissions subset proceeds");
+        check(DevPush.grantTokenHashFor(true, true, grants, "Mac",
+                "proj-1", java.util.Arrays.asList("camera", "storage"),
+                now) == null,
+                "permissions beyond approved fail closed");
+        check(DevPush.grantTokenHashFor(false, true, grants,
+                "Mac", "proj-1", approved, now) == null,
+                "cold push never challenges");
+        check(DevPush.grantTokenHashFor(true, false, grants,
+                "Mac", "proj-1", approved, now) == null,
+                "global auto-sync off fails closed");
+        check(DevPush.grantTokenHashFor(true, true, grants,
+                "OtherPC", "proj-1", approved, now) == null,
+                "other sender fails closed");
+        check(DevPush.grantTokenHashFor(true, true, grants,
+                "Mac", "proj-2", approved, now) == null,
+                "other project fails closed");
+        check(DevPush.grantTokenHashFor(true, true, grants,
+                "Mac", "proj-1", approved, expires + 1) == null,
+                "expired grant fails closed (re-pair manually)");
+        check(DevPush.grantTokenHashFor(true, true, null, "Mac",
+                "proj-1", approved, now) == null, "no grants fails closed");
 
-        // Pre-token legacy grant (sender+projectId only) is
-        // inert: even presenting some token cannot revive it.
+        // Pre-expiry / pre-token legacy grants are inert for hot.
         Set<String> legacy = new HashSet<>();
         legacy.add(DevPush.pairKey("Mac", "proj-1"));
         DevPush.Grant legacyGrant =
                 DevPush.decodeGrant(legacy.iterator().next());
         check(legacyGrant != null && legacyGrant.tokenHash.isEmpty(),
                 "legacy grant decodes without token hash");
-        check(!DevPush.shouldAutoAccept(true, true, legacy, "Mac",
-                "proj-1", token, null),
-                "legacy grant never auto-accepts");
-        check(!DevPush.shouldAutoAccept(true, true, legacy, "Mac",
-                "proj-1", null, null),
-                "legacy grant + no token confirms");
+        check(DevPush.grantTokenHashFor(true, true, legacy, "Mac",
+                "proj-1", null, now) == null,
+                "legacy grant never challenges");
+        Set<String> noExpiry = new HashSet<>();
+        noExpiry.add("Mac\nproj-1\n" + tokenHash + "\ncamera\nlan");
+        check(DevPush.decodeGrant(noExpiry.iterator().next())
+                        .permissions.equals(approved),
+                "pre-expiry record permissions still decode");
+        check(DevPush.grantTokenHashFor(true, true, noExpiry, "Mac",
+                "proj-1", approved, now) == null,
+                "pre-expiry grant fails hot closed");
 
-        // Re-authorising rotates: the old token dies, the new
-        // one works, and the legacy record is replaced.
+        // Re-authorising rotates: old hash dies, new one works.
         String token2 = DevPush.newPairToken();
         Set<String> rotated = DevPush.updatedGrants(legacy, "Mac",
-                "proj-1", DevPush.pairTokenHash(token2), approved);
+                "proj-1", DevPush.pairTokenHash(token2), approved,
+                expires);
         check(rotated.size() == 1, "re-authorise replaces record");
-        check(!DevPush.shouldAutoAccept(true, true, rotated, "Mac",
-                "proj-1", token, approved),
-                "rotated-out token confirms");
-        check(DevPush.shouldAutoAccept(true, true, rotated, "Mac",
-                "proj-1", token2, approved),
-                "rotated-in token auto-accepts");
+        check(DevPush.pairTokenHash(token2).equals(
+                DevPush.grantTokenHashFor(true, true, rotated,
+                        "Mac", "proj-1", approved, now)),
+                "rotated-in grant challenges with new hash");
 
-        // Malformed records authorise nothing; the grant table
-        // stays bounded.
         check(DevPush.decodeGrant("") == null
                 && DevPush.decodeGrant("only-one-field") == null
                 && DevPush.decodeGrant(null) == null,
@@ -449,13 +443,49 @@ public class DevPushTest {
         Set<String> many = null;
         for (int i = 0; i < DevPush.MAX_GRANTS + 5; i++) {
             many = DevPush.updatedGrants(many, "Mac", "proj-" + i,
-                    tokenHash, null);
+                    tokenHash, null, expires);
         }
         check(many.size() == DevPush.MAX_GRANTS,
                 "grant table capped at " + DevPush.MAX_GRANTS);
-        check(DevPush.shouldAutoAccept(true, true, many, "Mac",
-                "proj-" + (DevPush.MAX_GRANTS + 4), token, null),
+        check(tokenHash.equals(DevPush.grantTokenHashFor(true, true,
+                many, "Mac", "proj-" + (DevPush.MAX_GRANTS + 4),
+                null, now)),
                 "newest grant survives the cap");
+
+        // pair-auth-v2 HMAC cross-platform vector (desktop
+        // devpush.js pairAuthProofWithKey, key=SHA-256(token)).
+        String vecHash = "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb";
+        check("7dac5f2b77a1c96af67104f2d3263c222be6c46bb192b1d6e88e0b31956d86ac".equals(DevPush.pairAuthProof(
+                vecHash, "server", "clientNonce-123456",
+                "serverNonce-654321", "Mac", "proj-1",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 12345)),
+                "pair-auth server proof matches desktop vector");
+        check(DevPush.verifyPairAuthProof(vecHash, "client",
+                "clientNonce-123456", "serverNonce-654321", "Mac",
+                "proj-1", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 12345, "e3d3819261cc0b26d0b9fd941ddcf7a717d6c2e5d4e166cf25f73762a9d612aa"),
+                "pair-auth client proof verifies");
+        check(!DevPush.verifyPairAuthProof(vecHash, "client",
+                "clientNonce-123456", "serverNonce-654321", "Mac",
+                "proj-1", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 999, "e3d3819261cc0b26d0b9fd941ddcf7a717d6c2e5d4e166cf25f73762a9d612aa"),
+                "pair-auth proof binds package size");
+        check(DevPush.parseAuthProof(
+                "{\"type\":\"auth-proof\",\"proof\":\""
+                        + "e3d3819261cc0b26d0b9fd941ddcf7a717d6c2e5d4e166cf25f73762a9d612aa" + "\"}")
+                        .equals("e3d3819261cc0b26d0b9fd941ddcf7a717d6c2e5d4e166cf25f73762a9d612aa"),
+                "auth-proof line parses");
+        r = DevPush.parseHeader(header("10", sha,
+                "\"hot\":true,\"pairAuth\":{\"v\":2,"
+                        + "\"clientNonce\":\"clientNonce-123456\"}"));
+        check(r.header != null && "clientNonce-123456".equals(
+                r.header.pairAuthClientNonce),
+                "pairAuth clientNonce parsed");
+        r = DevPush.parseHeader(header("10", sha,
+                "\"hot\":true,\"pairAuth\":{\"v\":1,"
+                        + "\"clientNonce\":\"clientNonce-123456\"}"));
+        check(r.header == null, "pairAuth v1 refused");
+        check(DevPush.doneLine(true, null, token, expires).contains(
+                "\"pairTokenExpiresAt\":" + expires),
+                "done carries token expiry");
 
         // Claimed permissions are cleaned like approved ones
         // (lowercase/dedupe), so case cannot smuggle a subset

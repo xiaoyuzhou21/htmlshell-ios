@@ -2,7 +2,7 @@
 
 [简体中文](dev-to-phone.md) · [English](dev-to-phone.en.md)
 
-> ⚠️ **试验性功能**：自 iOS 3.7 / Android 1.6 / 电脑版 1.1.0（Release v3.8.0）起提供，当前版本仍可用（当前版本：iOS 3.17.1 / Android 1.15.1 / 电脑版 1.9.1（Release `v3.17.1`））。注意 DevPush 推送信道与局域网联机是两条通道：联机已是 LAN v2 加密分级，DevPush 仍为明文（见下）。
+> ⚠️ **试验性功能**：自 iOS 3.7 / Android 1.6 / 电脑版 1.1.0（Release v3.8.0）起提供，当前版本仍可用（当前版本：iOS 3.17.2 / Android 1.15.2 / 电脑版 1.9.2（Release `v3.17.2`））。注意 DevPush 推送信道与局域网联机是两条通道：联机已是 LAN v2 加密分级，DevPush 仍为明文（见下）。
 > 局域网内**明文传输**，请只在可信的家庭 / 办公 Wi-Fi 使用，不要在公共 Wi-Fi
 > 推送含敏感内容的文件。
 
@@ -46,6 +46,14 @@
 
 - 自动同步只对勾选过的来源电脑 + 项目生效，其他来源照常逐次确认。
 - 手机设置里可以随时关闭自动同步，或整体关闭接收服务。
+- **配对证明（pair-auth-v2）**：首次勾选自动同步且导入成功后，手机
+  发放配对令牌（90 天有效，手机只存其哈希）；令牌之后**永不在线上
+  回传**，热同步改走双向 HMAC 挑战应答，手机与电脑互相证明持有
+  令牌后才接收包体，每次成功自动轮换令牌。令牌过期或旧版授权
+  失效时热同步会失败关闭——手动推送一次并重新勾选自动同步即可
+  重新配对。旧版电脑（无 pair-auth-v2）热推会降级为手机手动确认；
+  新版电脑推旧版手机热同步会失败，手动推送不受影响，升级手机端
+  后重新勾选自动同步即可。
 
 ## 通道 B：扫码导入
 
@@ -123,9 +131,21 @@ DevPush 协议 v1（试验性）：
   TCP 端口由系统分配。注意与联机房间的 `_stardock._tcp` 是两个不同服务，
   联机协议见 [lan-protocol.md](lan-protocol.md)。
 - **直推**：电脑连接后先发一行 JSON 头（项目 ID、名称、文件名、大小、
-  SHA-256、manifest、来源电脑名、是否热同步）；手机确认回 `accept`、
-  拒绝回 `reject` 并断开；确认后电脑流式发送文件体，手机校验后回 `done`。
+  SHA-256、manifest、来源电脑名、是否热同步、`caps` 含
+  `chunk-resume`/`pair-auth-v2`）；手机确认回 `accept`、拒绝回
+  `reject` 并断开；确认后电脑流式发送文件体，手机校验后回 `done`。
   等确认超时 60 秒，大小上限 200 MB；相同项目 ID 视为更新。
+- **pair-auth-v2 热同步**：热推头带 `pairAuth:{v:2,clientNonce}`（绝不
+  带令牌原文）；手机回 `auth-challenge{serverNonce,proof}`，电脑回
+  `auth-proof{proof}`，证明为 HMAC-SHA256（键 = SHA-256(pairToken)，
+  消息 `stardock-pair-auth-v2\n<role>\n<clientNonce>\n<serverNonce>\n
+  <sender>\n<projectId>\n<sha256>\n<size>`，role 为 server/client）。
+  双向验过手机才回 `accept`；无授权/过期/权限扩大回
+  `reject pairing_required`，证明失败回 `reject auth_failed`，均不
+  接收包体。`done` 成功可带轮换的 `pairToken` + `pairTokenExpiresAt`
+  （90 天）；桌面只在已验明手机轮换、首次手动配对或用户显式手动
+  重新配对时落盘，伪造端 `done` 不能覆盖已有令牌。直推目标只许
+  局域网地址。TXT 增 `pairAuth=2`。
 - **扫码**：电脑起临时 HTTP 服务（随机端口 + 随机 token，10 分钟过期、
   下载一次失效），二维码内容为
   `stardock://import?url=<编码后的局域网下载地址>`；

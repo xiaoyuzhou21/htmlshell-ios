@@ -97,9 +97,27 @@ extern NSString * const HSLANStateChangedNotification;
 // Social caps (approve/roles, additive; wire v stays 1).
 // allowApprove: nearby one-tap join with host approval (default
 // OFF, anti-harassment). Requests arrive via onEvent
-// {kind:"join-request", requestId, id, name, role, fingerprint};
-// answer with approveJoinRequest:trust: / denyJoinRequest:.
-// Trusted/blocked device fingerprints persist locally only.
+// {kind:"join-request", requestId, id, name, role, fingerprint,
+// verified/proofBound}; answer with approveJoinRequest:trust: /
+// denyJoinRequest:. Device identity is a Keychain P-256 keypair
+// under the unified "device-proof" cap: hello carries devicePub,
+// the host withholds welcome until the sealed enc-ack deviceProof
+// (ECDSA over peerId + both handshake nonces) verifies, and the
+// fingerprint is hash(devicePub). Only a proven identity can be
+// auto-trusted or persisted as trusted; legacy peers without the
+// cap join by code/QR or one-off approval only.
+// Blocked fingerprints are refused on every join path (code,
+// QR, approve, resume). Admission of an encrypted joiner waits
+// for its first valid sealed frame (enc-ack/ping/msg), proving
+// key and, for auth "qr", QR-secret possession; until then it
+// is not in peers and receives no relay or replay. Resume
+// tokens rotate on every admission and are bound to the seat's
+// verified device/auth level; replay history is resume-only.
+// The hello role is a request: controller is host-assigned
+// (explicit approval or setRole:forPeer:), template role sets
+// are enforced, and a resumed seat keeps its assigned role.
+// Spectator anti-peek delay (draw/board) covers relay, host,
+// directed and replay msgs through a bounded queue.
 @property (nonatomic, assign) BOOL allowApprove;
 @property (nonatomic, copy, readonly) NSString *selfRole;
 @property (nonatomic, copy) NSString *roomTemplate;
@@ -108,6 +126,7 @@ extern NSString * const HSLANStateChangedNotification;
 - (BOOL)blockDeviceFingerprint:(NSString *)fingerprint;
 - (BOOL)setRole:(NSString *)role forPeer:(NSString *)peerID;
 // Nearby one-tap join without a code (host must allowApprove).
+// role is a request; the host assigns the effective role.
 - (void)joinHostApprove:(NSString *)host
                    port:(NSInteger)port
                roomName:(NSString *)roomName

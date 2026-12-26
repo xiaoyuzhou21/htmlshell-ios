@@ -29,8 +29,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * foreground, advertise NSD {@code _stardock-dev._tcp} and listen
  * on a system-assigned TCP port for desktop pushes (protocol v1,
  * see DevPush). One push at a time; the file body is only read
- * after the user confirms (or a hot-sync grant presenting its
- * pairing token applies), sha256 is verified before import, and
+ * after the user confirms (or a pair-auth-v2 mutual HMAC proof
+ * applies), sha256 is verified before import, and
  * every connection is cleaned up so the next push can reconnect
  * immediately.
  *
@@ -51,12 +51,13 @@ final class DevPushManager {
 
     interface Listener {
         /**
-         * Hot-sync gate: global switch + per sender/project grant
-         * + pairing token + approved-permission subset. This is
-         * the only place the header's pairToken may be read; the
-         * manager strips it immediately afterwards.
+         * pair-auth-v2 gate: stored tokenHash for this
+         * sender/project when the hot push may proceed to the
+         * HMAC challenge (global switch + unexpired grant +
+         * approved-permission subset), else null = fail closed.
+         * The hash never leaves the manager's proof computation.
          */
-        boolean autoSyncAllowed(DevPush.Header header);
+        String pairAuthTokenHash(DevPush.Header header);
 
         /**
          * Ask the user (main thread). Must call exactly one of
@@ -85,7 +86,8 @@ final class DevPushManager {
          * reply then carries no token and the next push simply
          * asks for manual confirmation again.
          */
-        String issuePairToken(DevPush.Header header);
+        String issuePairToken(DevPush.Header header,
+                              long expiresAt);
 
         /** Diagnostics for the self-check log / panel refresh. */
         void onEvent(String code, String detail);
@@ -348,10 +350,58 @@ final class DevPushManager {
                 return;
             }
 
-            boolean silent = header.hot && listener.autoSyncAllowed(header);
-            // The token has done its job; never let it reach the
-            // confirmation dialog, import or logs via the header.
+            // pair-auth-v2: a hot push with a challenge nonce
+            // must mutually prove pairing before accept/body;
+            // no grant/expired/permissions-grown fails closed
+            // (manual re-pair), never a silent prompt. A legacy
+            // hot push without pairAuth (bearer era) downgrades
+            // to manual confirmation; its pairToken is ignored.
+            boolean silent = false;
+            if (header.hot && header.pairAuthClientNonce != null) {
+                String tokenHash =
+                        listener.pairAuthTokenHash(header);
+                if (tokenHash == null) {
+                    sendLine(out, DevPush.rejectLine(
+                            "pairing_required"));
+                    listener.onEvent("rejected_pairing",
+                            header.name);
+                    return;
+                }
+                String clientNonce = header.pairAuthClientNonce;
+                String serverNonce = DevPush.newPairAuthNonce();
+                String serverProof = DevPush.pairAuthProof(
+                        tokenHash, "server", clientNonce,
+                        serverNonce, header.sender,
+                        header.projectId, header.sha256,
+                        header.size);
+                sendLine(out, DevPush.authChallengeLine(
+                        serverNonce, serverProof));
+                socket.setSoTimeout(HEADER_TIMEOUT_MS);
+                String proofLine;
+                try {
+                    proofLine = LanProtocol.readLineLimited(
+                            in, 4096);
+                } catch (IOException e) {
+                    proofLine = null;
+                }
+                String clientProof =
+                        DevPush.parseAuthProof(proofLine);
+                if (!DevPush.verifyPairAuthProof(tokenHash,
+                        "client", clientNonce, serverNonce,
+                        header.sender, header.projectId,
+                        header.sha256, header.size, clientProof)) {
+                    sendLine(out, DevPush.rejectLine(
+                            "auth_failed"));
+                    listener.onEvent("rejected_auth",
+                            header.name);
+                    return;
+                }
+                silent = true;
+            }
+            // Bearer/nonce have done their job; never let them
+            // reach the confirmation dialog, import or logs.
             header.pairToken = null;
+            header.pairAuthClientNonce = null;
             boolean rememberAutoSync = false;
             if (!silent) {
                 if (promptThrottled(remoteIp)) {
@@ -437,15 +487,21 @@ final class DevPushManager {
             // sender+project and presents it on later hot
             // pushes). A persistence failure degrades to a plain
             // done — next push asks manually, nothing breaks.
+            // Rotate on every authorised success: manual
+            // remember (first pairing) and silent hot alike.
             String issuedToken = null;
-            if (rememberAutoSync) {
+            long issuedExpiresAt = System.currentTimeMillis()
+                    + DevPush.PAIR_TOKEN_TTL_MS;
+            if (rememberAutoSync || silent) {
                 try {
-                    issuedToken = listener.issuePairToken(header);
+                    issuedToken = listener.issuePairToken(header,
+                            issuedExpiresAt);
                 } catch (Throwable ignored) {
                     issuedToken = null;
                 }
             }
-            sendLine(out, DevPush.doneLine(true, null, issuedToken));
+            sendLine(out, DevPush.doneLine(true, null, issuedToken,
+                    issuedToken == null ? 0 : issuedExpiresAt));
             listener.onEvent(silent ? "hot_synced" : "imported",
                     header.name);
         } catch (Throwable e) {

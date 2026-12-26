@@ -13,7 +13,7 @@
 - **SHOULD**: follow by default; record reasons for deviations. **MAY**: optional.
 - Three version numbers, three jobs:
   - Protocol major `v` (integer; TXT `v` + `hello.v` + `welcome.v`): bump only for breaking changes; reply `bad_version` on mismatch, never silently corrupt.
-  - Capability set `caps` (new in v1.1; `hello.caps[]` / `welcome.caps[]`): optional features, append-only, intersected by both sides, unknown caps ignored. Current caps: `resume`, `clock`, `sync-hook`, `bye-reason` (v1.1) + `enc`, `replay-log`, `chunk` (v2, §12).
+  - Capability set `caps` (new in v1.1; `hello.caps[]` / `welcome.caps[]`): optional features, append-only, intersected by both sides, unknown caps ignored. Current caps: `resume`, `clock`, `sync-hook`, `bye-reason` (v1.1) + `enc`, `replay-log`, `chunk` (v2, §12) + `approve`, `roles` (social, §12.8) + `device-proof` (device identity proof, §12.9).
   - App version `app` (new in v1.1; `hello.app{platform,version}`): diagnostics only, never part of negotiation.
 - Fields are only added, never removed or redefined; removing/redefining a field means bumping `v`. Features ship via caps, never via quietly changed fields.
 - Unknown `t` values and unknown fields are ignored: no error reply, no disconnect (forward compatibility).
@@ -59,7 +59,7 @@ The host advertises an mDNS service:
 | Service type | `_stardock._tcp` (domain `local.`) |
 | Instance name | `StarDock-<shortid>` (renamed per mDNS rules on conflict) |
 | Port | Host TCP listen port (per SRV record) |
-| TXT records | `v=1`, `room=<room name>`, `host=<host device name>`, `caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk` (optional; v2 peers advertise the full set) |
+| TXT records | `v=1`, `room=<room name>`, `host=<host device name>`, `caps=resume,clock,sync-hook,bye-reason,enc,replay-log,chunk,approve,roles,device-proof` (optional; v2 peers advertise the full set) |
 
 Rules (MUST):
 
@@ -447,3 +447,62 @@ Inner frames over the 256KB line cap are fragmented at the transport layer
   not stop an active MITM, and DevPush remains a plaintext channel (resume
   fixes breakpoints, not confidentiality). Cross-device interop claims follow
   the release notes; untested means unclaimed.
+
+
+### 12.8 Social caps: approve / roles (append-only)
+
+**approve (nearby one-tap join)**: off by default; when the host enables
+"allow nearby requests", a joiner may send `hello` with `approve:true`
+without the pairing code. The host replies
+`{"t":"pending","reason":"awaiting_approval"}` and prompts (display name /
+role / device fingerprint, §12.9; fingerprints never enter mDNS TXT).
+Approval proceeds through enc negotiation and `welcome`
+(`trust:"approve"`, labelled host-approved, never conflated with
+QR-verified); denial replies `reject approval_denied`, 30s undecided
+`approval_timeout`, disabled `approve_disabled`, blocked `blocked`.
+"Approve and trust" registers only a device-proof-proven device (TOFU,
+`trust:"trusted"`, host-local, revocable/blockable); legacy peers are
+admitted once and never registered. Rate limits: 5 requests/minute per
+source, ≤8 pending. TXT may carry non-secret `approve=1` / `tpl=<id>`.
+
+**roles**: `hello.role` ∈ `player|spectator|display|controller` (host
+assigns; controller is never self-assigned, resumed seats keep their
+role). Spectator/display are read-only enforced natively and may be
+delayed by host/template (anti-peek). Room templates
+`quiz/draw/board/vote/class/party` bundle LAN settings; invite links may
+carry `role=` / `pkg=<id>` (see lan-social.md).
+
+### 12.9 device-proof: device identity possession proof (unified)
+
+One more cap, `device-proof` (wire `v=1` unchanged), with one semantics
+across iOS/Android/desktop — no per-platform variants (the former
+desktop trust-challenge and iOS hello deviceSig are removed; old peers
+interoperate via the downgrade below).
+
+- **Identity**: a persistent per-device P-256 keypair (private key never
+  leaves the device); fingerprint = first 32 hex of SHA-256(65-byte
+  uncompressed public key). A hello carrying
+  `devicePub:"<base64 65B>"` with the `device-proof` cap is
+  proofBound; a malformed/off-curve key is `reject bad_hello`, and a
+  proofBound hello without enc is `reject enc_required` (the proof
+  must ride the sealed channel).
+- **Proof**: the host replies with plaintext `enc-hello` only (carrying
+  the full `caps` set) and **withholds** `welcome`/roster/resumeToken/
+  replay; the joiner immediately answers with a sealed
+  `{"t":"enc-ack","deviceProof":"<base64 DER signature>"}` —
+  ECDSA-P256-SHA256 over the UTF-8 transcript
+  `stardock-lan-device-proof/v1|<peerId>|<clientNonceB64>|<hostNonceB64>`
+  (standard-base64 16-byte handshake nonces). Admission and welcome
+  follow only after verification; failure/timeout (10s) disconnects.
+  QR/code/approve/trusted/resume all pass this gate; QR-secret and
+  device possession are proven in the same enc-ack.
+- **Trust and seats**: trusted auto-admit requires a registered
+  fingerprint plus a verified proof this session; "approve and trust"
+  persists only after the proof verifies. A resume seat bound to a
+  proven fingerprint cannot be reclaimed by resumeToken alone. Blocks
+  apply on every path (proven/legacy/public-key fingerprint, id, or
+  temporary IP ban → `blocked`).
+- **Legacy downgrade**: peers without the cap (even with devicePub) are
+  unverified: pairing code / QR / manual host approval only, never
+  auto-trusted, trust never registered, legacy welcome ordering kept.
+  New joiners against old hosts downgrade the same way.

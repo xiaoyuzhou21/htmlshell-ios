@@ -701,28 +701,58 @@ async function main() {
   });
 
   /* ---------- DevPush 配对令牌（R2-P1-1 桌面侧） ---------- */
-  await test('pairToken: 发放存 600 文件、热推送回传、结果不含令牌', async () => {
+  await test('pairToken: 发放存 600 文件、热推送挑战应答不发 bearer、结果不含令牌', async () => {
     const TOKEN = 'a'.repeat(64);
     const heads = [];
     let doneToken = TOKEN;
+    let phoneToken = null; // 手机侧只存 SHA-256(token)，证明时以摘要为键
     const server = net.createServer((sock) => {
       sock.on('error', () => {});
-      let buf = Buffer.alloc(0), head = null;
+      let buf = Buffer.alloc(0), head = null, stage = 'head', ctx = null;
       sock.on('data', (chunk) => {
         buf = Buffer.concat([buf, chunk]);
-        if (!head) {
+        for (;;) {
+          if (stage === 'body') {
+            if (head && buf.length >= head.size) {
+              const done = { type: 'done', ok: true };
+              if (doneToken) { done.pairToken = doneToken; phoneToken = doneToken; }
+              sock.end(JSON.stringify(done) + '\n');
+              head = null; buf = Buffer.alloc(0); stage = 'head';
+            }
+            return;
+          }
           const idx = buf.indexOf(10);
           if (idx < 0) return;
-          head = JSON.parse(buf.slice(0, idx).toString());
-          heads.push(head);
+          const line = JSON.parse(buf.slice(0, idx).toString());
           buf = buf.slice(idx + 1);
-          sock.write(JSON.stringify({ type: 'accept' }) + '\n');
-        }
-        if (head && buf.length >= head.size) {
-          const done = { type: 'done', ok: true };
-          if (doneToken) done.pairToken = doneToken;
-          sock.end(JSON.stringify(done) + '\n');
-          head = null; buf = Buffer.alloc(0);
+          if (stage === 'head') {
+            head = line;
+            heads.push(head);
+            if (head.pairAuth && phoneToken) {
+              const serverNonce = require('crypto').randomBytes(32).toString('base64url');
+              ctx = {
+                clientNonce: head.pairAuth.clientNonce, serverNonce,
+                sender: head.sender, projectId: head.projectId,
+                sha256: head.sha256, size: head.size,
+              };
+              const key = require('crypto').createHash('sha256')
+                .update(phoneToken, 'utf8').digest();
+              sock.write(JSON.stringify({
+                type: 'auth-challenge', serverNonce,
+                proof: devpush.pairAuthProofWithKey(key, 'server', ctx),
+              }) + '\n');
+              stage = 'proof';
+            } else {
+              sock.write(JSON.stringify({ type: 'accept' }) + '\n');
+              stage = 'body';
+            }
+          } else if (stage === 'proof') {
+            assert.strictEqual(line.type, 'auth-proof');
+            assert.strictEqual(line.proof,
+              devpush.pairAuthProof(phoneToken, 'client', ctx));
+            sock.write(JSON.stringify({ type: 'accept' }) + '\n');
+            stage = 'body';
+          }
         }
       });
     });
@@ -742,29 +772,35 @@ async function main() {
       if (process.platform !== 'win32') {
         assert.strictEqual(fs.statSync(storeFile).mode & 0o777, 0o600);
       }
-      // 热推送回传令牌；done 不再发放时保留旧令牌
+      // 热推送只发挑战 nonce，不回传 bearer；done 不发放时保留旧令牌
       doneToken = null;
       await devpush.pushToPhone(target, pkg,
         { sender: 'MyMac', hot: true, pairTokenStore: store });
-      assert.strictEqual(heads[1].pairToken, TOKEN);
+      assert.ok(!('pairToken' in heads[1]) && heads[1].pairAuth.clientNonce);
+      assert.ok(!JSON.stringify(heads[1]).includes(TOKEN));
       assert.strictEqual(store.get('MyMac', 'proj1'), TOKEN);
-      // 换 projectId / sender 无令牌（降级手动确认）
-      await devpush.pushToPhone(target, { ...pkg, projectId: 'proj2' },
-        { sender: 'MyMac', hot: true, pairTokenStore: store });
-      assert.ok(!('pairToken' in heads[2]));
-      await devpush.pushToPhone(target, pkg,
-        { sender: 'OtherMac', hot: true, pairTokenStore: store });
-      assert.ok(!('pairToken' in heads[3]));
-      // 轮换：done 发新令牌覆盖旧的
+      // 换 projectId / sender 无令牌：热推送要求先手动配对，不自动推送
+      await assert.rejects(devpush.pushToPhone(target, { ...pkg, projectId: 'proj2' },
+        { sender: 'MyMac', hot: true, pairTokenStore: store }),
+        /热同步未配对/);
+      await assert.rejects(devpush.pushToPhone(target, pkg,
+        { sender: 'OtherMac', hot: true, pairTokenStore: store }),
+        /热同步未配对/);
+      // 未验明的手动 done 不能覆盖已有令牌
       const TOKEN2 = 'b'.repeat(64);
       doneToken = TOKEN2;
       await devpush.pushToPhone(target, pkg,
         { sender: 'MyMac', hot: false, pairTokenStore: store });
+      assert.strictEqual(store.get('MyMac', 'proj1'), TOKEN);
+      phoneToken = TOKEN; // 手机侧实际仍持有旧令牌（伪造发放未生效）
+      // 已验明热推送中轮换：done 发新令牌覆盖旧的
+      await devpush.pushToPhone(target, pkg,
+        { sender: 'MyMac', hot: true, pairTokenStore: store });
       assert.strictEqual(store.get('MyMac', 'proj1'), TOKEN2);
       doneToken = null;
       await devpush.pushToPhone(target, pkg,
         { sender: 'MyMac', hot: true, pairTokenStore: store });
-      assert.strictEqual(heads[5].pairToken, TOKEN2);
+      assert.ok(!JSON.stringify(heads[heads.length - 1]).includes(TOKEN2));
     } finally { server.close(); }
   });
   await test('pairToken: 畸形令牌不存储、大写规范化、无存储/坏文件降级不崩', async () => {
@@ -810,7 +846,7 @@ async function main() {
       const r = await devpush.pushToPhone(
         { host: '127.0.0.1', port: server.address().port },
         { buffer: Buffer.from('x'), name: 't', projectId: 'p', sha256: 's', manifest: null },
-        { sender: 'S', hot: true });
+        { sender: 'S', hot: false });
       assert.strictEqual(r.ok, true);
       assert.ok(!JSON.stringify(r).includes(TOKEN));
     } finally { server.close(); }

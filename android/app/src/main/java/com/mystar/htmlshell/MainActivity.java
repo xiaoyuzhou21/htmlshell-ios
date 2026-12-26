@@ -11876,12 +11876,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void initDevPush() {
         devPush = new DevPushManager(this, new DevPushManager.Listener() {
             @Override
-            public boolean autoSyncAllowed(DevPush.Header header) {
-                return DevPush.shouldAutoAccept(true,
+            public String pairAuthTokenHash(DevPush.Header header) {
+                return DevPush.grantTokenHashFor(true,
                         prefBool(KEY_DEVPUSH_AUTOSYNC, true),
                         devPushGrants(), header.sender, header.projectId,
-                        header.pairToken,
-                        DevPush.claimedPermissions(header));
+                        DevPush.claimedPermissions(header),
+                        System.currentTimeMillis());
             }
 
             @Override
@@ -11898,8 +11898,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
 
             @Override
-            public String issuePairToken(DevPush.Header header) {
-                return issueDevPushPairToken(header);
+            public String issuePairToken(DevPush.Header header,
+                                         long expiresAt) {
+                return issueDevPushPairToken(header, expiresAt);
             }
 
             @Override
@@ -11991,15 +11992,29 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * the pair's record, rotating/invalidating the old token.
      * The token itself is never logged or shown.
      */
-    private String issueDevPushPairToken(DevPush.Header header) {
+    private String issueDevPushPairToken(DevPush.Header header,
+                                         long expiresAt) {
         String token = DevPush.newPairToken();
         String tokenHash = DevPush.pairTokenHash(token);
         if (tokenHash == null) return null;
         synchronized (devPushGrantLock) {
+            // Rotation preserves the approved permission set;
+            // a first authorisation records the claimed set.
+            java.util.List<String> permissions =
+                    DevPush.claimedPermissions(header);
+            for (String record : prefStringSet(KEY_DEVPUSH_GRANTS)) {
+                DevPush.Grant g = DevPush.decodeGrant(record);
+                if (g != null && g.sender.equals(header.sender)
+                        && g.projectId.equals(header.projectId)
+                        && !g.permissions.isEmpty()) {
+                    permissions = g.permissions;
+                    break;
+                }
+            }
             Set<String> grants = DevPush.updatedGrants(
                     prefStringSet(KEY_DEVPUSH_GRANTS),
                     header.sender, header.projectId, tokenHash,
-                    DevPush.claimedPermissions(header));
+                    permissions, expiresAt);
             if (!prefs.edit()
                     .putStringSet(KEY_DEVPUSH_GRANTS, grants)
                     .commit()) {
@@ -13124,6 +13139,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
 
             @Override
+            public void onLanTrustChanged() {
+                prefs.edit().putStringSet("lan_trusted_devices",
+                        lan.trustedDevices()).apply();
+            }
+
+            @Override
             public void onLanJoinRequest(String requestId, String peerId,
                                          String peerName, String role,
                                          String fingerprint) {
@@ -13152,10 +13173,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             refreshLanPanel();
                         })
                         .setNeutralButton("批准并信任", (d, i) -> {
+                            // Trust persists via onLanTrustChanged
+                            // once the deviceProof verifies.
                             lan.approveJoin(requestId, true);
-                            prefs.edit().putStringSet(
-                                    "lan_trusted_devices",
-                                    lan.trustedDevices()).apply();
                             refreshLanPanel();
                         })
                         .setNegativeButton("拒绝", (d, i) -> {

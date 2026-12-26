@@ -1,6 +1,6 @@
 # 星坞完整备份格式（stardock-full-backup v1）
 
-当前版本：iOS 3.17.1 / Android 1.15.1 / 电脑版 1.9.1（Release `v3.17.1`）
+当前版本：iOS 3.17.2 / Android 1.15.2 / 电脑版 1.9.2（Release `v3.17.2`）
 
 完整备份把一个配置的全部数据打成一个可移植 ZIP 包，可在
 iOS / Android / 桌面 / PWA 之间导出、导入恢复。旧版导出只含
@@ -25,7 +25,7 @@ Web 存储，包内含登录数据，**请妥善保管，不要随意分享**。
   "formatVersion": 1,
   "exportedAt": 1766700000000,
   "sourcePlatform": "ios | android | desktop | pwa",
-  "appVersion": "3.17.1",
+  "appVersion": "3.17.2",
   "profile": {
     "id": "原配置 id（恢复时新建配置，不复用）",
     "name": "应用名",

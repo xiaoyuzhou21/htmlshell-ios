@@ -383,6 +383,16 @@ final class LanProtocol {
             final boolean encrypted;
             final String auth;
             final boolean legacy;
+            /** Proven device fingerprint the seat is bound to
+             *  ("" = legacy seat, token-only resume). A bound
+             *  seat can only be claimed by the same device
+             *  identity, so a sniffed resumeToken alone cannot
+             *  hijack it. */
+            final String fingerprint;
+            /** Role restored on resume (never hello's claim). */
+            final String role;
+            /** Room seq at first activation: replay floor. */
+            final long joinSeq;
 
             Seat(String id, String name, String token,
                  long expiresAtMs) {
@@ -393,6 +403,14 @@ final class LanProtocol {
             Seat(String id, String name, String token,
                  long expiresAtMs, boolean encrypted,
                  String auth, boolean legacy) {
+                this(id, name, token, expiresAtMs, encrypted,
+                        auth, legacy, "", "player", 0);
+            }
+
+            Seat(String id, String name, String token,
+                 long expiresAtMs, boolean encrypted,
+                 String auth, boolean legacy, String fingerprint,
+                 String role, long joinSeq) {
                 this.id = id;
                 this.name = name;
                 this.token = token;
@@ -400,6 +418,10 @@ final class LanProtocol {
                 this.encrypted = encrypted;
                 this.auth = auth == null ? "none" : auth;
                 this.legacy = legacy;
+                this.fingerprint = fingerprint == null
+                        ? "" : fingerprint;
+                this.role = normalizeRole(role);
+                this.joinSeq = Math.max(0, joinSeq);
             }
         }
 
@@ -412,13 +434,45 @@ final class LanProtocol {
         /** Claim by id + token; null when unknown/expired/wrong. */
         synchronized Seat claim(String id, String token,
                                 long nowMs) {
+            return claim(id, token, nowMs, null);
+        }
+
+        /**
+         * Claim with device binding: when the seat carries a
+         * proven fingerprint, expectedFingerprint must match it
+         * exactly or the seat is left untouched (a stolen token
+         * presented by another device neither claims nor
+         * destroys the seat).
+         */
+        synchronized Seat claim(String id, String token,
+                                long nowMs,
+                                String expectedFingerprint) {
             Seat seat = live(id, nowMs);
             if (seat == null || token == null
                     || !codeEquals(seat.token, token)) {
                 return null;
             }
+            if (!seat.fingerprint.isEmpty()
+                    && !seat.fingerprint.equals(
+                            expectedFingerprint)) {
+                return null;
+            }
             byId.remove(id);
             return seat;
+        }
+
+        /** Drop every seat bound to a fingerprint (block list:
+         *  a blocked device must not resume back in). */
+        synchronized void removeByFingerprint(String fingerprint) {
+            if (fingerprint == null || fingerprint.isEmpty()) {
+                return;
+            }
+            Iterator<Seat> it = byId.values().iterator();
+            while (it.hasNext()) {
+                if (fingerprint.equals(it.next().fingerprint)) {
+                    it.remove();
+                }
+            }
         }
 
         synchronized Seat live(String id, long nowMs) {
@@ -676,7 +730,16 @@ final class LanProtocol {
     static final int PROTOCOL_V2 = 2;
     static final String[] CAPS_V2 = {"resume", "sync-hook",
             "bye-reason", "enc", "replay-log", "chunk",
-            "approve", "roles"};
+            "approve", "roles", "device-proof"};
+    // "device-proof" (additive cap, wire v stays 1): hello
+    // carries devicePub (b64 65B P-256 identity key) and the
+    // sealed enc-ack carries deviceProof (ECDSA signature over
+    // the handshake nonces). The host sends enc-hello only and
+    // withholds welcome/roster/resumeToken/replay until that
+    // proof verifies; trusted-device auto-admit, resume-seat
+    // binding and block-list identity all key on the proven
+    // fingerprint, never on a self-claimed deviceKey/id. Peers
+    // without the cap keep the legacy flow (and its limits).
 
     // Social caps (additive, wire v stays 1): "approve" = nearby
     // one-tap join with host approval / trusted-device TOFU;
@@ -688,6 +751,16 @@ final class LanProtocol {
     static final int MAX_SPECTATORS = 32;
     static final long APPROVE_TIMEOUT_MS = 30_000;
     static final int MAX_PENDING_APPROVALS = 8;
+    /** Nearby-approve requests per source address per window
+     *  (mirrors desktop _approveAttempts: 5 per 60s). Applies on
+     *  top of the pairing-code cooldown, never instead of it. */
+    static final int APPROVE_LIMIT = 5;
+    static final long APPROVE_WINDOW_MS = 60_000;
+    /** Spectator-delay queue bounds per member: delayed app
+     *  messages beyond this are dropped, never queued (and
+     *  never one thread per message). */
+    static final int SPECTATOR_DELAY_MAX_MSGS = 512;
+    static final int SPECTATOR_DELAY_MAX_BYTES = 4 * 1024 * 1024;
     /** Room templates: id -> {maxPlayers, resumeSeatMs,
      *  spectatorDelayMs}. Mirrors desktop/lan-social.js. */
     static final java.util.Map<String, long[]> TEMPLATES =
@@ -712,14 +785,175 @@ final class LanProtocol {
         return "spectator".equals(role) || "display".equals(role);
     }
 
+    /**
+     * Role granted at join. Read-only roles (spectator/display)
+     * may be self-selected — they only restrict the joiner.
+     * "controller" is a writable role and is never self-granted:
+     * it requires host consent (an approved nearby request whose
+     * requested role the host saw, or a later host setRole).
+     * Code/QR/trusted joins asking for controller get player.
+     * Resume restores the seat's role instead of hello's.
+     */
+    static String grantedJoinRole(String requested,
+                                  boolean hostApproved) {
+        String role = normalizeRole(requested);
+        if ("controller".equals(role) && !hostApproved) {
+            return "player";
+        }
+        return role;
+    }
+
+    /**
+     * Replay floor for a joining member, or -1 for no replay.
+     * Only a resumed seat replays, and never history from
+     * before that member first joined (joinSeq = room seq at
+     * first activation): a fresh joiner presenting lastSeq=0
+     * must not harvest pre-join history (broadcast or directed
+     * to a peerId it merely claims). Fresh joins sync via the
+     * host page's snapshot hook instead.
+     */
+    static long replayFromSeq(boolean resumed, long joinSeq,
+                              long lastSeq) {
+        if (!resumed) return -1;
+        long floor = Math.max(0, joinSeq);
+        if (lastSeq > floor) floor = lastSeq;
+        return floor;
+    }
+
+    /** Per-address nearby-approve request limiter (sliding
+     *  window, bounded table). */
+    static final class ApproveRateLimiter {
+        private final Map<String, ArrayDeque<Long>> byIp =
+                new HashMap<>();
+
+        synchronized boolean tryAcquire(String ip, long nowMs) {
+            ArrayDeque<Long> hits = byIp.get(ip);
+            if (hits == null) {
+                if (byIp.size() >= MAX_CODE_LIMITER_IPS) {
+                    prune(nowMs);
+                }
+                if (byIp.size() >= MAX_CODE_LIMITER_IPS) {
+                    return false; // table full: refuse, stay bounded
+                }
+                hits = new ArrayDeque<>();
+                byIp.put(ip, hits);
+            }
+            while (!hits.isEmpty()
+                    && nowMs - hits.peekFirst() >= APPROVE_WINDOW_MS) {
+                hits.pollFirst();
+            }
+            if (hits.size() >= APPROVE_LIMIT) return false;
+            hits.addLast(nowMs);
+            return true;
+        }
+
+        private void prune(long nowMs) {
+            Iterator<ArrayDeque<Long>> it =
+                    byIp.values().iterator();
+            while (it.hasNext()) {
+                ArrayDeque<Long> hits = it.next();
+                while (!hits.isEmpty() && nowMs - hits.peekFirst()
+                        >= APPROVE_WINDOW_MS) {
+                    hits.pollFirst();
+                }
+                if (hits.isEmpty()) it.remove();
+            }
+        }
+
+        synchronized void clear() {
+            byIp.clear();
+        }
+    }
+
+    /**
+     * Bounded spectator-delay queue for one member. offer()
+     * returns the due time (monotonic, so delivery order is
+     * FIFO even under bursts) or -1 when the message/byte bound
+     * is hit and the message must be dropped. One shared
+     * scheduler drains queues; threads never scale with
+     * message count.
+     */
+    static final class SpectatorDelayQueue {
+        static final class Entry {
+            final long dueMs;
+            final String json;
+            final int bytes;
+
+            Entry(long dueMs, String json, int bytes) {
+                this.dueMs = dueMs;
+                this.json = json;
+                this.bytes = bytes;
+            }
+        }
+
+        private final ArrayDeque<Entry> queue = new ArrayDeque<>();
+        private long queuedBytes = 0;
+        private long lastDueMs = 0;
+
+        synchronized long offer(String json, long nowMs,
+                                long delayMs) {
+            int bytes = json.getBytes(
+                    StandardCharsets.UTF_8).length;
+            if (queue.size() >= SPECTATOR_DELAY_MAX_MSGS
+                    || queuedBytes + bytes
+                    > SPECTATOR_DELAY_MAX_BYTES) {
+                return -1;
+            }
+            long due = Math.max(nowMs + Math.max(0, delayMs),
+                    lastDueMs);
+            lastDueMs = due;
+            queue.addLast(new Entry(due, json, bytes));
+            queuedBytes += bytes;
+            return due;
+        }
+
+        /** All entries due at or before nowMs, in FIFO order. */
+        synchronized List<Entry> pollDue(long nowMs) {
+            List<Entry> out = new ArrayList<>();
+            while (!queue.isEmpty()
+                    && queue.peekFirst().dueMs <= nowMs) {
+                Entry e = queue.pollFirst();
+                queuedBytes -= e.bytes;
+                out.add(e);
+            }
+            if (queue.isEmpty()) lastDueMs = 0;
+            return out;
+        }
+
+        synchronized int size() {
+            return queue.size();
+        }
+
+        /** Due time of the head entry, or -1 when empty. */
+        synchronized long nextDueMs() {
+            return queue.isEmpty() ? -1
+                    : queue.peekFirst().dueMs;
+        }
+
+        synchronized long queuedBytes() {
+            return queuedBytes;
+        }
+
+        synchronized void clear() {
+            queue.clear();
+            queuedBytes = 0;
+            lastDueMs = 0;
+        }
+    }
+
     /** Device fingerprint for approve TOFU/block lists: first
      *  32 hex chars of SHA-256(deviceKey). Never in mDNS TXT. */
     static String deviceFingerprint(String deviceKey) {
+        return fingerprintOfBytes((deviceKey == null ? ""
+                : deviceKey).getBytes(StandardCharsets.UTF_8));
+    }
+
+    /** First 32 hex chars of SHA-256(raw): the shared
+     *  fingerprint shape for legacy deviceKey and devicePub. */
+    static String fingerprintOfBytes(byte[] raw) {
         try {
             byte[] digest = java.security.MessageDigest
-                    .getInstance("SHA-256").digest(
-                            (deviceKey == null ? "" : deviceKey)
-                                    .getBytes(StandardCharsets.UTF_8));
+                    .getInstance("SHA-256").digest(raw);
             StringBuilder sb = new StringBuilder(32);
             for (int i = 0; i < 16; i++) {
                 sb.append(String.format("%02x", digest[i]));
@@ -727,6 +961,80 @@ final class LanProtocol {
             return sb.toString();
         } catch (Exception e) {
             return "";
+        }
+    }
+
+    // ---- Device identity proof ("device-proof" cap). The
+    // identity keypair is persistent per device; hello carries
+    // only devicePub, and possession is proven by an ECDSA
+    // signature inside the sealed enc-ack over both handshake
+    // nonces + peerId, so a sniffed fingerprint/id/resumeToken
+    // cannot be replayed into another session.
+
+    static java.security.KeyPair generateDeviceKeyPair(
+            SecureRandom random) throws Exception {
+        java.security.KeyPairGenerator gen =
+                java.security.KeyPairGenerator.getInstance("EC");
+        gen.initialize(new java.security.spec.ECGenParameterSpec(
+                "secp256r1"), random);
+        return gen.generateKeyPair();
+    }
+
+    static String devicePublicB64(
+            java.security.PublicKey key) {
+        return b64(encodePublicKey(key));
+    }
+
+    /** Fingerprint of a devicePub, or "" when malformed /
+     *  off-curve (never trust an unvalidated point). */
+    static String deviceFingerprintForPublicB64(String pubB64) {
+        byte[] raw = unb64(pubB64);
+        if (raw == null) return "";
+        try {
+            decodePublicKey(raw);
+        } catch (Exception e) {
+            return "";
+        }
+        return fingerprintOfBytes(raw);
+    }
+
+    static byte[] deviceProofTranscript(String peerId,
+                                        String clientNonceB64,
+                                        String hostNonceB64) {
+        return ("stardock-lan-device-proof/v1|" + peerId + "|"
+                + clientNonceB64 + "|" + hostNonceB64)
+                .getBytes(StandardCharsets.UTF_8);
+    }
+
+    static String signDeviceProof(
+            java.security.PrivateKey key, byte[] transcript)
+            throws Exception {
+        java.security.Signature sig =
+                java.security.Signature.getInstance(
+                        "SHA256withECDSA");
+        sig.initSign(key);
+        sig.update(transcript);
+        return b64(sig.sign());
+    }
+
+    static boolean verifyDeviceProof(String pubB64,
+                                     byte[] transcript,
+                                     String proofB64) {
+        try {
+            byte[] raw = unb64(pubB64);
+            byte[] proof = unb64(proofB64);
+            if (raw == null || proof == null
+                    || proof.length == 0 || proof.length > 128) {
+                return false;
+            }
+            java.security.Signature sig =
+                    java.security.Signature.getInstance(
+                            "SHA256withECDSA");
+            sig.initVerify(decodePublicKey(raw));
+            sig.update(transcript);
+            return sig.verify(proof);
+        } catch (Throwable e) {
+            return false;
         }
     }
     static final String ENC_SUITE = "P256-AES256GCM";
@@ -744,6 +1052,11 @@ final class LanProtocol {
     static final int CHUNK_MAX_ASSEMBLED_BYTES = 8 * 1024 * 1024;
     static final int CHUNK_MAX_CONCURRENT = 4;
     static final long CHUNK_ASSEMBLY_TTL_MS = 30_000;
+    /** Global reassembly budget across ALL connections (host
+     *  members + our host link): per-connection caps alone
+     *  allow 32 conns x 4 assemblies x 8MB. Reserved bytes are
+     *  released on completion, expiry, rejection or close. */
+    static final int CHUNK_GLOBAL_BUDGET_BYTES = 32 * 1024 * 1024;
     /** Page send cap; larger snapshots travel as chunk frames. */
     static final int MAX_PAGE_MSG_BYTES = 2 * 1024 * 1024;
     /** Plaintext envelope above this is chunked (when the peer
@@ -1260,6 +1573,33 @@ final class LanProtocol {
      * expire. Inconsistent frames (changing total, conflicting
      * duplicate, oversize) drop that assembly and throw.
      */
+    /** Shared chunk-reassembly byte budget. */
+    static final class ChunkBudget {
+        private final long limitBytes;
+        private long reservedBytes = 0;
+
+        ChunkBudget(long limitBytes) {
+            this.limitBytes = limitBytes;
+        }
+
+        synchronized boolean tryReserve(long bytes) {
+            if (bytes < 0
+                    || reservedBytes + bytes > limitBytes) {
+                return false;
+            }
+            reservedBytes += bytes;
+            return true;
+        }
+
+        synchronized void release(long bytes) {
+            reservedBytes = Math.max(0, reservedBytes - bytes);
+        }
+
+        synchronized long reservedBytes() {
+            return reservedBytes;
+        }
+    }
+
     static final class ChunkAssembler {
         private static final class Assembly {
             final int total;
@@ -1276,6 +1616,30 @@ final class LanProtocol {
         }
 
         private final Map<String, Assembly> byId = new HashMap<>();
+        private final ChunkBudget budget;
+        private long reservedBytes = 0;
+
+        ChunkAssembler() {
+            this(new ChunkBudget(CHUNK_GLOBAL_BUDGET_BYTES));
+        }
+
+        ChunkAssembler(ChunkBudget budget) {
+            this.budget = budget;
+        }
+
+        /** Bytes this assembler currently holds against the
+         *  shared budget. */
+        synchronized long reservedBytes() {
+            return reservedBytes;
+        }
+
+        private void drop(String id) {
+            Assembly a = byId.remove(id);
+            if (a != null && a.bytes > 0) {
+                budget.release(a.bytes);
+                reservedBytes -= a.bytes;
+            }
+        }
 
         /** Completed envelope JSON, or null while incomplete. */
         synchronized String accept(Chunk chunk, long nowMs) {
@@ -1302,7 +1666,7 @@ final class LanProtocol {
                 byId.put(chunk.id, a);
             }
             if (a.total != chunk.total) {
-                byId.remove(chunk.id);
+                drop(chunk.id);
                 throw new IllegalArgumentException(
                         "chunk total changed");
             }
@@ -1310,22 +1674,29 @@ final class LanProtocol {
             if (a.parts[chunk.idx] != null) {
                 if (!java.util.Arrays.equals(
                         a.parts[chunk.idx], part)) {
-                    byId.remove(chunk.id);
+                    drop(chunk.id);
                     throw new IllegalArgumentException(
                             "conflicting chunk duplicate");
                 }
                 return null; // exact duplicate: harmless
             }
-            a.parts[chunk.idx] = part;
-            a.have++;
-            a.bytes += part.length;
-            if (a.bytes > CHUNK_MAX_ASSEMBLED_BYTES) {
-                byId.remove(chunk.id);
+            if (a.bytes + part.length
+                    > CHUNK_MAX_ASSEMBLED_BYTES) {
+                drop(chunk.id);
                 throw new IllegalArgumentException(
                         "chunk assembly too large");
             }
+            if (!budget.tryReserve(part.length)) {
+                drop(chunk.id);
+                throw new IllegalArgumentException(
+                        "chunk global budget exhausted");
+            }
+            reservedBytes += part.length;
+            a.parts[chunk.idx] = part;
+            a.have++;
+            a.bytes += part.length;
             if (a.have < a.total) return null;
-            byId.remove(chunk.id);
+            drop(chunk.id); // releases the budget reservation
             ByteArrayOutputStream out = new ByteArrayOutputStream(
                     (int) a.bytes);
             for (byte[] p : a.parts) {
@@ -1336,11 +1707,17 @@ final class LanProtocol {
         }
 
         synchronized void purgeExpired(long nowMs) {
-            Iterator<Assembly> it = byId.values().iterator();
+            Iterator<Map.Entry<String, Assembly>> it =
+                    byId.entrySet().iterator();
             while (it.hasNext()) {
-                if (nowMs - it.next().updatedAtMs
+                Assembly a = it.next().getValue();
+                if (nowMs - a.updatedAtMs
                         > CHUNK_ASSEMBLY_TTL_MS) {
                     it.remove();
+                    if (a.bytes > 0) {
+                        budget.release(a.bytes);
+                        reservedBytes -= a.bytes;
+                    }
                 }
             }
         }
@@ -1350,7 +1727,11 @@ final class LanProtocol {
         }
 
         synchronized void clear() {
+            for (Assembly a : byId.values()) {
+                if (a.bytes > 0) budget.release(a.bytes);
+            }
             byId.clear();
+            reservedBytes = 0;
         }
     }
 }

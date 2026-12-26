@@ -367,9 +367,12 @@ function discoverPhones(timeoutMs) {
         const host = addrs.get(srv.target) || srv.from;
         if (!host || !srv.port) continue;
         const txt = txts.get(inst) || {};
+        if (!isPrivateLanAddress(host)) continue;
         found.set(host + ':' + srv.port, {
-          name: txt.name || inst.split('.')[0], host, port: srv.port,
-          platform: txt.platform || '', id: host + ':' + srv.port
+          name: String(txt.name || inst.split('.')[0]).slice(0, 64),
+          host, port: srv.port,
+          platform: String(txt.platform || '').slice(0, 32),
+          id: host + ':' + srv.port
         });
       }
       resolve([...found.values()]);
@@ -400,13 +403,71 @@ function discoverPhones(timeoutMs) {
 /* ---------------- 配对令牌（热同步自动确认凭据） ----------------
  * 手机在用户授权自动同步且导入成功后，于 done 回复发放 pairToken
  * （64 位小写 hex，256-bit 随机；手机只存其 SHA-256）。桌面按
- * sender+projectId 存本地文件（权限 600），之后热推送在 header 回传
- * pairToken，手机校验匹配才免确认；无令牌/令牌失效一律降级为手机
- * 手动确认，不影响导入流程。令牌绝不进日志、不回传渲染层：
- * pushOnce 解析 done 时即剥离，只经 onPairToken 交给存储层。 */
+ * sender+projectId 存本地文件（权限 600）。
+ * 安全口径（第二批）：令牌是 bearer，绝不在线上回传——热推送改走
+ * 双向 HMAC 挑战应答（pair-auth-v2）：桌面先发 clientNonce，手机以
+ * SHA-256(pairToken) 为键回 serverProof 证明自己是配对手机，桌面
+ * 验过才回 clientProof 并发送包体；伪造手机拿不到令牌、也过不了
+ * 证明。done 里的新令牌只在「已验明手机轮换」或「首次手动配对」
+ * 时落盘，伪造端不能覆盖本地已有令牌。令牌有过期（默认 90 天，
+ * 手机可下发更短/上限 180 天），过期即删、须手动重新配对。
+ * 令牌绝不进日志、不回传渲染层：pushOnce 解析 done 时即剥离。 */
 const PAIR_TOKEN_RE = /^[0-9a-f]{64}$/;
 const MAX_PAIR_TOKENS = 64; // 与手机授权记录上限对齐
 const MAX_TOKEN_STORE_BYTES = 256 * 1024;
+const PAIR_TOKEN_TTL_MS = 90 * 24 * 3600 * 1000;
+const PAIR_TOKEN_MAX_TTL_MS = 180 * 24 * 3600 * 1000;
+
+/** 私网/回环/.local 校验：直推与发现结果只许局域网地址，防被诱导连公网伪造端。 */
+function isPrivateLanAddress(host) {
+  if (typeof host !== 'string') return false;
+  let h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h.endsWith('.local')) return true;
+  if (h.startsWith('::ffff:')) h = h.slice(7);
+  const v4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4) {
+    const o = v4.slice(1).map(Number);
+    if (o.some((n) => n > 255)) return false;
+    return o[0] === 127 || o[0] === 10 ||
+      (o[0] === 172 && o[1] >= 16 && o[1] <= 31) ||
+      (o[0] === 192 && o[1] === 168) ||
+      (o[0] === 169 && o[1] === 254);
+  }
+  if (h.includes(':')) {
+    if (h === '::1') return true;
+    const first = parseInt(h.split(':')[0] || '0', 16);
+    if (Number.isNaN(first)) return false;
+    return (first & 0xfe00) === 0xfc00 || (first & 0xffc0) === 0xfe80;
+  }
+  return false;
+}
+
+/**
+ * pair-auth-v2 证明：HMAC-SHA256(key=SHA-256(pairToken utf8),
+ * msg=role\nclientNonce\nserverNonce\nsender\nprojectId\nsha256\nsize)。
+ * 手机只存 SHA-256(pairToken)，以该摘要字节为键即可同算，无需存原文。
+ * role='server' 为手机向桌面证明，'client' 为桌面向手机证明。
+ */
+function pairAuthProof(token, role, ctx) {
+  const clean = normalizePairToken(token);
+  if (!clean) return null;
+  const key = crypto.createHash('sha256').update(clean, 'utf8').digest();
+  return pairAuthProofWithKey(key, role, ctx);
+}
+function pairAuthProofWithKey(key, role, ctx) {
+  const msg = ['stardock-pair-auth-v2', role, ctx.clientNonce || '',
+    ctx.serverNonce || '', ctx.sender || '', ctx.projectId || '',
+    ctx.sha256 || '', String(ctx.size == null ? '' : ctx.size)].join('\n');
+  return crypto.createHmac('sha256', key).update(msg, 'utf8').digest('hex');
+}
+function verifyPairAuthProof(token, role, ctx, proof) {
+  const expected = pairAuthProof(token, role, ctx);
+  if (!expected || typeof proof !== 'string' || proof.length !== expected.length) {
+    return false;
+  }
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(proof.toLowerCase()));
+}
 
 /** 规范化令牌：字符串转小写后须恰为 64 hex，否则 null（与手机口径一致）。 */
 function normalizePairToken(value) {
@@ -425,7 +486,9 @@ function createPairTokenStore(filePath) {
   const keyOf = (sender, projectId) =>
     String(sender == null ? '' : sender).slice(0, 200) + '\n' +
     String(projectId == null ? '' : projectId).slice(0, 200);
+  let prunedExpired = false;
   function load() {
+    prunedExpired = false;
     try {
       const st = fs.lstatSync(filePath);
       if (!st.isFile() || st.size > MAX_TOKEN_STORE_BYTES) return {};
@@ -439,11 +502,15 @@ function createPairTokenStore(filePath) {
         if (!v || typeof v !== 'object') continue;
         const token = normalizePairToken(v.token);
         if (!token) continue;
-        out[k.slice(0, 512)] = {
-          token,
-          updatedAt: typeof v.updatedAt === 'number' && Number.isFinite(v.updatedAt)
-            ? v.updatedAt : 0
-        };
+        const updatedAt = typeof v.updatedAt === 'number' &&
+          Number.isFinite(v.updatedAt) ? v.updatedAt : 0;
+        // 过期口径：显式 expiresAt 优先；旧记录按 updatedAt+TTL 推算；
+        // 无时间戳的记录视为已过期（须手动重新配对，不无限期信任）
+        const expiresAt = typeof v.expiresAt === 'number' &&
+          Number.isFinite(v.expiresAt) && v.expiresAt > 0
+          ? v.expiresAt : updatedAt + PAIR_TOKEN_TTL_MS;
+        if (expiresAt <= Date.now()) { prunedExpired = true; continue; }
+        out[k.slice(0, 512)] = { token, updatedAt, expiresAt };
       }
       return out;
     } catch (e) { return {}; }
@@ -471,15 +538,26 @@ function createPairTokenStore(filePath) {
   }
   return {
     get(sender, projectId) {
-      const rec = load()[keyOf(sender, projectId)];
+      const tokens = load();
+      if (prunedExpired) {
+        try { save(tokens); } catch (e) { /* 过期令牌下次写盘再清 */ }
+      }
+      const rec = tokens[keyOf(sender, projectId)];
       return rec ? rec.token : null;
     },
-    set(sender, projectId, token) {
+    set(sender, projectId, token, opts) {
       const clean = normalizePairToken(token);
       if (!clean) return false;
       try {
+        const now = Date.now();
+        let expiresAt = opts && typeof opts.expiresAt === 'number' &&
+          Number.isFinite(opts.expiresAt) ? opts.expiresAt : now + PAIR_TOKEN_TTL_MS;
+        // 手机下发的过期时间封顶 180 天、不得已过期，防伪造端下发永生令牌
+        expiresAt = Math.min(expiresAt, now + PAIR_TOKEN_MAX_TTL_MS);
+        if (expiresAt <= now) return false;
         const tokens = load();
-        tokens[keyOf(sender, projectId)] = { token: clean, updatedAt: Date.now() };
+        tokens[keyOf(sender, projectId)] =
+          { token: clean, updatedAt: now, expiresAt };
         save(tokens);
         return true;
       } catch (e) { return false; }
@@ -500,6 +578,28 @@ function createPairTokenStore(filePath) {
 function pushOnce(target, pkg, opts) {
   opts = opts || {};
   const maxResponseBytes = opts.maxResponseBytes || MAX_RESPONSE_BYTES;
+  const sender = opts.sender || os.hostname();
+  // 热推送必须已有未过期配对令牌并完成双向证明；无令牌不自动推送，
+  // 须用户手动推送配对（防伪造手机诱导自动泄露包体/令牌）。
+  let pairToken = null;
+  if (opts.pairTokenStore) {
+    try {
+      pairToken = normalizePairToken(
+        opts.pairTokenStore.get(sender, pkg.projectId));
+    } catch (e) { pairToken = null; }
+  }
+  if (!target || !isPrivateLanAddress(target.host) ||
+      !Number.isInteger(target.port) || target.port < 1 || target.port > 65535) {
+    return Promise.reject(Object.assign(
+      new Error('推送目标不是局域网地址'), { rejected: true }));
+  }
+  if (opts.hot && !pairToken) {
+    return Promise.reject(Object.assign(
+      new Error('热同步未配对或令牌已过期，请先手动推送配对'),
+      { rejected: true, reason: 'pairing_required' }));
+  }
+  const clientNonce = crypto.randomBytes(32).toString('base64url');
+  let serverAuthenticated = false;
   return new Promise((resolve, reject) => {
     const sock = net.connect(target.port, target.host);
     let buf = '', phase = 'wait-accept', settled = false, deadline = null;
@@ -517,25 +617,20 @@ function pushOnce(target, pkg, opts) {
     };
     armDeadline(opts.confirmTimeoutMs || 60000, '等待手机确认超时');
     sock.on('error', fail);
-    const sender = opts.sender || os.hostname();
     sock.on('connect', () => {
       const head = {
         type: 'dev-push', v: 1, projectId: pkg.projectId, name: pkg.name,
         fileName: pkg.name + '.stardock', size: pkg.buffer.length, sha256: pkg.sha256,
         manifest: pkg.manifest, sender, hot: !!opts.hot,
         // 断点续传协商：接收端已存有同 sha256 的部分分片时 accept 回 have 位图
-        caps: ['chunk-resume'],
+        caps: ['chunk-resume', 'pair-auth-v2'],
         chunkSize: opts.chunkSize || DEFAULT_CHUNK_SIZE,
         chunkCount: Math.ceil(pkg.buffer.length / (opts.chunkSize || DEFAULT_CHUNK_SIZE)),
       };
-      // 仅热推送回传配对令牌（手机据此免确认）；无令牌不带字段，
-      // 手机降级手动确认。手动推送不发令牌，减少明文信道暴露面。
-      if (opts.hot && opts.pairTokenStore) {
-        try {
-          const token = normalizePairToken(
-            opts.pairTokenStore.get(sender, pkg.projectId));
-          if (token) head.pairToken = token;
-        } catch (e) { /* 存储异常按无令牌降级 */ }
+      // 令牌原文绝不发送：热推送只发挑战 nonce，手机先以 HMAC 证明
+      // 自己持有配对令牌，桌面验过才回证明并发送包体。
+      if (opts.hot && pairToken) {
+        head.pairAuth = { v: 2, clientNonce };
       }
       sock.write(JSON.stringify(head) + '\n');
     });
@@ -551,7 +646,36 @@ function pushOnce(target, pkg, opts) {
         let msg; try { msg = JSON.parse(line); } catch (_) { continue; }
         if (phase === 'wait-accept') {
           if (msg.type === 'reject') return fail(Object.assign(new Error('手机拒绝了导入'), { rejected: true }));
+          if (msg.type === 'auth-challenge') {
+            // 手机证明持有令牌后，桌面才回 clientProof；证明绑本次包体
+            if (!opts.hot || !pairToken || serverAuthenticated ||
+                typeof msg.serverNonce !== 'string' ||
+                msg.serverNonce.length > 128) {
+              return fail(Object.assign(
+                new Error('手机身份验证失败'), { rejected: true }));
+            }
+            const ctx = {
+              clientNonce, serverNonce: msg.serverNonce, sender,
+              projectId: pkg.projectId, sha256: pkg.sha256,
+              size: pkg.buffer.length,
+            };
+            if (!verifyPairAuthProof(pairToken, 'server', ctx, msg.proof)) {
+              return fail(Object.assign(
+                new Error('手机身份验证失败'), { rejected: true }));
+            }
+            serverAuthenticated = true;
+            sock.write(JSON.stringify({
+              type: 'auth-proof',
+              proof: pairAuthProof(pairToken, 'client', ctx),
+            }) + '\n');
+            continue;
+          }
           if (msg.type !== 'accept') continue;
+          // 热推送未验明手机身份绝不发送包体（伪造 accept 也不行）
+          if (opts.hot && !serverAuthenticated) {
+            return fail(Object.assign(
+              new Error('手机身份验证失败'), { rejected: true }));
+          }
           phase = 'sending';
           armDeadline(opts.sendTimeoutMs || 120000, '发送超时');
           const total = pkg.buffer.length;
@@ -607,10 +731,19 @@ function pushOnce(target, pkg, opts) {
             // 手机发放/轮换的配对令牌：校验后存本地（sender+projectId），
             // 并从结果中剥离——令牌不进日志、不回渲染层。存储失败不算推送失败。
             const issued = normalizePairToken(msg.pairToken);
+            const issuedExpiresAt = msg.pairTokenExpiresAt;
             delete msg.pairToken;
-            if (issued && opts.pairTokenStore) {
-              try { opts.pairTokenStore.set(sender, pkg.projectId, issued); }
-              catch (e) { /* 下次手动确认重新发放 */ }
+            delete msg.pairTokenExpiresAt;
+            // 落盘门控：已验明手机的轮换 / 首次手动配对 / 用户显式重新配对。
+            // 未验明的伪造端 done 不能覆盖本地已有令牌。
+            const mayStore = issued && opts.pairTokenStore &&
+              (serverAuthenticated || !pairToken ||
+                opts.allowPairTokenOverwrite === true);
+            if (mayStore) {
+              try {
+                opts.pairTokenStore.set(sender, pkg.projectId, issued,
+                  { expiresAt: issuedExpiresAt });
+              } catch (e) { /* 下次手动确认重新发放 */ }
             }
             return ok(msg);
           }
@@ -826,6 +959,8 @@ function qrSvg(text, scale) {
 }
 
 module.exports = { packProject, discoverPhones, pushToPhone, serveOnce, qrMatrix, qrSvg, lanIp, zipStore, SERVICE, MAX_SIZE,
-  createPairTokenStore, normalizePairToken,
+  createPairTokenStore, normalizePairToken, pairAuthProof, pairAuthProofWithKey,
+  verifyPairAuthProof, isPrivateLanAddress,
+  PAIR_TOKEN_TTL_MS, PAIR_TOKEN_MAX_TTL_MS,
   encodeChunkBitmap, decodeChunkBitmap, missingChunkIndexes, DEFAULT_CHUNK_SIZE,
   _internals: { pushOnce, listFiles, zipStore, MAX_RESPONSE_BYTES } };

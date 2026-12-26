@@ -111,8 +111,8 @@
     "dist:mac": "electron-builder --mac dmg --publish never",
     "dist:win": "electron-builder --win nsis portable --publish never",
     "start": "electron .",
-    "test": "node test/selftest.js && node test/lan-test.js && node test/devpush-test.js && node test/lan-vectors-test.js && node test/lan-v2-test.js && node test/lan-social-test.js && node test/crash-regression-test.js && node test/stage-layout-test.js && node test/skill-test.js && node test/provenance-test.js && node test/updates-test.js && node test/crypto-package-test.js && node test/crypto-vectors-test.js && node test/capability-test.js && node test/permissions-test.js && node test/stardock-api-v2-test.js && node test/profile-snapshots-test.js && node test/full-backup-test.js && node test/federation-sign-test.js && node test/background-widget-test.js && node test/identity-boundary-test.js"
+    "test": "node test/selftest.js && node test/lan-test.js && node test/devpush-test.js && node test/lan-vectors-test.js && node test/lan-v2-test.js && node test/lan-social-test.js && node test/crash-regression-test.js && node test/stage-layout-test.js && node test/skill-test.js && node test/provenance-test.js && node test/updates-test.js && node test/crypto-package-test.js && node test/crypto-vectors-test.js && node test/capability-test.js && node test/permissions-test.js && node test/stardock-api-v2-test.js && node test/profile-snapshots-test.js && node test/full-backup-test.js && node test/federation-sign-test.js && node test/background-widget-test.js && node test/identity-boundary-test.js && node test/lan-devpush-security-test.js"
   },
-  "version": "1.9.1",
+  "version": "1.9.2",
   "copyright": "Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock"
 }

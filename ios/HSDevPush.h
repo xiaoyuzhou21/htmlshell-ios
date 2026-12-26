@@ -21,17 +21,18 @@
 // behaviour exactly as before (their partial is still kept, so
 // a later resume-capable retry can continue).
 //
-// Pairing token: when the user authorises hot auto-sync and the
-// import succeeds, the done reply carries "pairToken" (64 hex
-// chars, 256-bit random; the phone stores only its SHA-256). The
-// desktop must store it per phone+project and send it back as the
-// header field "pairToken" on later hot pushes; auto-accept
-// requires a matching token, so a self-reported sender+projectId
-// alone can no longer impersonate an authorised computer. A push
-// without a valid token (older desktop, lost token, legacy
-// authorisation) simply gets the manual confirmation dialog, and
-// re-authorising rotates the token. Revoking in Settings deletes
-// the stored hash and invalidates the token.
+// Pairing token + pair-auth-v2: when the user authorises hot
+// auto-sync and the import succeeds, done carries "pairToken"
+// (64 hex, 256-bit random; phone stores only its SHA-256) and
+// "pairTokenExpiresAt" (90 days). The token is never sent
+// again: a hot header carries pairAuth{v:2,clientNonce}, the
+// phone replies auth-challenge {serverNonce,proof}, the
+// desktop answers auth-proof — mutual HMAC-SHA256 proofs keyed
+// by SHA-256(pairToken) before accept/body. Every authorised
+// success rotates the token. Expired/legacy grants fail hot
+// closed (manual re-pair); a legacy bearer pairToken header is
+// ignored and downgraded to manual confirmation. Revoking in
+// Settings deletes the stored hash and invalidates the token.
 //
 // Channel B (QR import) is the `stardock://import?url=` URL scheme,
 // handled by the shell (see main.m); this manager only exposes the
@@ -53,7 +54,7 @@ extern const long long HSDevPushMaxBytes;
 
 // Settings (persisted; both default ON — auto-sync only ever applies
 // to sender+project pairs the user explicitly authorised AND that
-// present the pairing token issued at authorisation time).
+// pass the pair-auth-v2 mutual HMAC proof).
 @property (nonatomic, assign) BOOL enabled;
 @property (nonatomic, assign) BOOL autoSyncEnabled;
 

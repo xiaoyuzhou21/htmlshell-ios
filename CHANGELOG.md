@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.17.2 — 安全审计第二批：LAN 设备证明统一 + DevPush 配对证明 (iOS 3.17.2 + Android 1.15.2 + 桌面 1.9.2)
+
+- LAN 设备身份三端统一为 `device-proof` 一套语义：hello 带 devicePub，房主只回 enc-hello 并扣留 welcome/成员表/resumeToken/replay，密封 enc-ack 内 ECDSA 设备证明（transcript 绑 peerId 与双握手 nonce）验过才入席；QR/code/approve/trusted/resume 全路径同门控，批准并信任延后到证明验过才登记，resume 席位绑已证明设备（token 单独不够），拉黑全路径生效，角色房主指派、观战延迟有界。旧端无此 cap 降级配对码/QR/手动批准，永不自动信任（旧桌面 trust-challenge、旧 iOS hello 签名变体已移除）
+- DevPush 热同步改 pair-auth-v2 双向 HMAC 挑战应答：配对令牌永不在线上回传，手机与电脑互相证明后才传包体；令牌 90 天过期、每次授权成功轮换，过期/旧授权热推失败关闭须手动重新配对，伪造手机/伪造 done 不能骗包体或覆盖令牌，直推只许局域网地址。旧电脑热推降级手动确认；新电脑推旧手机热推失败、手动不受影响
+- 桌面 discoverLAN 只向已绑定应用披露房间摘要，未绑定/他应用回空摘要
+- 公开上传与投稿审核通道关闭展示的口径不变，精选内容仅通过官方渠道发布
+- 未验证：三端真机互连（trusted/QR/resume）与真机热同步待实测回传；本批为审计第二批，后续批次继续
+
 ## v3.17.1 — 安全审计第一批：身份边界 (iOS 3.17.1 + Android 1.15.1 + 桌面 1.9.1)
 
 - 身份边界（四端+PWA）：内容能力桥只属于本配置自己的源与主框架——iOS 绑 profile+app:// 源+主 WebView+主框架+导航代次，弹窗/精选页为独立身份无桥；Android 每导航铸 256 位令牌只进本地源主框架闭包，远程页/子框架拿不到，异步回执绑 profile+源+代次；桌面桥绑 profile+sdock 源+partition，远程页不暴露 StarDock/StarDockLAN，跨配置 sdock 读取与导航拒绝；PWA 权限记录改以内容 SHA-256 为键（manifest.id/标题自报不再继承授权），postMessage 绑随机 token+iframe 来源，新增敏感权限默认不授予

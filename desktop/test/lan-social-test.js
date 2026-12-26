@@ -51,6 +51,7 @@ async function main() {
   const host = createLan({ deviceName: '房主', deviceId: 'host-1' });
   const { code, port } = await host.host('社交测试房', {
     announce: false, allowApprove: true, spectatorDelayMs: 300, template: 'party',
+    blockIpMs: 0, // 本测试全部同 loopback IP，关 IP 临时封禁（另有安全测试覆盖）
   });
   ok(code.length === 4 && port > 0, 'host with approve enabled');
 

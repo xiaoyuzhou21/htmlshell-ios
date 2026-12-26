@@ -3,7 +3,7 @@
 [简体中文](dev-to-phone.md) · [English](dev-to-phone.en.md)
 
 > ⚠️ **Experimental**: available since iOS 3.7 / Android 1.6 / Desktop 1.1.0
-> (Release v3.8.0) and still in the current release (Current version: iOS 3.17.1 / Android 1.15.1 / Desktop 1.9.1 (Release `v3.17.1`)).
+> (Release v3.8.0) and still in the current release (Current version: iOS 3.17.2 / Android 1.15.2 / Desktop 1.9.2 (Release `v3.17.2`)).
 > Note DevPush is a separate channel from LAN multiplayer: multiplayer
 > is LAN v2 tiered encryption, while DevPush transfer is still
 > **plaintext on the local network** — use it
@@ -60,6 +60,16 @@ the current page** — handy for checking changes on a real device as you edit.
 - Auto-sync only applies to the opted-in sender + project; everything else
   still asks every time.
 - You can turn auto-sync off, or disable the receiver entirely, in phone settings.
+- **Pairing proof (pair-auth-v2)**: after the first opted-in import the
+  phone issues a pairing token (90-day expiry; the phone stores only
+  its hash). The token is **never sent again**: hot sync uses mutual
+  HMAC challenge-response, and the body is received only after both
+  sides prove token possession; every success rotates the token. An
+  expired or legacy grant fails hot sync closed — push manually once
+  and re-opt-in to re-pair. An old desktop (no pair-auth-v2) hot push
+  downgrades to manual phone confirmation; a new desktop pushing to
+  an old phone fails hot sync (manual push unaffected) until the
+  phone is updated and auto-sync re-opted-in.
 
 ## Channel B: QR import
 
@@ -147,10 +157,25 @@ DevPush protocol v1 (experimental):
   system-assigned. This is a different service from the multiplayer room's
   `_stardock._tcp` — see [lan-protocol.en.md](lan-protocol.en.md).
 - **Push**: the desktop connects and sends one JSON header line (project ID,
-  name, file name, size, SHA-256, manifest, sender name, hot flag); the
-  phone replies `accept`, or `reject` and disconnects; after accept the
-  desktop streams the file body and the phone replies `done` after
-  verification. Confirm timeout 60s, size cap 200 MB; same project ID = update.
+  name, file name, size, SHA-256, manifest, sender name, hot flag, `caps`
+  including `chunk-resume`/`pair-auth-v2`); the phone replies `accept`,
+  or `reject` and disconnects; after accept the desktop streams the file
+  body and the phone replies `done` after verification. Confirm timeout
+  60s, size cap 200 MB; same project ID = update.
+- **pair-auth-v2 hot sync**: the hot header carries
+  `pairAuth:{v:2,clientNonce}` (never the token); the phone replies
+  `auth-challenge{serverNonce,proof}`, the desktop answers
+  `auth-proof{proof}` — HMAC-SHA256 keyed by SHA-256(pairToken) over
+  `stardock-pair-auth-v2\n<role>\n<clientNonce>\n<serverNonce>\n<sender>
+  \n<projectId>\n<sha256>\n<size>` (role server/client). Only after
+  mutual verification does the phone reply `accept`; no/expired grant
+  or grown permissions reply `reject pairing_required`, a bad proof
+  `reject auth_failed`, with no body received. A successful `done` may
+  carry a rotated `pairToken` + `pairTokenExpiresAt` (90 days); the
+  desktop persists it only for an authenticated rotation, a first
+  manual pairing, or an explicit manual re-pair — a forged `done`
+  cannot overwrite a stored token. Push targets must be LAN addresses.
+  TXT gains `pairAuth=2`.
 - **QR**: the desktop runs a temporary HTTP server (random port + random
   token, 10-minute expiry, single download); the QR encodes
   `stardock://import?url=<url-encoded LAN download URL>`; the phone opens

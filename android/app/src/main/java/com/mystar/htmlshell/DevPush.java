@@ -26,24 +26,24 @@ import java.util.Set;
  *   confirmation only for a prior per sender+project auto-sync
  *   grant that also presents its pairing token (below).
  *
- *   Pairing token (round-3 R3-P1-1, mirroring iOS HSDevPush):
+ *   Pairing token + pair-auth-v2 (mirroring iOS HSDevPush):
  *   sender+projectId are self-reported (mDNS-visible), so they
- *   alone prove nothing — anyone on the Wi-Fi could impersonate
- *   an authorised computer and silently overwrite its profile.
- *   When the user authorises hot auto-sync AND the import then
- *   succeeds, the done reply carries "pairToken" (64 hex chars,
- *   256-bit random; the phone stores only its SHA-256). The
- *   desktop stores it per sender+project and sends it back as
- *   the header field "pairToken" on later hot pushes;
- *   auto-accept requires a matching token and declared
- *   permissions within the approved set. No/invalid token
- *   (older desktop, lost token, pre-token legacy grant) simply
- *   gets the manual confirmation dialog, and re-authorising
- *   rotates the token. The token is stripped from the header
- *   before it reaches confirmation UI, import or logs (see
- *   DevPushManager). Residual: the channel is plaintext LAN, so
- *   a passive sniffer could capture and replay a token; that
- *   needs a future HMAC challenge-response protocol revision.
+ *   alone prove nothing. When the user authorises hot auto-sync
+ *   AND the import succeeds, done carries "pairToken" (64 hex,
+ *   256-bit random; phone stores only its SHA-256) plus
+ *   "pairTokenExpiresAt" (90 days). The token is a bearer and
+ *   is NEVER sent again: a hot push header carries
+ *   pairAuth{v:2,clientNonce}; the phone replies auth-challenge
+ *   {serverNonce,proof} and the desktop answers auth-proof,
+ *   both HMAC-SHA256 keyed by SHA-256(pairToken) over
+ *   "stardock-pair-auth-v2\n<role>\n<clientNonce>\n<serverNonce>
+ *   \n<sender>\n<projectId>\n<sha256>\n<size>" (role server/
+ *   client) — mutual proof before accept/body. Every successful
+ *   hot/manual-authorised import rotates the token. Expired or
+ *   legacy (no-expiry) grants fail hot closed; the user re-pairs
+ *   with a manual push. A legacy desktop sending the bearer
+ *   pairToken header field is downgraded to manual confirmation
+ *   (field ignored and stripped).
  *   Channel B (QR): stardock://import?url=<http://LAN-IP:port/d/token>
  *   one-time download link.
  *
@@ -99,10 +99,11 @@ final class DevPush {
         String sha256;
         String sender;
         boolean hot;
-        /** Pairing token for auto-sync (normalised 64 hex, or
-         *  null). Stripped by DevPushManager right after the
-         *  auto-sync gate so it never reaches UI/import/logs. */
+        /** Legacy bearer pairToken (normalised 64 hex or null):
+         *  parsed only to strip it — never accepted as proof. */
         String pairToken;
+        /** pair-auth-v2 client nonce (hot pushes), or null. */
+        String pairAuthClientNonce;
         /** Sender understands accept.offset resume. */
         boolean resume;
         /** Sender's offset hint (receiver is authoritative). */
@@ -155,6 +156,18 @@ final class DevPush {
         h.hot = Boolean.TRUE.equals(m.get("hot"));
         h.resume = Boolean.TRUE.equals(m.get("resume"));
         h.pairToken = normalizePairToken(str(m, "pairToken"));
+        Object pairAuth = m.get("pairAuth");
+        if (pairAuth != null) {
+            if (!(pairAuth instanceof Map)
+                    || num((Map<?, ?>) pairAuth, "v", -1) != 2) {
+                return new HeaderResult(null, "bad_pair_auth");
+            }
+            String nonce = str((Map<?, ?>) pairAuth, "clientNonce");
+            if (!isPairAuthNonce(nonce)) {
+                return new HeaderResult(null, "bad_pair_auth");
+            }
+            h.pairAuthClientNonce = nonce;
+        }
 
         Object sizeObj = m.get("size");
         if (!(sizeObj instanceof Number)) {
@@ -273,12 +286,23 @@ final class DevPush {
      * attached to a failure reply.
      */
     static String doneLine(boolean ok, String error, String pairToken) {
+        return doneLine(ok, error, pairToken, 0);
+    }
+
+    static String doneLine(boolean ok, String error, String pairToken,
+                           long pairTokenExpiresAt) {
         if (ok) {
             String token = normalizePairToken(pairToken);
-            return token == null
-                    ? "{\"type\":\"done\",\"ok\":true}"
-                    : "{\"type\":\"done\",\"ok\":true,\"pairToken\":"
-                            + Json.quote(token) + "}";
+            if (token == null) {
+                return "{\"type\":\"done\",\"ok\":true}";
+            }
+            return "{\"type\":\"done\",\"ok\":true,\"pairToken\":"
+                    + Json.quote(token)
+                    + (pairTokenExpiresAt > 0
+                            ? ",\"pairTokenExpiresAt\":"
+                                    + pairTokenExpiresAt
+                            : "")
+                    + "}";
         }
         return "{\"type\":\"done\",\"ok\":false,\"error\":"
                 + Json.quote(error == null ? "import_failed" : error) + "}";
@@ -292,6 +316,7 @@ final class DevPush {
                 {"app", "StarDock"},
                 {"v", Integer.toString(PROTOCOL_V)},
                 {"resume", "1"},
+                {"pairAuth", "2"},
         };
     }
 
@@ -611,8 +636,14 @@ final class DevPush {
         String sender;
         String projectId;
         String tokenHash = "";
+        /** Epoch ms; 0 = legacy record (hot fails closed). */
+        long expiresAt = 0;
         final List<String> permissions = new ArrayList<>();
     }
+
+    /** Pairing token lifetime issued to the desktop (90 days). */
+    static final long PAIR_TOKEN_TTL_MS =
+            90L * 24 * 3600 * 1000;
 
     /** A well-formed token/hash is exactly 64 hex chars; anything
      *  else normalises to null (never matches, manual confirm). */
@@ -666,28 +697,29 @@ final class DevPush {
 
     /**
      * Grant record encoding for the persisted StringSet:
-     * sender \n projectId \n tokenHash \n perm \n perm...
+     * sender \n projectId \n tokenHash \n expiresAt \n perm...
      * (no field can contain a newline after sanitising).
-     * Pre-token records are just sender \n projectId and decode
-     * with an empty tokenHash.
+     * Pre-expiry records omit expiresAt (permissions start at
+     * field 3) and decode with expiresAt 0 = hot fails closed.
+     * Pre-token records are just sender \n projectId.
      */
     static String encodeGrant(String sender, String projectId,
                               String tokenHash,
-                              List<String> permissions) {
+                              List<String> permissions,
+                              long expiresAt) {
         StringBuilder sb = new StringBuilder();
         sb.append(sender == null ? "" : sender).append('\n')
                 .append(projectId == null ? "" : projectId).append('\n');
         String hash = normalizePairToken(tokenHash);
-        sb.append(hash == null ? "" : hash);
+        sb.append(hash == null ? "" : hash).append('\n')
+                .append(Math.max(0, expiresAt));
         for (String perm : cleanPermissions(permissions)) {
             sb.append('\n').append(perm);
         }
         return sb.toString();
     }
 
-    /** Decode one persisted grant record; null when malformed
-     *  (such records authorise nothing and only await clearing
-     *  or re-authorisation). */
+    /** Decode one persisted grant record; null when malformed. */
     static Grant decodeGrant(String record) {
         if (record == null) return null;
         String[] f = record.split("\n", -1);
@@ -701,8 +733,17 @@ final class DevPush {
         if (f.length >= 3) {
             String hash = normalizePairToken(f[2]);
             g.tokenHash = hash == null ? "" : hash;
+            int permFrom = 3;
+            if (f.length >= 4 && f[3].matches("[0-9]{1,16}")) {
+                try {
+                    g.expiresAt = Long.parseLong(f[3]);
+                } catch (NumberFormatException e) {
+                    g.expiresAt = 0;
+                }
+                permFrom = 4;
+            }
             List<String> perms = new ArrayList<>();
-            for (int i = 3; i < f.length && perms.size() < 32; i++) {
+            for (int i = permFrom; i < f.length && perms.size() < 32; i++) {
                 perms.add(f[i]);
             }
             g.permissions.addAll(cleanPermissions(perms));
@@ -712,17 +753,15 @@ final class DevPush {
 
     /**
      * Grant set after (re-)authorising sender+projectId: any
-     * previous record for the pair (including a legacy one) is
-     * replaced, so re-authorising rotates the token and
-     * invalidates the previously issued one. Bounded to
-     * MAX_GRANTS; the persisted set is unordered, so overflow
-     * drops an arbitrary other pair, which then simply falls
-     * back to manual confirmation (iOS drops the oldest).
+     * previous record for the pair is replaced, so issuing
+     * rotates the token and invalidates the previous one.
+     * Bounded to MAX_GRANTS (newest last, never evicted).
      */
     static Set<String> updatedGrants(Set<String> existing,
                                      String sender, String projectId,
                                      String tokenHash,
-                                     List<String> permissions) {
+                                     List<String> permissions,
+                                     long expiresAt) {
         Set<String> out = new LinkedHashSet<>();
         if (existing != null) {
             for (String record : existing) {
@@ -734,9 +773,8 @@ final class DevPush {
                 out.add(record);
             }
         }
-        out.add(encodeGrant(sender, projectId, tokenHash, permissions));
-        // The just-authorised record is last, so trimming from
-        // the front can never evict it.
+        out.add(encodeGrant(sender, projectId, tokenHash,
+                permissions, expiresAt));
         while (out.size() > MAX_GRANTS) {
             out.remove(out.iterator().next());
         }
@@ -744,24 +782,20 @@ final class DevPush {
     }
 
     /**
-     * Hot-sync decision (protocol): silent receive only when the
-     * push is marked hot, the global auto-sync switch is on, the
-     * user previously granted this exact sender+projectId, the
-     * header presents that grant's pairing token (compared by
-     * SHA-256, constant-time), and the declared permissions
-     * have not grown beyond what the user approved.
-     * sender/projectId alone are self-reported and prove
-     * nothing; no/invalid token (including every legacy grant)
-     * falls back to manual confirmation.
+     * pair-auth-v2 grant lookup: the stored tokenHash for this
+     * sender+project when a hot push may proceed to the HMAC
+     * challenge — global switch on, grant present, unexpired,
+     * declared permissions within the approved set. Null fails
+     * hot closed (manual re-pair). The bearer token itself is
+     * never presented or accepted.
      */
-    static boolean shouldAutoAccept(boolean hot, boolean autoSyncEnabled,
+    static String grantTokenHashFor(boolean hot,
+                                    boolean autoSyncEnabled,
                                     Set<String> grants,
                                     String sender, String projectId,
-                                    String pairToken,
-                                    List<String> claimedPermissions) {
-        if (!hot || !autoSyncEnabled || grants == null) return false;
-        String tokenHash = pairTokenHash(pairToken);
-        if (tokenHash == null) return false; // no token: confirm
+                                    List<String> claimedPermissions,
+                                    long nowMs) {
+        if (!hot || !autoSyncEnabled || grants == null) return null;
         List<String> claimed = cleanPermissions(claimedPermissions);
         for (String record : grants) {
             Grant g = decodeGrant(record);
@@ -770,12 +804,103 @@ final class DevPush {
                     || g.tokenHash.isEmpty()) {
                 continue;
             }
-            if (!constantTimeEquals(tokenHash, g.tokenHash)) continue;
-            // The token identifies this grant; its approved set
-            // bounds what may arrive silently.
-            return g.permissions.containsAll(claimed);
+            if (g.expiresAt <= nowMs) return null; // expired/legacy
+            return g.permissions.containsAll(claimed)
+                    ? g.tokenHash : null;
         }
-        return false;
+        return null;
+    }
+
+    /** Nonce shape: 16..128 chars of [A-Za-z0-9_-]. */
+    static boolean isPairAuthNonce(String nonce) {
+        if (nonce == null || nonce.length() < 16
+                || nonce.length() > 128) {
+            return false;
+        }
+        for (int i = 0; i < nonce.length(); i++) {
+            char c = nonce.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z')
+                    || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9')
+                    || c == '-' || c == '_';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /** Fresh server nonce (64 hex chars; opaque on the wire). */
+    static String newPairAuthNonce() {
+        return newPairToken();
+    }
+
+    /**
+     * pair-auth-v2 proof: HMAC-SHA256 with key = the stored
+     * tokenHash bytes (SHA-256 of the token), message as in the
+     * class doc. role "server" = phone proves to desktop,
+     * "client" = desktop proves to phone. Null on bad input.
+     */
+    static String pairAuthProof(String tokenHash, String role,
+                                String clientNonce, String serverNonce,
+                                String sender, String projectId,
+                                String sha256, long size) {
+        String hash = normalizePairToken(tokenHash);
+        if (hash == null || role == null) return null;
+        try {
+            byte[] key = new byte[32];
+            for (int i = 0; i < 32; i++) {
+                key[i] = (byte) Integer.parseInt(
+                        hash.substring(i * 2, i * 2 + 2), 16);
+            }
+            String msg = "stardock-pair-auth-v2\n" + role + "\n"
+                    + (clientNonce == null ? "" : clientNonce) + "\n"
+                    + (serverNonce == null ? "" : serverNonce) + "\n"
+                    + (sender == null ? "" : sender) + "\n"
+                    + (projectId == null ? "" : projectId) + "\n"
+                    + (sha256 == null ? "" : sha256) + "\n" + size;
+            javax.crypto.Mac mac =
+                    javax.crypto.Mac.getInstance("HmacSHA256");
+            mac.init(new javax.crypto.spec.SecretKeySpec(
+                    key, "HmacSHA256"));
+            return hex(mac.doFinal(
+                    msg.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Constant-time proof check. */
+    static boolean verifyPairAuthProof(String tokenHash, String role,
+                                       String clientNonce,
+                                       String serverNonce,
+                                       String sender, String projectId,
+                                       String sha256, long size,
+                                       String proof) {
+        String expected = pairAuthProof(tokenHash, role, clientNonce,
+                serverNonce, sender, projectId, sha256, size);
+        String clean = normalizePairToken(proof);
+        return expected != null && clean != null
+                && constantTimeEquals(expected, clean);
+    }
+
+    static String authChallengeLine(String serverNonce,
+                                    String proof) {
+        return "{\"type\":\"auth-challenge\",\"serverNonce\":"
+                + Json.quote(serverNonce == null ? "" : serverNonce)
+                + ",\"proof\":"
+                + Json.quote(proof == null ? "" : proof) + "}";
+    }
+
+    /** Parse the desktop auth-proof reply; proof hex or null. */
+    static String parseAuthProof(String line) {
+        try {
+            Object root = Json.parse(line);
+            if (!(root instanceof Map)) return null;
+            Map<?, ?> m = (Map<?, ?>) root;
+            if (!"auth-proof".equals(str(m, "type"))) return null;
+            return normalizePairToken(str(m, "proof"));
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     // --------------------------------------------------------- display
