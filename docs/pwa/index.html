@@ -9,6 +9,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#0b2a4a">
+<meta property="og:image" content="https://xiaoyuzhou21.github.io/htmlshell-ios/icon-224.jpg">
 <style>
 :root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3}
 *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
@@ -920,5 +921,43 @@ if('serviceWorker' in navigator){
   }).catch(function(){});};
   if(perfEffective()==='performance')registerSw();else idleRun(registerSw);
 }
+</script>
+<script>
+/* 微信/QQ/微博内置浏览器引导：深链、下载安装、加主屏幕在内置浏览器里多半无效，
+   引导右上角「在浏览器打开」；sdCopy 带 textarea 兜底（内置浏览器常无 clipboard API）。 */
+window.sdCopy=function(t){function fb(){var ta=document.createElement('textarea');ta.value=t;
+ta.style.cssText='position:fixed;top:0;opacity:0';document.body.appendChild(ta);ta.focus();ta.select();
+var ok=false;try{ok=document.execCommand('copy')}catch(e){}ta.remove();
+return ok?Promise.resolve():Promise.reject(new Error('copy'))}
+if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){
+return navigator.clipboard.writeText(t).catch(fb)}return fb()};
+(function(){var ua=navigator.userAgent||'';
+var app=/MicroMessenger/i.test(ua)?'微信':(/\sQQ\//i.test(ua)?'QQ':(/Weibo/i.test(ua)?'微博':null));
+if(!app)return;try{if(sessionStorage.getItem('sdWxBar'))return}catch(e){}
+var zh=(navigator.language||'zh').indexOf('zh')===0;
+var bar=document.createElement('div');bar.setAttribute('role','alert');
+bar.style.cssText='position:fixed;top:0;left:0;right:0;z-index:99;padding:12px 14px;'+
+'background:linear-gradient(135deg,#ffe9a8,#7fe3c3);color:#0b2a4a;font-size:14.5px;line-height:1.55;'+
+'box-shadow:0 8px 24px rgba(0,0,0,.35);text-align:left';
+var arrow=document.createElement('div');arrow.textContent='↗';
+arrow.style.cssText='position:absolute;top:2px;right:14px;font-size:26px;font-weight:800';
+var msg=document.createElement('div');
+msg.textContent=(zh?'你正在{app}里打开：这里只能临时试玩，加到主屏幕和离线使用需点右上角「···」→「在浏览器打开」后操作。':'You are inside {app}: this is a temporary preview. To add to home screen and use offline, tap ··· top-right → Open in Browser.').replace('{app}',app);
+msg.style.cssText='font-weight:600;padding-right:34px';
+var row=document.createElement('div');row.style.cssText='margin-top:8px;display:flex;gap:8px';
+function btn(label){var b=document.createElement('button');b.type='button';b.textContent=label;
+b.style.cssText='border:1.5px solid #0b2a4a;background:transparent;color:#0b2a4a;border-radius:999px;'+
+'padding:6px 14px;font-size:13.5px;font-weight:700;cursor:pointer';return b}
+var cp=btn(zh?'复制本页链接':'Copy page link');
+cp.onclick=function(){window.sdCopy(location.href).then(function(){
+cp.textContent=zh?'已复制，去浏览器粘贴打开':'Copied — paste in your browser'}).catch(function(){
+cp.textContent=zh?'复制失败，长按地址栏复制':'Copy failed — long-press the address bar'})};
+var cl=btn(zh?'知道了':'Got it');
+cl.onclick=function(){bar.remove();document.body.style.paddingTop='';
+try{sessionStorage.setItem('sdWxBar','1')}catch(e){}};
+row.appendChild(cp);row.appendChild(cl);
+bar.appendChild(arrow);bar.appendChild(msg);bar.appendChild(row);
+document.body.appendChild(bar);
+document.body.style.paddingTop=(bar.offsetHeight+16)+'px';})();
 </script>
 </body></html>

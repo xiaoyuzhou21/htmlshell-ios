@@ -8,7 +8,8 @@
 <meta name="description" content="朋友邀请你加入星坞局域网房间：连同一 Wi-Fi，已装星坞一键加入，没装先看说明再装 App。">
 <meta property="og:title" content="星坞 StarDock 房间邀请">
 <meta property="og:description" content="连同一 Wi-Fi，在星坞里加入朋友的局域网房间。">
-<link rel="icon" href="../icon.png">
+<meta property="og:image" content="https://xiaoyuzhou21.github.io/htmlshell-ios/icon-224.jpg">
+<link rel="icon" href="../icon-224.jpg">
 <style>
 :root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3;--warn:#ffd9a8}
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
@@ -34,7 +35,7 @@ background:rgba(0,0,0,.25);color:var(--ink);font:13px/1.5 ui-monospace,Menlo,Con
 </head>
 <body><div class="wrap">
 <button class="lang" id="langBtn" type="button">English</button>
-<div><img class="icon" src="../icon.png" alt="星坞 StarDock 图标"></div>
+<div><img class="icon" src="../icon-224.jpg" width="88" height="88" alt="星坞 StarDock 图标"></div>
 <h1 id="pageTitle">星坞 StarDock 房间邀请</h1>
 <p class="sub" id="pageSub">朋友邀请你加入一个局域网房间。先连上和房主相同的 Wi-Fi。</p>
 
@@ -323,5 +324,43 @@ $('makeBtn').onclick = function () {
 };
 window.addEventListener('hashchange', render);
 render();
+</script>
+<script>
+/* 微信/QQ/微博内置浏览器引导：深链、下载安装、加主屏幕在内置浏览器里多半无效，
+   引导右上角「在浏览器打开」；sdCopy 带 textarea 兜底（内置浏览器常无 clipboard API）。 */
+window.sdCopy=function(t){function fb(){var ta=document.createElement('textarea');ta.value=t;
+ta.style.cssText='position:fixed;top:0;opacity:0';document.body.appendChild(ta);ta.focus();ta.select();
+var ok=false;try{ok=document.execCommand('copy')}catch(e){}ta.remove();
+return ok?Promise.resolve():Promise.reject(new Error('copy'))}
+if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){
+return navigator.clipboard.writeText(t).catch(fb)}return fb()};
+(function(){var ua=navigator.userAgent||'';
+var app=/MicroMessenger/i.test(ua)?'微信':(/\sQQ\//i.test(ua)?'QQ':(/Weibo/i.test(ua)?'微博':null));
+if(!app)return;try{if(sessionStorage.getItem('sdWxBar'))return}catch(e){}
+var zh=(navigator.language||'zh').indexOf('zh')===0;
+var bar=document.createElement('div');bar.setAttribute('role','alert');
+bar.style.cssText='position:fixed;top:0;left:0;right:0;z-index:99;padding:12px 14px;'+
+'background:linear-gradient(135deg,#ffe9a8,#7fe3c3);color:#0b2a4a;font-size:14.5px;line-height:1.55;'+
+'box-shadow:0 8px 24px rgba(0,0,0,.35);text-align:left';
+var arrow=document.createElement('div');arrow.textContent='↗';
+arrow.style.cssText='position:absolute;top:2px;right:14px;font-size:26px;font-weight:800';
+var msg=document.createElement('div');
+msg.textContent=(zh?'你正在{app}里打开：加入房间的跳转会被拦截。点右上角「···」→「在浏览器打开」，再点「在星坞加入房间」。':'You are inside {app}: the join jump is blocked here. Tap ··· top-right → Open in Browser, then tap Join in StarDock.').replace('{app}',app);
+msg.style.cssText='font-weight:600;padding-right:34px';
+var row=document.createElement('div');row.style.cssText='margin-top:8px;display:flex;gap:8px';
+function btn(label){var b=document.createElement('button');b.type='button';b.textContent=label;
+b.style.cssText='border:1.5px solid #0b2a4a;background:transparent;color:#0b2a4a;border-radius:999px;'+
+'padding:6px 14px;font-size:13.5px;font-weight:700;cursor:pointer';return b}
+var cp=btn(zh?'复制本页链接':'Copy page link');
+cp.onclick=function(){window.sdCopy(location.href).then(function(){
+cp.textContent=zh?'已复制，去浏览器粘贴打开':'Copied — paste in your browser'}).catch(function(){
+cp.textContent=zh?'复制失败，长按地址栏复制':'Copy failed — long-press the address bar'})};
+var cl=btn(zh?'知道了':'Got it');
+cl.onclick=function(){bar.remove();document.body.style.paddingTop='';
+try{sessionStorage.setItem('sdWxBar','1')}catch(e){}};
+row.appendChild(cp);row.appendChild(cl);
+bar.appendChild(arrow);bar.appendChild(msg);bar.appendChild(row);
+document.body.appendChild(bar);
+document.body.style.paddingTop=(bar.offsetHeight+16)+'px';})();
 </script>
 </body></html>

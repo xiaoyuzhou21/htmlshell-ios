@@ -5,7 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>星坞 StarDock — 安装</title>
 <meta name="description" content="在 iPhone 与 Android 上运行本地 HTML 的源码开放空壳 App（source-available，非商业许可：自用免费，商用需作者授权）。中文默认，中英双语。">
-<link rel="icon" href="icon.png">
+<meta property="og:title" content="星坞 StarDock — 安装">
+<meta property="og:description" content="给你的 HTML，在手机上一个停靠的坞。iPhone 自签 / Android 直装 / 电脑版，免安装也能先玩。">
+<meta property="og:image" content="https://xiaoyuzhou21.github.io/htmlshell-ios/icon-224.jpg">
+<link rel="icon" href="icon-224.jpg">
 <style>
 :root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3}
 *{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
@@ -22,11 +25,14 @@ background:linear-gradient(135deg,var(--cream),var(--mint));box-shadow:inset 0 1
 .btn.ghost{background:rgba(255,255,255,.12);color:var(--ink);border:1px solid rgba(255,255,255,.35)}
 code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius:12px;padding:10px 12px;font-size:12.5px;color:var(--mint)}
 .note{font-size:13px;color:var(--muted)}a{color:var(--mint)}
+.card h3{margin:16px 0 4px;font-size:16px;color:var(--cream)}
+.steps{list-style:none;margin:6px 0;padding:0}.steps li{display:flex;gap:10px;align-items:flex-start;margin:8px 0;color:var(--muted);line-height:1.6}
+.steps b{flex:0 0 24px;height:24px;border-radius:50%;text-align:center;line-height:24px;font-size:13px;color:#0b2a4a;background:linear-gradient(135deg,var(--cream),var(--mint))}
 </style>
 </head>
 <body><div class="wrap">
 <button class="lang" id="langBtn" type="button">English</button>
-<div><img class="icon" src="icon.png" alt="星坞 StarDock 图标"></div>
+<div><img class="icon" src="icon-224.jpg" width="112" height="112" alt="星坞 StarDock 图标"></div>
 <h1 data-zh="星坞 StarDock" data-en="StarDock">星坞 StarDock</h1>
 <p class="sub" data-zh="给你的 HTML，在手机上一个停靠的坞。App 内导入 .html / .zip 整站，全解析直接打开；多开单独存储；液态玻璃悬窗。"
  data-en="A dock for your HTML on your phone. Import .html / .zip sites in-app and open them fully parsed; multi-profile isolated storage; liquid-glass dock.">给你的 HTML，在手机上一个停靠的坞。App 内导入 .html / .zip 整站，全解析直接打开；多开单独存储；液态玻璃悬窗。</p>
@@ -40,17 +46,43 @@ code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius
 <a class="btn ghost" href="pwa/" data-zh="打开 PWA 轻量版（可加到主屏幕）" data-en="Open the PWA lite version (add to home screen)">打开 PWA 轻量版（可加到主屏幕）</a>
 </div>
 
-<div class="card">
-<h2 data-zh="界面展示（真实运行渲染）" data-en="Screenshots (real runtime renders)">界面展示（真实运行渲染）</h2>
-<p data-zh="电脑版为应用实际运行截图，PWA 与示例为浏览器实际渲染（手机尺寸模拟渲染），非设计稿、不冒充真机截图。" data-en="Desktop shot is the app actually running; PWA and example are real browser renders at phone size (simulated rendering). Not mockups, not passed off as device screenshots.">电脑版为应用实际运行截图，PWA 与示例为浏览器实际渲染（手机尺寸模拟渲染），非设计稿、不冒充真机截图。</p>
-<img src="shot-desktop-home.png" alt="电脑版实际运行截图" style="width:100%;border-radius:16px">
-<div style="display:flex;gap:12px;margin-top:12px">
-<img src="shot-pwa.png" alt="PWA 轻量版浏览器实际渲染" style="width:49%;border-radius:16px">
-<img src="shot-example-mobile.png" alt="示例小游戏模拟渲染" style="width:49%;border-radius:16px">
-</div>
+
+<div class="card" id="steps">
+<h2 data-zh="三步装好（按你的设备选）" data-en="Install in 3 steps (pick your device)">三步装好（按你的设备选）</h2>
+<h3 data-zh="iPhone · 自签" data-en="iPhone · sideload">iPhone · 自签</h3>
+<ol class="steps">
+<li><b>1</b><span data-zh="装好签名工具（SideStore / AltStore / Feather / 全能签任一）" data-en="Install a signing tool (SideStore / AltStore / Feather)">装好签名工具（SideStore / AltStore / Feather / 全能签任一）</span></li>
+<li><b>2</b><span data-zh="点下方「一键添加源」，或复制源地址粘到工具里" data-en="Tap Add Source below, or paste the copied source URL into the tool">点下方「一键添加源」，或复制源地址粘到工具里</span></li>
+<li><b>3</b><span data-zh="在源里选星坞，用自己的证书 / Apple ID 签名安装" data-en="Pick StarDock in the source and sign with your own certificate / Apple ID">在源里选星坞，用自己的证书 / Apple ID 签名安装</span></li>
+</ol>
+<a class="btn" href="#ios" data-zh="去 iPhone 自签区 ↓" data-en="Go to iPhone sideload ↓">去 iPhone 自签区 ↓</a>
+<h3 data-zh="Android · 直装" data-en="Android · direct install">Android · 直装</h3>
+<ol class="steps">
+<li><b>1</b><span data-zh="在 Releases 下载 APK（实验版，见下方说明）" data-en="Download the APK from Releases (experimental build, see below)">在 Releases 下载 APK（实验版，见下方说明）</span></li>
+<li><b>2</b><span data-zh="点开 APK，系统提示时允许「安装未知应用」" data-en="Open the APK and allow installs from this source if prompted">点开 APK，系统提示时允许「安装未知应用」</span></li>
+<li><b>3</b><span data-zh="打开星坞，导入你的 .html / .zip 直接玩" data-en="Open StarDock and import your .html / .zip">打开星坞，导入你的 .html / .zip 直接玩</span></li>
+</ol>
+<a class="btn" href="#download" data-zh="去下载区 ↓" data-en="Go to downloads ↓">去下载区 ↓</a>
+<h3 data-zh="电脑 · Mac / Windows" data-en="Desktop · Mac / Windows">电脑 · Mac / Windows</h3>
+<ol class="steps">
+<li><b>1</b><span data-zh="在 Releases 下载 DMG（Mac）或 EXE（Windows）" data-en="Download the DMG (Mac) or EXE (Windows) from Releases">在 Releases 下载 DMG（Mac）或 EXE（Windows）</span></li>
+<li><b>2</b><span data-zh="未签名：Mac 右键→打开，Windows 点「更多信息→仍要运行」" data-en="Unsigned: Mac right-click → Open; Windows More info → Run anyway">未签名：Mac 右键→打开，Windows 点「更多信息→仍要运行」</span></li>
+<li><b>3</b><span data-zh="导入 HTML 运行，还能局域网推送到手机" data-en="Import HTML to run, or push to your phone over LAN">导入 HTML 运行，还能局域网推送到手机</span></li>
+</ol>
+<a class="btn ghost" href="pwa/" data-zh="都不想装？先玩 PWA 轻量版" data-en="Prefer not to install? Try the PWA">都不想装？先玩 PWA 轻量版</a>
 </div>
 
 <div class="card">
+<h2 data-zh="界面展示（真实运行渲染）" data-en="Screenshots (real runtime renders)">界面展示（真实运行渲染）</h2>
+<p data-zh="电脑版为应用实际运行截图，PWA 与示例为浏览器实际渲染（手机尺寸模拟渲染），非设计稿、不冒充真机截图。" data-en="Desktop shot is the app actually running; PWA and example are real browser renders at phone size (simulated rendering). Not mockups, not passed off as device screenshots.">电脑版为应用实际运行截图，PWA 与示例为浏览器实际渲染（手机尺寸模拟渲染），非设计稿、不冒充真机截图。</p>
+<img src="shot-desktop-home.jpg" width="1200" height="742" loading="lazy" decoding="async" alt="电脑版实际运行截图" style="width:100%;height:auto;border-radius:16px">
+<div style="display:flex;gap:12px;margin-top:12px">
+<img src="shot-pwa.jpg" width="580" height="1255" loading="lazy" decoding="async" alt="PWA 轻量版浏览器实际渲染" style="width:49%;height:auto;border-radius:16px">
+<img src="shot-example-mobile.jpg" width="580" height="1255" loading="lazy" decoding="async" alt="示例小游戏模拟渲染" style="width:49%;height:auto;border-radius:16px">
+</div>
+</div>
+
+<div class="card" id="ios">
 <h2 data-zh="iPhone 安装（自签）" data-en="iPhone install (sideload)">iPhone 安装（自签）</h2>
 <p data-zh="未签名 IPA，需用自己的证书或免费 Apple ID 自签。已装 SideStore / AltStore 的，点下面一键添加源；Feather / KSign 在 App 内添加源地址即可。"
  data-en="Unsigned IPA: sign it with your own certificate or free Apple ID. With SideStore / AltStore installed, tap to add the source; in Feather / KSign, add the source URL.">未签名 IPA，需用自己的证书或免费 Apple ID 自签。已装 SideStore / AltStore 的，点下面一键添加源；Feather / KSign 在 App 内添加源地址即可。</p>
@@ -68,6 +100,10 @@ code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius
  data-en="GitHub / GitHub Pages can be unstable in mainland China. The source file and games catalog have jsDelivr CDN mirrors with identical content; switch to the mirror URL if GitHub won't load. Speed in mainland China is not measured or guaranteed.">GitHub / GitHub Pages 在国内可能不稳定（时快时慢、偶尔打不开），这不是星坞的问题。源文件与精选目录已备 jsDelivr CDN 镜像，GitHub 打不开时换镜像地址即可；镜像与仓库同步，内容一致。国内实际速度未经实测，不保证。</p>
 <a class="btn" href="https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json" data-zh="镜像源 apps.json（jsDelivr）" data-en="Mirror source apps.json (jsDelivr)">镜像源 apps.json（jsDelivr）</a>
 <a class="btn ghost" href="https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json" data-zh="精选目录镜像 catalog.json" data-en="Games catalog mirror">精选目录镜像 catalog.json</a>
+<button class="btn ghost" type="button" data-copy-url="https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json" data-zh="一键复制镜像源地址（粘到签名工具）" data-en="Copy mirror source URL (paste into signing tool)">一键复制镜像源地址（粘到签名工具）</button>
+<button class="btn ghost" type="button" data-copy-url="https://xiaoyuzhou21.github.io/htmlshell-ios/" data-zh="一键复制安装页链接（发给朋友）" data-en="Copy install page link (send to friends)">一键复制安装页链接（发给朋友）</button>
+<p style="text-align:center"><img src="install-qr.png" width="148" height="148" loading="lazy" decoding="async" alt="安装页二维码" style="background:#fff;border-radius:14px;padding:8px"></p>
+<p class="note" data-zh="扫码打开安装页。在微信里打开的：下载与自签跳转会被微信拦截，先点右上角「···」→「在浏览器打开」。说明：jsDelivr 等 CDN 把网页文件按纯文本返回，只能镜像源文件/目录，不能当安装页网页打开，所以本站没有镜像站地址，不要信第三方仿冒站。" data-en="Scan to open the install page. Inside WeChat, downloads and sideload jumps are blocked: tap ··· top-right → Open in Browser first. Note: CDNs like jsDelivr serve web pages as plain text, so they can mirror source files but cannot host this page — there is no mirror site; do not trust third-party lookalikes.">扫码打开安装页。在微信里打开的：下载与自签跳转会被微信拦截，先点右上角「···」→「在浏览器打开」。说明：jsDelivr 等 CDN 把网页文件按纯文本返回，只能镜像源文件/目录，不能当安装页网页打开，所以本站没有镜像站地址，不要信第三方仿冒站。</p>
 <p class="note" data-zh="安装包在 GitHub Releases：IPA/APK 体积小，一般可直下；电脑版 DMG/EXE 约 80–100MB，国内下载可能较慢，建议换时段或网络重试。完整说明见仓库 docs/china-access.md。"
  data-en="Installers live on GitHub Releases: IPA/APK are small; desktop DMG/EXE are ~80–100MB and may download slowly in mainland China — retry at another time or network. See docs/china-access.md in the repo.">安装包在 GitHub Releases：IPA/APK 体积小，一般可直下；电脑版 DMG/EXE 约 80–100MB，国内下载可能较慢，建议换时段或网络重试。完整说明见仓库 docs/china-access.md。</p>
 </div>
@@ -92,7 +128,7 @@ code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius
 <a class="btn ghost" href="https://github.com/xiaoyuzhou21/htmlshell-ios/blob/main/docs/signing-guide.md" data-zh="Signing guide (English)" data-en="Signing guide (English)">Signing guide (English)</a>
 </div>
 
-<div class="card">
+<div class="card" id="download">
 <h2 data-zh="Android / 电脑版下载" data-en="Android / Desktop download">Android / 电脑版下载</h2>
 <p data-zh="Android 为正式签名实验版，仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试；三端 App 内有星坞精选库，LAN 联机为 v2 加密分级。电脑版 Mac DMG + Windows EXE 未签名，打开方法见仓库说明。"
  data-en="Android is a release-signed experimental build, lightly verified on an emulator only; community device testing welcome. All apps include the in-app curated library; LAN multiplayer uses v2 tiered encryption. Desktop Mac DMG + Windows EXE are unsigned; see repo notes.">Android 为正式签名实验版，仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试；三端 App 内有星坞精选库，LAN 联机为 v2 加密分级。电脑版 Mac DMG + Windows EXE 未签名，打开方法见仓库说明。</p>
@@ -117,7 +153,7 @@ code{display:block;word-break:break-all;background:rgba(0,0,0,.35);border-radius
 <button class="btn" type="button" data-copy="请安装星坞电脑端 Skill：读取 https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/skills/stardock-desktop/SKILL.md 并按其中说明帮我安装、使用和开发星坞电脑版。" data-zh="复制电脑端 Skill 安装指令" data-en="Copy desktop Skill install instruction">复制电脑端 Skill 安装指令</button>
 <a class="btn ghost" href="stardock://skill/stardock-mobile" data-zh="在星坞 App 内打开 Skill 中心" data-en="Open Skill Center in StarDock app">在星坞 App 内打开 Skill 中心</a>
 <a class="btn ghost" href="https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/skills/stardock-mobile.stardock-skill" data-zh="下载单文件包 .stardock-skill（手机端）" data-en="Download single-file package (mobile)">下载单文件包 .stardock-skill（手机端）</a>
-<p style="text-align:center"><img src="skill-qr.png" alt="Skill 区二维码" width="132" height="132" style="background:#fff;border-radius:14px;padding:6px"></p>
+<p style="text-align:center"><img src="skill-qr.png" alt="Skill 区二维码" width="132" height="132" loading="lazy" decoding="async" style="background:#fff;border-radius:14px;padding:6px"></p>
 <p class="note" data-zh="扫码直达本区。全部方式与平台约束见仓库 docs/skill-import.md。"
  data-en="Scan to jump here. All methods and platform limits: docs/skill-import.md in the repo.">扫码直达本区。全部方式与平台约束见仓库 docs/skill-import.md。</p>
 </div>
@@ -148,12 +184,53 @@ this.textContent=en?'中文':'English';};
 var ub=document.getElementById('copy-universal');if(ub){ub.onclick=function(){var t=ub.textContent;ub.textContent='…';
 fetch('https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/skills/universal-prompt.md').then(function(r){return r.text()}).then(function(txt){
 var m=txt.split('---');var body=(m.length>2?m.slice(1,-1).join('---'):txt).trim();
-return navigator.clipboard.writeText(body)}).then(function(){ub.textContent='已复制，粘贴发给你的 AI ✓';setTimeout(function(){ub.textContent=t},2500)}).catch(function(){ub.textContent=t;window.open('https://github.com/xiaoyuzhou21/htmlshell-ios/blob/main/skills/universal-prompt.md','_blank')})}}
+return window.sdCopy(body)}).then(function(){ub.textContent='已复制，粘贴发给你的 AI ✓';setTimeout(function(){ub.textContent=t},2500)}).catch(function(){ub.textContent=t;window.open('https://github.com/xiaoyuzhou21/htmlshell-ios/blob/main/skills/universal-prompt.md','_blank')})}}
 document.querySelectorAll('[data-copy]').forEach(function(b){b.onclick=function(){
-navigator.clipboard&&navigator.clipboard.writeText(b.dataset.copy).then(function(){var t=b.textContent;
+window.sdCopy(b.dataset.copy).then(function(){var t=b.textContent;
 b.textContent=en?'Copied — paste it to your AI':'已复制，粘贴发给你的 AI';setTimeout(function(){b.textContent=t},1800);});};});
+document.querySelectorAll('[data-copy-url]').forEach(function(b){b.onclick=function(){
+window.sdCopy(b.dataset.copyUrl).then(function(){var t=b.textContent;
+b.textContent=en?'Copied':'已复制';setTimeout(function(){b.textContent=t},1600);});};});
 document.getElementById('copyBtn').onclick=function(){var b=this;
-navigator.clipboard&&navigator.clipboard.writeText(document.getElementById('src').textContent).then(function(){
+window.sdCopy(document.getElementById('src').textContent).then(function(){
 b.textContent=en?'Copied':'已复制';setTimeout(function(){b.textContent=en?'Copy source URL':'复制源地址'},1600);});};
+</script>
+<script>
+/* 微信/QQ/微博内置浏览器引导：深链、下载安装、加主屏幕在内置浏览器里多半无效，
+   引导右上角「在浏览器打开」；sdCopy 带 textarea 兜底（内置浏览器常无 clipboard API）。 */
+window.sdCopy=function(t){function fb(){var ta=document.createElement('textarea');ta.value=t;
+ta.style.cssText='position:fixed;top:0;opacity:0';document.body.appendChild(ta);ta.focus();ta.select();
+var ok=false;try{ok=document.execCommand('copy')}catch(e){}ta.remove();
+return ok?Promise.resolve():Promise.reject(new Error('copy'))}
+if(navigator.clipboard&&navigator.clipboard.writeText&&window.isSecureContext){
+return navigator.clipboard.writeText(t).catch(fb)}return fb()};
+(function(){var ua=navigator.userAgent||'';
+var app=/MicroMessenger/i.test(ua)?'微信':(/\sQQ\//i.test(ua)?'QQ':(/Weibo/i.test(ua)?'微博':null));
+if(!app)return;try{if(sessionStorage.getItem('sdWxBar'))return}catch(e){}
+var zh=(navigator.language||'zh').indexOf('zh')===0;
+var bar=document.createElement('div');bar.setAttribute('role','alert');
+bar.style.cssText='position:fixed;top:0;left:0;right:0;z-index:99;padding:12px 14px;'+
+'background:linear-gradient(135deg,#ffe9a8,#7fe3c3);color:#0b2a4a;font-size:14.5px;line-height:1.55;'+
+'box-shadow:0 8px 24px rgba(0,0,0,.35);text-align:left';
+var arrow=document.createElement('div');arrow.textContent='↗';
+arrow.style.cssText='position:absolute;top:2px;right:14px;font-size:26px;font-weight:800';
+var msg=document.createElement('div');
+msg.textContent=(zh?'你正在{app}里打开：下载、自签跳转会被拦截。点右上角「···」→「在浏览器打开」，再装星坞。':'You are inside {app}: downloads and sideload jumps are blocked. Tap ··· top-right → Open in Browser, then install StarDock.').replace('{app}',app);
+msg.style.cssText='font-weight:600;padding-right:34px';
+var row=document.createElement('div');row.style.cssText='margin-top:8px;display:flex;gap:8px';
+function btn(label){var b=document.createElement('button');b.type='button';b.textContent=label;
+b.style.cssText='border:1.5px solid #0b2a4a;background:transparent;color:#0b2a4a;border-radius:999px;'+
+'padding:6px 14px;font-size:13.5px;font-weight:700;cursor:pointer';return b}
+var cp=btn(zh?'复制本页链接':'Copy page link');
+cp.onclick=function(){window.sdCopy(location.href).then(function(){
+cp.textContent=zh?'已复制，去浏览器粘贴打开':'Copied — paste in your browser'}).catch(function(){
+cp.textContent=zh?'复制失败，长按地址栏复制':'Copy failed — long-press the address bar'})};
+var cl=btn(zh?'知道了':'Got it');
+cl.onclick=function(){bar.remove();document.body.style.paddingTop='';
+try{sessionStorage.setItem('sdWxBar','1')}catch(e){}};
+row.appendChild(cp);row.appendChild(cl);
+bar.appendChild(arrow);bar.appendChild(msg);bar.appendChild(row);
+document.body.appendChild(bar);
+document.body.style.paddingTop=(bar.offsetHeight+16)+'px';})();
 </script>
 </body></html>
