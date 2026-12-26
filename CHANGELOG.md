@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.22.0 — 安全审计深化 (iOS 3.22.0 + Android 1.20.0 + 桌面 1.14.0)
+
+- 四组安全修复 + 两轮交叉复审，覆盖 ZIP 解压/路径穿越、LAN 联机与 DevPush 配对、JS 桥接来源校验、精选目录真实性四大攻击面（三端 + PWA/分享页 + 工具链同口径）
+- ZIP/路径：条目路径校验、符号链接/特殊文件拒绝、重复与 NFC/大小写碰撞拒绝、末级 `O_EXCL|O_NOFOLLOW` 落盘、staging 随机目录、派生路径同口径校验、打包拒绝硬链接带出根外内容、解压条目/总量/压缩比上限
+- LAN/DevPush：配对码错码任何分支计数（approve 不能当猜码 oracle）、approve 每 IP+全局限流、设备 P-256 密钥签名证明、QR 秘密密封、证明前不入名单/不补历史、resume 绑已证明设备+令牌轮换、replay 不回溯入房前历史、拉黑覆盖多路径、enc 帧 AES-256-GCM + counter 防重放；DevPush 双向 HMAC 挑战后才传包体，轮换令牌密封+MAC 传输、done 未验 MAC 不落盘、明文轮换在已验明会话一律拒绝
+- JS 桥接：桥绑定 profile + origin + 主框架 + 导航代次，远程顶层页/跨源子框架/弹窗/其它配置源拿不到桥；敏感能力下沉原生 tier 闸（不信任 JS authorize）；iOS 本地源不回跨站 CORS、跨站子资源拦截；桌面 host→guest 推送复检当前源、能力请求代次+nonce 双复验
+- 精选目录真实性：官方条目 sha256+size 必填、畸形签名归 invalid 拦截、镜像验签失败自动试源站、缓存只存可信并复验、深链带哈希原生重下载强制比对（堵 TOCTOU）、PWA/分享页同口径验签验哈希后才播放、防回滚 serial/过期。SHA256 只证明包与目录一致，不构成真实性证明；真实性靠 Ed25519 签名，官方私钥由作者本人生成保管、绝不入仓，公钥当前保持空（待作者保管登记），目录未签名过渡期警告放行——此期间真实性只靠 TLS 与仓库账号安全，如实标注不假装已验证
+- 新增威胁模型文档 `docs/threat-model.md` / `docs/threat-model.en.md`（攻击面、已堵路径与明示残余），`SECURITY.md` 已链接；未来上传分发防护预埋（上传校验门禁口径写入威胁模型），公开上传与投稿审核通道仍关闭、仅官方渠道，`published` 不可达
+- 已明示残余（如实）：LAN hello 仍明文，code/none 模式防被动窃听不防主动中间人，设备证明 transcript 尚未绑定房主身份与信道密钥，首次配对须在可信网络完成，协议 v3 为后续批次；iOS network/allowlist 只覆盖主框架导航，Android WebSocket 无拦截点；父级目录 check-then-write 本地 TOCTOU 窗口（末级 O_EXCL 兜底）；加密包最终在 WebView 明文运行、离线无撤销
+- 源码开放（source-available）非商业许可不变：自用免费，商用需授权；全站版本号同步（Android version-code 43）
+- 未验证：三端真机联调（LAN 配对/DevPush 轮换/桥接来源拦截）与双机互联待实测回传
+
 ## v3.21.0 — 便捷开发一条龙 + 统一交接 (iOS 3.21.0 + Android 1.19.0 + 桌面 1.13.0)
 
 - CLI 18→22 子命令：`scaffold` 模板起项目（blank/game/tool/lan，零外部资源，`--dev` 建完一键全链）、`dev` 一键 check→pack→share 并输出步数/耗时统计、`watch` 热重打包（轮询+防抖，只打包不推送）、`handoff` 统一交接（`--discover` 输出 CLI↔MCP 能力互发现地图 `stardock.capabilities/1`，交接状态 `stardock.handoff/1` 可 `--handoff-file` 落盘）；本地实测 game 模板 scaffold 约 0.19s、dev 3 步约 92ms，手工命令 3→1

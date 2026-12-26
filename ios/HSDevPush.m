@@ -12,6 +12,7 @@
 //  * Confirm-before-body is structural: the body is not read until
 //    the shell's decision (or an authorised hot-sync match) accepts.
 #import "HSDevPush.h"
+#import "HSGCMCore.h"
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -78,7 +79,12 @@ static BOOL HSDevPushBoolValue(id value) {
 // "stardock-pair-auth-v2\n<role>\n<clientNonce>\n<serverNonce>
 // \n<sender>\n<projectId>\n<sha256>\n<size>". Mutual proof
 // precedes accept/body; every authorised success rotates the
-// token. Expired/legacy grants fail hot closed (manual
+// token. A rotation with an old token in hand is sealed
+// pair-rotate-v1 (AES-256-GCM under an old-tokenHash-derived
+// key + transcript MAC over the full head hash, see
+// HSDevPushRotateDoneFields), never plaintext; plaintext done
+// tokens are first/manual pairing only, labelled
+// "manual-plain". Expired/legacy grants fail hot closed (manual
 // re-pair); a legacy bearer pairToken header is ignored and
 // downgraded to manual confirmation.
 static const NSTimeInterval kDevPushPairTokenTTL =
@@ -168,6 +174,101 @@ static NSString *HSDevPushPairAuthProof(NSString *tokenHash,
     for (NSUInteger i = 0; i < sizeof(mac); i++)
         [hex appendFormat:@"%02x", mac[i]];
     return hex;
+}
+
+// pair-rotate-v1: identical construction on desktop devpush.js
+// and Android DevPush (shared known-answer vector in tests).
+//   ctx  = "stardock-pair-rotate-v1\n<headHash>\n<clientNonce>
+//           \n<serverNonce>\n<sender>\n<projectId>\n<sha256>
+//           \n<size>\n<expiresAt>" (headHash = SHA-256 hex of
+//           the complete head line, binding the whole header)
+//   Kenc = HMAC(tokenHashBytes, "enc\n"+ctx), AAD = ctx
+//   Kmac = HMAC(tokenHashBytes, "mac\n"+ctx)
+//   doneMac = HMAC(Kmac, "done\n"+ctx+"\n"+nonceB64+"\n"+ctB64)
+// The desktop verifies doneMac, then decrypts, then stores.
+static NSData *HSDevPushHexData(NSString *hex) {
+    NSString *clean = HSDevPushPairTokenValue(hex);
+    if (!clean.length) return nil;
+    NSMutableData *out = [NSMutableData dataWithLength:32];
+    uint8_t *bytes = out.mutableBytes;
+    for (NSUInteger i = 0; i < 32; i++) {
+        unsigned int byte = 0;
+        [[NSScanner scannerWithString:
+            [clean substringWithRange:NSMakeRange(i * 2, 2)]]
+            scanHexInt:&byte];
+        bytes[i] = (uint8_t)byte;
+    }
+    return out;
+}
+static NSData *HSDevPushHMAC(NSData *key, NSString *msg) {
+    NSData *data = [msg dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableData *mac =
+        [NSMutableData dataWithLength:CC_SHA256_DIGEST_LENGTH];
+    CCHmac(kCCHmacAlgSHA256, key.bytes, key.length, data.bytes,
+           data.length, mac.mutableBytes);
+    return mac;
+}
+static NSString *HSDevPushHexString(NSData *data) {
+    NSMutableString *hex =
+        [NSMutableString stringWithCapacity:data.length * 2];
+    const uint8_t *bytes = data.bytes;
+    for (NSUInteger i = 0; i < data.length; i++)
+        [hex appendFormat:@"%02x", bytes[i]];
+    return hex;
+}
+static NSString *HSDevPushBase64URL(NSData *data) {
+    NSString *b64 = [data base64EncodedStringWithOptions:0];
+    b64 = [b64 stringByReplacingOccurrencesOfString:@"+"
+                                         withString:@"-"];
+    b64 = [b64 stringByReplacingOccurrencesOfString:@"/"
+                                         withString:@"_"];
+    return [b64 stringByReplacingOccurrencesOfString:@"="
+                                          withString:@""];
+}
+// Sealed-rotation done fields, or nil when sealing is
+// impossible (caller then sends a token-less done, never a
+// plaintext rotation).
+static NSDictionary *HSDevPushRotateDoneFields(
+        NSString *newToken, long long expiresAt,
+        NSString *oldTokenHash, NSString *headHash,
+        NSString *clientNonce, NSString *serverNonce,
+        NSString *sender, NSString *projectId, NSString *sha256,
+        long long size) {
+    NSData *key = HSDevPushHexData(oldTokenHash);
+    NSData *plain = HSDevPushHexData(newToken);
+    if (!key || !plain || !headHash.length) return nil;
+    NSString *ctx = [NSString stringWithFormat:
+        @"stardock-pair-rotate-v1\n%@\n%@\n%@\n%@\n%@\n%@\n%lld\n%lld",
+        headHash, clientNonce ?: @"", serverNonce ?: @"",
+        sender ?: @"", projectId ?: @"", sha256 ?: @"", size,
+        expiresAt];
+    NSData *encKey = HSDevPushHMAC(
+        key, [@"enc\n" stringByAppendingString:ctx]);
+    NSData *macKey = HSDevPushHMAC(
+        key, [@"mac\n" stringByAppendingString:ctx]);
+    uint8_t nonce[12];
+    arc4random_buf(nonce, sizeof(nonce));
+    NSMutableData *ct = [NSMutableData dataWithLength:plain.length];
+    uint8_t tag[16];
+    NSData *aad = [ctx dataUsingEncoding:NSUTF8StringEncoding];
+    if (!hs_gcm_aes256_gcm(encKey.bytes, nonce, plain.bytes,
+                           plain.length, aad.bytes, aad.length,
+                           ct.mutableBytes, tag, 1))
+        return nil;
+    [ct appendBytes:tag length:sizeof(tag)];
+    NSString *nonceB64 = HSDevPushBase64URL(
+        [NSData dataWithBytes:nonce length:sizeof(nonce)]);
+    NSString *ctB64 = HSDevPushBase64URL(ct);
+    NSString *doneMac = HSDevPushHexString(HSDevPushHMAC(macKey,
+        [NSString stringWithFormat:@"done\n%@\n%@\n%@",
+            ctx, nonceB64, ctB64]));
+    return @{
+        @"pairTokenEnc": @{@"v": @1, @"alg": @"A256GCM",
+                           @"nonce": nonceB64, @"ct": ctB64},
+        @"pairTokenExpiresAt": @(expiresAt),
+        @"pairTokenTransport": @"enc-v1",
+        @"doneMac": doneMac,
+    };
 }
 static NSString *HSDevPushSanitized(NSString *s, NSUInteger maxLen) {
     if (![s isKindOfClass:NSString.class]) return @"";
@@ -270,6 +371,13 @@ static NSString *HSDevPushLocalIP(void) {
 // import (never on confirm alone).
 @property (nonatomic, assign) BOOL rememberAfterImport;
 @property (nonatomic, assign) BOOL importOK;
+// pair-rotate-v1 transcript inputs for an authenticated hot
+// session (old tokenHash never leaves this connection object:
+// not in header/shell/logs). Nil on manual pairing.
+@property (nonatomic, copy) NSString *rotateOldTokenHash;
+@property (nonatomic, copy) NSString *rotateHeadHash;
+@property (nonatomic, copy) NSString *rotateClientNonce;
+@property (nonatomic, copy) NSString *rotateServerNonce;
 @property (nonatomic, copy) NSString *importError;
 @property (nonatomic, strong) dispatch_semaphore_t decisionSemaphore;
 @property (nonatomic, strong) dispatch_semaphore_t importSemaphore;
@@ -1002,6 +1110,13 @@ static NSString *HSDevPushLocalIP(void) {
         }
         return;
     }
+    // Complete-head hash for the pair-rotate-v1 transcript.
+    {
+        uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(line.bytes, (CC_LONG)line.length, digest);
+        conn.rotateHeadHash = HSDevPushHexString(
+            [NSData dataWithBytes:digest length:sizeof(digest)]);
+    }
     // pair-auth-v2 mutual proof before accept/body. Hot with a
     // challenge nonce but no/expired grant fails closed (manual
     // re-pair); legacy hot without pairAuth downgrades to the
@@ -1051,6 +1166,9 @@ static NSString *HSDevPushLocalIP(void) {
             return;
         }
         autoSync = YES;
+        conn.rotateOldTokenHash = tokenHash;
+        conn.rotateClientNonce = clientNonce;
+        conn.rotateServerNonce = serverNonce;
         prefix = nil;
     }
     // Bearer/nonce have done their job; never let them reach
@@ -1338,12 +1456,29 @@ static NSString *HSDevPushLocalIP(void) {
         }
         NSMutableDictionary *done =
             [@{@"type": @"done", @"ok": @YES} mutableCopy];
-        // Desktop stores this per sender+project and proves
-        // possession via pair-auth-v2 HMAC on later hot pushes;
-        // the token itself is never sent again.
-        if (issuedToken.length) {
+        if (issuedToken.length && autoSync &&
+            conn.rotateOldTokenHash.length) {
+            // Authenticated rotation: sealed under the old
+            // token (pair-rotate-v1), never plaintext. Sealing
+            // failure degrades to a token-less done (manual
+            // re-pair next time), not a plaintext leak.
+            NSDictionary *sealed = HSDevPushRotateDoneFields(
+                issuedToken, issuedExpiresAt,
+                conn.rotateOldTokenHash, conn.rotateHeadHash,
+                conn.rotateClientNonce, conn.rotateServerNonce,
+                header[@"sender"], header[@"projectId"],
+                header[@"sha256"],
+                [header[@"size"] longLongValue]);
+            if (sealed) [done addEntriesFromDictionary:sealed];
+        } else if (issuedToken.length && !autoSync) {
+            // First/manual pairing: plaintext, labelled so the
+            // desktop never mistakes it for an authenticated
+            // rotation. Desktop stores it per sender+project
+            // and proves possession via pair-auth-v2 HMAC on
+            // later hot pushes.
             done[@"pairToken"] = issuedToken;
             done[@"pairTokenExpiresAt"] = @(issuedExpiresAt);
+            done[@"pairTokenTransport"] = @"manual-plain";
         }
         if (offset > 0) done[@"resumedFrom"] = @(offset);
         [conn sendDictionary:done];

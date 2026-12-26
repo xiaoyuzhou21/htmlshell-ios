@@ -192,6 +192,58 @@ function memIDB() {
     assert.strictEqual(fullBackup.inspectFullBackup(Buffer.from('not a zip')), null);
     assert.throws(() => fullBackup.unpackFullBackup(Buffer.from('nope'), path.join(tmp, 'x')));
     console.log('OK pack/unpack round-trip');
+
+    /* R1/R2 路径穿越修复：entry 校验 + 打包拒硬链接 */
+    assert.strictEqual(fullBackup.safeBackupEntry('a/./b.html'), 'a/b.html');
+    assert.strictEqual(fullBackup.safeBackupEntry(''), null);
+    assert.throws(() => fullBackup.safeBackupEntry('../../etc/passwd'), /不安全/);
+    assert.throws(() => fullBackup.safeBackupEntry('/etc/passwd'), /不安全/);
+    assert.throws(() => fullBackup.safeBackupEntry('a\\..\\b.html'), /不安全/);
+    assert.throws(() => fullBackup.safeBackupEntry(42), /不安全/);
+    // 打包时 entry 穿越直接拒绝，不进包
+    assert.throws(() => fullBackup.packFullBackup(site, {
+      profile: { name: 'x', entry: '../../etc/passwd' }, storage: dump, cookies
+    }), /不安全/);
+    // 伪造备份包：entry 穿越 -> inspect 判非法、unpack 拒绝
+    const { zipStore } = require('../profile-snapshots.js');
+    const evilManifest = {
+      format: 'stardock-full-backup', formatVersion: 1,
+      profile: { name: 'evil', entry: '../../outside.html' },
+      contents: {}, completeness: {}, notes: []
+    };
+    const evilBuf = zipStore([
+      { name: 'backup.json', data: Buffer.from(JSON.stringify(evilManifest)) },
+      { name: 'www/index.html', data: Buffer.from('<h1>x</h1>') },
+      { name: 'data/storage.json', data: Buffer.from('{}') },
+      { name: 'data/cookies.json', data: Buffer.from('[]') }
+    ]);
+    assert.strictEqual(fullBackup.inspectFullBackup(evilBuf), null);
+    assert.throws(() => fullBackup.unpackFullBackup(evilBuf, path.join(tmp, 'evil-out')));
+    assert.ok(!fs.existsSync(path.join(tmp, 'evil-out')));
+    // entry 指向包内不存在文件 -> inspect 判非法
+    const missingEntryBuf = zipStore([
+      { name: 'backup.json', data: Buffer.from(JSON.stringify({
+        ...evilManifest, profile: { name: 'x', entry: 'nope.html' } })) },
+      { name: 'www/index.html', data: Buffer.from('<h1>x</h1>') },
+      { name: 'data/storage.json', data: Buffer.from('{}') },
+      { name: 'data/cookies.json', data: Buffer.from('[]') }
+    ]);
+    assert.strictEqual(fullBackup.inspectFullBackup(missingEntryBuf), null);
+    // 站点含硬链接（指向站外）-> 打包拒绝，站外内容不进包
+    const outside = path.join(tmp, 'outside-secret.txt');
+    fs.writeFileSync(outside, 'secret');
+    const site2 = path.join(tmp, 'site2');
+    fs.mkdirSync(site2);
+    fs.writeFileSync(path.join(site2, 'index.html'), '<h1>x</h1>');
+    let linked = true;
+    try { fs.linkSync(outside, path.join(site2, 'leak.txt')); }
+    catch (e) { linked = false; }
+    if (linked) {
+      assert.throws(() => fullBackup.packFullBackup(site2, {
+        profile: { name: 'x', entry: 'index.html' }, storage: dump, cookies
+      }), /硬链接/);
+    }
+    console.log('OK backup entry validation + hardlink pack rejection');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

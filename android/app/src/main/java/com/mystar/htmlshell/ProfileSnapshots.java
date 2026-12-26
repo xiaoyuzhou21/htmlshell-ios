@@ -357,6 +357,40 @@ final class ProfileSnapshots {
         }
     }
 
+    /**
+     * 备份 profile.entry 安全相对路径校验（与桌面
+     * full-backup.js safeBackupEntry / tools full-backup.py
+     * safe_entry 同口径）：缺省/空 -> null（调用方用默认
+     * index.html）；非法（穿越/绝对路径/盘符/反斜杠/冒号 ADS/
+     * 控制符/分段尾点尾空格/保留设备名/非规范分段）-> null 且
+     * 由调用方按「声明了却非法」整包拒绝，绝不把原样 entry 交给
+     * new File(www, entry) 拼路径。合法返回规范化相对路径。
+     * 注意：与「缺省」同为 null，调用方须先判原值是否为空。
+     */
+    static String safeBackupEntry(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        if (raw.indexOf('\\') >= 0 || raw.startsWith("/")
+                || raw.matches("^[A-Za-z]:.*")) {
+            return null;
+        }
+        StringBuilder out = new StringBuilder();
+        for (String seg : raw.split("/", -1)) {
+            if (seg.isEmpty() || seg.equals(".")) continue;
+            if (seg.equals("..") || seg.endsWith(".")
+                    || seg.endsWith(" ")
+                    || seg.matches("(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(\\..*)?")) {
+                return null;
+            }
+            for (int i = 0; i < seg.length(); i++) {
+                char c = seg.charAt(i);
+                if (c < 0x20 || c == 0x7f || c == ':') return null;
+            }
+            if (out.length() > 0) out.append('/');
+            out.append(seg);
+        }
+        return out.length() == 0 ? null : out.toString();
+    }
+
     /** 窥视完整备份清单；不是完整备份返回 null。 */
     static String peekFullBackup(File archive) {
         try (ZipFile zip = new ZipFile(archive)) {
@@ -379,6 +413,13 @@ final class ProfileSnapshots {
     static FullBackup unpackFullBackup(File archive, File profileDir,
                                        String entryHint)
             throws IOException {
+        // entry 先验后解：声明了却非法（穿越/绝对/反斜杠等）整包
+        // 拒绝，不静默回退 index.html 把非法声明洗白。
+        String safeEntry = safeBackupEntry(entryHint);
+        if (entryHint != null && !entryHint.isEmpty()
+                && safeEntry == null) {
+            throw new IOException("完整备份包的入口页路径不安全，已拒绝恢复");
+        }
         FullBackup out = new FullBackup();
         File staging = new File(profileDir, ".backup-restore-staging");
         deleteTree(staging);
@@ -400,6 +441,8 @@ final class ProfileSnapshots {
             java.util.Enumeration<? extends ZipEntry> entries =
                     zip.entries();
             long total = 0;
+            long actualTotal = 0;
+            java.util.Set<String> seenKeys = new java.util.HashSet<>();
             String stagingCanon = stagingWww.getCanonicalPath();
             while (entries.hasMoreElements()) {
                 ZipEntry e = entries.nextElement();
@@ -410,7 +453,20 @@ final class ProfileSnapshots {
                         || rel.startsWith("/") || rel.contains("\0")) {
                     throw new IOException("备份包含非法路径: " + name);
                 }
-                File dest = new File(stagingWww, rel);
+                // 条目名同口径规范化校验：'.. '/冒号/尾点等在
+                // Windows 恢复端会穿越或写 ADS；重复/大小写·
+                // NFC 碰撞条目后写覆盖先写，内容不确定，整包拒绝。
+                String safeRel = safeBackupEntry(rel);
+                if (safeRel == null) {
+                    throw new IOException("备份包含非法路径: " + name);
+                }
+                String key = java.text.Normalizer.normalize(safeRel,
+                        java.text.Normalizer.Form.NFC)
+                        .toLowerCase(java.util.Locale.ROOT);
+                if (!seenKeys.add(key)) {
+                    throw new IOException("备份包含重复/碰撞条目: " + name);
+                }
+                File dest = new File(stagingWww, safeRel);
                 if (!dest.getCanonicalPath().startsWith(
                         stagingCanon + File.separator)) {
                     throw new IOException("备份包路径穿越: " + name);
@@ -429,10 +485,11 @@ final class ProfileSnapshots {
                              new FileOutputStream(dest)) {
                     byte[] buf = new byte[65536];
                     int n;
-                    long written = 0;
                     while ((n = in.read(buf)) > 0) {
-                        written += n;
-                        if (written > MAX_BYTES) {
+                        // 实际解压量累计封顶：声明 size 可撒谎，
+                        // 只查单文件实际量会被多条目绕过总量上限。
+                        actualTotal += n;
+                        if (actualTotal > MAX_BYTES) {
                             throw new IOException("备份站点体积过大");
                         }
                         fos.write(buf, 0, n);
@@ -443,14 +500,17 @@ final class ProfileSnapshots {
             deleteTree(staging);
             throw e;
         }
-        String entry = entryHint;
-        if (entry == null || !new File(stagingWww, entry).isFile()) {
-            entry = new File(stagingWww, "index.html").isFile()
-                    ? "index.html" : null;
-        }
-        if (entry == null) {
+        // 生效入口（声明 entry 或默认 index.html）必须真实存在
+        // 于 www/ 内；声明入口缺失不回退默认（目录真实性同桌面/
+        // tools verify 口径），落盘后 canonical containment 复核。
+        String entry = safeEntry != null ? safeEntry : "index.html";
+        File entryFile = new File(stagingWww, entry);
+        if (!entryFile.isFile()
+                || !entryFile.getCanonicalPath().startsWith(
+                        stagingWww.getCanonicalPath()
+                                + File.separator)) {
             deleteTree(staging);
-            throw new IOException("备份包缺入口文件");
+            throw new IOException("备份包缺入口文件: " + entry);
         }
         out.entry = entry;
         File www = new File(profileDir, "www");

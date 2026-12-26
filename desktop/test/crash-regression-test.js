@@ -355,8 +355,8 @@ async function main() {
       { id: 'c'.repeat(100), name: 'n'.repeat(100) }
     ], 16);
     assert.deepStrictEqual(out.map((p) => p.id), ['a', 'b', 'c'.repeat(64)]);
-    assert.deepStrictEqual(out[0], { id: 'a', name: '未知设备', host: false, away: false });
-    assert.deepStrictEqual(out[1], { id: 'b', name: 'Bob', host: true, away: true });
+    assert.deepStrictEqual(out[0], { id: 'a', name: '未知设备', host: false, away: false, proofBound: false, proofRequired: false });
+    assert.deepStrictEqual(out[1], { id: 'b', name: 'Bob', host: true, away: true, proofBound: false, proofRequired: false });
     assert.strictEqual(out[2].name.length, 32);
     assert.strictEqual(sanitizePeers(
       Array.from({ length: 100 }, (_, i) => ({ id: 'p' + i })), 16).length, 16);
@@ -708,14 +708,28 @@ async function main() {
     let phoneToken = null; // 手机侧只存 SHA-256(token)，证明时以摘要为键
     const server = net.createServer((sock) => {
       sock.on('error', () => {});
-      let buf = Buffer.alloc(0), head = null, stage = 'head', ctx = null;
+      let buf = Buffer.alloc(0), head = null, headLine = '', stage = 'head', ctx = null;
       sock.on('data', (chunk) => {
         buf = Buffer.concat([buf, chunk]);
         for (;;) {
           if (stage === 'body') {
             if (head && buf.length >= head.size) {
               const done = { type: 'done', ok: true };
-              if (doneToken) { done.pairToken = doneToken; phoneToken = doneToken; }
+              if (doneToken && ctx && phoneToken) {
+                // 已验明会话轮换走 pair-rotate-v1 加密+MAC，明文拒绝落盘
+                const key = require('crypto').createHash('sha256')
+                  .update(phoneToken, 'utf8').digest();
+                const enc = devpush.pairRotateEncryptWithKey(key, doneToken, {
+                  headHash: require('crypto').createHash('sha256')
+                    .update(headLine, 'utf8').digest('hex'),
+                  clientNonce: ctx.clientNonce, serverNonce: ctx.serverNonce,
+                  sender: head.sender, projectId: head.projectId,
+                  sha256: head.sha256, size: head.size, expiresAt: '',
+                });
+                done.pairTokenEnc = enc.pairTokenEnc;
+                done.doneMac = enc.doneMac;
+                phoneToken = doneToken;
+              } else if (doneToken) { done.pairToken = doneToken; phoneToken = doneToken; }
               sock.end(JSON.stringify(done) + '\n');
               head = null; buf = Buffer.alloc(0); stage = 'head';
             }
@@ -723,7 +737,9 @@ async function main() {
           }
           const idx = buf.indexOf(10);
           if (idx < 0) return;
-          const line = JSON.parse(buf.slice(0, idx).toString());
+          const rawLine = buf.slice(0, idx).toString();
+          const line = JSON.parse(rawLine);
+          if (stage === 'head') headLine = rawLine;
           buf = buf.slice(idx + 1);
           if (stage === 'head') {
             head = line;

@@ -101,7 +101,12 @@ var STR = {
     notFound: '没找到这个精选内容（可能已下架或链接有误），下面是精选推荐。',
     loadFail: '精选目录暂时加载失败。可以先装星坞，在 App 内「星坞精选」里浏览导入；或稍后刷新本页。',
     noParam: '把精选或本地内容的分享链接发给朋友，对方打开就是这一页。先看看精选推荐：',
-    unnamed: '未命名内容', by: '作者 ', version: '版本 '
+    unnamed: '未命名内容', by: '作者 ', version: '版本 ',
+    sigVerified: '🔒 官方签名已验证', sigUnpinned: '🔒 目录签名有效（官方公钥未钉扎）',
+    sigUnsigned: '⚠️ 官方目录未签名（过渡期）', sigUnsupported: '⚠️ 本设备不支持验签',
+    sigBlocked: '⛔ 官方目录校验失败（签名无效/公钥不一致/版本回滚/已过期），已拦截，不播放不导入。请核对官方仓库或稍后刷新。',
+    entryBad: '⛔ 这个精选条目缺 sha256 或 size（官方必填），已拦截播放与导入。',
+    hashBad: '⛔ 分享链接带的 sha256 格式不合法，已拦截播放与导入。'
   },
   en: {
     title: 'StarDock Share', sub: 'An HTML mini-app a friend shared with you — open it in StarDock.',
@@ -118,7 +123,12 @@ var STR = {
     notFound: 'This pick was not found (removed or bad link). Recommendations below.',
     loadFail: 'The catalog failed to load. Install StarDock and browse Picks in-app, or refresh later.',
     noParam: 'Share a pick or local content and your friend lands on this page. Start with the picks:',
-    unnamed: 'Untitled', by: 'by ', version: 'v'
+    unnamed: 'Untitled', by: 'by ', version: 'v',
+    sigVerified: '🔒 Official signature verified', sigUnpinned: '🔒 Catalog signature valid (official key not pinned yet)',
+    sigUnsigned: '⚠️ Official catalog unsigned (transition)', sigUnsupported: '⚠️ This device cannot verify signatures',
+    sigBlocked: '⛔ Official catalog failed verification (bad signature / key mismatch / rollback / expired). Blocked: no play, no import.',
+    entryBad: '⛔ This pick is missing sha256 or size (required for official entries). Play and import blocked.',
+    hashBad: '⛔ The sha256 in this share link is malformed. Play and import blocked.'
   }
 };
 function t(k) { return (en ? STR.en : STR.zh)[k]; }
@@ -152,11 +162,118 @@ function mirrorURL(u) {
     'https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/',
     'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');
 }
-function setOpenLink(downloadUrl, name) {
-  /* 深链与三端现有实现同形：stardock://import?url=&name=，App 内确认后导入 */
-  $('openBtn').href = 'stardock://import?url=' + encodeURIComponent(downloadUrl) +
+function setOpenLink(downloadUrl, name, sha256, size) {
+  /* 深链带 sha256+size（有则必带）：App 原生端重新下载后强制比对，
+   * 网页这遍校验不算数，防深链被换包。App 内仍确认后才导入。 */
+  var href = 'stardock://import?url=' + encodeURIComponent(downloadUrl) +
     '&name=' + encodeURIComponent(clip(name, 80));
+  if (sha256) href += '&sha256=' + encodeURIComponent(sha256);
+  if (size) href += '&size=' + encodeURIComponent(size);
+  $('openBtn').href = href;
   $('openBtn').removeAttribute('aria-disabled');
+}
+/* 官方目录验签分级（与三端精选页同口径）：公钥常量保持空=作者保管过渡期，
+   未签名只警告如实标注；填入后强制验签。畸形签名一律 invalid，
+   只有设备真不支持 Ed25519 才 unsupported。私钥由作者保管，绝不入仓。 */
+var OFFICIAL_PUBLIC_KEY = '';
+var OFFICIAL_CATALOG = 'https://github.com/xiaoyuzhou21/stardock-games';
+function canonical(o) {
+  if (o === null || typeof o !== 'object') return JSON.stringify(o);
+  if (Array.isArray(o)) return '[' + o.map(canonical).join(',') + ']';
+  return '{' + Object.keys(o).sort().map(function (k) {
+    return JSON.stringify(k) + ':' + canonical(o[k]); }).join(',') + '}';
+}
+function sigB64(v) {
+  if (typeof v !== 'string' || !v.length || v.length % 4 ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(v)) throw new Error('b64');
+  return Uint8Array.from(atob(v), function (c) { return c.charCodeAt(0); });
+}
+function sigUnsupported(e) {
+  return !!e && (e.name === 'NotSupportedError' ||
+    /not supported|unsupported/i.test(String(e.message || e)));
+}
+async function verifySignature(doc) {
+  var sg = doc && doc.signature;
+  if (sg === undefined || sg === null) return 'none';
+  if (typeof sg !== 'object' || Array.isArray(sg) || sg.alg !== 'Ed25519') return 'invalid';
+  var spki, sig;
+  try { spki = sigB64(sg.publicKey); sig = sigB64(sg.value); } catch (e) { return 'invalid'; }
+  if (spki.length !== 44 || sig.length !== 64) return 'invalid';
+  var head = [0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];
+  for (var i = 0; i < head.length; i++) if (spki[i] !== head[i]) return 'invalid';
+  if (!crypto.subtle || !crypto.subtle.importKey || !crypto.subtle.verify) return 'unsupported';
+  var key;
+  try {
+    key = await crypto.subtle.importKey('spki', spki, { name: 'Ed25519' }, false, ['verify']);
+  } catch (e) { return sigUnsupported(e) ? 'unsupported' : 'invalid'; }
+  try {
+    var rest = {};
+    Object.keys(doc).forEach(function (k) { if (k !== 'signature') rest[k] = doc[k]; });
+    var ok = await crypto.subtle.verify({ name: 'Ed25519' }, key, sig,
+      new TextEncoder().encode(canonical(rest)));
+    return ok ? 'verified' : 'invalid';
+  } catch (e) { return sigUnsupported(e) ? 'unsupported' : 'invalid'; }
+}
+async function officialSigStatus(doc) {
+  var sg = doc && doc.signature;
+  if (sg === undefined || sg === null)
+    return OFFICIAL_PUBLIC_KEY ? 'unsigned-enforced' : 'unsigned-transition';
+  if (OFFICIAL_PUBLIC_KEY && sg.publicKey !== OFFICIAL_PUBLIC_KEY) return 'mismatch';
+  var v = await verifySignature(doc);
+  if (v === 'verified') return OFFICIAL_PUBLIC_KEY ? 'verified' : 'verified-unpinned';
+  return v;
+}
+function officialBlocked(status) {
+  return ['invalid','mismatch','unsigned-enforced','rollback','expired','malformed']
+    .indexOf(status) >= 0;
+}
+/* 防回滚/过期：serial/expiresAt 缺失=过渡兼容；出现即强制。
+   记录只写入验签通过的文档，防伪造大 serial 毒化本机记录。 */
+function docFreshness(doc, key) {
+  if (!doc || typeof doc !== 'object') return 'malformed';
+  var hasSerial = doc.serial !== undefined, hasExp = doc.expiresAt !== undefined;
+  if (!hasSerial && !hasExp) return 'ok';
+  if (hasSerial && (!Number.isSafeInteger(doc.serial) || doc.serial < 0)) return 'malformed';
+  var exp = null;
+  if (hasExp) { exp = Date.parse(doc.expiresAt); if (!Number.isFinite(exp)) return 'malformed'; }
+  if (hasSerial && key) {
+    var seen = null;
+    try {
+      var rec = JSON.parse(localStorage.getItem('sd-doc-serial') || '{}');
+      if (rec && Number.isSafeInteger(rec[key])) seen = rec[key];
+    } catch (e) {}
+    if (seen !== null && doc.serial < seen) return 'rollback';
+  }
+  if (exp !== null && Date.now() > exp) return 'expired';
+  return 'ok';
+}
+function recordDocSerial(doc, key, sigStatus) {
+  if (!doc || !key || !Number.isSafeInteger(doc.serial)) return;
+  if (sigStatus !== 'verified') return; /* 未钉扎自签不记 serial，防伪造大 serial 毒化 */
+  try {
+    var rec = JSON.parse(localStorage.getItem('sd-doc-serial') || '{}');
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) rec = {};
+    if (!Number.isSafeInteger(rec[key]) || doc.serial > rec[key]) {
+      rec[key] = doc.serial;
+      localStorage.setItem('sd-doc-serial', JSON.stringify(rec));
+    }
+  } catch (e) {}
+}
+async function officialDocStatus(doc, key) {
+  var sig = await officialSigStatus(doc);
+  if (officialBlocked(sig)) return sig;
+  var fresh = docFreshness(doc, key);
+  return fresh === 'ok' ? sig : fresh;
+}
+function sigLabel(sig) {
+  return sig === 'verified' ? t('sigVerified')
+    : sig === 'verified-unpinned' ? t('sigUnpinned')
+    : sig === 'unsigned-transition' ? t('sigUnsigned')
+    : sig === 'unsupported' ? t('sigUnsupported') : '';
+}
+function validEntry(a) {
+  return /^[0-9a-fA-F]{64}$/.test((a && a.sha256) || '') &&
+    Number.isSafeInteger(a && a.size) && a.size > 0;
 }
 function hideOpen() { $('openBtn').style.display = 'none'; $('playBtn').hidden = true; playTarget = null; }
 function addTag(text) {
@@ -174,18 +291,28 @@ function showItem(name, meta, desc, note) {
 }
 
 var catalogCache = null;
+/* 镜像先行、源站兜底；任一来源验签/新鲜度被拦截就换下一个来源，
+   全部被拦截则返回 blocked，绝不拿被篡改的目录播放或推荐。 */
 function fetchCatalog() {
   if (catalogCache) return catalogCache;
   catalogCache = (async function () {
+    var blocked = null;
     for (var i = 0; i < 2; i++) {
       try {
         var r = await fetch(i === 0 ? MIRROR : RAW, { cache: 'no-store' });
         if (!r.ok) continue;
         var data = await r.json();
-        if (data && Array.isArray(data.apps)) return data.apps;
-      } catch (e) { /* 镜像失败换源站，再失败静默降级 */ }
+        if (!data || !Array.isArray(data.apps)) continue;
+        if (data.official !== true || data.source !== OFFICIAL_CATALOG) {
+          blocked = blocked || 'malformed'; continue;
+        }
+        var sig = await officialDocStatus(data, 'official-catalog');
+        if (officialBlocked(sig)) { blocked = sig; continue; }
+        recordDocSerial(data, 'official-catalog', sig);
+        return { apps: data.apps, sig: sig };
+      } catch (e) { /* 镜像失败换源站 */ }
     }
-    return null;
+    return { apps: null, blocked: blocked };
   })();
   return catalogCache;
 }
@@ -218,8 +345,12 @@ async function render() {
 
   if (id) {
     showItem(t('loading'), '', '', '');
-    var apps = await fetchCatalog();
-    if (!apps) { showItem(t('curated'), '', '', t('loadFail')); hideOpen(); return; }
+    var cat = await fetchCatalog();
+    var apps = cat.apps;
+    if (!apps) {
+      showItem(t('curated'), '', '', cat.blocked ? t('sigBlocked') : t('loadFail'));
+      hideOpen(); return;
+    }
     var app = apps.find(function (a) { return String(a.id) === id; });
     if (!app) {
       showItem(t('curated'), '', '', t('notFound')); hideOpen(); renderPicks(apps); return;
@@ -229,6 +360,7 @@ async function render() {
         ' · ' + Math.round((app.size || 0) / 1024) + ' KB',
       app.description, t('curatedNote'));
     addTag(t('curated'));
+    if (sigLabel(cat.sig)) addTag(sigLabel(cat.sig));
     addTag(app.lan && app.lan.supported ? t('lan') : t('solo'));
     (Array.isArray(app.permissions) ? app.permissions : []).slice(0, 8)
       .forEach(function (p) { addTag(t('perm') + clip(p, 40)); });
@@ -237,8 +369,13 @@ async function render() {
       if (du.protocol === 'https:' && /\.(zip|stardock)$/i.test(du.pathname)) dl = du.href;
     } catch (e) { dl = null; }
     if (!dl) { showItem(app.name, '', app.description, t('loadFail')); hideOpen(); renderPicks(apps); return; }
-    setOpenLink(mirrorURL(dl), app.name);
-    setPlay([mirrorURL(dl), dl], 'package');
+    /* 官方条目 sha256+size 必填：缺一律不播放、不给深链 */
+    if (!validEntry(app)) {
+      showItem(app.name, '', app.description, t('entryBad'));
+      hideOpen(); renderPicks(apps.filter(function (a) { return String(a.id) !== id; })); return;
+    }
+    setOpenLink(mirrorURL(dl), app.name, String(app.sha256).toLowerCase(), app.size);
+    setPlay([mirrorURL(dl), dl], 'package', String(app.sha256).toLowerCase(), app.size);
     if (app.lan && app.lan.supported) $('playStatus').textContent = t('lanPlay');
     /* 官方精选零门槛：点开链接直接玩（&autoplay=0 可关）。
      * 任意外链仍须看清来源域名后手动点，见下方 hosted 分支。
@@ -254,25 +391,32 @@ async function render() {
       var parsed = new URL(url);
       if (parsed.protocol === 'https:' && /\.(html?|zip|stardock)$/i.test(parsed.pathname)) hosted = parsed;
     } catch (e) { hosted = null; }
-    if (hosted) {
+    var linkSha = clip(qs.get('sha256'), 128).toLowerCase();
+    var linkSize = Number(qs.get('size'));
+    if (hosted && linkSha && !/^[0-9a-f]{64}$/.test(linkSha)) {
+      showItem(name || t('unnamed'), author ? t('by') + author : '', desc, t('hashBad'));
+      hideOpen();
+    } else if (hosted) {
       showItem(name || t('unnamed'), author ? t('by') + author : '', desc,
         t('hostedNote') + hosted.hostname);
-      setOpenLink(hosted.href, name);
-      setPlay([hosted.href], /\.(zip|stardock)$/i.test(hosted.pathname) ? 'package' : 'html');
+      setOpenLink(hosted.href, name, linkSha || null,
+        Number.isSafeInteger(linkSize) && linkSize > 0 ? linkSize : null);
+      setPlay([hosted.href], /\.(zip|stardock)$/i.test(hosted.pathname) ? 'package' : 'html',
+        linkSha || null, Number.isSafeInteger(linkSize) && linkSize > 0 ? linkSize : null);
       /* 任意外链不自动播放：必须用户看清来源域名后手动点「立即玩」 */
     } else {
       showItem(name || t('unnamed'), author ? t('by') + author : '', desc, t('localNote'));
       hideOpen();
     }
-    var apps2 = await fetchCatalog();
-    if (apps2) renderPicks(apps2);
+    var cat2 = await fetchCatalog();
+    if (cat2.apps) renderPicks(cat2.apps);
     return;
   }
 
   showItem(t('picksTitle'), '', '', t('noParam'));
   hideOpen();
-  var apps3 = await fetchCatalog();
-  if (apps3) renderPicks(apps3);
+  var cat3 = await fetchCatalog();
+  if (cat3.apps) renderPicks(cat3.apps);
   else $('itemNote').textContent = t('loadFail');
 }
 var playLoad=null;
@@ -284,12 +428,31 @@ function ensurePlay(){
     document.head.appendChild(el);});
   return playLoad;
 }
-var playTarget = null; /* {urls:[], kind:'package'|'html'} */
+var playTarget = null; /* {urls:[], kind:'package'|'html', sha256, size} */
 var autoPlayed = false;
 var currentPrepared = null;
-function setPlay(urls, kind) {
-  playTarget = { urls: urls, kind: kind };
+function setPlay(urls, kind, sha256, size) {
+  playTarget = { urls: urls, kind: kind, sha256: sha256 || null, size: size || null };
   $('playBtn').hidden = false;
+}
+/* 包 sha256 校验后才播放：逐个候选地址下载、验 size+sha256，
+   验过的同一份字节交给 prepareBuffer，镜像包不对就换源站，
+   全部不对拒绝播放；无 crypto.subtle 时拒绝，不跳过校验。 */
+async function prepareVerified(urls, sha256, size) {
+  if (!crypto.subtle || !crypto.subtle.digest) throw new Error('nohash');
+  var lastErr = null;
+  for (var i = 0; i < urls.length; i++) {
+    try {
+      var buf = await StarDockPlay.fetchFirst([urls[i]]);
+      if (size && buf.byteLength !== size) throw new Error('size');
+      var h = await crypto.subtle.digest('SHA-256', buf);
+      var hex = Array.from(new Uint8Array(h)).map(function (x) {
+        return x.toString(16).padStart(2, '0'); }).join('');
+      if (hex !== sha256) throw new Error('hash');
+      return await StarDockPlay.prepareBuffer(buf);
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('download');
 }
 $('playBtn').onclick = async function () {
   if (!playTarget) return;
@@ -297,7 +460,9 @@ $('playBtn').onclick = async function () {
   $('playStatus').textContent = t('playing');
   try {
     await ensurePlay();
-    var prepared = await StarDockPlay.preparePlay(playTarget.urls, playTarget.kind);
+    var prepared = playTarget.sha256
+      ? await prepareVerified(playTarget.urls, playTarget.sha256, playTarget.size)
+      : await StarDockPlay.preparePlay(playTarget.urls, playTarget.kind);
     StarDockPlay.revoke(currentPrepared); currentPrepared = prepared;
     var frame = $('playFrame');
     frame.onload = function () {

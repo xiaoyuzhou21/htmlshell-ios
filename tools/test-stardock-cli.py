@@ -1137,5 +1137,174 @@ class ResourceLimitTest(unittest.TestCase):
             server.shutdown()
 
 
+class PathTraversalFixTest(unittest.TestCase):
+    """修复组2：打包拒硬链接 / import dist 符号链接 / unpack 防护。"""
+
+    def test_pack_rejects_hardlink_even_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp)
+            outside = os.path.join(tmp, "outside-secret.txt")
+            with open(outside, "w") as f:
+                f.write("secret")
+            try:
+                os.link(outside, os.path.join(folder, "leak.txt"))
+            except OSError:
+                self.skipTest("文件系统不支持硬链接")
+            proj = cli.load_project(folder)
+            self.assertEqual(proj.hardlinks, ["leak.txt"])
+            report = cli.check_project(proj)
+            self.assertIn("path-hardlink",
+                          {f["code"] for f in report["findings"]})
+            self.assertFalse(report["ok"])
+            for force in (False, True):
+                with self.assertRaises(ValueError, msg=f"force={force}"):
+                    cli.pack_project(
+                        folder, out=os.path.join(tmp, "x.stardock"),
+                        author="测试", force=force)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "x.stardock")))
+
+    def test_pack_rejects_hardlinked_single_html(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = os.path.join(tmp, "outside.html")
+            with open(outside, "w", encoding="utf-8") as f:
+                f.write(GOOD_HTML)
+            linked = os.path.join(tmp, "app.html")
+            try:
+                os.link(outside, linked)
+            except OSError:
+                self.skipTest("文件系统不支持硬链接")
+            with self.assertRaises(ValueError):
+                cli.pack_project(linked,
+                                 out=os.path.join(tmp, "x.stardock"),
+                                 author="测试", force=True)
+
+    def _vite_app_with_dist_link(self, tmp):
+        app = os.path.join(tmp, "viteapp")
+        os.makedirs(app)
+        with open(os.path.join(app, "package.json"), "w") as f:
+            json.dump({"scripts": {"build": "vite build"},
+                       "dependencies": {"react": "^18"},
+                       "devDependencies": {"vite": "^5"}}, f)
+        outside = os.path.join(tmp, "outside-dist")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "index.html"), "w",
+                  encoding="utf-8") as f:
+            f.write(GOOD_HTML.replace(
+                "</body>",
+                '<script src="/assets/i.js"></script></body>'))
+        os.symlink(outside, os.path.join(app, "dist"))
+        return app, outside
+
+    def test_import_rejects_dist_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app, outside = self._vite_app_with_dist_link(tmp)
+            with self.assertRaises(ValueError):
+                cli.import_project(app,
+                                   out=os.path.join(tmp, "v.stardock"))
+            # 外部 dist 的 index.html 未被改写、未被打包
+            with open(os.path.join(outside, "index.html"),
+                      encoding="utf-8") as f:
+                self.assertIn('src="/assets/i.js"', f.read())
+            self.assertFalse(os.path.exists(os.path.join(tmp, "v.stardock")))
+
+    def test_mcp_import_rejects_dist_symlink_outside_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = os.path.join(tmp, "roots")
+            os.makedirs(roots)
+            app, _outside = self._vite_app_with_dist_link(roots)
+            # dist 指向 roots 外：把链接改指 tmp 下的外部目录
+            os.unlink(os.path.join(app, "dist"))
+            outside = os.path.join(tmp, "outside-dist")
+            os.makedirs(outside)
+            with open(os.path.join(outside, "index.html"), "w",
+                      encoding="utf-8") as f:
+                f.write(GOOD_HTML)
+            os.symlink(outside, os.path.join(app, "dist"))
+            old_env = os.environ.get("STARDOCK_MCP_ROOTS")
+            os.environ["STARDOCK_MCP_ROOTS"] = roots
+            try:
+                loader = importlib.machinery.SourceFileLoader(
+                    "stardock_mcp_test2", os.path.join(HERE, "stardock-mcp"))
+                spec = importlib.util.spec_from_loader(
+                    "stardock_mcp_test2", loader)
+                mcp = importlib.util.module_from_spec(spec)
+                loader.exec_module(mcp)
+            finally:
+                if old_env is None:
+                    os.environ.pop("STARDOCK_MCP_ROOTS", None)
+                else:
+                    os.environ["STARDOCK_MCP_ROOTS"] = old_env
+            with self.assertRaises(ValueError):
+                mcp.call_tool("stardock_import", {"path": app})
+
+    def _make_stardock_pkg(self, tmp, extra=None):
+        pkg = os.path.join(tmp, "app.stardock")
+        with zipfile.ZipFile(pkg, "w") as z:
+            z.writestr("manifest.json", json.dumps({
+                "formatVersion": 1, "name": "测试", "entry": "index.html"}))
+            z.writestr("index.html", GOOD_HTML)
+            for name, data in (extra or {}).items():
+                z.writestr(name, data)
+        return pkg
+
+    def _run_unpack(self, pkg, out, force=False):
+        argv = [sys.executable, os.path.join(HERE, "unpack-stardock"),
+                pkg, "-o", out]
+        if force:
+            argv.append("--force")
+        return subprocess.run(argv, capture_output=True, text=True)
+
+    def test_unpack_rejects_out_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = self._make_stardock_pkg(tmp)
+            real = os.path.join(tmp, "real-out")
+            os.makedirs(real)
+            link = os.path.join(tmp, "link-out")
+            os.symlink(real, link)
+            r = self._run_unpack(pkg, link, force=True)
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(os.listdir(real), [])
+
+    def test_unpack_hardlink_target_not_truncated_no_partial(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = self._make_stardock_pkg(tmp, {"aaa.txt": "first"})
+            outside = os.path.join(tmp, "outside-keep.txt")
+            with open(outside, "w") as f:
+                f.write("keep-me")
+            out = os.path.join(tmp, "out")
+            os.makedirs(out)
+            try:
+                os.link(outside, os.path.join(out, "index.html"))
+            except OSError:
+                self.skipTest("文件系统不支持硬链接")
+            r = self._run_unpack(pkg, out, force=True)
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(outside) as f:
+                self.assertEqual(f.read(), "keep-me")
+            # 预检先于写入：aaa.txt 不应落盘
+            self.assertFalse(os.path.exists(os.path.join(out, "aaa.txt")))
+
+    def test_unpack_parent_symlink_no_outside_mkdir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = self._make_stardock_pkg(
+                tmp, {"sub/deep/evil.txt": "evil"})
+            outside = os.path.join(tmp, "outside-dir")
+            os.makedirs(outside)
+            out = os.path.join(tmp, "out")
+            os.makedirs(out)
+            os.symlink(outside, os.path.join(out, "sub"))
+            r = self._run_unpack(pkg, out, force=True)
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            # 旧实现先 makedirs 穿过链接在外部建 deep/ 才拒绝
+            self.assertEqual(os.listdir(outside), [])
+
+    def test_unpack_case_collision_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = self._make_stardock_pkg(
+                tmp, {"A.txt": "1", "a.txt": "2"})
+            r = self._run_unpack(pkg, os.path.join(tmp, "out"))
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

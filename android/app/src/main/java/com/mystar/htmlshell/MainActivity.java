@@ -112,6 +112,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -4629,6 +4630,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * undeclared-permission confirmation.
      */
     private void importFromUrl(final String url) {
+        importFromUrl(url, null, -1);
+    }
+
+    /**
+     * Deep-link catalog imports carry &sha256=&size= pins: the bytes
+     * are re-downloaded natively and must match exactly before the
+     * staged file reaches the confirm/import pipeline. The web
+     * page's own check does not count -- the package could be
+     * swapped between the two downloads. A null pin (paste/share
+     * URL imports) keeps the previous confirm-first behavior.
+     */
+    private void importFromUrl(final String url,
+                               final String expectedSha256,
+                               final long expectedSize) {
         beginStagedImport("url " + url, () -> {
             String current = url;
             HttpURLConnection conn = null;
@@ -4697,6 +4712,28 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     try (InputStream in = conn.getInputStream()) {
                         staged.file = copyToImportTemp(in);
                     }
+                    if (expectedSize > 0
+                            && staged.file.length() != expectedSize) {
+                        //noinspection ResultOfMethodCallIgnored
+                        staged.file.delete();
+                        throw new Exception("下载文件大小与深链登记"
+                                + "不一致，已取消导入。包可能被换过，"
+                                + "请从星坞精选重新导入。");
+                    }
+                    if (expectedSha256 != null
+                            && !expectedSha256.isEmpty()) {
+                        String got = sha256Hex(staged.file);
+                        if (!expectedSha256.equals(got)) {
+                            //noinspection ResultOfMethodCallIgnored
+                            staged.file.delete();
+                            log("deep link import sha256 mismatch");
+                            throw new Exception("SHA256 校验失败，"
+                                    + "已取消导入。下载到的包与深链"
+                                    + "登记不一致，可能被换过，"
+                                    + "请从星坞精选重新导入。");
+                        }
+                        log("deep link import sha256 verified");
+                    }
                     staged.archive = staged.stardock
                             || PackageManifest
                             .isArchiveFileName(name)
@@ -4717,6 +4754,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (conn != null) conn.disconnect();
             }
         });
+    }
+
+    /** Streaming SHA-256 hex of a staged download. */
+    private static String sha256Hex(File file) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+        }
+        StringBuilder hex = new StringBuilder(64);
+        for (byte b : md.digest()) {
+            hex.append(Character.forDigit((b >> 4) & 0xf, 16));
+            hex.append(Character.forDigit(b & 0xf, 16));
+        }
+        return hex.toString();
     }
 
     private interface ImportTask {
@@ -4866,6 +4919,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     if (backupManifest != null) {
                         String name = "恢复的备份";
                         String entryHint = null;
+                        boolean entryInvalid = false;
                         String detail = "将恢复站点文件、localStorage、"
                                 + "IndexedDB 与 Cookie（含登录状态）"
                                 + "到导入目标配置。只恢复你自己导出的"
@@ -4873,11 +4927,45 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         try {
                             org.json.JSONObject m =
                                     new org.json.JSONObject(backupManifest);
+                            // 清单真实性：peek 只做子串识别，这里
+                            // 正式校验 format/formatVersion/profile，
+                            // 畸形清单不靠默认值洗白成可恢复备份。
+                            Object fv = m.opt("formatVersion");
+                            if (!"stardock-full-backup".equals(
+                                            m.optString("format"))
+                                    || !(fv instanceof Number)
+                                    || ((Number) fv).intValue() != 1
+                                    || m.optJSONObject("profile")
+                                            == null) {
+                                entryInvalid = true;
+                            }
                             org.json.JSONObject prof =
                                     m.optJSONObject("profile");
                             if (prof != null) {
                                 name = prof.optString("name", name);
-                                entryHint = prof.optString("entry", null);
+                                // entry 须为字符串且为 www/ 内安全
+                                // 相对路径（同桌面/tools 口径）：
+                                // 非字符串不靠 optString 强转洗白，
+                                // 穿越/绝对/反斜杠声明整包拒绝，
+                                // 不弹恢复确认。unpackFullBackup
+                                // 内还有同口径复检。
+                                if (prof.has("entry")
+                                        && !prof.isNull("entry")) {
+                                    Object rawEntry = prof.opt("entry");
+                                    if (rawEntry instanceof String
+                                            && ((String) rawEntry)
+                                                    .isEmpty()) {
+                                        entryHint = null;
+                                    } else if (rawEntry
+                                            instanceof String) {
+                                        entryHint = ProfileSnapshots
+                                                .safeBackupEntry(
+                                                        (String) rawEntry);
+                                        entryInvalid = entryHint == null;
+                                    } else {
+                                        entryInvalid = true;
+                                    }
+                                }
                             }
                             org.json.JSONObject c =
                                     m.optJSONObject("contents");
@@ -4892,7 +4980,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     + " 条，Cookie "
                                     + (c == null ? 0 : c.optInt("cookies"))
                                     + " 个。\n" + detail;
-                        } catch (Exception ignored) {
+                        } catch (Exception e) {
+                            entryInvalid = true;
+                        }
+                        if (entryInvalid) {
+                            importing = false;
+                            deleteStaged(ready);
+                            rollbackImportTarget();
+                            log("full backup entry unsafe, refused");
+                            Toast.makeText(this,
+                                    "完整备份包的入口页路径不安全，已拒绝恢复",
+                                    Toast.LENGTH_LONG).show();
+                            return;
                         }
                         final String fEntryHint = entryHint;
                         builder()
@@ -6538,13 +6637,51 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 break;
             case "import": {
                 final String url = link.url;
+                // Integrity pins (&sha256=&size=, sent by catalog /
+                // share pages for official picks) are parsed here in
+                // the deep-link zone. A malformed pin refuses the
+                // whole link instead of being silently dropped --
+                // dropping it would downgrade a pinned import to an
+                // unpinned one.
+                String pinSha = null;
+                long pinSize = -1;
+                try {
+                    Uri rawUri = Uri.parse(raw.trim());
+                    String shaParam =
+                            rawUri.getQueryParameter("sha256");
+                    if (shaParam != null && !shaParam.isEmpty()) {
+                        pinSha = shaParam.trim()
+                                .toLowerCase(Locale.ROOT);
+                        if (!pinSha.matches("[0-9a-f]{64}")) {
+                            log("incoming deep link sha256 malformed");
+                            Toast.makeText(this,
+                                    R.string.incoming_link_invalid,
+                                    Toast.LENGTH_LONG).show();
+                            return;
+                        }
+                    }
+                    String sizeParam =
+                            rawUri.getQueryParameter("size");
+                    if (sizeParam != null && !sizeParam.isEmpty()) {
+                        pinSize = Long.parseLong(sizeParam.trim());
+                        if (pinSize <= 0) throw new NumberFormatException();
+                    }
+                } catch (NumberFormatException e) {
+                    log("incoming deep link size malformed");
+                    Toast.makeText(this, R.string.incoming_link_invalid,
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                final String expectedSha = pinSha;
+                final long expectedSize = pinSize;
                 confirmIncomingImport(
                         getString(
                                 R.string.incoming_deeplink_import_prompt,
                                 truncateForDialog(url),
                                 displayName(current)),
                         suggestedNameForUrl(url),
-                        () -> importFromUrl(url));
+                        () -> importFromUrl(url, expectedSha,
+                                expectedSize));
                 break;
             }
             case "join":
@@ -7022,7 +7159,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 pkg.granted = PermissionCore.revoke(
                                         pkg.declaredPermissions(),
                                         pkg.granted, "one", permName);
-                                sdSessionApproved.remove(permName);
+                                sdSessionApproved.remove(
+                                        sessionApprovalKey(p.id, permName));
                                 pkg.logAccess("revoke", permName, null,
                                         "deny", null);
                             } else {
@@ -7033,7 +7171,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 pkg.tiers.put(permName,
                                         new String[]{"once", "session",
                                                 "always"}[which - 1]);
-                                sdSessionApproved.remove(permName);
+                                sdSessionApproved.remove(
+                                        sessionApprovalKey(p.id, permName));
                             }
                             profiles.save();
                             if (p == current) {
@@ -7051,7 +7190,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         revokeAll.setOnClickListener(v -> {
             pkg.granted = PermissionCore.revoke(
                     pkg.declaredPermissions(), pkg.granted, "app", null);
-            sdSessionApproved.clear();
+            clearSessionApprovedFor(p.id);
             pkg.logAccess("revoke", null, null, "deny", "app");
             profiles.save();
             if (p == current) pushStarDockPermissions(web);
@@ -7239,9 +7378,77 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * 故完整备份导出要求先切换到该配置并打开站点；恢复走
      * pending-restore.json，页面加载后在源内应用。Cookie 经
      * CookieManager 按站点源采集（无法枚举全部域，如实标注）。 */
+    /* One in-flight full-backup dump/restore. The result token is
+     * bound to the bridge session (profile + origin + navigation
+     * generation) that was live when the host started the
+     * operation and expires after BACKUP_RESULT_TIMEOUT_MS: a
+     * result arriving after navigation, a profile switch or the
+     * deadline is dropped, never applied to whatever is current. */
+    private static final long BACKUP_RESULT_TIMEOUT_MS = 180_000L;
+    private final Object backupLock = new Object();
     private String pendingBackupToken;
     private Profiles.Profile pendingBackupProfile;
+    private BridgeGuard.Session pendingBackupSession;
+    private String pendingBackupProfileId;
+    private long pendingBackupDeadlineMs;
+    private Runnable pendingBackupTimeout;
     private boolean pendingRestoreApplying;
+
+    /** Arm the one-shot backup result slot for the live session.
+     *  Returns the token to embed in the host script, or null
+     *  when there is no live local session to bind to. */
+    private String beginPendingBackup(Profiles.Profile profile) {
+        BridgeGuard.Session session = bridgeSession;
+        if (!isLiveSession(session) || current == null
+                || (profile != null
+                    && !profile.id.equals(session.profileId))) {
+            return null;
+        }
+        final String token = java.util.UUID.randomUUID().toString();
+        Runnable timeout = () -> {
+            boolean expired;
+            boolean wasRestore;
+            synchronized (backupLock) {
+                expired = token.equals(pendingBackupToken);
+                wasRestore = pendingBackupProfile == null;
+                if (expired) clearPendingBackupLocked();
+            }
+            if (expired) {
+                if (wasRestore) pendingRestoreApplying = false;
+                if (!destroyed) {
+                    Toast.makeText(this,
+                            "完整备份超时，已取消（请重新操作）",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+        };
+        synchronized (backupLock) {
+            if (pendingBackupTimeout != null) {
+                handler.removeCallbacks(pendingBackupTimeout);
+            }
+            pendingBackupToken = token;
+            pendingBackupProfile = profile;
+            pendingBackupSession = session;
+            pendingBackupProfileId = current.id;
+            pendingBackupDeadlineMs = System.currentTimeMillis()
+                    + BACKUP_RESULT_TIMEOUT_MS;
+            pendingBackupTimeout = timeout;
+        }
+        handler.postDelayed(timeout, BACKUP_RESULT_TIMEOUT_MS);
+        return token;
+    }
+
+    private void clearPendingBackupLocked() {
+        if (pendingBackupTimeout != null) {
+            handler.removeCallbacks(pendingBackupTimeout);
+        }
+        pendingBackupToken = null;
+        pendingBackupProfile = null;
+        pendingBackupSession = null;
+        pendingBackupProfileId = null;
+        pendingBackupDeadlineMs = 0;
+        pendingBackupTimeout = null;
+    }
     private String backupCoreJs;
 
     private String loadBackupCoreJs() {
@@ -7284,9 +7491,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         + "元数据。拿到备份包的人可恢复你的登录状态，"
                         + "请妥善保管，不要随意分享。")
                 .setPositiveButton("导出完整备份", (d, i) -> {
-                    pendingBackupToken = java.util.UUID.randomUUID()
-                            .toString();
-                    pendingBackupProfile = p;
+                    String backupToken = beginPendingBackup(p);
+                    if (backupToken == null) {
+                        Toast.makeText(this,
+                                "页面已离开本地站点，完整备份已取消",
+                                Toast.LENGTH_LONG).show();
+                        return;
+                    }
                     String js = loadBackupCoreJs()
                             + "\n;(async()=>{try{"
                             + "var dump=await window.StarDockBackup"
@@ -7294,10 +7505,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             + "indexedDB:window.indexedDB,document:document,"
                             + "origin:location.origin});"
                             + "shellBridge.backupResult("
-                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + org.json.JSONObject.quote(backupToken)
                             + ",JSON.stringify(dump));"
                             + "}catch(e){shellBridge.backupResult("
-                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + org.json.JSONObject.quote(backupToken)
                             + ",JSON.stringify({error:String(e&&e.message||e)}));}})();";
                     web.evaluateJavascript(js, null);
                     Toast.makeText(this, "正在采集存储并打包完整备份…",
@@ -7309,13 +7520,40 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     @Override
     public void bridgeBackupResult(String token, String json) {
-        // token 校验：只有本机发起的备份/恢复操作才接受回传
-        if (token == null || pendingBackupToken == null
-                || !token.equals(pendingBackupToken)) return;
-        final Profiles.Profile p = pendingBackupProfile;
-        final boolean isRestore = p == null;
-        pendingBackupToken = null;
-        pendingBackupProfile = null;
+        // token + 会话 + 时限校验：只有本机发起、且发起时的
+        // 会话（配置+源+导航代次）仍存活、未超时的备份/恢复
+        // 操作才接受回传；导航/切配置/超时后的回传直接丢弃。
+        final Profiles.Profile p;
+        final boolean isRestore;
+        synchronized (backupLock) {
+            if (token == null || pendingBackupToken == null
+                    || !java.security.MessageDigest.isEqual(
+                            token.getBytes(
+                                    java.nio.charset.StandardCharsets.UTF_8),
+                            pendingBackupToken.getBytes(
+                                    java.nio.charset.StandardCharsets.UTF_8))) {
+                return;
+            }
+            boolean bound = System.currentTimeMillis()
+                        <= pendingBackupDeadlineMs
+                    && isLiveSession(pendingBackupSession)
+                    && current != null
+                    && current.id.equals(pendingBackupProfileId);
+            p = pendingBackupProfile;
+            isRestore = p == null;
+            clearPendingBackupLocked();
+            if (!bound) {
+                if (isRestore) pendingRestoreApplying = false;
+                runOnUiThread(() -> {
+                    if (!destroyed) {
+                        Toast.makeText(this,
+                                "完整备份已失效（页面已导航或超时），已取消",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+                return;
+            }
+        }
         runOnUiThread(() -> {
             if (destroyed) return;
             try {
@@ -7537,9 +7775,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         }
                         CookieManager.getInstance().flush();
                     }
-                    pendingBackupToken = java.util.UUID.randomUUID()
-                            .toString();
-                    pendingBackupProfile = null;
+                    String backupToken = beginPendingBackup(null);
+                    if (backupToken == null) {
+                        pendingRestoreApplying = false;
+                        return;
+                    }
                     String storage = root.optJSONObject("storage") == null
                             ? "{}" : root.optJSONObject("storage").toString();
                     String js = loadBackupCoreJs()
@@ -7550,10 +7790,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             + "indexedDB:window.indexedDB,document:document,"
                             + "origin:location.origin});"
                             + "shellBridge.backupResult("
-                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + org.json.JSONObject.quote(backupToken)
                             + ",JSON.stringify(report));"
                             + "}catch(e){shellBridge.backupResult("
-                            + org.json.JSONObject.quote(pendingBackupToken)
+                            + org.json.JSONObject.quote(backupToken)
                             + ",JSON.stringify({error:String(e&&e.message||e)}));}})();";
                     web.evaluateJavascript(js, null);
                 } catch (Exception e) {
@@ -10761,8 +11001,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         boolean justAuthorized = consumeAuthorizeGrant(caller, perm);
         String decision = BridgeGuard.tierDecision(
                 pkg.declaredPermissions(), pkg.granted, pkg.tiers,
-                perm, sdSessionApproved, clipboardRead,
-                justAuthorized);
+                perm, sessionApprovedFor(caller.profileId),
+                clipboardRead, justAuthorized);
         if ("allow".equals(decision)) {
             pkg.logAccess("use", perm, null, "allow", null);
             scheduleLogSave();
@@ -10795,7 +11035,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         boolean justAuthorized = consumeAuthorizeGrant(caller, perm);
         String decision = BridgeGuard.tierDecision(
                 pkg.declaredPermissions(), pkg.granted, pkg.tiers,
-                perm, sdSessionApproved, false, justAuthorized);
+                perm, sessionApprovedFor(caller.profileId),
+                false, justAuthorized);
         if ("allow".equals(decision)) {
             // No per-call access log here: LAN sends and similar
             // sync paths are high-frequency; prompts and denials
@@ -10855,7 +11096,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         return;
                     }
                     if (!clipboardRead && which == 1) {
-                        sdSessionApproved.add(perm);
+                        sdSessionApproved.add(sessionApprovalKey(
+                                caller.profileId, perm));
                     }
                     if (!clipboardRead && which == 2) {
                         if (pkg.tiers == null) {
@@ -11348,13 +11590,43 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     // ------------------------------------- StarDock API v2 host bridge
 
-    /** Session-tier approvals for the current profile (process
-     *  restart on profile switch clears them; permission UI
-     *  revoke/tier changes remove entries). Synchronized: sync
-     *  bridge gates read it off the UI thread. */
+    /** Session-tier approvals, keyed "profileId|perm" so an
+     *  approval in one profile can never authorize another, even
+     *  on same-process paths that skip the profile-switch
+     *  restart. Permission UI revoke/tier changes remove the
+     *  edited profile's entries. Synchronized: sync bridge gates
+     *  read it off the UI thread. */
     private final java.util.Set<String> sdSessionApproved =
             java.util.Collections.synchronizedSet(
                     new java.util.HashSet<>());
+    private static String sessionApprovalKey(String profileId,
+                                             String perm) {
+        return (profileId == null ? "" : profileId) + "|" + perm;
+    }
+
+    /** Snapshot of the perms session-approved for one profile,
+     *  in the bare-perm shape PermissionCore.decide expects. */
+    private java.util.Set<String> sessionApprovedFor(String profileId) {
+        String prefix = (profileId == null ? "" : profileId) + "|";
+        java.util.Set<String> out = new java.util.HashSet<>();
+        synchronized (sdSessionApproved) {
+            for (String key : sdSessionApproved) {
+                if (key.startsWith(prefix)) {
+                    out.add(key.substring(prefix.length()));
+                }
+            }
+        }
+        return out;
+    }
+
+    private void clearSessionApprovedFor(String profileId) {
+        String prefix = (profileId == null ? "" : profileId) + "|";
+        synchronized (sdSessionApproved) {
+            sdSessionApproved.removeIf(
+                    key -> key.startsWith(prefix));
+        }
+    }
+
     private int sdPendingCallback = -1;
     private BridgeGuard.Session sdPendingSession;
     private String sdPendingSaveDataUrl;
@@ -11792,7 +12064,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         String decision = PermissionCore.decide(
                 pkg.declaredPermissions(), pkg.granted, pkg.tiers,
-                perm, sdSessionApproved);
+                perm, sessionApprovedFor(caller.profileId));
         if ("allow".equals(decision)) {
             sdReply(caller, callbackId, "true");
             return;

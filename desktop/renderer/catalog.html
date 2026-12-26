@@ -75,27 +75,43 @@ function canonical(o){
  if(Array.isArray(o))return '['+o.map(canonical).join(',')+']';
  return '{'+Object.keys(o).sort().map(k=>JSON.stringify(k)+':'+canonical(o[k])).join(',')+'}';
 }
-/* 目录签名：Ed25519，公钥 SPKI base64。返回 verified|invalid|unsupported|none */
+/* 目录签名：Ed25519，公钥 SPKI base64。返回 verified|invalid|unsupported|none。
+   畸形签名（字段缺失/类型错/alg 错/base64 坏/SPKI 或签名长度不对）一律 invalid，
+   只有设备真的不支持 Ed25519 才 unsupported——不能把篡改伪装成「不支持」放行。 */
+function sigB64(s){
+ if(typeof s!=='string'||!s.length||s.length%4||!/^[A-Za-z0-9+/]+={0,2}$/.test(s))throw new Error('b64');
+ return Uint8Array.from(atob(s),c=>c.charCodeAt(0));
+}
+function sigUnsupported(e){
+ return !!e&&(e.name==='NotSupportedError'||/not supported|unsupported/i.test(String(e.message||e)));
+}
 async function verifySignature(catalog){
  const s=catalog&&catalog.signature;
- if(!s||s.alg!=='Ed25519'||!s.publicKey||!s.value)return 'none';
- if(!crypto.subtle||!crypto.subtle.importKey)return 'unsupported';
+ if(s===undefined||s===null)return 'none';
+ if(typeof s!=='object'||Array.isArray(s)||s.alg!=='Ed25519')return 'invalid';
+ let spki,sig;
+ try{spki=sigB64(s.publicKey);sig=sigB64(s.value);}catch(e){return 'invalid';}
+ /* Ed25519 SPKI DER 固定 44 字节（12 字节头 + 32 字节公钥），签名固定 64 字节 */
+ if(spki.length!==44||sig.length!==64)return 'invalid';
+ const head=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];
+ if(head.some((b,i)=>spki[i]!==b))return 'invalid';
+ if(!crypto.subtle||!crypto.subtle.importKey||!crypto.subtle.verify)return 'unsupported';
+ let key;
+ try{key=await crypto.subtle.importKey('spki',spki,{name:'Ed25519'},false,['verify']);}
+ catch(e){return sigUnsupported(e)?'unsupported':'invalid';}
  try{
-  const spki=Uint8Array.from(atob(s.publicKey),c=>c.charCodeAt(0));
-  const key=await crypto.subtle.importKey('spki',spki,{name:'Ed25519'},false,['verify']);
   const {signature,...rest}=catalog;
-  const ok=await crypto.subtle.verify({name:'Ed25519'},key,
-    Uint8Array.from(atob(s.value),c=>c.charCodeAt(0)),
+  const ok=await crypto.subtle.verify({name:'Ed25519'},key,sig,
     new TextEncoder().encode(canonical(rest)));
   return ok?'verified':'invalid';
- }catch(e){return 'unsupported';}
+ }catch(e){return sigUnsupported(e)?'unsupported':'invalid';}
 }
 /* 官方文件（catalog/marks）验签分级：
    verified=钉扎公钥验签通过；verified-unpinned=签名有效但公钥未钉扎（过渡期）；
    invalid/mismatch/unsigned-enforced=拦截；unsigned-transition/unsupported=警告放行 */
 async function officialSigStatus(doc){
  const s=doc&&doc.signature;
- if(!s||s.alg!=='Ed25519'||!s.publicKey||!s.value)
+ if(s===undefined||s===null)
   return OFFICIAL_PUBLIC_KEY?'unsigned-enforced':'unsigned-transition';
  if(OFFICIAL_PUBLIC_KEY&&s.publicKey!==OFFICIAL_PUBLIC_KEY)return 'mismatch';
  const v=await verifySignature(doc);
@@ -103,12 +119,51 @@ async function officialSigStatus(doc){
  return v;
 }
 function officialBlocked(status){
- return status==='invalid'||status==='mismatch'||status==='unsigned-enforced';
+ return ['invalid','mismatch','unsigned-enforced','rollback','expired','malformed'].includes(status);
+}
+/* 防回滚/过期：serial（单调递增整数）与 expiresAt（ISO 时间）均为可选新字段，
+   缺失=过渡兼容放行；一旦出现就强制：格式畸形、已过期、serial 小于本机已记录
+   的最高值（回滚重放旧目录）一律拦截。记录只写入验签通过的文档——未签名文档
+   的 serial 不可信，记了会被伪造大 serial 毒化、把真目录挡在门外。 */
+function docFreshness(doc,key){
+ if(!doc||typeof doc!=='object')return 'malformed';
+ const hasSerial=doc.serial!==undefined,hasExp=doc.expiresAt!==undefined;
+ if(!hasSerial&&!hasExp)return 'ok';
+ if(hasSerial&&(!Number.isSafeInteger(doc.serial)||doc.serial<0))return 'malformed';
+ let exp=null;
+ if(hasExp){exp=Date.parse(doc.expiresAt);if(!Number.isFinite(exp))return 'malformed';}
+ if(hasSerial&&key){
+  let seen=null;
+  try{const rec=JSON.parse(localStorage.getItem('sd-doc-serial')||'{}');
+   if(rec&&Number.isSafeInteger(rec[key]))seen=rec[key];}catch(e){}
+  if(seen!==null&&doc.serial<seen)return 'rollback';
+ }
+ if(exp!==null&&Date.now()>exp)return 'expired';
+ return 'ok';
+}
+function recordDocSerial(doc,key,sigStatus){
+ if(!doc||!key||!Number.isSafeInteger(doc.serial))return;
+ if(sigStatus!=='verified')return; /* 未钉扎自签不记 serial，防伪造大 serial 毒化 */
+ try{
+  let rec=JSON.parse(localStorage.getItem('sd-doc-serial')||'{}');
+  if(!rec||typeof rec!=='object'||Array.isArray(rec))rec={};
+  if(!Number.isSafeInteger(rec[key])||doc.serial>rec[key]){
+   rec[key]=doc.serial;localStorage.setItem('sd-doc-serial',JSON.stringify(rec));}
+ }catch(e){}
+}
+/* 官方文档综合状态 = 验签分级 + 新鲜度；拦截级状态见 officialBlocked */
+async function officialDocStatus(doc,key){
+ const sig=await officialSigStatus(doc);
+ if(officialBlocked(sig))return sig;
+ const fresh=docFreshness(doc,key);
+ return fresh==='ok'?sig:fresh;
 }
 const OFFICIAL_SIG_LABEL={
  'verified':'🔒 官方签名已验证','verified-unpinned':'🔒 目录签名有效（官方公钥未钉扎）',
  'unsigned-transition':'⚠️ 官方目录未签名（过渡期）','unsigned-enforced':'⛔ 官方目录未签名，已拦截',
  'invalid':'⛔ 官方签名无效，已拦截','mismatch':'⛔ 官方公钥不一致，已拦截',
+ 'rollback':'⛔ 目录版本回滚，已拦截','expired':'⛔ 目录已过期，已拦截',
+ 'malformed':'⛔ 目录新鲜度字段畸形，已拦截',
  'unsupported':'⚠️ 本设备不支持验签'};
 function markFor(sourceURL,appId){
  const rev=(marks.revoked||[]).find(m=>m.sourceURL===sourceURL||(appId&&m.appId===appId));
@@ -117,7 +172,7 @@ function markFor(sourceURL,appId){
  if(revd)return{level:'reviewed',item:revd};
  return null;
 }
-function normalize(catalog,sourceURL,isOfficial,sigStatus,pinnedKey){
+function normalize(catalog,sourceURL,isOfficial,sigStatus,pinnedKey,freshness){
  const out=[];
  const keyChanged=!!(pinnedKey&&catalog.signature&&catalog.signature.publicKey&&catalog.signature.publicKey!==pinnedKey);
  for(const a of (catalog.apps||[])){
@@ -127,54 +182,99 @@ function normalize(catalog,sourceURL,isOfficial,sigStatus,pinnedKey){
    _sourceURL:sourceURL,_sourceName:catalog.name||sourceURL,
    _publisher:(catalog.publisher&&catalog.publisher.name)||'',
    _official:isOfficial,_sig:sigStatus,_keyChanged:keyChanged,
-   _httpsOk:httpsOk,_mark:markFor(sourceURL,a.id),
+   _httpsOk:httpsOk,_mark:markFor(sourceURL,a.id),_fresh:freshness||'ok',
+   /* 官方条目 sha256+size 必填：缺一/格式错即不可导入（见 detail 拦截） */
+   _entryOk:/^[0-9a-fA-F]{64}$/.test(a.sha256||'')&&Number.isSafeInteger(a.size)&&a.size>0,
   }));
  }
  return out;
 }
 async function loadOfficial(){
- let data=null,src='';
- for(const [u,n] of [[MIRROR,'镜像'],[RAW,'源站']]){try{data=await fetchJSON(u);src=n;break;}catch(e){}}
- if(data)localStorage.setItem('sd-catalog-cache',JSON.stringify(data));
- else{try{data=JSON.parse(localStorage.getItem('sd-catalog-cache'));src='离线缓存';}catch(e){}}
- if(!data||!Array.isArray(data.apps))return{apps:[],label:'官方精选加载失败'};
- const official=data.official===true&&data.source===OFFICIAL_CATALOG;
- const sig=official?await officialSigStatus(data):await verifySignature(data);
- const list=normalize(data,RAW,official,sig,null);
- if(official)list.forEach(a=>{a._officialSig=sig;a._officialBlocked=officialBlocked(sig);});
- return{apps:list,
-        label:(official?'🏅 官方精选':'⚠ 非官方精选目录')+' · '+src+' · '+data.apps.length+' 个'
-         +(official?' · '+(OFFICIAL_SIG_LABEL[sig]||sig):'')};
+ let blocked=null;
+ for(const [u,n] of [[MIRROR,'镜像'],[RAW,'源站']]){
+  let data;try{data=await fetchJSON(u);}catch(e){continue;}
+  if(!data||!Array.isArray(data.apps))continue;
+  const official=data.official===true&&data.source===OFFICIAL_CATALOG;
+  /* 官方端点返回非官方形状=镜像降级/投毒：拦截并试源站，绝不把
+     攻击者自带 sha256 的目录当第三方源放行导入（与 pwa/share 同口径） */
+  if(!official){if(!blocked)blocked={apps:[],label:'⛔ 官方目录形状异常，已拦截'};continue;}
+  const sig=await officialDocStatus(data,'official-catalog');
+  const list=normalize(data,RAW,official,sig,null,docFreshness(data,'official-catalog'));
+  list.forEach(a=>{a._officialSig=sig;a._officialBlocked=officialBlocked(sig);});
+  const usable=!officialBlocked(sig);
+  const label=(official?'🏅 官方精选':'⚠ 非官方精选目录')+' · '+n+' · '+data.apps.length+' 个'
+   +(official?' · '+(OFFICIAL_SIG_LABEL[sig]||sig):'');
+  if(usable){
+   /* 缓存只存可信的官方文档：验签/新鲜度过关才落盘，离线读回还要复验；
+      非官方形状的文档不进官方缓存、不记 serial，防镜像投毒覆盖真缓存 */
+   try{localStorage.setItem('sd-catalog-cache',JSON.stringify(data));}catch(e){}
+   recordDocSerial(data,'official-catalog',sig);
+   return{apps:list,label};
+  }
+  /* 镜像被拦截（签名无效/公钥不一致/回滚/过期）：不采信、不缓存，继续试源站 */
+  if(!blocked)blocked={apps:list,label};
+ }
+ /* 在线全被拦截或拉取失败：只用曾可信且复验仍过关的缓存 */
+ try{const data=JSON.parse(localStorage.getItem('sd-catalog-cache'));
+  if(data&&Array.isArray(data.apps)){
+   const official=data.official===true&&data.source===OFFICIAL_CATALOG;
+   const sig=official?await officialDocStatus(data,'official-catalog'):'malformed';
+   if(official&&!officialBlocked(sig)){
+    const list=normalize(data,RAW,official,sig,null,docFreshness(data,'official-catalog'));
+    if(official)list.forEach(a=>{a._officialSig=sig;a._officialBlocked=officialBlocked(sig);});
+    return{apps:list,
+     label:(official?'🏅 官方精选':'⚠ 非官方精选目录')+' · 离线缓存 · '+data.apps.length+' 个'
+      +(official?' · '+(OFFICIAL_SIG_LABEL[sig]||sig):'')};
+   }
+   localStorage.removeItem('sd-catalog-cache'); // 复验不过：缓存已被污染/过期，丢弃
+  }
+ }catch(e){}
+ if(blocked)return blocked;
+ return{apps:[],label:'官方精选加载失败'};
 }
 async function loadMarks(){
  for(const u of [MARKS_MIRROR,MARKS_RAW]){
   try{const m=await fetchJSON(u);
    if(m&&Array.isArray(m.reviewed)&&Array.isArray(m.revoked)){
-    marksSig=await officialSigStatus(m);
-    if(officialBlocked(marksSig))continue; // 标记被篡改/降级：不采信，试下一镜像
-    marks=m;localStorage.setItem('sd-marks-cache',JSON.stringify(m));return;}
+    marksSig=await officialDocStatus(m,'official-marks');
+    if(officialBlocked(marksSig))continue; // 标记被篡改/降级/回滚/过期：不采信，试下一镜像
+    marks=m;localStorage.setItem('sd-marks-cache',JSON.stringify(m));
+    recordDocSerial(m,'official-marks',marksSig);return;}
   }catch(e){}
  }
  // 在线标记不可信或拉取失败：只用曾通过校验的缓存；缓存也不可信则清空标记并警告
  try{const cached=JSON.parse(localStorage.getItem('sd-marks-cache'));
   if(cached&&Array.isArray(cached.reviewed)){
-   const cs=await officialSigStatus(cached);
+   const cs=await officialDocStatus(cached,'official-marks');
    if(!officialBlocked(cs)){marks=cached;marksSig=cs;return;}
+   localStorage.removeItem('sd-marks-cache'); // 复验不过的缓存丢弃，不留毒缓存
   }
  }catch(e){}
  marks={reviewed:[],revoked:[]};
  if(marksSig==='none')marksSig='unsigned-transition';
 }
 async function loadSub(sub){
+ const key='src:'+sub.url;
  try{
   const data=await fetchJSON(sub.url);
   if(!data||!Array.isArray(data.apps))throw new Error('shape');
-  localStorage.setItem('sd-source-cache:'+sub.url,JSON.stringify(data));
   const sig=await verifySignature(data);
-  return{apps:normalize(data,sub.url,false,sig,sub.publicKey),ok:true,sig};
+  const fresh=docFreshness(data,key);
+  /* 缓存只存可信：签名无效/回滚/过期不落盘，避免离线时把坏目录当好目录 */
+  if(sig!=='invalid'&&fresh==='ok'){
+   try{localStorage.setItem('sd-source-cache:'+sub.url,JSON.stringify(data));}catch(e){}
+   recordDocSerial(data,key,(sub.publicKey&&data.signature&&data.signature.publicKey===sub.publicKey)?sig:'unpinned');
+  }
+  return{apps:normalize(data,sub.url,false,sig,sub.publicKey,fresh),ok:true,sig,fresh};
  }catch(e){
   try{const data=JSON.parse(localStorage.getItem('sd-source-cache:'+sub.url));
-   if(data)return{apps:normalize(data,sub.url,false,'none',sub.publicKey),ok:false,cached:true};
+   if(data&&Array.isArray(data.apps)){
+    /* 离线保留真实签名状态：对缓存复验，如实标注 verified/invalid/none，
+       不假装未签名；签名无效的旧缓存仍展示但导入被 detail 拦截 */
+    const sig=await verifySignature(data);
+    const fresh=docFreshness(data,key);
+    return{apps:normalize(data,sub.url,false,sig,sub.publicKey,fresh),ok:false,cached:true,sig,fresh};
+   }
   }catch(e2){}
   return{apps:[],ok:false};
  }
@@ -193,6 +293,7 @@ async function load(){
   srcRows.push({sub,label:(mark&&mark.level==='revoked'?'⚠️ ':'')+esc(sub.name||sub.url)
    +' · '+r.apps.length+' 个'+(r.ok?'':r.cached?' · 离线缓存':' · 加载失败')
    +(r.sig==='verified'?' · 🔒 身份已验证':r.sig==='invalid'?' · ⚠️ 签名无效':'')
+   +(r.fresh&&r.fresh!=='ok'?' · ⛔ 目录过期/回滚，已拦截导入':'')
    +(mark&&mark.level==='reviewed'?' · ✅ 官方审核推荐':'')});
  }
  // 同名不同包检测：同 id 不同 sha256
@@ -214,7 +315,8 @@ function newer(a,b){const pa=String(a).split('.').map(Number),pb=String(b).split
  for(let i=0;i<3;i++){if((pa[i]||0)>(pb[i]||0))return true;if((pa[i]||0)<(pb[i]||0))return false;}return false;}
 function badges(a){
  const t=[];
- if(a._official&&a.flagship)t.push('<span class="tag gold">🏆 旗舰 #'+a.flagship.rank+' · '+(CATNAME[a.flagship.category]||'')+'</span>');
+ if(a._official&&a.flagship&&Number.isSafeInteger(a.flagship.rank))t.push('<span class="tag gold">🏆 旗舰 #'+esc(a.flagship.rank)+' · '+(CATNAME[a.flagship.category]||'')+'</span>');
+ else if(a._official&&a.flagship)t.push('<span class="tag gold">🏆 旗舰</span>');
  else if(!a._official&&a.flagship)t.push('<span class="tag">⭐ 源内推荐</span>');
  if(a._official){t.push('<span class="tag gold">🏅 官方精选</span>');
   if(a._officialSig==='verified')t.push('<span class="tag">🔒 官方签名已验证</span>');
@@ -233,7 +335,9 @@ function badges(a){
  if(a._mark&&a._mark.level==='revoked')t.push('<span class="tag warn">⚠️ 已知风险 / 已撤销</span>');
  if(a._dupConflict)t.push('<span class="tag warn">⚠️ 同名不同包</span>');
  if(!a._httpsOk)t.push('<span class="tag warn">⚠️ 下载链接非 HTTPS</span>');
- if(!a._official&&!/^[0-9a-f]{64}$/.test(a.sha256||''))t.push('<span class="tag warn">⚠️ 缺 sha256 不可导入</span>');
+ if(a._official&&!a._entryOk)t.push('<span class="tag warn">⚠️ 缺 sha256/size 不可导入</span>');
+ if(!a._official&&!/^[0-9a-fA-F]{64}$/.test(a.sha256||''))t.push('<span class="tag warn">⚠️ 缺 sha256 不可导入</span>');
+ if(a._fresh&&a._fresh!=='ok')t.push('<span class="tag warn">⛔ 目录过期/回滚</span>');
  return t.join('');
 }
 function render(){
@@ -244,7 +348,8 @@ function render(){
   if(filter==='solo'&&a.lan&&a.lan.supported)return false;
   return !q||(a.name+' '+a.author+' '+a.description+' '+a._sourceName).toLowerCase().includes(q);
  }).sort((x,y)=>{
-  const fx=x._official&&x.flagship?x.flagship.rank:99,fy=y._official&&y.flagship?y.flagship.rank:99;
+  const fx=x._official&&x.flagship&&Number.isSafeInteger(x.flagship.rank)?x.flagship.rank:99,
+        fy=y._official&&y.flagship&&Number.isSafeInteger(y.flagship.rank)?y.flagship.rank:99;
   return fx-fy;
  });
  $('state').style.display=rows.length?'none':'block';
@@ -266,14 +371,21 @@ function render(){
 function detail(i){
  const a=apps[i],d=$('dlg');
  const revoked=a._mark&&a._mark.level==='revoked';
- const blocked=!a._httpsOk||(!a._official&&!/^[0-9a-f]{64}$/.test(a.sha256||''))||a._sig==='invalid'||a._officialBlocked;
+ const blocked=!a._httpsOk||(a._official&&!a._entryOk)
+  ||(!a._official&&!/^[0-9a-fA-F]{64}$/.test(a.sha256||''))
+  ||a._sig==='invalid'||a._officialBlocked||(a._fresh&&a._fresh!=='ok');
+ /* evidenceURL 只放行 https：javascript:/data: 等一律不渲染成链接 */
+ const evURL=a._mark&&a._mark.item&&String(a._mark.item.evidenceURL||'').startsWith('https://')
+  ?a._mark.item.evidenceURL:'';
  d.innerHTML=`<h2>${esc(a.name)}</h2><p class="meta">${esc(a.author)} · v${esc(a.version)} · 来源：${esc(a._sourceName)}${a._publisher?'（'+esc(a._publisher)+'）':''}</p>
  <p>${esc(a.description)}</p>
  <div class="tags">${badges(a)}${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':''}${(a.permissions||[]).map(p=>`<span class="tag${SENSITIVE.includes(p)?' warn':''}">权限 ${esc(p)}</span>`).join('')}</div>
- ${revoked?`<p class="note">⚠️ 官方标记为已知风险 / 已撤销：${esc(a._mark.item.reason||'')}${a._mark.item.evidenceURL?' <a href="'+esc(a._mark.item.evidenceURL)+'" style="color:#9df0d2">证据</a>':''}。已导入的建议移除。</p>`:''}
+ ${revoked?`<p class="note">⚠️ 官方标记为已知风险 / 已撤销：${esc(a._mark.item.reason||'')}${evURL?' <a href="'+esc(evURL)+'" rel="noopener noreferrer" style="color:#9df0d2">证据</a>':''}。已导入的建议移除。</p>`:''}
  ${a._dupConflict?'<p class="note">⚠️ 同名不同包：多个源有相同 id 但内容哈希不同，导入前请确认来源，星坞不会静默覆盖。</p>':''}
  ${a._keyChanged?'<p class="note">⚠️ 该源签名公钥与你首次订阅时钉扎的不一致，可能换了托管者或目录被篡改。确认无误再导入。</p>':''}
- ${a._officialBlocked?'<p class="note">⛔ 官方目录签名校验失败（无效/公钥不一致/未签名降级），已拦截导入，目录可能被篡改。请稍后刷新或核对官方仓库。</p>':''}
+ ${a._officialBlocked?'<p class="note">⛔ 官方目录校验失败（签名无效/公钥不一致/未签名降级/版本回滚/已过期），已拦截导入，目录可能被篡改。请稍后刷新或核对官方仓库。</p>':''}
+ ${a._official&&!a._entryOk?'<p class="note">⛔ 官方条目缺 sha256 或 size（必填），已拦截导入：没有哈希就无法证明下载到的包与目录登记的一致。</p>':''}
+ ${a._fresh&&a._fresh!=='ok'&&!a._officialBlocked?'<p class="note">⛔ 该目录已过期或版本回滚（serial/expiresAt 校验未过），已拦截导入。</p>':''}
  ${a._official&&a._officialSig==='unsigned-transition'?'<p class="note">⚠️ 官方目录尚未签名（作者密钥保管过渡期）：内容经官方仓库与镜像分发、包哈希仍逐件校验，但尚无签名防篡改证明。</p>':''}
  ${!a._official&&!a._mark?'<p class="note">该源未通过官方审核（未审核不等于危险）；权限与行为请自行判断，敏感权限已标红。</p>':''}
  ${a._mark&&a._mark.level==='reviewed'?'<p class="note">✅ 官方审核推荐（'+esc(a._mark.item.date||'')+'）：经官方核查，审核推荐不等于保证安全。</p>':''}
@@ -287,27 +399,38 @@ function detail(i){
  $('go').onclick=async()=>{
   const b=$('go');b.disabled=true;b.textContent='下载校验中…';
   try{
-   let buf=null,used='';
+   /* 逐个候选地址下载并校验 size+sha256：镜像包哈希不对就换源站，
+      全部不对才拒绝；sha256 为必填（官方与第三方均已在上方拦截缺失），
+      设备无 crypto.subtle 时无法校验，一律拒绝而不是跳过校验放行 */
+   if(!crypto.subtle||!crypto.subtle.digest)throw new Error('nohash');
+   const wantSha=String(a.sha256||'').toLowerCase();
+   let used='',lastErr='download';
    const urls=a._official?[mirrorURL(a.downloadURL),a.downloadURL]:[a.downloadURL];
-   for(const u of urls){
-    try{const r=await fetch(u);if(!r.ok)continue;buf=await r.arrayBuffer();used=u;break;}catch(e){}
-   }
-   if(!buf)throw new Error('download');
-   if(a.size&&buf.byteLength!==a.size)throw new Error('size');
-   if(a.sha256&&crypto.subtle){
+   for(const u of [...new Set(urls)]){
+    let buf=null;
+    try{const r=await fetch(u);if(!r.ok)continue;buf=await r.arrayBuffer();}catch(e){continue;}
+    if(a.size&&buf.byteLength!==a.size){lastErr='size';continue;}
     const h=await crypto.subtle.digest('SHA-256',buf);
     const hex=[...new Uint8Array(h)].map(x=>x.toString(16).padStart(2,'0')).join('');
-    if(hex!==a.sha256.toLowerCase())throw new Error('hash');
+    if(hex!==wantSha){lastErr='hash';continue;}
+    used=u;break;
    }
+   if(!used)throw new Error(lastErr);
    installed[a.id]=a.version;localStorage.setItem('sd-installed',JSON.stringify(installed));
    installedSrc[a.id]={version:a.version,sourceURL:a._sourceURL,sha256:a.sha256||''};
    localStorage.setItem('sd-installed-src',JSON.stringify(installedSrc));
-   const link='stardock://import?url='+encodeURIComponent(used)+'&name='+encodeURIComponent(a.name);
-   if(window.parent!==window)window.parent.postMessage({type:'stardock-catalog-import',url:used,name:a.name,sha256:a.sha256},'*');
+   /* 深链带 sha256+size：原生端重新下载后强制比对，网页这遍校验不算数，
+      防深链被换包/镜像在两次下载之间被投毒 */
+   const link='stardock://import?url='+encodeURIComponent(used)+'&name='+encodeURIComponent(a.name)
+    +'&sha256='+encodeURIComponent(wantSha)
+    +(Number.isSafeInteger(a.size)&&a.size>0?'&size='+a.size:'');
+   if(window.parent!==window)window.parent.postMessage(
+     {type:'stardock-catalog-import',url:used,name:a.name,sha256:wantSha,size:a.size},
+     location.origin&&location.origin!=='null'?location.origin:'*');
    else location.href=link;
    b.textContent='已交给星坞确认导入';setTimeout(()=>{d.close();render();},900);
   }catch(e){b.disabled=false;
-   b.textContent=e.message==='hash'?'哈希校验失败，已拒绝导入':e.message==='size'?'大小校验失败，已拒绝导入':'下载失败，点重试';}
+   b.textContent=e.message==='hash'?'哈希校验失败，已拒绝导入':e.message==='size'?'大小校验失败，已拒绝导入':e.message==='nohash'?'本设备无法校验哈希，已拒绝导入':'下载失败，点重试';}
  };
 }
 function subscribeDialog(){
@@ -331,6 +454,7 @@ function subscribeDialog(){
    const data=await fetchJSON(url);
    if(!data||!Array.isArray(data.apps))throw new Error('shape');
    const sig=await verifySignature(data);
+   const fresh=docFreshness(data,'src:'+url);
    const permCount={};
    data.apps.forEach(a=>(a.permissions||[]).forEach(p=>permCount[p]=(permCount[p]||0)+1));
    const sens=SENSITIVE.filter(p=>permCount[p]).map(p=>p+'×'+permCount[p]).join('、');
@@ -346,8 +470,9 @@ function subscribeDialog(){
       :sig==='invalid'?'⚠️ 目录签名无效，不能订阅'
       :sig==='unsupported'?'目录带签名但本设备不支持验签'
       :'目录未签名（无法确认托管者身份）')
+    +(fresh!=='ok'?'<br>⛔ 目录已过期/版本回滚/新鲜度字段畸形，不能订阅':'')
     +(impersonating?'<br>⚠️ 该源自称官方，但不是官方仓库，将按非官方源处理':'');
-   if(sig!=='invalid'&&!(mark&&mark.level==='revoked')){
+   if(sig!=='invalid'&&fresh==='ok'&&!(mark&&mark.level==='revoked')){
     pending={url,name:data.name||url,publisher:(data.publisher&&data.publisher.name)||'',
              publicKey:(data.signature&&data.signature.publicKey)||null,
              addedAt:new Date().toISOString()};

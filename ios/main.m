@@ -107,6 +107,7 @@
 #import <Intents/Intents.h>
 #import <PhotosUI/PhotosUI.h>
 #import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <signal.h>
@@ -2099,6 +2100,36 @@ static NSString *HSCharsetForFileCached(NSString *path, NSString *mime,
 // .htmlshell package is a ZIP, and its root manifest.json is then
 // recognized after extraction exactly as before), @"html" for
 // HTML-looking content, or nil when neither matches.
+// Streaming SHA-256 of a downloaded file (deep-link catalog imports
+// carry &sha256=; the bytes are re-downloaded natively and must match
+// before anything is imported -- the web page's own check does not
+// count, the package could be swapped between the two downloads).
+static NSString *HSFileSHA256Hex(NSString *path) {
+    NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
+    if (!h) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    @try {
+        for (;;) {
+            @autoreleasepool {
+                NSData *chunk = [h readDataOfLength:1024 * 1024];
+                if (!chunk.length) break;
+                CC_SHA256_Update(&ctx, chunk.bytes, (CC_LONG)chunk.length);
+            }
+        }
+    } @catch (NSException *e) {
+        [h closeFile];
+        return nil;
+    }
+    [h closeFile];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex =
+        [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex appendFormat:@"%02x", digest[i]];
+    return hex;
+}
 static NSString *HSImportSniffedKindAtPath(NSString *path) {
     if (!path.length) return nil;
     NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
@@ -2295,20 +2326,54 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     NSURL *url = task.request.URL;
     NSString *method = task.request.HTTPMethod.uppercaseString ?: @"GET";
     // Host must be this profile's origin; cross-profile reads are refused.
-    if (self.expectedHost.length &&
-        ![url.host.lowercaseString isEqualToString:self.expectedHost.lowercaseString]) {
+    // An explicit port is a different origin (app://host:port), never
+    // the profile origin: the port must be nil.
+    if (url.port != nil ||
+        (self.expectedHost.length &&
+         ![url.host.lowercaseString isEqualToString:self.expectedHost.lowercaseString])) {
         [self respond:task url:url status:403
               headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
                  body:[NSLocalizedString(@"403 已拒绝：跨配置访问", nil) dataUsingEncoding:NSUTF8StringEncoding]];
         return;
     }
+    // CORS / cross-site subresources: only this profile's own local
+    // origin is ever reflected in Access-Control-Allow-Origin. A
+    // non-local Origin, or a cross-site subresource/iframe fetch
+    // (Sec-Fetch), is refused outright so a remote page cannot read
+    // or embed profile files; a cross-site top-level document
+    // navigation (the user opening the site) stays allowed.
+    NSString *requestOrigin =
+        [task.request valueForHTTPHeaderField:@"Origin"];
+    NSString *localOrigin = self.expectedHost.length
+        ? [NSString stringWithFormat:@"app://%@",
+              self.expectedHost.lowercaseString] : nil;
+    BOOL originIsLocal = localOrigin && requestOrigin &&
+        [requestOrigin.lowercaseString isEqualToString:localOrigin];
+    NSString *secFetchSite =
+        [task.request valueForHTTPHeaderField:@"Sec-Fetch-Site"];
+    NSString *secFetchDest =
+        [task.request valueForHTTPHeaderField:@"Sec-Fetch-Dest"];
+    BOOL crossSite = (requestOrigin.length &&
+            ![requestOrigin isEqualToString:@"null"] && !originIsLocal) ||
+        ([secFetchSite isEqualToString:@"cross-site"] &&
+         ![secFetchDest isEqualToString:@"document"]);
+    if (crossSite) {
+        [self respond:task url:url status:403
+              headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
+                 body:[NSLocalizedString(@"403 已拒绝：跨站访问", nil) dataUsingEncoding:NSUTF8StringEncoding]];
+        return;
+    }
     if ([method isEqualToString:@"OPTIONS"]) {
-        [self respond:task url:url status:204 headers:@{
-            @"Access-Control-Allow-Origin": @"*",
-            @"Access-Control-Allow-Methods": @"GET, HEAD, POST, OPTIONS",
-            @"Access-Control-Allow-Headers": @"*",
-            @"Access-Control-Max-Age": @"86400",
-        } body:nil];
+        NSMutableDictionary *cors = [NSMutableDictionary dictionary];
+        if (originIsLocal) {
+            cors[@"Access-Control-Allow-Origin"] = localOrigin;
+            cors[@"Access-Control-Allow-Methods"] =
+                @"GET, HEAD, POST, OPTIONS";
+            cors[@"Access-Control-Allow-Headers"] = @"*";
+            cors[@"Access-Control-Max-Age"] = @"86400";
+            cors[@"Vary"] = @"Origin";
+        }
+        [self respond:task url:url status:204 headers:cors body:nil];
         return;
     }
     NSString *relativePath = url.path ?: @"/";
@@ -2536,9 +2601,12 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
         @"Content-Length": @(length).stringValue,
         @"Accept-Ranges": @"bytes",
         @"ETag": etag,
-        @"Access-Control-Allow-Origin": @"*",
         @"Cache-Control": @"no-cache",
     } mutableCopy];
+    if (originIsLocal) {
+        headers[@"Access-Control-Allow-Origin"] = localOrigin;
+        headers[@"Vary"] = @"Origin";
+    }
     if (modified) {
         static NSDateFormatter *rfc;
         static dispatch_once_t once;
@@ -3036,6 +3104,8 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 // externalURL / deepLinkRemoteURL / deepLinkText is set; all three
 // land on the same confirm-first sheet, never a silent install.
 @property (nonatomic, strong) NSURL *deepLinkRemoteURL; // http(s) download
+@property (nonatomic, copy) NSString *deepLinkSHA256;   // sha256= (optional, enforced)
+@property (nonatomic, strong) NSNumber *deepLinkSize;   // size= (optional, enforced)
 @property (nonatomic, copy) NSString *deepLinkText;     // inline HTML
 @property (nonatomic, copy) NSString *deepLinkName;     // name= suggestion
 @end
@@ -4586,7 +4656,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSData *_lastSavedProfilesData;
     NSMutableSet<NSString *> *_sdSessionApproved; // profile|origin|perm keys
     NSMutableDictionary<NSString *, NSDictionary *> *_sdOnceGrants;
-    NSMutableDictionary<NSNumber *, NSDictionary *> *_sdReplyContexts;
+    NSMutableDictionary<NSString *, NSDictionary *> *_sdReplyContexts; // "generation:id" keys
     NSUInteger _bridgeGeneration; // bumps on main-frame navigation
     NSHashTable<WKWebView *> *_popupWebViews; // weak: popup identity
     __weak WKWebView *_catalogWebView; // catalog identity
@@ -5887,6 +5957,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 - (BOOL)isLocalProfileURL:(NSURL *)url {
     if (self.guideShowing || !url) return NO;
     return [url.scheme.lowercaseString isEqualToString:@"app"] &&
+        url.port == nil &&
         [url.host.lowercaseString isEqualToString:
             [self hostForProfileID:self.currentProfileID]];
 }
@@ -6029,21 +6100,68 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     }
     [self presentAlertQueued:alert onCancel:^{ finish(-1); }];
 }
+// Register one StarDock reply context under the key
+// "generation:pageID" and return an opaque native ID encoding
+// (generation << 32 | pageID) for every downstream async closure
+// to carry. A second request reusing the same page ID in the same
+// generation is rejected (nil) instead of overwriting the first
+// request's context, and a reply minted in an older generation
+// can never be mistaken for a same-ID request in the new document.
+- (NSNumber *)registerSdReplyPageID:(NSNumber *)pageID {
+    if (![pageID isKindOfClass:NSNumber.class]) return nil;
+    long long pid = pageID.longLongValue;
+    if (pid <= 0 || pid > 0x7fffffff ||
+        pageID.doubleValue != (double)pid ||
+        _bridgeGeneration > 0x7fffffff)
+        return nil;
+    if (!_sdReplyContexts)
+        _sdReplyContexts = [NSMutableDictionary dictionary];
+    if (_sdReplyContexts.count > 256) {
+        // Prune dead generations only; never wipe live contexts
+        // (a wiped context must not turn into an unbound reply).
+        NSString *livePrefix = [NSString stringWithFormat:@"%lu:",
+            (unsigned long)_bridgeGeneration];
+        for (NSString *key in [_sdReplyContexts.allKeys copy])
+            if (![key hasPrefix:livePrefix])
+                [_sdReplyContexts removeObjectForKey:key];
+        if (_sdReplyContexts.count > 256) return nil;
+    }
+    NSString *key = [NSString stringWithFormat:@"%lu:%lld",
+        (unsigned long)_bridgeGeneration, pid];
+    if (_sdReplyContexts[key]) return nil; // reject overwrite
+    _sdReplyContexts[key] = @{
+        @"profileID": self.currentProfileID ?: @"?",
+        @"generation": @(_bridgeGeneration),
+        @"pageID": @(pid),
+    };
+    return @(((unsigned long long)_bridgeGeneration << 32) |
+             (unsigned long long)pid);
+}
 - (void)replyStarDockID:(NSNumber *)sdID ok:(BOOL)ok {
     [self replyStarDockID:sdID result:ok ? @YES : @NO];
 }
 - (void)replyStarDockID:(NSNumber *)sdID result:(id)result {
     if (![sdID isKindOfClass:NSNumber.class]) return;
+    unsigned long long raw = sdID.unsignedLongLongValue;
+    if (raw == 0 || sdID.doubleValue != (double)raw) return;
+    NSUInteger generation = (NSUInteger)(raw >> 32);
+    long long pageID = (long long)(raw & 0xffffffffULL);
+    if (pageID <= 0 || pageID > 0x7fffffff) return;
     // Replies (picker file data, secure-store values, clipboard)
     // only ever evaluate into the same profile document that asked:
     // a navigation to a remote page or another profile drops them,
-    // even if that page defines its own window.__sdDone.
-    NSDictionary *context = _sdReplyContexts[sdID];
-    [_sdReplyContexts removeObjectForKey:sdID];
-    if (context &&
-        (![context[@"profileID"] isEqualToString:self.currentProfileID] ||
-         [context[@"generation"] unsignedIntegerValue] !=
-             _bridgeGeneration))
+    // even if that page defines its own window.__sdDone. An
+    // unregistered ID has no context and is dropped, never
+    // delivered unbound into the current page.
+    NSString *key = [NSString stringWithFormat:@"%lu:%lld",
+        (unsigned long)generation, pageID];
+    NSDictionary *context = _sdReplyContexts[key];
+    [_sdReplyContexts removeObjectForKey:key];
+    if (!context ||
+        ![context[@"profileID"] isEqualToString:self.currentProfileID] ||
+        [context[@"generation"] unsignedIntegerValue] !=
+            _bridgeGeneration ||
+        generation != _bridgeGeneration)
         return;
     if (![self isLocalProfileURL:self.webView.URL]) return;
     NSData *json = [NSJSONSerialization
@@ -6055,7 +6173,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         : @"[false]";
     NSString *js = [NSString stringWithFormat:
         @"if(window.__sdDone)window.__sdDone(%lld,%@[0]);",
-        sdID.longLongValue, jsonString];
+        pageID, jsonString];
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 - (void)pushStarDockPermissions {
@@ -10581,21 +10699,75 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             if (ok && !job.cancelled && fullBackupManifest) {
                 NSString *backupWWW = [staging
                     stringByAppendingPathComponent:@"www"];
-                NSString *backupEntry = HSStringValue(
-                    fullBackupManifest[@"profile"][@"entry"], 512);
+                // 备份 entry 与 .stardock 包 entry 同口径校验：
+                // 复用 HSPackageSafeRelativePath 拒绝对路径/.. /
+                // 反斜杠，再 realpath containment 兜住 www 内
+                // 符号链接指向包外。旧实现原样拼路径，entry=
+                // ../../x 可把包外文件读进站点并存为入口。
+                NSDictionary *backupProfile =
+                    [fullBackupManifest[@"profile"]
+                        isKindOfClass:NSDictionary.class]
+                        ? fullBackupManifest[@"profile"] : nil;
+                id rawBackupEntry = backupProfile[@"entry"];
+                NSString *backupEntry =
+                    HSPackageSafeRelativePath(rawBackupEntry);
+                BOOL backupEntryUnsafe =
+                    rawBackupEntry != nil &&
+                    ![rawBackupEntry isKindOfClass:NSNull.class] &&
+                    !backupEntry.length &&
+                    (![rawBackupEntry isKindOfClass:NSString.class] ||
+                     [(NSString *)rawBackupEntry
+                         stringByTrimmingCharactersInSet:
+                             NSCharacterSet
+                                 .whitespaceAndNewlineCharacterSet]
+                         .length > 0);
                 if (!backupEntry.length) backupEntry = @"index.html";
-                if ([fm fileExistsAtPath:[backupWWW
-                        stringByAppendingPathComponent:backupEntry]]) {
+                NSString *backupEntryPath = [backupWWW
+                    stringByAppendingPathComponent:backupEntry];
+                char wwwReal[PATH_MAX] = {0};
+                char entryReal[PATH_MAX] = {0};
+                BOOL entryContained =
+                    realpath(backupWWW.fileSystemRepresentation,
+                             wwwReal) != NULL &&
+                    realpath(backupEntryPath.fileSystemRepresentation,
+                             entryReal) != NULL &&
+                    strncmp(entryReal, wwwReal, strlen(wwwReal)) == 0 &&
+                    entryReal[strlen(wwwReal)] == '/';
+                struct stat entryStat;
+                BOOL entryIsRegularFile = entryContained &&
+                    stat(entryReal, &entryStat) == 0 &&
+                    S_ISREG(entryStat.st_mode);
+                if (backupEntryUnsafe) {
+                    ok = NO;
+                    error = ShellError(NSLocalizedString(@"完整备份包的入口页路径不安全，已取消导入，原内容未动。", nil));
+                } else if (entryIsRegularFile) {
                     siteRoot = backupWWW;
                     entryRel = backupEntry;
                     if (![backupEntry.lastPathComponent
-                            isEqualToString:@"index.html"] &&
-                        ![fm fileExistsAtPath:[backupWWW
-                            stringByAppendingPathComponent:@"index.html"]]) {
-                        [fm copyItemAtPath:[backupWWW
-                                stringByAppendingPathComponent:backupEntry]
-                            toPath:[backupWWW stringByAppendingPathComponent:
-                                @"index.html"] error:nil];
+                            isEqualToString:@"index.html"]) {
+                        NSString *indexPath = [backupWWW
+                            stringByAppendingPathComponent:@"index.html"];
+                        struct stat indexStat;
+                        BOOL indexExists =
+                            lstat(indexPath.fileSystemRepresentation,
+                                  &indexStat) == 0;
+                        if (indexExists && S_ISLNK(indexStat.st_mode)) {
+                            // 悬空/外指链接占位：先摘掉再拷贝，
+                            // 绝不 copy 穿过链接写到包外。
+                            [fm removeItemAtPath:indexPath error:nil];
+                            indexExists = NO;
+                        }
+                        if (!indexExists &&
+                            ![fm copyItemAtPath:
+                                    [NSString stringWithUTF8String:
+                                                  entryReal]
+                                         toPath:indexPath
+                                          error:&error]) {
+                            ok = NO;
+                            siteRoot = nil;
+                            if (!error) error = ShellError(
+                                NSLocalizedString(@"完整备份包入口文件拷贝失败，已取消导入，原内容未动。", nil));
+                        }
                     }
                 } else {
                     ok = NO;
@@ -11051,6 +11223,34 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                     completion(NO, nil, ShellError(NSLocalizedString(@"下载文件超过 512MB 上限，已取消导入。", nil)));
                 });
                 return;
+            }
+            // Deep-link integrity pins (catalog/share &sha256=&size=):
+            // the natively re-downloaded bytes must match exactly, or
+            // nothing is imported. Checked here, before the temp file
+            // is handed to the import engine.
+            NSNumber *expectedSize = options[@"expectedSize"];
+            if ([expectedSize isKindOfClass:NSNumber.class] &&
+                downloadedSize != expectedSize.unsignedLongLongValue) {
+                HSLog(NSLocalizedString(@"深链导入大小校验失败 期望=%@ 实际=%llu", nil),
+                      expectedSize, downloadedSize);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, nil, ShellError(NSLocalizedString(@"下载文件大小与深链登记不一致，已取消导入。包可能被换过，请从星坞精选重新导入。", nil)));
+                });
+                return;
+            }
+            NSString *expectedSHA256 = options[@"expectedSHA256"];
+            if ([expectedSHA256 isKindOfClass:NSString.class] &&
+                expectedSHA256.length) {
+                NSString *gotSHA256 = HSFileSHA256Hex(location.path);
+                if (![gotSHA256 isEqualToString:
+                        expectedSHA256.lowercaseString]) {
+                    HSLog(NSLocalizedString(@"深链导入 SHA256 校验失败", nil));
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        completion(NO, nil, ShellError(NSLocalizedString(@"SHA256 校验失败，已取消导入。下载到的包与深链登记不一致，可能被换过，请从星坞精选重新导入。", nil)));
+                    });
+                    return;
+                }
+                HSLog(NSLocalizedString(@"深链导入 SHA256 校验通过", nil));
             }
             // Suggested filenames are server-controlled: strip any
             // path components, cap the length, whitelist the type.
@@ -12199,6 +12399,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     return [self isBridgeIdentityValidForWebView:webView
                                            frame:frame mainFrame:YES] &&
         [origin.protocol.lowercaseString isEqualToString:@"app"] &&
+        origin.port == 0 &&
         [origin.host.lowercaseString isEqualToString:
             [self hostForProfileID:self.currentProfileID]];
 }
@@ -12757,8 +12958,13 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 [action isEqualToString:@"sdShare"]) && mainFrame) {
         // navigator.share polyfill + StarDock.share: system sheet,
         // 1s throttle, never stacked over a presented sheet.
-        NSNumber *sdID = [body[@"id"] isKindOfClass:NSNumber.class]
+        NSNumber *pageID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
+        NSNumber *sdID = nil;
+        if (pageID) {
+            sdID = [self registerSdReplyPageID:pageID];
+            if (!sdID) return; // duplicate ID: reject, never overwrite
+        }
         if (now - _lastShareTime < 1.0 || self.presentedViewController) {
             [self replyStarDockID:sdID ok:NO];
             return;
@@ -12968,14 +13174,28 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             offset += ms / 1000.0;
         }
     } else if ([action isEqualToString:@"sdKeepAwake"] && mainFrame) {
+        // Apply first (releasing keepAwake must never be blocked
+        // by reply bookkeeping), then register+reply if the
+        // page sent an id — a raw pageID has no reply context
+        // and would be dropped (or consume another request's).
         _sdKeepAwake = HSBoolValue(body[@"on"], NO);
         [self applyIdleTimerState];
-        [self replyStarDockID:body[@"id"] ok:YES];
+        NSNumber *pageID = [body[@"id"]
+            isKindOfClass:NSNumber.class] ? body[@"id"] : nil;
+        if (pageID) {
+            NSNumber *sdID = [self registerSdReplyPageID:pageID];
+            if (sdID) [self replyStarDockID:sdID ok:YES];
+        }
     } else if ([action isEqualToString:@"sdOpenExternal"] && mainFrame) {
         // http/https only, 1s throttle, system confirm shows the
         // full target before Safari opens (no silent yank-out).
-        NSNumber *sdID = [body[@"id"] isKindOfClass:NSNumber.class]
+        NSNumber *pageID = [body[@"id"] isKindOfClass:NSNumber.class]
             ? body[@"id"] : nil;
+        NSNumber *sdID = nil;
+        if (pageID) {
+            sdID = [self registerSdReplyPageID:pageID];
+            if (!sdID) return; // duplicate ID: reject, never overwrite
+        }
         if (now - _sdLastOpenExternal < 1.0) {
             [self replyStarDockID:sdID ok:NO];
             return;
@@ -13603,17 +13823,16 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     // Identity was verified by the script-message handler
     // (profile + app:// origin + main frame + main web view).
     NSString *sdAction = HSStringValue(body[@"sdAction"], 64);
-    NSNumber *sdID = [body[@"id"] isKindOfClass:NSNumber.class]
+    NSNumber *pageID = [body[@"id"] isKindOfClass:NSNumber.class]
         ? body[@"id"] : nil;
-    if (!sdAction || !sdID) return;
-    if (!_sdReplyContexts)
-        _sdReplyContexts = [NSMutableDictionary dictionary];
-    if (_sdReplyContexts.count > 256)
-        [_sdReplyContexts removeAllObjects];
-    _sdReplyContexts[sdID] = @{
-        @"profileID": self.currentProfileID ?: @"?",
-        @"generation": @(_bridgeGeneration),
-    };
+    if (!sdAction || !pageID) return;
+    // Duplicate page ID in this generation: reject the new call
+    // outright; the in-flight request keeps its reply context.
+    NSNumber *sdID = [self registerSdReplyPageID:pageID];
+    if (!sdID) return;
+    NSMutableDictionary *augmented = [body mutableCopy];
+    augmented[@"id"] = sdID; // generation-bound native ID
+    body = augmented;
     NSString *perm = [self sdActionPerm:sdAction];
     if (perm) {
         // Native tier enforcement at the use itself: a direct
@@ -15068,6 +15287,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 //   stardock://import?text=<HTML code or an http(s) link>
 //   stardock://import?html=<HTML code>        (alias of text=)
 //   ...&name=<suggested new-profile name>     (optional, import only)
+//   ...&sha256=<64 hex>&size=<bytes>          (optional; when present
+//     the re-downloaded bytes must match exactly or import is refused.
+//     Catalog/share pages always send both for official picks.)
 //   stardock://join?host=<ip>&port=<n>&code=<4 digits>&room=<name>
 // A deep link can never name a local file path: files arrive via
 // 打开方式 / share sheet (document types), not via URL parameters.
@@ -15125,6 +15347,42 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             NSCharacterSet.whitespaceAndNewlineCharacterSet];
     name = HSSanitizedDisplayString(name, 40);
     importVC.deepLinkName = name.length ? name : nil;
+    // sha256=/size= are integrity pins, never decoration: a malformed
+    // pin refuses the whole link instead of being silently dropped
+    // (dropping it would downgrade a pinned import to an unpinned one).
+    NSString *shaParam = [params[@"sha256"]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    if (shaParam.length) {
+        NSCharacterSet *hexSet = [NSCharacterSet
+            characterSetWithCharactersInString:@"0123456789abcdef"];
+        BOOL shaOK = shaParam.length == 64 &&
+            [shaParam rangeOfCharacterFromSet:hexSet.invertedSet].location ==
+                NSNotFound;
+        if (!shaOK) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                message:NSLocalizedString(@"stardock://import 的 sha256= 必须是 64 位十六进制哈希。链接可能被改过，已拒绝导入。", nil)];
+            return YES;
+        }
+        importVC.deepLinkSHA256 = shaParam;
+    }
+    NSString *sizeParam = [params[@"size"]
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (sizeParam.length) {
+        NSCharacterSet *digitSet =
+            NSCharacterSet.decimalDigitCharacterSet;
+        long long sizeValue = sizeParam.longLongValue;
+        BOOL sizeOK = [sizeParam rangeOfCharacterFromSet:
+                           digitSet.invertedSet].location == NSNotFound &&
+            sizeValue > 0 && sizeValue <= 512LL * 1024 * 1024;
+        if (!sizeOK) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                message:NSLocalizedString(@"stardock://import 的 size= 必须是正整数字节数。链接可能被改过，已拒绝导入。", nil)];
+            return YES;
+        }
+        importVC.deepLinkSize = @(sizeValue);
+    }
     NSString *urlParam = [params[@"url"]
         stringByTrimmingCharactersInSet:
             NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -15142,6 +15400,14 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             return YES;
         }
         if ([HSDevPushManager isLANHost:remote.host]) {
+            if (importVC.deepLinkSHA256 || importVC.deepLinkSize) {
+                // DevPush has its own manifest hash; a catalog pin on a
+                // LAN link would be silently ignored there, so refuse
+                // instead of pretending it was enforced.
+                [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                    message:NSLocalizedString(@"带 sha256= 的深链只接受公网 https 下载链接，不接受局域网链接。已拒绝导入。", nil)];
+                return YES;
+            }
             // Desktop QR one-time link (also the cold-start scan
             // path): confirm source, 200MB streaming cap, import.
             [self handleDevPushImportURL:url];
@@ -15170,6 +15436,10 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         } else if (![trimmed containsString:@"<"]) {
             [self showAlertWithTitle:NSLocalizedString(@"深链内容看不懂", nil)
                 message:NSLocalizedString(@"text= 里既不是 http/https 链接，也不像 HTML 代码。请检查深链，或在星坞里点导入手动粘贴。", nil)];
+            return YES;
+        } else if (importVC.deepLinkSHA256 || importVC.deepLinkSize) {
+            [self showAlertWithTitle:NSLocalizedString(@"深链链接无效", nil)
+                message:NSLocalizedString(@"带 sha256= 的深链必须用 url= 下载链接，不能用 text= 内嵌代码。已拒绝导入。", nil)];
             return YES;
         } else {
             importVC.deepLinkText = trimmed;
@@ -16401,7 +16671,9 @@ static UILabel *HSSectionTitle(NSString *title) {
                 ? self.deepLinkRemoteURL.lastPathComponent
                 : self.deepLinkRemoteURL.host;
             sourceDetail = [NSString stringWithFormat:
-                NSLocalizedString(@"来自深链：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装", nil),
+                self.deepLinkSHA256
+                    ? NSLocalizedString(@"来自深链：%@ · 点确认后下载并强制校验 SHA256，哈希不对拒绝导入；.stardock 包会先弹权限确认", nil)
+                    : NSLocalizedString(@"来自深链：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装", nil),
                 self.deepLinkRemoteURL.host ?: @""];
         } else {
             sourceTitle = NSLocalizedString(@"深链里的 HTML 代码", nil);
@@ -16980,7 +17252,17 @@ static UILabel *HSSectionTitle(NSString *title) {
     HSLog(NSLocalizedString(@"开始链接导入 %@", nil), url.absoluteString ?: NSLocalizedString(@"(无)", nil));
     [self beginProgressWithTitle:NSLocalizedString(@"正在下载并导入…", nil)];
     ImportJob *job = [self makeJob];
-    [self.shell downloadAndImportURL:url options:[self importOptions]
+    NSMutableDictionary *options = [[self importOptions] mutableCopy];
+    // Deep-link integrity pins ride along only for the deep-link URL
+    // itself (paste/clipboard imports on this sheet carry no pin).
+    if (self.deepLinkRemoteURL &&
+        [url isEqual:self.deepLinkRemoteURL]) {
+        if (self.deepLinkSHA256)
+            options[@"expectedSHA256"] = self.deepLinkSHA256;
+        if (self.deepLinkSize)
+            options[@"expectedSize"] = self.deepLinkSize;
+    }
+    [self.shell downloadAndImportURL:url options:options
                                  job:job presenter:self
                           completion:^(BOOL ok, NSDictionary *report, NSError *error) {
         [self finishImportOk:ok report:report error:error];

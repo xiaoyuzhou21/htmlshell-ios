@@ -1824,7 +1824,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     // merely claimed fingerprint would re-open impersonation.
     // Legacy unverified peers are admitted once, never trusted.
     conn.registerTrustAfterProof =
-        trust && HSLANBoolValue(pend[@"verified"]);
+        trust && HSLANBoolValue(pend[@"proofRequired"]);
     [_codeFailures removeObjectForKey:conn.remoteAddress ?: @""];
     conn.approvedJoin = YES;
     conn.trust = @"approve";
@@ -2234,7 +2234,8 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
     [self purgeExpiredSeats];
     NSMutableArray *peers = [NSMutableArray arrayWithObject:@{
         @"id": self.selfID, @"name": self.selfName, @"host": @YES,
-        @"role": @"player"}];
+        @"role": @"player", @"proofRequired": @NO,
+        @"proofBound": @NO}];
     NSMutableSet *present = [NSMutableSet setWithObject:self.selfID];
     for (HSLANConnection *conn in _clients) {
         if (conn.authed && conn.peerID &&
@@ -2251,7 +2252,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                                 @"role": conn.role ?: @"player",
                                 @"trust": conn.trust ?: @"code",
                                 @"fingerprint": conn.fingerprint ?: @"",
-                                @"verified": @(conn.proofRequired),
+                                @"proofRequired": @(conn.proofRequired),
                         @"proofBound": @(conn.proofRequired)}];
         }
     }
@@ -2265,6 +2266,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             @"name": _seats[pid][@"name"] ?: @"",
             @"host": @NO, @"away": @YES,
             @"role": _seats[pid][@"role"] ?: @"player",
+            @"proofRequired": @NO, @"proofBound": @NO,
         } mutableCopy];
         if (_seats[pid][@"fingerprint"])
             away[@"fingerprint"] = _seats[pid][@"fingerprint"];
@@ -3319,8 +3321,14 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         if ([item[@"fingerprint"] isKindOfClass:NSString.class])
             peer[@"fingerprint"] =
                 HSLANSanitized(item[@"fingerprint"], 64);
-        if (HSLANBoolValue(item[@"verified"]))
-            peer[@"verified"] = @YES;
+        // proofRequired is the current name and wins when
+        // present; legacy hosts sent the same value as
+        // "verified"/"proofBound". Always emit the field
+        // (false included), matching Android/desktop.
+        peer[@"proofRequired"] = @(item[@"proofRequired"]
+            ? HSLANBoolValue(item[@"proofRequired"])
+            : (HSLANBoolValue(item[@"proofBound"]) ||
+               HSLANBoolValue(item[@"verified"])));
         if (peers.count >= (NSUInteger)kLANMaxRoomMembers +
                 kLANMaxSpectators) break;
     }
@@ -3780,6 +3788,15 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         seat = [NSMutableDictionary dictionary];
         _seats[pid] = seat;
     }
+    // Replay floor: room seq at first admission, preserved
+    // only across a token-verified resume of this seat. A
+    // fresh/reclaimed seat starts at the current seq, so a
+    // later resume can never replay history from before this
+    // member first joined (mirrors Android replayFromSeq).
+    uint64_t joinSeq = (tokenOK &&
+            [seat[@"joinSeq"] isKindOfClass:NSNumber.class])
+        ? [seat[@"joinSeq"] unsignedLongLongValue] : _hostSeq;
+    seat[@"joinSeq"] = @(joinSeq);
     // Resume tokens rotate on every admission: a captured token
     // dies the moment the real member rejoins.
     seat[@"token"] = pending[@"reservedToken"];
@@ -3809,18 +3826,21 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
         HSLANBoolValue(pending[@"hasLastSeq"])) {
         uint64_t lastSeq =
             [pending[@"lastSeq"] unsignedLongLongValue];
+        // Never replay at or below the seat's first-join seq,
+        // however small a lastSeq the resuming peer claims.
+        uint64_t floor = MAX(lastSeq, joinSeq);
         uint64_t oldest = _replayLog.count
             ? [_replayLog.firstObject[@"seq"] unsignedLongLongValue]
             : _hostSeq + 1;
         if (lastSeq > _hostSeq ||
-            (lastSeq < _hostSeq && oldest > lastSeq + 1)) {
+            (floor < _hostSeq && oldest > floor + 1)) {
             needSnapshot = YES;
             [conn enqueueDictionary:@{
                 @"t": @"need_snapshot", @"seq": @(_hostSeq)}];
         } else {
             for (NSDictionary *entry in [_replayLog copy]) {
                 NSDictionary *logged = entry[@"packet"];
-                if ([entry[@"seq"] unsignedLongLongValue] <= lastSeq)
+                if ([entry[@"seq"] unsignedLongLongValue] <= floor)
                     continue;
                 NSString *loggedTo = logged[@"to"];
                 if (loggedTo.length &&
@@ -4003,11 +4023,25 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             return;
         }
         if (!tokenOK && !conn.approvedJoin) {
-            NSString *code0 = [packet[@"code"]
-                isKindOfClass:NSString.class] ? packet[@"code"] : @"";
-            BOOL codeOK = HSLANConstantTimeEqual(
-                code0, self.pairingCode ?: @"");
-            BOOL approveReq = !codeOK &&
+            // A presented code is always judged as a code: a
+            // non-empty wrong code records a pairing-code
+            // failure and is refused, even with approve=true
+            // (and even for a trusted fingerprint) — otherwise
+            // the approve flag turns code guessing into an
+            // uncounted oracle. Only a code-less hello may take
+            // the approve path. Mirrors desktop/Android.
+            id codeValue = packet[@"code"];
+            if (codeValue && codeValue != NSNull.null &&
+                ![codeValue isKindOfClass:NSString.class]) {
+                [self rejectClient:conn reason:@"bad_hello"];
+                return;
+            }
+            NSString *code0 = [codeValue
+                isKindOfClass:NSString.class] ? codeValue : @"";
+            BOOL hasCode = code0.length > 0;
+            BOOL codeOK = hasCode && self.pairingCode.length &&
+                HSLANConstantTimeEqual(code0, self.pairingCode);
+            BOOL approveReq = !hasCode &&
                 HSLANBoolValue(packet[@"approve"]) &&
                 [caps containsObject:@"approve"];
             // The cooldown binds every credential-less path:
@@ -4017,6 +4051,11 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
             // and are handled above/outside this branch.)
             if ([self codeCooldownActiveForIP:conn.remoteAddress]) {
                 [self rejectClient:conn reason:@"rate_limited"];
+                return;
+            }
+            if (hasCode && !codeOK) {
+                [self recordCodeFailureForIP:conn.remoteAddress];
+                [self rejectClient:conn reason:@"bad_code"];
                 return;
             }
             if (approveReq) {
@@ -4035,18 +4074,32 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                     if (!_pendingApprovals)
                         _pendingApprovals =
                             [NSMutableDictionary dictionary];
-                    // One pending request per source IP and per
-                    // device, plus the global cap: prompt-spam
-                    // cannot fill the host's approval queue.
+                    // One pending request per source IP, per
+                    // device and per peerId, plus the global
+                    // cap: prompt-spam cannot fill the host's
+                    // approval queue, and a claimant who merely
+                    // copies a peerId cannot stack a second
+                    // prompt for the same id (mirrors
+                    // desktop/Android approval_pending).
                     BOOL duplicate = NO;
+                    BOOL duplicatePeer = NO;
                     for (NSDictionary *pend in
                          _pendingApprovals.allValues) {
                         HSLANConnection *other = pend[@"conn"];
+                        if ([other.peerID isEqualToString:pid])
+                            duplicatePeer = YES;
                         if ([other.remoteAddress
                                 isEqualToString:conn.remoteAddress] ||
                             [pend[@"fingerprint"]
                                 isEqualToString:conn.fingerprint])
                             duplicate = YES;
+                    }
+                    if (duplicatePeer) {
+                        [self recordCodeFailureForIP:
+                            conn.remoteAddress];
+                        [self rejectClient:conn
+                                    reason:@"approval_pending"];
+                        return;
                     }
                     if (duplicate ||
                         _pendingApprovals.count >=
@@ -4064,7 +4117,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                         @"fingerprint": conn.fingerprint,
                         @"legacyFingerprint":
                             conn.legacyFingerprint,
-                        @"verified": @(conn.proofRequired),
+                        @"proofRequired": @(conn.proofRequired),
                         @"proofBound": @(conn.proofRequired)};
                     conn.approvalPending = YES;
                     [conn enqueueDictionary:@{
@@ -4076,7 +4129,7 @@ static BOOL HSLANIsPrivateIPv6(const struct in6_addr *addr) {
                         @"id": pid, @"name": name,
                         @"role": requestedRole,
                         @"fingerprint": conn.fingerprint,
-                        @"verified": @(conn.proofRequired),
+                        @"proofRequired": @(conn.proofRequired),
                         @"proofBound": @(conn.proofRequired)}];
                     __weak typeof(self) weakSelf = self;
                     dispatch_after(dispatch_time(

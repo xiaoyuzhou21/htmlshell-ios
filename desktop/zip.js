@@ -112,30 +112,73 @@ function extractEntry(buf, entry) {
   const raw = buf.subarray(dataStart, dataEnd);
   let out;
   if (entry.method === 0) out = Buffer.from(raw);
-  else if (entry.method === 8) out = zlib.inflateRawSync(raw, { maxOutputLength: LIMITS.maxFileBytes });
+  else if (entry.method === 8) out = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, Math.min(LIMITS.maxFileBytes, entry.size)) });
   else throw new Error('不支持的 ZIP 压缩方法 ' + entry.method + '（仅 store/deflate）：' + entry.name);
   if (out.length !== entry.size) throw new Error('ZIP 解压大小不符：' + entry.name);
   if (crc32(out) !== entry.crc) throw new Error('ZIP CRC 校验失败：' + entry.name);
   return out;
 }
 
-/** 全量校验条目清单并生成落盘计划（穿越/符号链接/加密条目/限额）。 */
+/* 碰撞键：NFC + 小写。macOS/Windows 文件系统大小写不敏感且可能做
+ * Unicode 规范化，'A.txt'/'a.txt'、NFC/NFD 同名在落盘时会互相覆盖，
+ * 后写条目静默顶掉先写条目（内容不确定），整包拒绝。 */
+function collisionKey(rel) {
+  return rel.normalize('NFC').toLowerCase();
+}
+
+/** 全量校验条目清单并生成落盘计划（穿越/符号链接/加密条目/限额/
+ * 重复与 NFC·小写碰撞/文件-目录同名冲突）。 */
 function planExtraction(entries) {
   const plan = [];
   let totalBytes = 0;
+  const fileKeys = new Map(); // collisionKey -> rel（文件）
+  const dirKeys = new Map();  // collisionKey -> rel（显式目录条目 + 隐式父级）
+  const claimDirs = (rel, isSelfDir) => {
+    const parts = rel.split('/');
+    const upto = isSelfDir ? parts.length : parts.length - 1;
+    for (let i = 1; i <= upto; i++) {
+      const dirRel = parts.slice(0, i).join('/');
+      const key = collisionKey(dirRel);
+      if (fileKeys.has(key)) {
+        throw new Error('ZIP 路径冲突（文件与目录同名），已拒绝：' + rel);
+      }
+      const prev = dirKeys.get(key);
+      if (prev !== undefined && prev !== dirRel) {
+        throw new Error('ZIP 含大小写/Unicode 规范化碰撞的目录，已拒绝：' +
+          prev + ' 与 ' + dirRel);
+      }
+      dirKeys.set(key, dirRel);
+    }
+  };
   for (const e of entries) {
     if (e.flags & 0x1) throw new Error('ZIP 含加密条目，无法导入：' + e.name);
     // Unix 符号链接：externalAttrs 高 16 位为 mode，文件类型 0o120000
     const mode = (e.externalAttrs >>> 16) & 0xffff;
     if ((mode & 0o170000) === 0o120000) throw new Error('ZIP 含符号链接条目，已拒绝：' + e.name);
+    if ((mode & 0o170000) !== 0 && (mode & 0o170000) !== 0o100000 &&
+        (mode & 0o170000) !== 0o040000) {
+      throw new Error('ZIP 含特殊文件条目，已拒绝：' + e.name);
+    }
     if (e.isDir) {
-      if (sanitizeEntryPath(e.name) === null && e.name.replace(/[/\\]/g, '') !== '') {
+      const dirRel = sanitizeEntryPath(e.name);
+      if (dirRel === null && e.name.replace(/[/\\]/g, '') !== '') {
         throw new Error('ZIP 含非法目录路径，已拒绝：' + e.name);
       }
+      if (dirRel !== null) claimDirs(dirRel, true);
       continue;
     }
     const rel = sanitizeEntryPath(e.name);
     if (rel === null) throw new Error('ZIP 含路径穿越/非法路径条目，已拒绝：' + e.name);
+    const key = collisionKey(rel);
+    if (fileKeys.has(key)) {
+      throw new Error('ZIP 含重复/大小写·Unicode 规范化碰撞条目，已拒绝：' +
+        fileKeys.get(key) + ' 与 ' + rel);
+    }
+    if (dirKeys.has(key)) {
+      throw new Error('ZIP 路径冲突（文件与目录同名），已拒绝：' + rel);
+    }
+    claimDirs(rel, false);
+    fileKeys.set(key, rel);
     if (e.size > LIMITS.maxFileBytes) throw new Error('ZIP 单文件过大：' + e.name);
     totalBytes += e.size;
     if (totalBytes > LIMITS.maxTotalBytes) throw new Error('ZIP 解压总量过大（>' + (LIMITS.maxTotalBytes / 1048576) + 'MB）');
@@ -143,17 +186,75 @@ function planExtraction(entries) {
   }
   return { plan, totalBytes };
 }
+
+/* 落盘前全量预检 + 逐级建目录：dest 内预置的符号链接父级会把写入
+ * 带出 destRoot（词法 containment 拦不住），预置的末级文件/链接/
+ * 硬链接会被覆盖截断。预检先于任何写入；末级用 wx（O_EXCL）创建，
+ * 已存在即失败，绝不跟随链接、绝不截断硬链接指向的外部文件。 */
+function checkParentComponents(destRoot, rel) {
+  const parts = rel.split('/').slice(0, -1);
+  let cur = destRoot;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    let st;
+    try { st = fs.lstatSync(cur); } catch (err) {
+      if (err.code === 'ENOENT') return; // 更深层级必然也不存在
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('ZIP 解压路径父级是符号链接/非目录，已拒绝：' + rel);
+    }
+  }
+}
+function ensureParentDirs(destRoot, rel) {
+  const parts = rel.split('/').slice(0, -1);
+  let cur = destRoot;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    try {
+      fs.mkdirSync(cur);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+    const st = fs.lstatSync(cur);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('ZIP 解压路径父级是符号链接/非目录，已拒绝：' + rel);
+    }
+  }
+}
 function writePlan(plan, destDir, readEntry) {
   const destRoot = path.resolve(destDir);
-  const files = [];
+  // 预检：任一末级已存在（文件/链接/硬链接/目录）或父级异常，
+  // 在写任何文件之前整包拒绝，不留半成品。
   for (const { entry, rel } of plan) {
     const target = path.resolve(destRoot, ...rel.split('/'));
     if (target !== destRoot && !target.startsWith(destRoot + path.sep)) {
       throw new Error('ZIP 路径穿越已拦截：' + entry.name);
     }
+    checkParentComponents(destRoot, rel);
+    let exists = true;
+    try { fs.lstatSync(target); } catch (err) {
+      if (err.code === 'ENOENT') exists = false; else throw err;
+    }
+    if (exists) {
+      throw new Error('ZIP 解压目标已存在，拒绝覆盖：' + rel);
+    }
+  }
+  let rootStat = null;
+  try { rootStat = fs.lstatSync(destRoot); } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+    throw new Error('ZIP 解压目标是符号链接/非目录，已拒绝');
+  }
+  fs.mkdirSync(destRoot, { recursive: true });
+  const files = [];
+  for (const { entry, rel } of plan) {
+    const target = path.resolve(destRoot, ...rel.split('/'));
     const data = readEntry(entry);
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(target, data);
+    ensureParentDirs(destRoot, rel);
+    // wx = O_CREAT|O_EXCL：预检后被换入的链接/硬链接也写不穿。
+    fs.writeFileSync(target, data, { flag: 'wx' });
     files.push(rel);
   }
   return files;
@@ -274,7 +375,7 @@ function extractEntryFromFile(filePath, entry) {
     const raw = readExactAt(fd, entry.compressedSize, start);
     let out;
     if (entry.method === 0) out = raw;
-    else if (entry.method === 8) out = zlib.inflateRawSync(raw, { maxOutputLength: LIMITS.maxFileBytes });
+    else if (entry.method === 8) out = zlib.inflateRawSync(raw, { maxOutputLength: Math.max(1, Math.min(LIMITS.maxFileBytes, entry.size)) });
     else throw new Error('不支持的 ZIP 压缩方法 ' + entry.method + '（仅 store/deflate）：' + entry.name);
     if (out.length !== entry.size) throw new Error('ZIP 解压大小不符：' + entry.name);
     if (crc32(out) !== entry.crc) throw new Error('ZIP CRC 校验失败：' + entry.name);

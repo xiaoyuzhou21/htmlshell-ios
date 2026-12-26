@@ -39,7 +39,12 @@ import java.util.Set;
  *   "stardock-pair-auth-v2\n<role>\n<clientNonce>\n<serverNonce>
  *   \n<sender>\n<projectId>\n<sha256>\n<size>" (role server/
  *   client) — mutual proof before accept/body. Every successful
- *   hot/manual-authorised import rotates the token. Expired or
+ *   hot/manual-authorised import rotates the token; a rotation
+ *   with an old token in hand is sealed pair-rotate-v1
+ *   (AES-GCM under an old-tokenHash-derived key + transcript
+ *   MAC over the full head hash, see rotateDoneLine), never
+ *   plaintext — plaintext done tokens are first/manual pairing
+ *   only, labelled "manual-plain". Expired or
  *   legacy (no-expiry) grants fail hot closed; the user re-pairs
  *   with a manual push. A legacy desktop sending the bearer
  *   pairToken header field is downgraded to manual confirmation
@@ -296,13 +301,16 @@ final class DevPush {
             if (token == null) {
                 return "{\"type\":\"done\",\"ok\":true}";
             }
+            // Plaintext only for first/manual pairing (no old
+            // token to seal under); labelled so the desktop
+            // never mistakes it for an authenticated rotation.
             return "{\"type\":\"done\",\"ok\":true,\"pairToken\":"
                     + Json.quote(token)
                     + (pairTokenExpiresAt > 0
                             ? ",\"pairTokenExpiresAt\":"
                                     + pairTokenExpiresAt
                             : "")
-                    + "}";
+                    + ",\"pairTokenTransport\":\"manual-plain\"}";
         }
         return "{\"type\":\"done\",\"ok\":false,\"error\":"
                 + Json.quote(error == null ? "import_failed" : error) + "}";
@@ -880,6 +888,137 @@ final class DevPush {
         String clean = normalizePairToken(proof);
         return expected != null && clean != null
                 && constantTimeEquals(expected, clean);
+    }
+
+    // ------------------------------------------- pair-rotate-v1
+    // Rotation tokens never ride done in plaintext when an old
+    // token exists: the new token is AES-256-GCM sealed under a
+    // key derived from the old tokenHash, with a transcript MAC
+    // the desktop verifies before storing. Context binds the
+    // SHA-256 of the complete head line (not picked fields),
+    // both nonces, sender/project/sha256/size and expiry.
+    //   ctx  = "stardock-pair-rotate-v1\n<headHash>\n<clientNonce>
+    //           \n<serverNonce>\n<sender>\n<projectId>\n<sha256>
+    //           \n<size>\n<expiresAt>"
+    //   Kenc = HMAC(tokenHashBytes, "enc\n"+ctx)   (AAD = ctx)
+    //   Kmac = HMAC(tokenHashBytes, "mac\n"+ctx)
+    //   doneMac = HMAC(Kmac, "done\n"+ctx+"\n"+nonceB64+"\n"+ctB64)
+    // First/manual pairing (no old token) stays plaintext in
+    // doneLine, labelled pairTokenTransport:"manual-plain".
+    // Identical construction on desktop devpush.js / iOS
+    // HSDevPush; pinned by a shared known-answer vector in tests.
+
+    static String pairRotateContext(String headHash,
+                                    String clientNonce,
+                                    String serverNonce,
+                                    String sender,
+                                    String projectId,
+                                    String sha256, long size,
+                                    long expiresAt) {
+        return "stardock-pair-rotate-v1\n"
+                + (headHash == null ? "" : headHash) + "\n"
+                + (clientNonce == null ? "" : clientNonce) + "\n"
+                + (serverNonce == null ? "" : serverNonce) + "\n"
+                + (sender == null ? "" : sender) + "\n"
+                + (projectId == null ? "" : projectId) + "\n"
+                + (sha256 == null ? "" : sha256) + "\n"
+                + size + "\n" + expiresAt;
+    }
+
+    /** SHA-256 hex of the exact head line (no trailing newline). */
+    static String headHash(String headLine) {
+        if (headLine == null) return null;
+        try {
+            return hex(MessageDigest.getInstance("SHA-256").digest(
+                    headLine.getBytes(StandardCharsets.UTF_8)));
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static byte[] hmacSha256(byte[] key, String msg)
+            throws Exception {
+        javax.crypto.Mac mac =
+                javax.crypto.Mac.getInstance("HmacSHA256");
+        mac.init(new javax.crypto.spec.SecretKeySpec(
+                key, "HmacSHA256"));
+        return mac.doFinal(msg.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static byte[] hexBytes(String hexText) {
+        byte[] out = new byte[hexText.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(
+                    hexText.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
+    }
+
+    /**
+     * Done reply carrying the rotated token sealed under the
+     * old tokenHash (pair-rotate-v1), or null when sealing is
+     * impossible — the caller then sends a plain done with no
+     * token at all, never a plaintext rotation.
+     */
+    static String rotateDoneLine(String newToken, long expiresAt,
+                                 String oldTokenHash, String headHash,
+                                 String clientNonce,
+                                 String serverNonce, String sender,
+                                 String projectId, String sha256,
+                                 long size) {
+        byte[] nonce = new byte[12];
+        new SecureRandom().nextBytes(nonce);
+        return rotateDoneLine(newToken, expiresAt, oldTokenHash,
+                headHash, clientNonce, serverNonce, sender,
+                projectId, sha256, size, nonce);
+    }
+
+    /** Deterministic-nonce form for known-answer tests. */
+    static String rotateDoneLine(String newToken, long expiresAt,
+                                 String oldTokenHash, String headHash,
+                                 String clientNonce,
+                                 String serverNonce, String sender,
+                                 String projectId, String sha256,
+                                 long size, byte[] nonce) {
+        String cleanNew = normalizePairToken(newToken);
+        String cleanOldHash = normalizePairToken(oldTokenHash);
+        if (cleanNew == null || cleanOldHash == null
+                || nonce == null || nonce.length != 12) {
+            return null;
+        }
+        try {
+            String ctx = pairRotateContext(headHash, clientNonce,
+                    serverNonce, sender, projectId, sha256, size,
+                    expiresAt);
+            byte[] key = hexBytes(cleanOldHash);
+            byte[] encKey = hmacSha256(key, "enc\n" + ctx);
+            byte[] macKey = hmacSha256(key, "mac\n" + ctx);
+            javax.crypto.Cipher cipher = javax.crypto.Cipher
+                    .getInstance("AES/GCM/NoPadding");
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                    new javax.crypto.spec.SecretKeySpec(
+                            encKey, "AES"),
+                    new javax.crypto.spec.GCMParameterSpec(
+                            128, nonce));
+            cipher.updateAAD(ctx.getBytes(StandardCharsets.UTF_8));
+            byte[] ct = cipher.doFinal(hexBytes(cleanNew));
+            java.util.Base64.Encoder b64 = java.util.Base64
+                    .getUrlEncoder().withoutPadding();
+            String nonceB64 = b64.encodeToString(nonce);
+            String ctB64 = b64.encodeToString(ct);
+            String doneMac = hex(hmacSha256(macKey,
+                    "done\n" + ctx + "\n" + nonceB64 + "\n" + ctB64));
+            return "{\"type\":\"done\",\"ok\":true"
+                    + ",\"pairTokenEnc\":{\"v\":1"
+                    + ",\"alg\":\"A256GCM\""
+                    + ",\"nonce\":" + Json.quote(nonceB64)
+                    + ",\"ct\":" + Json.quote(ctB64) + "}"
+                    + ",\"pairTokenExpiresAt\":" + expiresAt
+                    + ",\"pairTokenTransport\":\"enc-v1\""
+                    + ",\"doneMac\":" + Json.quote(doneMac) + "}";
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     static String authChallengeLine(String serverNonce,

@@ -755,6 +755,10 @@ final class LanProtocol {
      *  (mirrors desktop _approveAttempts: 5 per 60s). Applies on
      *  top of the pairing-code cooldown, never instead of it. */
     static final int APPROVE_LIMIT = 5;
+    /** Whole-room nearby-approve requests per window (mirrors
+     *  desktop approveGlobalPerMinute: 60 per 60s), so rotating
+     *  source addresses cannot flood the host prompt. */
+    static final int APPROVE_GLOBAL_LIMIT = 60;
     static final long APPROVE_WINDOW_MS = 60_000;
     /** Spectator-delay queue bounds per member: delayed app
      *  messages beyond this are dropped, never queued (and
@@ -820,11 +824,17 @@ final class LanProtocol {
         return floor;
     }
 
-    /** Per-address nearby-approve request limiter (sliding
-     *  window, bounded table). */
+    /** Per-address + whole-room nearby-approve request limiter
+     *  (sliding window, bounded table). Every approve attempt
+     *  is counted here BEFORE the caller judges allowApprove /
+     *  trusted / pending capacity, so disabled, blocked-by-
+     *  policy and trusted attempts all spend quota exactly as
+     *  on desktop (_noteApproveAttempt). A refused attempt
+     *  (either cap full) records nothing, mirroring desktop. */
     static final class ApproveRateLimiter {
         private final Map<String, ArrayDeque<Long>> byIp =
                 new HashMap<>();
+        private final ArrayDeque<Long> global = new ArrayDeque<>();
 
         synchronized boolean tryAcquire(String ip, long nowMs) {
             ArrayDeque<Long> hits = byIp.get(ip);
@@ -842,8 +852,17 @@ final class LanProtocol {
                     && nowMs - hits.peekFirst() >= APPROVE_WINDOW_MS) {
                 hits.pollFirst();
             }
-            if (hits.size() >= APPROVE_LIMIT) return false;
+            while (!global.isEmpty()
+                    && nowMs - global.peekFirst()
+                            >= APPROVE_WINDOW_MS) {
+                global.pollFirst();
+            }
+            if (hits.size() >= APPROVE_LIMIT
+                    || global.size() >= APPROVE_GLOBAL_LIMIT) {
+                return false;
+            }
             hits.addLast(nowMs);
+            global.addLast(nowMs);
             return true;
         }
 
@@ -862,6 +881,7 @@ final class LanProtocol {
 
         synchronized void clear() {
             byIp.clear();
+            global.clear();
         }
     }
 

@@ -631,12 +631,136 @@ restartPerfTimer();
 if(new URLSearchParams(location.search).get('action')==='import'){
   setStatus('点「导入 HTML / .stardock / .zip 文件」选择要导入的文件，或在下方粘贴代码。');
 }
+/* 官方目录验签分级（与三端精选页同口径）：公钥常量保持空=作者保管过渡期，
+ * 未签名只警告如实标注；填入后强制验签。畸形签名一律 invalid，
+ * 只有设备真不支持 Ed25519 才 unsupported。私钥由作者保管，绝不入仓。 */
+var OFFICIAL_PUBLIC_KEY='';
+var OFFICIAL_CATALOG='https://github.com/xiaoyuzhou21/stardock-games';
+function canonical(o){
+  if(o===null||typeof o!=='object')return JSON.stringify(o);
+  if(Array.isArray(o))return '['+o.map(canonical).join(',')+']';
+  return '{'+Object.keys(o).sort().map(function(k){
+    return JSON.stringify(k)+':'+canonical(o[k]);}).join(',')+'}';
+}
+function sigB64(v){
+  if(typeof v!=='string'||!v.length||v.length%4||
+     !/^[A-Za-z0-9+/]+={0,2}$/.test(v))throw new Error('b64');
+  return Uint8Array.from(atob(v),function(c){return c.charCodeAt(0);});
+}
+function sigUnsupported(e){
+  return !!e&&(e.name==='NotSupportedError'||
+    /not supported|unsupported/i.test(String(e.message||e)));
+}
+async function verifySignature(doc){
+  var sg=doc&&doc.signature;
+  if(sg===undefined||sg===null)return 'none';
+  if(typeof sg!=='object'||Array.isArray(sg)||sg.alg!=='Ed25519')return 'invalid';
+  var spki,sig;
+  try{spki=sigB64(sg.publicKey);sig=sigB64(sg.value);}catch(e){return 'invalid';}
+  if(spki.length!==44||sig.length!==64)return 'invalid';
+  var head=[0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x03,0x21,0x00];
+  for(var i=0;i<head.length;i++)if(spki[i]!==head[i])return 'invalid';
+  if(!crypto.subtle||!crypto.subtle.importKey||!crypto.subtle.verify)return 'unsupported';
+  var key;
+  try{key=await crypto.subtle.importKey('spki',spki,{name:'Ed25519'},false,['verify']);}
+  catch(e){return sigUnsupported(e)?'unsupported':'invalid';}
+  try{
+    var rest={};
+    Object.keys(doc).forEach(function(k){if(k!=='signature')rest[k]=doc[k];});
+    var ok=await crypto.subtle.verify({name:'Ed25519'},key,sig,
+      new TextEncoder().encode(canonical(rest)));
+    return ok?'verified':'invalid';
+  }catch(e){return sigUnsupported(e)?'unsupported':'invalid';}
+}
+async function officialSigStatus(doc){
+  var sg=doc&&doc.signature;
+  if(sg===undefined||sg===null)
+    return OFFICIAL_PUBLIC_KEY?'unsigned-enforced':'unsigned-transition';
+  if(OFFICIAL_PUBLIC_KEY&&sg.publicKey!==OFFICIAL_PUBLIC_KEY)return 'mismatch';
+  var v=await verifySignature(doc);
+  if(v==='verified')return OFFICIAL_PUBLIC_KEY?'verified':'verified-unpinned';
+  return v;
+}
+function officialBlocked(status){
+  return ['invalid','mismatch','unsigned-enforced','rollback','expired','malformed']
+    .indexOf(status)>=0;
+}
+/* 防回滚/过期：serial/expiresAt 缺失=过渡兼容；出现即强制。
+ * 记录只写入验签通过的文档，防伪造大 serial 毒化本机记录。 */
+function docFreshness(doc,key){
+  if(!doc||typeof doc!=='object')return 'malformed';
+  var hasSerial=doc.serial!==undefined,hasExp=doc.expiresAt!==undefined;
+  if(!hasSerial&&!hasExp)return 'ok';
+  if(hasSerial&&(!Number.isSafeInteger(doc.serial)||doc.serial<0))return 'malformed';
+  var exp=null;
+  if(hasExp){exp=Date.parse(doc.expiresAt);if(!Number.isFinite(exp))return 'malformed';}
+  if(hasSerial&&key){
+    var seen=null;
+    try{
+      var rec=JSON.parse(localStorage.getItem('sd-doc-serial')||'{}');
+      if(rec&&Number.isSafeInteger(rec[key]))seen=rec[key];
+    }catch(e){}
+    if(seen!==null&&doc.serial<seen)return 'rollback';
+  }
+  if(exp!==null&&Date.now()>exp)return 'expired';
+  return 'ok';
+}
+function recordDocSerial(doc,key,sigStatus){
+  if(!doc||!key||!Number.isSafeInteger(doc.serial))return;
+  if(sigStatus!=='verified')return; /* 未钉扎自签不记 serial，防伪造大 serial 毒化 */
+  try{
+    var rec=JSON.parse(localStorage.getItem('sd-doc-serial')||'{}');
+    if(!rec||typeof rec!=='object'||Array.isArray(rec))rec={};
+    if(!Number.isSafeInteger(rec[key])||doc.serial>rec[key]){
+      rec[key]=doc.serial;
+      localStorage.setItem('sd-doc-serial',JSON.stringify(rec));
+    }
+  }catch(e){}
+}
+async function officialDocStatus(doc,key){
+  var sig=await officialSigStatus(doc);
+  if(officialBlocked(sig))return sig;
+  var fresh=docFreshness(doc,key);
+  return fresh==='ok'?sig:fresh;
+}
+function sigNote(sig){
+  return sig==='verified'?' · 🔒 官方签名已验证'
+    :sig==='verified-unpinned'?' · 🔒 目录签名有效（官方公钥未钉扎）'
+    :sig==='unsigned-transition'?' · ⚠️ 官方目录未签名（过渡期）'
+    :sig==='unsupported'?' · ⚠️ 本设备不支持验签':'';
+}
+function validEntry(a){
+  return /^[0-9a-fA-F]{64}$/.test((a&&a.sha256)||'')&&
+    Number.isSafeInteger(a&&a.size)&&a.size>0;
+}
+/* 包 sha256 校验后才播放：逐个候选地址下载、验 size+sha256，
+ * 验过的同一份字节交给 prepareBuffer，镜像包不对就换源站，
+ * 全部不对拒绝播放；无 crypto.subtle 时拒绝，不跳过校验。 */
+async function prepareVerified(urls,sha256,size){
+  if(!crypto.subtle||!crypto.subtle.digest)throw new Error('nohash');
+  var lastErr=null;
+  for(var i=0;i<urls.length;i++){
+    try{
+      var buf=await StarDockPlay.fetchFirst([urls[i]]);
+      if(size&&buf.byteLength!==size)throw new Error('size');
+      var h=await crypto.subtle.digest('SHA-256',buf);
+      var hex=Array.from(new Uint8Array(h)).map(function(x){
+        return x.toString(16).padStart(2,'0');}).join('');
+      if(hex!==sha256)throw new Error('hash');
+      return await StarDockPlay.prepareBuffer(buf);
+    }catch(e){lastErr=e;}
+  }
+  throw lastErr||new Error('download');
+}
 /* 分享直达：?id=<精选id> 打开即玩；?url=<https直链> 看清来源后手动试玩。
- * 两者都给深链按钮：装了星坞导入保存进度（App 内确认，不静默安装）。 */
-function addDeepLink(downloadUrl,name){
+ * 两者都给深链按钮：装了星坞导入保存进度（App 内确认，不静默安装）。
+ * 深链带 sha256+size（有则必带）：App 原生端重新下载后强制比对。 */
+function addDeepLink(downloadUrl,name,sha256,size){
   var a=document.createElement('a');a.className='btn ghost';
   a.textContent='已装星坞？在星坞打开，保存进度';
-  a.href='stardock://import?url='+encodeURIComponent(downloadUrl)+'&name='+encodeURIComponent(String(name||'').slice(0,80));
+  a.href='stardock://import?url='+encodeURIComponent(downloadUrl)+'&name='+encodeURIComponent(String(name||'').slice(0,80))
+    +(sha256?'&sha256='+encodeURIComponent(sha256):'')
+    +(size?'&size='+encodeURIComponent(size):'');
   a.onclick=function(){setTimeout(function(){if(!document.hidden)
     setStatus('没打开星坞，可能还没装：先在 PWA 里玩，或去安装页装好再回来。');},1800);};
   document.getElementById('shareActions').appendChild(a);
@@ -649,35 +773,56 @@ function addDeepLink(downloadUrl,name){
     if(id){
       setStatus('正在加载精选内容，马上就能玩…');
       var cats=['https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json','https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json'];
-      var found=false;
-      for(var i=0;i<cats.length&&!found;i++){
+      var blocked=null;
+      for(var i=0;i<cats.length;i++){
         var r; try{r=await fetch(cats[i],{cache:'no-store'});}catch(e){continue}
         if(!r.ok)continue;
-        var d=await r.json();var app=(d.apps||[]).find(function(a){return String(a.id)===id});
-        if(!app)continue; found=true;
+        var d; try{d=await r.json();}catch(e){continue}
+        if(!d||!Array.isArray(d.apps))continue;
+        /* 镜像验签/新鲜度被拦截就试源站，全部被拦截绝不播放 */
+        if(d.official!==true||d.source!==OFFICIAL_CATALOG){blocked=blocked||'malformed';continue}
+        var sig=await officialDocStatus(d,'official-catalog');
+        if(officialBlocked(sig)){blocked=sig;continue}
+        recordDocSerial(d,'official-catalog',sig);
+        var app=d.apps.find(function(a){return String(a.id)===id});
+        if(!app)continue;
         var dl=null;
         try{var du=new URL(app.downloadURL);
           if(du.protocol==='https:'&&/\.(zip|stardock)$/i.test(du.pathname))dl=du.href;}catch(e){}
         if(!dl){setStatus('这个精选的下载链接不合法，已拒绝打开。');return}
+        /* 官方条目 sha256+size 必填：缺一律不播放、不给深链 */
+        if(!validEntry(app)){
+          setStatus('⛔ 这个精选条目缺 sha256 或 size（官方必填），已拦截播放与导入。');return}
         var mirror=dl.replace('https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/');
-        addDeepLink(mirror,app.name);
-        var prep=await StarDockPlay.preparePlay([mirror,dl],'package');
+        var sha=String(app.sha256).toLowerCase();
+        addDeepLink(mirror,app.name,sha,app.size);
+        var prep=await prepareVerified([mirror,dl],sha,app.size);
         openPrepared(prep);
-        setStatus('已玩上，用时 '+((performance.now()-t0)/1000).toFixed(1)+' 秒（试玩不保存进度）');
+        setStatus('已玩上，用时 '+((performance.now()-t0)/1000).toFixed(1)+' 秒（试玩不保存进度）'+sigNote(sig));
         return;
       }
-      setStatus('没找到这个精选内容（可能已下架），可手动导入或装星坞浏览精选。');
+      setStatus(blocked
+        ?'⛔ 官方目录校验失败（签名无效/公钥不一致/版本回滚/已过期），已拦截，不播放不导入。请核对官方仓库或稍后刷新。'
+        :'没找到这个精选内容（可能已下架），可手动导入或装星坞浏览精选。');
     }else if(url){
       var parsed=new URL(url);
-      if(parsed.protocol==='https:'&&/\.(html?|zip|stardock)$/i.test(parsed.pathname)){
+      var linkSha=String(qs.get('sha256')||'').toLowerCase();
+      var linkSize=Number(qs.get('size'));
+      if(linkSha&&!/^[0-9a-f]{64}$/.test(linkSha)){
+        setStatus('⛔ 分享链接带的 sha256 格式不合法，已拦截播放与导入。');
+      }else if(parsed.protocol==='https:'&&/\.(html?|zip|stardock)$/i.test(parsed.pathname)){
         var btn=document.createElement('button');btn.className='btn';
         btn.textContent='试玩外部链接（来源 '+parsed.hostname+'）';
         btn.onclick=async function(){btn.disabled=true;setStatus('正在加载…');
-          try{var prep2=await StarDockPlay.preparePlay([parsed.href],/\.(zip|stardock)$/i.test(parsed.pathname)?'package':'html');
+          try{var prep2=linkSha
+              ?await prepareVerified([parsed.href],linkSha,
+                  Number.isSafeInteger(linkSize)&&linkSize>0?linkSize:null)
+              :await StarDockPlay.preparePlay([parsed.href],/\.(zip|stardock)$/i.test(parsed.pathname)?'package':'html');
             openPrepared(prep2);setStatus('已玩上（外部来源 '+parsed.hostname+'，试玩不保存进度）');}
-          catch(e){btn.disabled=false;setStatus('试玩没打开（可能是跨域或加密包），可装星坞导入。');}};
+          catch(e){btn.disabled=false;setStatus('试玩没打开（可能是跨域、加密包或哈希校验失败），可装星坞导入。');}};
         document.getElementById('shareActions').appendChild(btn);
-        addDeepLink(parsed.href,qs.get('name')||'');
+        addDeepLink(parsed.href,qs.get('name')||'',linkSha||null,
+          Number.isSafeInteger(linkSize)&&linkSize>0?linkSize:null);
       }else setStatus('这个链接不合法：只接受 https 的 .html/.zip/.stardock 直链。');
     }
   }catch(e){setStatus('加载失败，可检查网络后刷新，或手动导入文件。');}

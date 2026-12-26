@@ -61,7 +61,9 @@ ok('合法路径规范化', () => {
   assert.strictEqual(S.sanitizeEntryPath('a\\b\\c.js'), 'a/b/c.js');
 });
 ok('穿越/绝对/盘符拒绝', () => {
-  ['../evil.html', 'a/../../evil', '/etc/passwd', 'C:\\evil', 'C:/evil', '', 'a\0b'].forEach((p) =>
+  ['../evil.html', 'a/../../evil', '/etc/passwd', 'C:\\evil', 'C:/evil', '', 'a\0b',
+   '.. /evil.html', 'a/.. ./evil', 'index.html:ads', 'a/C:evil', 'CON.html', 'nul', 'file. ']
+    .forEach((p) =>
     assert.strictEqual(S.sanitizeEntryPath(p), null, p));
 });
 ok('入口挑选', () => {
@@ -128,6 +130,58 @@ ok('路径穿越整包拒绝', () => {
 ok('符号链接条目拒绝', () => {
   const zip = buildZip([{ name: 'link', data: '/etc/passwd', externalAttrs: (0o120777 << 16) >>> 0 }]);
   assert.throws(() => extractZip(zip, path.join(tmp, 'c')), /符号链接/);
+});
+ok('重复条目拒绝', () => {
+  const zip = buildZip([{ name: 'a.txt', data: '1' }, { name: 'a.txt', data: '2' }]);
+  assert.throws(() => extractZip(zip, path.join(tmp, 'dup')), /重复|碰撞/);
+});
+ok('大小写碰撞拒绝（A.txt/a.txt）', () => {
+  const zip = buildZip([{ name: 'A.txt', data: '1' }, { name: 'a.txt', data: '2' }]);
+  assert.throws(() => extractZip(zip, path.join(tmp, 'case')), /碰撞/);
+});
+ok('NFC/NFD 碰撞拒绝', () => {
+  const nfc = 'café.txt'.normalize('NFC');
+  const nfd = 'café.txt'.normalize('NFD');
+  assert.notStrictEqual(nfc, nfd);
+  const zip = buildZip([{ name: nfc, data: '1' }, { name: nfd, data: '2' }]);
+  assert.throws(() => extractZip(zip, path.join(tmp, 'nfc')), /碰撞/);
+});
+ok('文件/目录同名冲突拒绝', () => {
+  const zip = buildZip([{ name: 'a', data: '1' }, { name: 'a/b.txt', data: '2' }]);
+  assert.throws(() => extractZip(zip, path.join(tmp, 'conflict')), /冲突/);
+  const zip2 = buildZip([{ name: 'A/x.txt', data: '1' }, { name: 'a/y.txt', data: '2' }]);
+  assert.throws(() => extractZip(zip2, path.join(tmp, 'conflict2')), /碰撞/);
+});
+ok('末级 wx：预置文件/硬链接/符号链接不被覆盖截断', () => {
+  const outside = path.join(tmp, 'outside-keep.txt');
+  fs.writeFileSync(outside, 'keep-me');
+  for (const [label, plant] of [
+    ['plain', (dest) => fs.writeFileSync(path.join(dest, 'index.html'), 'old')],
+    ['hardlink', (dest) => fs.linkSync(outside, path.join(dest, 'index.html'))],
+    ['symlink', (dest) => fs.symlinkSync(outside, path.join(dest, 'index.html'))]
+  ]) {
+    const dest = path.join(tmp, 'wx-' + label);
+    fs.mkdirSync(dest, { recursive: true });
+    plant(dest);
+    const zip = buildZip([
+      { name: 'first.txt', data: 'first' },
+      { name: 'index.html', data: 'evil-overwrite' }
+    ]);
+    assert.throws(() => extractZip(zip, dest), /已存在/, label);
+    // 预检先于写入：first.txt 也不应落盘；外部文件原样
+    assert.ok(!fs.existsSync(path.join(dest, 'first.txt')), label);
+    assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'keep-me', label);
+  }
+});
+ok('父级预置符号链接拒绝且不写出 dest', () => {
+  const outsideDir = path.join(tmp, 'outside-dir');
+  fs.mkdirSync(outsideDir);
+  const dest = path.join(tmp, 'parent-link');
+  fs.mkdirSync(dest);
+  fs.symlinkSync(outsideDir, path.join(dest, 'sub'));
+  const zip = buildZip([{ name: 'sub/evil.txt', data: 'evil' }]);
+  assert.throws(() => extractZip(zip, dest), /父级/);
+  assert.ok(!fs.existsSync(path.join(outsideDir, 'evil.txt')));
 });
 ok('CRC 损坏拒绝', () => {
   const zip = buildZip([{ name: 'index.html', data: 'hello world hello', method: 0 }]);

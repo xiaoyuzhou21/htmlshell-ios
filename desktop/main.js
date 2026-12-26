@@ -488,7 +488,7 @@ function electronPermToDeclared(permission, details) {
  * 确认后本次运行放行；always 直接放行。确认弹窗与 authorize
  * 同形（仅本次/本次运行/始终允许/拒绝，默认拒绝）。
  */
-async function ensureTierApproval(profile, perm) {
+async function ensureTierApproval(profile, perm, stillValid) {
   if (!profile || !guards.permCore.isKnown(perm)) return false;
   const approved = sessionApproved.get(profile.id) || new Set();
   const decision = guards.permCore.decide(profile, perm, approved);
@@ -511,6 +511,10 @@ async function ensureTierApproval(profile, perm) {
     logAccess(profile, { type: 'deny', perm, result: 'deny' });
     return false;
   }
+  /* The guest navigated / its generation moved while the prompt
+   * was up: the answer belonged to the old document, so record
+   * no session/always grant and let nothing execute. */
+  if (stillValid && !stillValid()) return false;
   if (r.response === 1) {
     approved.add(perm);
     sessionApproved.set(profile.id, approved);
@@ -543,6 +547,20 @@ function guestBridgeVerified(profileId, guestContentsId) {
     return contents.session ===
       session.fromPartition(identity.partitionOf(profileId));
   } catch (e) { return false; }
+}
+/* Capability generation per guest: bumps on every main-frame
+ * navigation start (in-page navigation keeps the document).
+ * Capability/LAN handlers capture it before any await and
+ * re-verify it before executing, so a request whose document
+ * navigated away during a tier prompt or file dialog never
+ * executes for — or replies into — the next document. */
+const guestGenerations = new Map();
+function guestGenerationOf(guestContentsId) {
+  return guestGenerations.get(guestContentsId) || 0;
+}
+function guestStillValid(profileId, guestContentsId, generation) {
+  return guestGenerationOf(guestContentsId) === generation &&
+    guestBridgeVerified(profileId, guestContentsId);
 }
 function safeHost(url) {
   try { return new URL(String(url)).hostname; } catch (e) { return ''; }
@@ -1138,6 +1156,14 @@ app.on('web-contents-created', (event, contents) => {
       }
       return { action: 'deny' };
     });
+    guestGenerations.set(contents.id, 0);
+    contents.on('did-start-navigation', (e, url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace) {
+        guestGenerations.set(contents.id,
+          guestGenerationOf(contents.id) + 1);
+      }
+    });
+    contents.on('destroyed', () => guestGenerations.delete(contents.id));
     contents.on('will-navigate', (e, url) => {
       if (!identity.guestNavigationAllowed(url, ownerProfileId())) {
         e.preventDefault();
@@ -1987,7 +2013,12 @@ const handlers = {
     if (!identity.lanBoundAllows(lanBoundProfileId, profileId)) {
       throw new Error('局域网房间已绑定其它应用，已拒绝发送');
     }
-    if (!(await ensureTierApproval(findProfile(profileId), 'lan'))) {
+    const generation = guestGenerationOf(guestContentsId);
+    const stillValid = () =>
+      guestStillValid(profileId, guestContentsId, generation);
+    if (!(await ensureTierApproval(findProfile(profileId), 'lan',
+        stillValid)) || !stillValid() ||
+        !identity.lanBoundAllows(lanBoundProfileId, profileId)) {
       throw new Error('局域网联机权限未获批准');
     }
     if (!lanBoundProfileId) setLanBoundProfileId(profileId);
@@ -2133,26 +2164,61 @@ handlers['catalog:import'] = async (arg) => {
       u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games@')) ||
     (u.hostname === 'raw.githubusercontent.com' &&
       u.pathname.startsWith('/xiaoyuzhou21/stardock-games/'));
-  if (u.protocol !== 'https:' || !okHost) throw new Error('精选下载地址不在白名单');
+  // 编码穿越（%2e%2e%2f / %5c）会在镜像端解码成 ../ 逃出官方
+  // 仓库前缀；带账号/非标端口同样不算白名单地址。
+  let decodedPath = '';
+  try { decodedPath = decodeURIComponent(u.pathname); } catch (e) {}
+  const pathOk = decodedPath && !decodedPath.includes('\\') &&
+    !decodedPath.split('/').includes('..');
+  if (u.protocol !== 'https:' || !okHost || !pathOk ||
+      u.username || u.password || u.port) {
+    throw new Error('精选下载地址不在白名单');
+  }
+  /* 官方精选 sha256 必填：白名单主机只证明「从官方仓库路径下载」，
+   * 不证明包没被镜像/缓存换掉；缺哈希或格式错在弹确认框前就拒绝。
+   * size 若带则须为正整数并与实际下载字节数一致。 */
+  const sha = String((arg && arg.sha256) || '').toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sha)) {
+    throw new Error('官方精选缺 sha256（必填），已拒绝导入');
+  }
+  const size = arg && arg.size;
+  if (size !== undefined && size !== null &&
+      (!Number.isSafeInteger(size) || size <= 0)) {
+    throw new Error('官方精选 size 不合法，已拒绝导入');
+  }
   const name = String((arg && arg.name) || '星坞精选').slice(0, 80);
   const r = await showConfirm({ type: 'question', buttons: ['导入并打开', '取消'],
     defaultId: 0, cancelId: 1, message: '导入精选「' + name + '」？',
     detail: '将下载 .stardock 包并校验 SHA256，导入前仍会确认权限。' });
   if (r.response !== 0) return null;
-  const res = await fetch(url);
+  const res = await fetch(u.href);
   if (!res.ok) throw new Error('下载失败 ' + res.status);
-  const buf = Buffer.from(await res.arrayBuffer());
-  if (buf.length > 64 * 1024 * 1024) throw new Error('精选包过大');
-  const sha = String((arg && arg.sha256) || '').toLowerCase();
-  if (sha) {
-    const got = crypto.createHash('sha256').update(buf).digest('hex');
-    if (got !== sha) throw new Error('SHA256 校验失败，已取消导入');
+  // 流式封顶：先全量 arrayBuffer 再查大小，超大响应已撑爆内存。
+  const cap = Math.min(64 * 1024 * 1024,
+    size !== undefined && size !== null ? size : 64 * 1024 * 1024);
+  const chunks = [];
+  let received = 0;
+  for await (const chunk of res.body) {
+    received += chunk.length;
+    if (received > cap) throw new Error('精选包过大');
+    chunks.push(Buffer.from(chunk));
   }
-  const tmp = path.join(app.getPath('temp'),
-    'stardock-catalog-' + Date.now() + '.stardock');
-  fs.writeFileSync(tmp, buf);
-  try { return await handlers['profiles:import-path'](tmp); }
-  finally { try { fs.rmSync(tmp, { force: true }); } catch (e) {} }
+  const buf = Buffer.concat(chunks);
+  if (size !== undefined && size !== null && buf.length !== size) {
+    throw new Error('精选包大小校验失败，已取消导入');
+  }
+  const got = crypto.createHash('sha256').update(buf).digest('hex');
+  if (got !== sha) throw new Error('SHA256 校验失败，已取消导入');
+  // 随机临时目录 + wx 创建：可预测路径会被预置符号链接写穿。
+  const tmpDir = fs.mkdtempSync(path.join(app.getPath('temp'),
+    'stardock-catalog-'));
+  const tmp = path.join(tmpDir, 'package.stardock');
+  try {
+    fs.writeFileSync(tmp, buf, { flag: 'wx' });
+    return await handlers['profiles:import-path'](tmp);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (e) {}
+  }
 };
 
 /* 内容能力 API（window.StarDock，guest-preload 注入）：宿主渲染层转发，
@@ -2425,6 +2491,13 @@ handlers['capability:action'] = async (arg) => {
       !guestBridgeVerified(a.profileId, a.guestContentsId)) {
     return fail;
   }
+  /* Generation + nonce binding: capture the guest's navigation
+   * generation now; every await below (tier prompt, file dialog)
+   * re-verifies it before executing, and the renderer re-verifies
+   * generation+origin before sending the nonce-bearing reply. */
+  const generation = guestGenerationOf(a.guestContentsId);
+  const stillValid = () => releasingKeepAwake ||
+    guestStillValid(a.profileId, a.guestContentsId, generation);
   if (a.action === 'hostInfo') {
     return done({ appVersion: app.getVersion(),
       permissions: profile ? guards.effectivePermissions(profile) : [] });
@@ -2442,13 +2515,16 @@ handlers['capability:action'] = async (arg) => {
   if (a.action === 'authorize') {
     const perm = String(payload.perm || '');
     if (!profile || !guards.permCore.isKnown(perm)) return fail;
-    return (await ensureTierApproval(profile, perm)) ? done(true) : fail;
+    return (await ensureTierApproval(profile, perm, stillValid)) &&
+      stillValid() ? done(true) : fail;
   }
   const perm = CAP_ACTION_PERM[a.action];
   if (perm) {
     /* tier 下沉：不信任页面先调 authorize，执行前主进程裁决
      * （once/session 宿主确认）；未声明/已撤销直接拒绝。 */
-    if (!profile || !(await ensureTierApproval(profile, perm))) {
+    if (!profile ||
+        !(await ensureTierApproval(profile, perm, stillValid)) ||
+        !stillValid()) {
       return fail;
     }
     logAccess(profile, { type: 'use', perm, result: 'allow' });
@@ -2471,7 +2547,9 @@ handlers['capability:action'] = async (arg) => {
   if (a.action === 'share') {
     // 桌面 share 降级为写剪贴板，归 clipboard 权限（同旧口径），
     // tier 同样下沉裁决。
-    if (!profile || !(await ensureTierApproval(profile, 'clipboard'))) {
+    if (!profile ||
+        !(await ensureTierApproval(profile, 'clipboard', stillValid)) ||
+        !stillValid()) {
       return fail;
     }
     const parts = [payload.title, payload.text, payload.url]
@@ -2531,6 +2609,7 @@ handlers['capability:action'] = async (arg) => {
       filters
     });
     if (res.canceled || !res.filePaths.length) return fail;
+    if (!stillValid()) return fail; // navigated during the dialog
     const out = [];
     for (const filePath of res.filePaths.slice(0, 16)) {
       const st = fs.statSync(filePath);
@@ -2555,6 +2634,7 @@ handlers['capability:action'] = async (arg) => {
     const res = await dialog.showSaveDialog(mainWindow,
       { defaultPath: name });
     if (res.canceled || !res.filePath) return fail;
+    if (!stillValid()) return fail; // navigated during the dialog
     fs.writeFileSync(res.filePath, data);
     return done(true);
   }

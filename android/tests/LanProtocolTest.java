@@ -718,6 +718,22 @@ public class LanProtocolTest {
         check(approveLimiter.tryAcquire("10.0.0.9",
                 t0 + LanProtocol.APPROVE_WINDOW_MS),
                 "approve window slides open again");
+        // Whole-room cap: rotating source addresses cannot
+        // exceed APPROVE_GLOBAL_LIMIT in one window.
+        LanProtocol.ApproveRateLimiter globalLimiter =
+                new LanProtocol.ApproveRateLimiter();
+        boolean globalOk = true;
+        for (int i = 0; i < LanProtocol.APPROVE_GLOBAL_LIMIT;
+                i++) {
+            globalOk &= globalLimiter.tryAcquire(
+                    "10.1.0." + i, t0 + i);
+        }
+        check(globalOk, "approve global limit admits 60/min");
+        check(!globalLimiter.tryAcquire("10.1.9.9", t0 + 100),
+                "approve global limit refuses 61st from new IP");
+        check(globalLimiter.tryAcquire("10.1.9.9",
+                t0 + LanProtocol.APPROVE_WINDOW_MS),
+                "approve global window slides open again");
 
         check("spectator".equals(LanProtocol.grantedJoinRole(
                 "spectator", false)),

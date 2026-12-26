@@ -22,6 +22,9 @@ scaffold/dev/handoff 输出内嵌 handoff.nextActions（CLI 命令与 MCP
   （os.pathsep 分隔），未设时默认为启动时工作目录。未显式给 out 时
   派生输出落在源路径旁（仍在根目录内），绝不落到 server 的 cwd。
 - 输出路径是符号链接一律拒绝跟随写入；manifest 写入原子且不跟随链接。
+- import 的构建产物目录（dist/build/out）是符号链接一律拒绝，
+  且 realpath 必须仍在允许根目录内；打包拒绝硬链接文件
+  （st_nlink>1，CLI 层统一拦截，--force 不绕过）。
 - 入参按工具 schema 严格校验（类型/必填/枚举/长度/未知字段），
   非法参数回 JSON-RPC -32602，工具执行失败回 isError。
 - 不执行 shell、不 eval 内容；preview 并发封顶且可 stardock_preview_stop。
@@ -706,6 +709,20 @@ def call_tool(name, args):
             cli.load_project(guard_path(args["path"])))}
     if name == "stardock_import":
         path = guard_path(args["path"])
+        # 构建产物目录（dist/build/out）单独验：是符号链接一律
+        # 拒绝，realpath 必须仍在允许根目录内。只验项目根不够——
+        # dist 链接指向根外时，打包与 index.html 改写都会带出/
+        # 写穿根外文件。CLI import_project 内还有同口径复检。
+        if os.path.isdir(path):
+            info = cli.detect_web_project(path)
+            if info.get("distDir"):
+                dist = os.path.join(path, info["distDir"])
+                if os.path.islink(dist):
+                    raise ValueError(
+                        f"{info['distDir']}/ 是符号链接，已拒绝导入"
+                        "（防带出允许根目录外文件）")
+                if os.path.isdir(dist):
+                    guard_path(dist)
         out = guard_output(args["out"], (".stardock",)) if args.get("out") \
             else default_output(path, ".stardock")
         return cli.import_project(path, out=out, name=args.get("name"),

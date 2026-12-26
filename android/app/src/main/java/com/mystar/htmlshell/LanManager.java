@@ -127,6 +127,12 @@ final class LanManager {
         final boolean legacy;
         final String role;
         final String trust;
+        /** Device-proof identity presented: admission required
+         *  (and, for a live member, passed) the enc-ack proof.
+         *  Named proofRequired on the wire on all three
+         *  platforms — never "verified", which claimed the
+         *  proof had already passed at request time. */
+        final boolean proofRequired;
 
         Peer(String id, String name, boolean host, boolean away) {
             this(id, name, host, away, false, "none", false);
@@ -143,17 +149,26 @@ final class LanManager {
             this.legacy = legacy;
             this.role = "player";
             this.trust = "code";
+            this.proofRequired = false;
         }
 
         Peer(String id, String name, boolean host, boolean away,
              boolean encrypted, String auth, boolean legacy,
              String role, String trust) {
+            this(id, name, host, away, encrypted, auth, legacy,
+                    role, trust, false);
+        }
+
+        Peer(String id, String name, boolean host, boolean away,
+             boolean encrypted, String auth, boolean legacy,
+             String role, String trust, boolean proofRequired) {
             this.id = id; this.name = name; this.host = host;
             this.away = away; this.encrypted = encrypted;
             this.auth = auth == null ? "none" : auth;
             this.legacy = legacy;
             this.role = LanProtocol.normalizeRole(role);
             this.trust = trust == null ? "code" : trust;
+            this.proofRequired = proofRequired;
         }
     }
 
@@ -1146,19 +1161,49 @@ final class LanManager {
                     reject(conn, "rate_limited");
                     return;
                 }
-                boolean codeOk = LanProtocol.codeEquals(code,
-                        hello.optString("code"));
-                boolean approveReq = !codeOk
+                // A presented code is always judged as a code:
+                // a non-empty wrong code records a pairing-code
+                // failure and is refused, even with approve=true
+                // — otherwise the approve flag turns code
+                // guessing into an uncounted oracle (right code
+                // joins, wrong code falls through to a prompt).
+                // Only a code-less hello may take the approve
+                // path. Mirrors desktop _handleHello / iOS.
+                Object codeValue = hello.opt("code");
+                if (codeValue != null
+                        && codeValue != JSONObject.NULL
+                        && !(codeValue instanceof String)) {
+                    reject(conn, "bad_hello");
+                    return;
+                }
+                String offeredCode = codeValue instanceof String
+                        ? (String) codeValue : "";
+                boolean hasCode = !offeredCode.isEmpty();
+                boolean codeOk = hasCode
+                        && LanProtocol.codeEquals(code, offeredCode);
+                if (hasCode && !codeOk) {
+                    boolean cooling = codeLimiter.recordFailure(
+                            remoteIp, now);
+                    reject(conn, cooling
+                            ? "rate_limited" : "bad_code");
+                    return;
+                }
+                boolean approveReq = !hasCode
                         && hello.optBoolean("approve", false)
                         && conn.peerCaps.contains("approve");
                 if (approveReq) {
-                    if (!allowApprove) {
-                        reject(conn, "approve_disabled");
-                        return;
-                    }
+                    // Count first, judge second: disabled /
+                    // trusted / over-capacity attempts all
+                    // spend per-IP + whole-room approve quota,
+                    // so toggling allowApprove or rotating
+                    // addresses cannot reset the budget.
                     if (!approveLimiter.tryAcquire(
                             remoteIp, now)) {
                         reject(conn, "rate_limited");
+                        return;
+                    }
+                    if (!allowApprove) {
+                        reject(conn, "approve_disabled");
                         return;
                     }
                     if (proofBound && trustedDevices.contains(
@@ -1177,14 +1222,16 @@ final class LanManager {
                             return;
                         }
                         // One prompt per peerId: a repeat request
-                        // replaces (denies) the stale one instead
-                        // of stacking prompts on the host.
+                        // is refused, never replacing (denying)
+                        // the first — a claimant who merely
+                        // copies a peerId must not kick the real
+                        // request off the host's prompt.
                         for (PendingApproval stale
-                                : new ArrayList<>(
-                                        pendingApprovals
-                                                .values())) {
+                                : pendingApprovals.values()) {
                             if (peerId.equals(stale.peerId)) {
-                                denyJoin(stale.requestId);
+                                reject(conn,
+                                        "approval_pending");
+                                return;
                             }
                         }
                         String requestId = Long.toHexString(
@@ -1236,6 +1283,10 @@ final class LanManager {
                                 requestedRole, false);
                     }
                 } else if (!codeOk) {
+                    // No code and no approve request: a failed
+                    // credential attempt, counted like a wrong
+                    // code (wrong non-empty codes returned
+                    // above, before the approve branch).
                     boolean cooling = codeLimiter.recordFailure(
                             remoteIp, now);
                     reject(conn, cooling
@@ -3177,7 +3228,7 @@ final class LanManager {
         for (Conn c : clients.values()) {
             list.add(new Peer(c.id, c.name, false, false,
                     c.enc != null, c.auth, c.legacy,
-                    c.role, c.trust));
+                    c.role, c.trust, c.proofRequired));
         }
         List<LanProtocol.ResumeSeats.Seat> away =
                 seats.seats(System.currentTimeMillis());
@@ -3207,12 +3258,13 @@ final class LanManager {
             arr.put(peerJson(p.id, p.name,
                     p.host || isHostPeer(p.id), p.away,
                     p.encrypted, p.auth, p.legacy,
-                    p.role, p.trust));
+                    p.role, p.trust, p.proofRequired));
         }
         if (!extraSeen) {
             arr.put(peerJson(extra.id, extra.name, false, false,
                     extra.enc != null, extra.auth, extra.legacy,
-                    extra.role, extra.trust));
+                    extra.role, extra.trust,
+                    extra.proofRequired));
         }
         return arr;
     }
@@ -3221,7 +3273,8 @@ final class LanManager {
                                        boolean host, boolean away,
                                        boolean encrypted,
                                        String auth, boolean legacy,
-                                       String role, String trust) {
+                                       String role, String trust,
+                                       boolean proofRequired) {
         JSONObject o = new JSONObject();
         try {
             o.put("id", id);
@@ -3235,6 +3288,8 @@ final class LanManager {
             if (legacy) o.put("legacy", true);
             o.put("role", LanProtocol.normalizeRole(role));
             if (trust != null) o.put("trust", trust);
+            o.put("proofRequired", proofRequired);
+            o.put("proofBound", proofRequired);
         } catch (Exception ignored) {
         }
         return o;
@@ -3306,11 +3361,18 @@ final class LanManager {
                     && !"resume".equals(peerTrust)) {
                 peerTrust = "code";
             }
+            // proofRequired is the current name; legacy hosts
+            // sent the same value as "verified"/"proofBound".
+            boolean peerProofRequired = o.has("proofRequired")
+                    ? o.optBoolean("proofRequired", false)
+                    : o.optBoolean("proofBound",
+                            o.optBoolean("verified", false));
             list.add(new Peer(id, LanProtocol.sanitizeName(
                     o.optString("name"), "StarDock"),
                     host, o.optBoolean("away", false),
                     peerEncrypted, peerAuth, peerLegacy,
-                    o.optString("role", "player"), peerTrust));
+                    o.optString("role", "player"), peerTrust,
+                    peerProofRequired));
         }
         // Older hosts omitted the wire host flag; the roster is
         // host-first by convention, so infer it.
@@ -3319,7 +3381,8 @@ final class LanManager {
             list.set(0, new Peer(first.id, first.name,
                     true, first.away, first.encrypted,
                     first.auth, first.legacy,
-                    first.role, first.trust));
+                    first.role, first.trust,
+                    first.proofRequired));
         }
         return list;
     }
@@ -3385,6 +3448,8 @@ final class LanManager {
                 o.put("legacy", p.legacy);
                 o.put("role", p.role);
                 o.put("trust", p.trust);
+                o.put("proofRequired", p.proofRequired);
+                o.put("proofBound", p.proofRequired);
             } catch (Exception ignored) {
             }
             arr.put(o);

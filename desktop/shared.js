@@ -211,6 +211,11 @@
       var seg = parts[i];
       if (seg === '' || seg === '.') continue;
       if (seg === '..') return null;
+      /* Windows 会剥掉分段尾部的点/空格（'.. ' 落盘即父目录穿越），
+       * 冒号是盘符/NTFS ADS 分隔符，控制符与保留设备名同样不可
+       * 跨端落盘：一律拒绝，不靠落盘端文件系统兜底。 */
+      if (/[\x00-\x1f\x7f:]/.test(seg) || /[. ]$/.test(seg)) return null;
+      if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(seg)) return null;
       out.push(seg);
     }
     if (!out.length) return null;

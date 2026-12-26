@@ -18,7 +18,8 @@ const { ipcRenderer, contextBridge } = require('electron');
  * 主进程还会按 guest 当前 URL + partition 再核对一次。 */
 const BRIDGE_ALLOWED = (() => {
   try {
-    return location.protocol === 'sdock:' &&
+    return location.protocol === 'sdock:' && !location.port &&
+      !location.username && !location.password &&
       /^p-[A-Za-z0-9_-]{1,64}$/.test(location.hostname);
   } catch (e) { return false; }
 })();
@@ -43,6 +44,7 @@ function checkSerializable(data) {
 }
 
 function sendInternal(data, to) {
+  if (!BRIDGE_ALLOWED) return false;
   const problem = checkSerializable(data);
   if (problem) {
     dispatch({ kind: 'error', reason: problem });
@@ -73,6 +75,7 @@ if (BRIDGE_ALLOWED) {
 }
 
 ipcRenderer.on('stardock-lan', (_event, detail) => {
+  if (!BRIDGE_ALLOWED) return; // remote page: no LAN events, ever
   if (!detail || typeof detail !== 'object') return;
   if (detail.kind === 'message') {
     const msg = { data: detail.data, from: detail.from, fromName: detail.fromName };
@@ -116,10 +119,29 @@ if (BRIDGE_ALLOWED) ipcRenderer.sendToHost('stardock-lan-ready', {});
 const { createStarDock } = require('./stardock-api.js');
 let capSeq = 0;
 const capPending = new Map();
+/* Per-document nonce inside every capability id ("nonce:seq"):
+ * a reply minted for a previous document can never resolve a
+ * same-seq request in this one, because the pending map only
+ * holds this document's nonce. The host echoes the id verbatim
+ * and re-verifies generation+origin before sending the reply. */
+const capNonce = (() => {
+  try {
+    const buf = new Uint8Array(16);
+    const c = (typeof crypto !== 'undefined' && crypto) ||
+      (window && window.crypto);
+    if (c && c.getRandomValues) {
+      c.getRandomValues(buf);
+      return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch (e) { /* fall through to the weak nonce */ }
+  return Math.random().toString(36).slice(2, 10) +
+    Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+})();
 
 function capRequest(action, payload) {
   return new Promise((resolve) => {
-    const id = ++capSeq;
+    if (!BRIDGE_ALLOWED) { resolve(false); return; }
+    const id = capNonce + ':' + (++capSeq);
     const longWait = ['authorize', 'pickFile', 'pickMedia', 'saveFile']
       .includes(action);
     const timer = setTimeout(() => { capPending.delete(id); resolve(false); },
@@ -169,16 +191,19 @@ if (BRIDGE_ALLOWED) capRequest('hostInfo', {}).then((info) => {
 }).catch(() => {});
 
 ipcRenderer.on('stardock-capability', (_event, detail) => {
-  if (!detail || typeof detail.id !== 'number') return;
+  if (!BRIDGE_ALLOWED) return;
+  if (!detail || typeof detail.id !== 'string') return;
   const done = capPending.get(detail.id);
   if (done) { capPending.delete(detail.id); done(detail); }
 });
 ipcRenderer.on('stardock-sync', (_event, detail) => {
+  if (!BRIDGE_ALLOWED) return;
   try {
     window.dispatchEvent(new CustomEvent('stardock-sync', { detail }));
   } catch (e) { /* 页面环境异常时不拖垮注入层 */ }
 });
 ipcRenderer.on('stardock-permissions', (_event, detail) => {
+  if (!BRIDGE_ALLOWED) return;
   if (detail && Array.isArray(detail.permissions)) {
     starDockApi._setPermissions(detail.permissions);
   }

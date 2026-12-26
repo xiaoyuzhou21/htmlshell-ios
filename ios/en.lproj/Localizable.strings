@@ -967,3 +967,16 @@
 "请接续上面的星坞应用继续开发：先按交接块确认平台/版本/配置/入口与最近导入，不要让我重复交代环境。我要做的事：（在这里补一句需求）" = "Continue developing the StarDock app above: read the handoff block for platform/version/profile/entry/recent imports first; do not make me repeat the environment. What I want: (describe the task here)";
 "请根据下面的日志定位问题，直接给出修复后的完整新版（.stardock 包或单文件 HTML），并说明改了什么；不要让我改代码或配环境。" = "Use the log below to find the problem and give me the complete fixed version (.stardock package or single-file HTML) with a summary of changes. Do not ask me to edit code or set up an environment.";
 "链接" = "Link";
+"403 已拒绝：跨站访问" = "403 Forbidden: cross-site access";
+"SHA256 校验失败，已取消导入。下载到的包与深链登记不一致，可能被换过，请从星坞精选重新导入。" = "SHA256 check failed; import cancelled. The downloaded package does not match the deep link record and may have been swapped. Please re-import from StarDock Picks.";
+"stardock://import 的 sha256= 必须是 64 位十六进制哈希。链接可能被改过，已拒绝导入。" = "The sha256= in stardock://import must be a 64-character hex hash. The link may have been tampered with; import rejected.";
+"stardock://import 的 size= 必须是正整数字节数。链接可能被改过，已拒绝导入。" = "The size= in stardock://import must be a positive integer byte count. The link may have been tampered with; import rejected.";
+"下载文件大小与深链登记不一致，已取消导入。包可能被换过，请从星坞精选重新导入。" = "Downloaded file size does not match the deep link record; import cancelled. The package may have been swapped. Please re-import from StarDock Picks.";
+"完整备份包入口文件拷贝失败，已取消导入，原内容未动。" = "Failed to copy the entry file from the full-backup package; import cancelled, original content untouched.";
+"完整备份包的入口页路径不安全，已取消导入，原内容未动。" = "The entry page path in the full-backup package is unsafe; import cancelled, original content untouched.";
+"带 sha256= 的深链只接受公网 https 下载链接，不接受局域网链接。已拒绝导入。" = "Deep links with sha256= only accept public https download links, not LAN links. Import rejected.";
+"带 sha256= 的深链必须用 url= 下载链接，不能用 text= 内嵌代码。已拒绝导入。" = "Deep links with sha256= must use a url= download link, not text= embedded code. Import rejected.";
+"来自深链：%@ · 点确认后下载并强制校验 SHA256，哈希不对拒绝导入；.stardock 包会先弹权限确认" = "From deep link: %@ · After you confirm, it downloads and strictly verifies SHA256; a hash mismatch rejects the import. .stardock packages show a permission confirmation first";
+"深链导入 SHA256 校验失败" = "Deep-link import SHA256 check failed";
+"深链导入 SHA256 校验通过" = "Deep-link import SHA256 check passed";
+"深链导入大小校验失败 期望=%@ 实际=%llu" = "Deep-link import size check failed expected=%@ actual=%llu";

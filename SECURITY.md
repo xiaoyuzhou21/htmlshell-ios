@@ -100,3 +100,7 @@ consent and capability-gating layer, not a safety guarantee:
   禁用网页存储；移动端 `notifications` 没有可授予的原生能力
   （网页 API 恒为拒绝桩）。浏览器/WebView 引擎漏洞、用户授予的
   系统权限、用户自己粘贴/输入进页面的内容不在本模型之内。
+## Threat model / 威胁模型
+
+See [docs/threat-model.md](docs/threat-model.md) (中文) / [docs/threat-model.en.md](docs/threat-model.en.md) (English) for the attack surface, blocked paths and stated residuals.
+攻击面、已堵路径与明示残余见威胁模型文档。

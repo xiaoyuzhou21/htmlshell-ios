@@ -132,9 +132,16 @@ def _open_regular(path):
 def _read_regular_capped(path, cap, label):
     if os.path.islink(path):
         raise ValueError(f"{label} 是符号链接，已拒绝跟随读取: {path}")
-    if os.path.getsize(path) > cap:
-        raise ValueError(f"{label} 过大（>{human_size(cap)}）: {path}")
+    # 派生路径硬链接（st_nlink>1）可能指向根外文件，内容会被
+    # 写进包/交接/报告，与符号链接同等拒绝。打开后 fstat 复核
+    # 读的正是验过的 inode，lstat 后换入链接/硬链接也拦得住。
     with _open_regular(path) as f:
+        st = os.fstat(f.fileno())
+        if st.st_nlink > 1:
+            raise ValueError(f"{label} 是硬链接，已拒绝读取"
+                             f"（防带出外部文件）: {path}")
+        if st.st_size > cap:
+            raise ValueError(f"{label} 过大（>{human_size(cap)}）: {path}")
         raw = f.read(cap + 1)
     if len(raw) > cap:
         raise ValueError(f"{label} 过大（>{human_size(cap)}）: {path}")
@@ -276,11 +283,22 @@ def _safe_extract_zip(z, dest):
 # ---------------------------------------------------------------- 项目加载
 
 def _is_unsafe_path(name):
-    if not name or "\x00" in name:
+    if not name or not isinstance(name, str):
         return True
-    p = name.replace("\\", "/")
-    return p.startswith("/") or bool(re.match(r"^[a-zA-Z]:", p)) \
-        or ".." in p.split("/")
+    if re.search(r"[\x00-\x1f\x7f]", name) or "\\" in name:
+        return True
+    if name.startswith("/") or re.match(r"^[a-zA-Z]:", name):
+        return True
+    # Windows 剥尾点/空格（'.. ' 即穿越）、冒号=盘符/ADS、保留
+    # 设备名不可跨端落盘，与桌面 sanitizeEntryPath 同口径。
+    for seg in name.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == ".." or ":" in seg or seg.endswith((".", " ")) \
+                or re.match(r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])"
+                            r"(\.|$)", seg):
+            return True
+    return False
 
 
 def _is_hidden(path):
@@ -302,6 +320,7 @@ class Project:
         self.duplicates = []
         self.unsafe = []
         self.symlinks = []
+        self.hardlinks = []         # st_nlink>1 的普通文件（可能指向外部）
         self.special = []           # FIFO/设备等非普通文件
         self.limits = []            # 深度等资源上限命中说明
         self._scan_budget = MAX_SCAN_TOTAL
@@ -385,6 +404,12 @@ def load_project(source):
                 if not stat.S_ISREG(st.st_mode):
                     proj.special.append(rel)
                     continue
+                if st.st_nlink > 1:
+                    # 硬链接可能指向项目外文件，打包会把外部内容
+                    # 带进包：记录并由 check 报错、pack 硬拒绝。
+                    proj.hardlinks.append(rel)
+                if _is_unsafe_path(rel):
+                    proj.unsafe.append(rel)
                 if len(proj.entries) >= MAX_ENTRIES:
                     raise ValueError(
                         f"文件数量过多（>{MAX_ENTRIES}）：只打包构建产物"
@@ -401,6 +426,8 @@ def load_project(source):
         st = os.stat(source)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"不是普通文件: {source}")
+        if st.st_nlink > 1:
+            proj.hardlinks.append(name)
         proj.entries.append({"path": name, "size": st.st_size})
         with open(source, "rb") as f:
             proj.add_text(name, f.read(MAX_SCAN_FILE + 1))
@@ -777,6 +804,9 @@ def check_project(proj, effective_manifest=None):
         add("error", "path-duplicate", f"重复条目，内容哈希无法确定: {p}", p)
     for p in proj.symlinks:
         add("error", "path-symlink", f"含符号链接，打包会拒绝（防带出外部文件）: {p}", p)
+    for p in proj.hardlinks:
+        add("error", "path-hardlink",
+            f"含硬链接文件（st_nlink>1），打包会拒绝（防带出外部文件）: {p}", p)
     for p in proj.special:
         add("error", "path-special", f"含非普通文件（FIFO/设备等），已拒绝: {p}", p)
     for msg in proj.limits:
@@ -1234,6 +1264,15 @@ def pack_project(source, out=None, name=None, author=None, description=None,
     proj = load_project(source)
     if proj.kind == "stardock":
         raise ValueError("输入已是 .stardock 包：用 check 校验、preview 预览、share 分享")
+    if proj.unsafe:
+        raise ValueError("含不可跨端落盘的路径（穿越/尾点/冒号等），"
+                         "已拒绝打包: " + ", ".join(proj.unsafe[:5]))
+    if proj.hardlinks:
+        # 硬拒绝且 --force 不绕过：硬链接文件内容可能来自项目外
+        # （MCP 场景下即允许根目录外），打包即带出外部文件。
+        raise ValueError("含硬链接文件（st_nlink>1），已拒绝打包"
+                         "（防带出外部文件）: "
+                         + ", ".join(proj.hardlinks[:5]))
     manifest, notes = build_manifest(proj, name, author, description,
                                      version, app_id, exact_permissions)
     report = check_project(proj, effective_manifest=manifest)
@@ -1264,6 +1303,9 @@ def pack_project(source, out=None, name=None, author=None, description=None,
                 st = os.lstat(src)
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"打包期间文件变成非普通文件，已中止: {e['path']}")
+                if st.st_nlink > 1:
+                    raise ValueError(
+                        f"打包期间文件变成硬链接，已中止: {e['path']}")
                 try:
                     # 硬链接零拷贝 staging（pack-stardock 只读 stage）；
                     # 跨文件系统/不支持时回退拷贝
@@ -2163,6 +2205,10 @@ def import_project(source, out=None, build=False, name=None, author=None):
         pack_root = root
         if info["kind"] in ("vite", "cra", "next"):
             dist = os.path.join(root, info["distDir"])
+            if os.path.islink(dist):
+                raise ValueError(
+                    f"{info['distDir']}/ 是符号链接，已拒绝导入"
+                    "（防带出项目外文件；请用真实构建产物目录）")
             if build:
                 if not shutil.which("npm"):
                     raise ValueError("--build 需要本机 npm，未找到")
@@ -2179,12 +2225,26 @@ def import_project(source, out=None, build=False, name=None, author=None):
                         raise ValueError(
                             f"构建失败（退出码 {proc.returncode}）: "
                             f"{' '.join(cmd)}，看上方 npm 输出修复后重试")
+            # dist 是符号链接一律拒绝（即使指向根内）：链接可把
+            # 打包与 index.html 改写带到项目外（MCP 场景即允许
+            # 根目录外）。realpath 还须落在项目根内，双保险。
+            if os.path.islink(dist):
+                raise ValueError(
+                    f"{info['distDir']}/ 是符号链接，已拒绝导入"
+                    "（防带出项目外文件；请用真实构建产物目录）")
             if not os.path.isdir(dist):
                 raise ValueError(
                     f"{info['framework'] or info['kind']} 项目未构建："
                     f"先在仓库跑 {info['buildCommand']} 生成 "
                     f"{info['distDir']}/，或加 --build（可信仓库）；"
                     "未打包源码含裸 import/JSX，星坞内必然白屏")
+            root_real = os.path.realpath(root)
+            dist_real = os.path.realpath(dist)
+            if dist_real != root_real and not dist_real.startswith(
+                    root_real + os.sep):
+                raise ValueError(
+                    f"{info['distDir']}/ 实际路径逃逸项目根目录，"
+                    "已拒绝导入")
             pack_root = dist
             fixed = _rewrite_absolute_refs(dist)
             if fixed:
@@ -2320,29 +2380,38 @@ def make_feedback_bundle(source, out=None, logs=(), screenshots=(),
                 z.writestr("manifest.json", json.dumps(
                     proj.manifest, ensure_ascii=False, indent=2))
             for i, log in enumerate(logs):
-                size = os.path.getsize(log)
-                with open(log, "rb") as f:
+                if os.path.islink(log):
+                    raise ValueError(f"日志是符号链接，已拒绝附带: {log}")
+                with _open_regular(log) as f:
+                    st = os.fstat(f.fileno())
+                    if st.st_nlink > 1:
+                        raise ValueError(f"日志是硬链接，已拒绝附带"
+                                         f"（防带出外部文件）: {log}")
+                    size = st.st_size
                     if size > MAX_FEEDBACK_LOG_BYTES:
                         f.seek(size - MAX_FEEDBACK_LOG_BYTES)
                     data = f.read(MAX_FEEDBACK_LOG_BYTES)
                 total += len(data)
                 if total > MAX_FEEDBACK_TOTAL_BYTES:
                     raise ValueError("反馈包附件总量过大（>64MB）")
-                arc = f"logs/{i}-{os.path.basename(log) or 'log.txt'}"
+                arc = (f"logs/{i}-"
+                       + (os.path.basename(log) or 'log.txt')
+                       .replace("\\", "_").replace("/", "_"))
                 if size > MAX_FEEDBACK_LOG_BYTES:
                     data = (f"[日志已截断：原 {human_size(size)}，"
                             "只附尾部 2MB]\n").encode() + data
                 z.writestr(arc, data)
             for i, shot in enumerate(screenshots):
-                size = os.path.getsize(shot)
-                if size > MAX_SCREENSHOT_BYTES:
-                    raise ValueError(
-                        f"截图过大（>{human_size(MAX_SCREENSHOT_BYTES)}）: {shot}")
-                total += size
+                # 不跟随链接、不读硬链接：验过的字节直接 writestr，
+                # 不再 z.write(shot) 二次按路径打开被换入的文件。
+                data = _read_regular_capped(
+                    shot, MAX_SCREENSHOT_BYTES, "截图")
+                total += len(data)
                 if total > MAX_FEEDBACK_TOTAL_BYTES:
                     raise ValueError("反馈包附件总量过大（>64MB）")
-                z.write(shot, f"screenshots/{i}-"
-                        f"{os.path.basename(shot) or 'shot.png'}")
+                z.writestr(f"screenshots/{i}-"
+                           + (os.path.basename(shot) or 'shot.png')
+                           .replace("\\", "_").replace("/", "_"), data)
                 try:
                     z.writestr(f"screenshots/{i}-inference.json", json.dumps(
                         infer_screenshot(shot), ensure_ascii=False, indent=2))
@@ -3400,7 +3469,8 @@ def inspect_project(source):
         "byExtension": dict(sorted(by_ext.items(),
                                    key=lambda kv: -kv[1]["bytes"])),
         "largestFiles": largest,
-        "symlinks": proj.symlinks[:20], "unsafe": proj.unsafe[:20],
+        "symlinks": proj.symlinks[:20], "hardlinks": proj.hardlinks[:20],
+        "unsafe": proj.unsafe[:20],
         "duplicates": proj.duplicates[:20], "special": proj.special[:20],
         "lineage": package_lineage(source) if proj.kind == "stardock" else None,
         "next": "stardock-cli check 做全量检查" if proj.kind != "stardock"

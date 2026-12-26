@@ -115,6 +115,34 @@ public class ProfileSnapshotsTest {
                 && pending.contains("sid"),
                 "pending restore carries storage+cookies");
 
+        // 备份 entry 安全相对路径（同桌面/tools 口径）
+        check("a/b.html".equals(
+                ProfileSnapshots.safeBackupEntry("a/./b.html")),
+                "safe entry normalized");
+        check(ProfileSnapshots.safeBackupEntry(null) == null
+                && ProfileSnapshots.safeBackupEntry("") == null,
+                "absent entry -> null");
+        for (String evil : new String[]{"../../etc/passwd",
+                "/etc/passwd", "a\\..\\b.html", "C:/evil.html",
+                ".. /outside.html", "index.html:ads", "CON.html"}) {
+            check(ProfileSnapshots.safeBackupEntry(evil) == null,
+                    "evil entry refused: " + evil);
+        }
+        // entryHint 穿越/声明入口缺失：unpack 整包拒绝且不动旧站
+        for (String evilHint : new String[]{"../../outside.html",
+                "nope.html"}) {
+            boolean refused = false;
+            try {
+                ProfileSnapshots.unpackFullBackup(backupZip, profile2,
+                        evilHint);
+            } catch (java.io.IOException e) {
+                refused = true;
+            }
+            check(refused, "unpack refuses entryHint " + evilHint);
+            check("v2".equals(read(new File(profile2,
+                    "www/index.html"))), "old site intact");
+        }
+
         String id = ProfileSnapshots.list(profile).get(0).id;
         check(ProfileSnapshots.delete(profile, id), "delete snapshot");
         check(!ProfileSnapshots.delete(profile, "../evil"),

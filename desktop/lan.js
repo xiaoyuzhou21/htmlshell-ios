@@ -154,6 +154,12 @@ function sanitizePeers(raw, maxPeers) {
     }
     if (ROLES.includes(item.role)) entry.role = item.role;
     if (['code', 'qr', 'approve', 'trusted', 'resume'].includes(item.trust)) entry.trust = item.trust;
+    // proofRequired 是现行名且在场时优先；旧房主同值叫
+    // verified/proofBound。恒带字段（含 false），与手机端一致。
+    entry.proofRequired = 'proofRequired' in item
+      ? item.proofRequired === true
+      : (item.proofBound === true || item.verified === true);
+    entry.proofBound = entry.proofRequired;
     out.push(entry);
     if (out.length >= cap) break;
   }
@@ -1097,7 +1103,7 @@ class Lan extends EventEmitter {
 
   peers() {
     if (this.role === 'host') {
-      const list = [{ id: this.deviceId, name: this.deviceName, host: true, away: false, role: 'player' }];
+      const list = [{ id: this.deviceId, name: this.deviceName, host: true, away: false, role: 'player', proofRequired: false, proofBound: false }];
       for (const m of this._members.values()) {
         list.push({
           id: m.id, name: m.name, host: false, away: !!m.away,
@@ -1105,6 +1111,8 @@ class Lan extends EventEmitter {
           encVerified: !!(m.encSession && m.encSession.verified),
           role: m.role || 'player',
           trust: m.trust || 'code',
+          proofRequired: !!m.proofBound,
+          proofBound: !!m.proofBound,
         });
       }
       return list;
@@ -1567,7 +1575,7 @@ class Lan extends EventEmitter {
     this._write(socket, { t: 'pending', reason: 'awaiting_approval' });
     this.emit('join-request', {
       requestId, id: msg.id, name: pend.name, role: pend.role, fingerprint,
-      proofBound, verified: proofBound,
+      proofBound, proofRequired: proofBound,
     });
     socket.once('close', () => {
       if (this._pendingApprovals.delete(requestId)) {
@@ -1788,6 +1796,8 @@ class Lan extends EventEmitter {
         id: member.id, name: member.name, host: false, away: false,
         enc: member.encSession ? member.encSession.auth : 'plain',
         encVerified: false, role: member.role, trust: member.trust,
+        proofRequired: !!member.proofBound,
+        proofBound: !!member.proofBound,
       });
     }
     const welcome = {

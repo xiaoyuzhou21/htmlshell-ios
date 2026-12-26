@@ -351,9 +351,11 @@ public class DevPushTest {
         // Done reply carries a freshly issued token on success
         // only; failures never carry one.
         check(("{\"type\":\"done\",\"ok\":true,\"pairToken\":\""
-                + token + "\"}").equals(
-                        DevPush.doneLine(true, null, token)),
-                "done ok carries issued pairToken");
+                + token
+                + "\",\"pairTokenTransport\":\"manual-plain\"}")
+                        .equals(DevPush.doneLine(
+                                true, null, token)),
+                "manual done carries token labelled manual-plain");
         check("{\"type\":\"done\",\"ok\":true}".equals(
                 DevPush.doneLine(true, null, "junk")),
                 "done ok drops malformed token");
@@ -488,6 +490,39 @@ public class DevPushTest {
         check(DevPush.doneLine(true, null, token, expires).contains(
                 "\"pairTokenExpiresAt\":" + expires),
                 "done carries token expiry");
+
+        // pair-rotate-v1 known-answer vector, shared with
+        // desktop devpush.js pairRotateEncryptWithKey and iOS
+        // HSDevPushRotateDoneFields: old token a*64 (hash is the
+        // sealing key), new token b*64, nonce 12x0x07.
+        String oldToken = "a".repeat(64);
+        String newToken = "b".repeat(64);
+        byte[] rotateNonce = new byte[12];
+        java.util.Arrays.fill(rotateNonce, (byte) 7);
+        String sealed = DevPush.rotateDoneLine(newToken, 999,
+                DevPush.pairTokenHash(oldToken), "c".repeat(64),
+                "cn", "sn", "s", "p", "d".repeat(64), 123,
+                rotateNonce);
+        check(sealed != null
+                && sealed.contains("\"pairTokenEnc\"")
+                && sealed.contains(
+                        "\"nonce\":\"BwcHBwcHBwcHBwcH\"")
+                && sealed.contains("\"ct\":\"4DONaD4ccpvm45LJ_"
+                        + "VSlra3uWfTXOmHb1z8OPXcUwlFyyzqUQRwp2wox"
+                        + "wOCA9Ff4\"")
+                && sealed.contains("\"doneMac\":\"3557a2fd6c04c72"
+                        + "f9e82d85622d4fef33eede90999fe94b6e60ea0d"
+                        + "691dfd165\"")
+                && sealed.contains(
+                        "\"pairTokenTransport\":\"enc-v1\""),
+                "pair-rotate-v1 sealed done matches desktop vector");
+        check(sealed != null && !sealed.contains(newToken)
+                && !sealed.contains("\"pairToken\":"),
+                "sealed rotation carries no plaintext token");
+        check(DevPush.rotateDoneLine(newToken, 999, "junk",
+                "c".repeat(64), "cn", "sn", "s", "p",
+                "d".repeat(64), 123, rotateNonce) == null,
+                "sealing without old tokenHash refused");
 
         // Claimed permissions are cleaned like approved ones
         // (lowercase/dedupe), so case cannot smuggle a subset

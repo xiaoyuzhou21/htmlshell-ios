@@ -21,6 +21,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 import zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
@@ -46,6 +47,29 @@ def bad_path(name):
     return ".." in p.split("/")
 
 
+def rel_parts(name):
+    """条目名 -> 规范化分段（空/'.' 分段去掉）；非法/为空返回 None。
+    反斜杠一律非法（Windows 上是分隔符，'a\\..\\b' 不能靠替换蒙混）。"""
+    if bad_path(name) or "\\" in name:
+        return None
+    if re.search(r"[\x00-\x1f\x7f]", name):
+        return None
+    parts = [p for p in name.split("/") if p not in ("", ".")]
+    if not parts:
+        return None
+    # Windows 剥尾点/空格（'.. ' 即穿越）、冒号=盘符/ADS、保留
+    # 设备名不可跨端落盘，与桌面 sanitizeEntryPath 同口径拒绝。
+    for seg in parts:
+        if ":" in seg or seg.endswith((".", " ")) or re.match(
+                r"(?i)^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)", seg):
+            return None
+    return parts
+
+
+def collision_key(parts):
+    return unicodedata.normalize("NFC", "/".join(parts)).lower()
+
+
 def _reject_constant(value):
     raise ValueError(f"JSON 含非法常量: {value}")
 
@@ -63,22 +87,59 @@ def read_package(path):
         if len(infos) > MAX_ENTRIES:
             raise ValueError(f"条目过多（>{MAX_ENTRIES}）")
         names, total = [], 0
+        file_keys, dir_keys = {}, {}
         for info in infos:
             names.append(info.filename)
-            if bad_path(info.filename):
+            parts = rel_parts(info.filename)
+            if parts is None:
+                if info.is_dir() and \
+                        info.filename.replace("/", "") in ("", "."):
+                    continue
                 raise ValueError(f"非法路径: {clean(info.filename)}")
             mode = (info.external_attr >> 16) & 0xFFFF
             if stat.S_ISLNK(mode):
                 raise ValueError(f"含符号链接条目，已拒绝: {clean(info.filename)}")
+            if stat.S_IFMT(mode) and not (
+                    stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                raise ValueError(f"含特殊文件条目，已拒绝: {clean(info.filename)}")
             if info.flag_bits & 0x1:
                 raise ValueError(f"含 ZIP 加密条目，已拒绝: {clean(info.filename)}")
+            rel = "/".join(parts)
+            if info.is_dir():
+                for i in range(1, len(parts) + 1):
+                    dir_rel = "/".join(parts[:i])
+                    key = collision_key(parts[:i])
+                    if key in file_keys:
+                        raise ValueError(f"包内路径冲突（文件与目录同名）: {clean(rel)}")
+                    prev = dir_keys.setdefault(key, dir_rel)
+                    if prev != dir_rel:
+                        raise ValueError(
+                            f"包内目录大小写/Unicode 规范化碰撞，已拒绝: "
+                            f"{clean(prev)} 与 {clean(dir_rel)}")
+                continue
+            key = collision_key(parts)
+            if key in file_keys:
+                raise ValueError(
+                    f"包内有重复/大小写·Unicode 规范化碰撞条目，已拒绝: "
+                    f"{clean(file_keys[key])} 与 {clean(rel)}")
+            if key in dir_keys:
+                raise ValueError(f"包内路径冲突（文件与目录同名）: {clean(rel)}")
+            for i in range(1, len(parts)):
+                dir_rel = "/".join(parts[:i])
+                dkey = collision_key(parts[:i])
+                if dkey in file_keys:
+                    raise ValueError(f"包内路径冲突（文件与目录同名）: {clean(rel)}")
+                prev = dir_keys.setdefault(dkey, dir_rel)
+                if prev != dir_rel:
+                    raise ValueError(
+                        f"包内目录大小写/Unicode 规范化碰撞，已拒绝: "
+                        f"{clean(prev)} 与 {clean(dir_rel)}")
+            file_keys[key] = rel
             if info.file_size > MAX_FILE_BYTES:
                 raise ValueError(f"单文件过大: {clean(info.filename)}")
             total += info.file_size
             if total > MAX_TOTAL_BYTES:
                 raise ValueError(f"解压总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
-        if len(names) != len(set(names)):
-            raise ValueError("包内有重复条目（重名）")
         if "manifest.json" not in names:
             raise ValueError("根目录缺少 manifest.json，不是 .stardock 包")
         with z.open("manifest.json") as f:
@@ -99,6 +160,19 @@ def read_package(path):
 
 
 def unpack(path, out, key_path=None, device_fingerprint=None, force=False):
+    # 检查顺序：先验输出目录（链接/非目录/非空），再读包/解密。
+    # out 是符号链接一律拒绝跟随写入（--force 也不例外）；旧实现
+    # 先把整包读进内存、写时才发现 out 非空，且 out 链接直接写穿。
+    out = out or os.path.splitext(os.path.basename(path))[0]
+    if os.path.islink(out):
+        print(f"✗ 输出文件夹是符号链接，已拒绝跟随写入: {clean(out)}")
+        return 1
+    if os.path.lexists(out) and not os.path.isdir(out):
+        print(f"✗ 输出路径已存在且不是文件夹: {clean(out)}")
+        return 1
+    if os.path.isdir(out) and os.listdir(out) and not force:
+        print(f"✗ 输出文件夹非空: {clean(out)}（确认覆盖加 --force）")
+        return 1
     manifest, names, files = read_package(path)
     if "encryption" in manifest:
         errors, warnings, parsed = sp.validate_encryption(manifest, names)
@@ -142,25 +216,58 @@ def unpack(path, out, key_path=None, device_fingerprint=None, force=False):
         print("✗ 此包未加密，--key 无意义（普通包默认不加密、不设限）")
         return 1
 
-    out = out or os.path.splitext(os.path.basename(path))[0]
-    if os.path.exists(out) and os.listdir(out) and not force:
-        print(f"✗ 输出文件夹非空: {clean(out)}（确认覆盖加 --force）")
-        return 1
     out_abs = os.path.abspath(out)
+    # 落盘预检（先于任何 mkdir/写入）：父级组件是预置符号链接时
+    # 旧实现先 makedirs 穿过链接在输出目录外建目录、之后才拒绝；
+    # 末级是预置硬链接时 open('wb') 会截断其指向的外部文件。
+    # 全部目标预检通过才开始写，拒绝时不留半成品、不动外部文件。
+    targets = []
     for name in sorted(files):
-        dest = os.path.abspath(os.path.join(out_abs, *name.split("/")))
-        if dest != out_abs and not dest.startswith(out_abs + os.sep):
+        parts = rel_parts(name)
+        if parts is None:
             print(f"✗ 路径逃逸输出目录，已拒绝: {clean(name)}")
             return 1
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        # 末级与父级组件都不能是符号链接（父级链接会把写入带出输出目录）
+        dest = os.path.join(out_abs, *parts)
         cur = out_abs
-        for seg in os.path.relpath(dest, out_abs).split(os.sep):
+        for seg in parts[:-1]:
             cur = os.path.join(cur, seg)
-            if os.path.islink(cur):
-                print(f"✗ 输出路径含符号链接，已拒绝写入: {clean(name)}")
+            if os.path.islink(cur) or \
+                    (os.path.lexists(cur) and not os.path.isdir(cur)):
+                print(f"✗ 输出路径父级是符号链接/非目录，已拒绝写入: {clean(name)}")
                 return 1
-        with open(dest, "wb") as f:
+        if os.path.islink(dest):
+            print(f"✗ 输出目标是符号链接，已拒绝跟随写入: {clean(name)}")
+            return 1
+        if os.path.lexists(dest):
+            st = os.lstat(dest)
+            if not stat.S_ISREG(st.st_mode):
+                print(f"✗ 输出目标不是普通文件，已拒绝写入: {clean(name)}")
+                return 1
+            if st.st_nlink > 1:
+                print(f"✗ 输出目标是硬链接，已拒绝截断其指向的外部文件: {clean(name)}")
+                return 1
+        targets.append((name, parts, dest))
+    os.makedirs(out_abs, exist_ok=True)
+    if os.path.islink(out_abs) or not os.path.isdir(out_abs):
+        print(f"✗ 输出文件夹异常，已拒绝写入: {clean(out)}")
+        return 1
+    for name, parts, dest in targets:
+        # 逐级建父目录并复核不是链接（预检后被换入也拦）
+        cur = out_abs
+        for seg in parts[:-1]:
+            cur = os.path.join(cur, seg)
+            os.makedirs(cur, exist_ok=True)
+            if os.path.islink(cur) or not os.path.isdir(cur):
+                print(f"✗ 输出路径父级异常，已拒绝写入: {clean(name)}")
+                return 1
+        if os.path.lexists(dest):
+            # 已预检为普通文件且 st_nlink==1：先摘名再 O_EXCL
+            # 创建，绝不原地截断（硬链接竞态也写不穿）。
+            os.unlink(dest)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(dest, flags, 0o644)
+        with os.fdopen(fd, "wb") as f:
             f.write(files[name])
     print(f"✓ 已解开到 {clean(out)}（{len(files)} 个文件）")
     return 0

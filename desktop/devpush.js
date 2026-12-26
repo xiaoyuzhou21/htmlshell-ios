@@ -408,8 +408,10 @@ function discoverPhones(timeoutMs) {
  * 双向 HMAC 挑战应答（pair-auth-v2）：桌面先发 clientNonce，手机以
  * SHA-256(pairToken) 为键回 serverProof 证明自己是配对手机，桌面
  * 验过才回 clientProof 并发送包体；伪造手机拿不到令牌、也过不了
- * 证明。done 里的新令牌只在「已验明手机轮换」或「首次手动配对」
- * 时落盘，伪造端不能覆盖本地已有令牌。令牌有过期（默认 90 天，
+ * 证明。轮换令牌走 pair-rotate-v1：旧令牌派生密钥 AES-GCM
+ * 加密 + transcript MAC（绑完整 head 哈希），桌面验 MAC 才
+ * 落盘；明文只剩首次/手动配对并标注 manual-plain，已验明
+ * 会话的明文轮换拒绝落盘。令牌有过期（默认 90 天，
  * 手机可下发更短/上限 180 天），过期即删、须手动重新配对。
  * 令牌绝不进日志、不回传渲染层：pushOnce 解析 done 时即剥离。 */
 const PAIR_TOKEN_RE = /^[0-9a-f]{64}$/;
@@ -467,6 +469,105 @@ function verifyPairAuthProof(token, role, ctx, proof) {
     return false;
   }
   return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(proof.toLowerCase()));
+}
+
+/**
+ * pair-rotate-v1：轮换令牌不再明文走 done。已有旧令牌且双向证明
+ * 通过时，手机以旧令牌派生密钥 AES-256-GCM 加密新令牌：
+ *   K = SHA-256(旧 pairToken) 字节（手机存的 tokenHash 同值）
+ *   ctx = "stardock-pair-rotate-v1\n<headHash>\n<clientNonce>\n
+ *          <serverNonce>\n<sender>\n<projectId>\n<sha256>\n<size>\n
+ *          <expiresAt>"，headHash = 完整 head 行（不含换行）的
+ *          SHA-256 hex，绑定整头而非挑字段
+ *   Kenc = HMAC(K, "enc\n"+ctx)，Kmac = HMAC(K, "mac\n"+ctx)
+ *   pairTokenEnc = {v:1, alg:"A256GCM", nonce:b64url(12B),
+ *                   ct:b64url(新令牌32B密文+16B tag)}，AAD=ctx
+ *   doneMac = HMAC(Kmac, "done\n"+ctx+"\n"+nonce+"\n"+ct) hex
+ * 桌面先验 doneMac、再解密、才落盘；任一失败都不覆盖旧令牌。
+ * 无旧令牌的首次/手动配对仍明文 pairToken，但带
+ * pairTokenTransport:"manual-plain" 标注（手动确认是信任锚）；
+ * 已验明身份的会话里出现明文轮换一律不落盘（防剥 cap 降级，
+ * 旧手机轮换失效后走手动重新配对）。三端口径一致
+ * （Android DevPush / iOS HSDevPush 同构造）。
+ */
+function pairRotateContext(ctx) {
+  return ['stardock-pair-rotate-v1', ctx.headHash || '',
+    ctx.clientNonce || '', ctx.serverNonce || '', ctx.sender || '',
+    ctx.projectId || '', ctx.sha256 || '',
+    String(ctx.size == null ? '' : ctx.size),
+    String(ctx.expiresAt == null ? '' : ctx.expiresAt)].join('\n');
+}
+function pairRotateKeys(key, ctx) {
+  const context = pairRotateContext(ctx);
+  return {
+    context,
+    encKey: crypto.createHmac('sha256', key)
+      .update('enc\n' + context, 'utf8').digest(),
+    macKey: crypto.createHmac('sha256', key)
+      .update('mac\n' + context, 'utf8').digest(),
+  };
+}
+function pairRotateDoneMac(macKey, context, nonceB64, ctB64) {
+  return crypto.createHmac('sha256', macKey)
+    .update('done\n' + context + '\n' + nonceB64 + '\n' + ctB64, 'utf8')
+    .digest('hex');
+}
+/** 手机侧加密（桌面仅供测试/互通向量；key=旧 tokenHash 字节）。 */
+function pairRotateEncryptWithKey(key, newToken, ctx, nonce) {
+  const clean = normalizePairToken(newToken);
+  if (!clean || !Buffer.isBuffer(key) || key.length !== 32) return null;
+  const iv = nonce || crypto.randomBytes(12);
+  if (!Buffer.isBuffer(iv) || iv.length !== 12) return null;
+  const { context, encKey, macKey } = pairRotateKeys(key, ctx);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
+  cipher.setAAD(Buffer.from(context, 'utf8'));
+  const ct = Buffer.concat([
+    cipher.update(Buffer.from(clean, 'hex')), cipher.final(),
+    cipher.getAuthTag(),
+  ]);
+  const nonceB64 = iv.toString('base64url');
+  const ctB64 = ct.toString('base64url');
+  return {
+    pairTokenEnc: { v: 1, alg: 'A256GCM', nonce: nonceB64, ct: ctB64 },
+    doneMac: pairRotateDoneMac(macKey, context, nonceB64, ctB64),
+  };
+}
+/**
+ * 验 doneMac 后解密轮换令牌；oldToken 为桌面存的旧令牌原文。
+ * 返回新令牌 hex，任一校验失败返回 null（调用方不得落盘）。
+ */
+function pairRotateDecrypt(oldToken, enc, doneMac, ctx) {
+  const cleanOld = normalizePairToken(oldToken);
+  if (!cleanOld || !enc || typeof enc !== 'object' ||
+      enc.v !== 1 || enc.alg !== 'A256GCM' ||
+      typeof enc.nonce !== 'string' || typeof enc.ct !== 'string' ||
+      typeof doneMac !== 'string') return null;
+  const key = crypto.createHash('sha256').update(cleanOld, 'utf8').digest();
+  const { context, encKey, macKey } = pairRotateKeys(key, ctx);
+  const expectedMac = pairRotateDoneMac(macKey, context, enc.nonce, enc.ct);
+  const mac = doneMac.toLowerCase();
+  if (mac.length !== expectedMac.length ||
+      !crypto.timingSafeEqual(Buffer.from(expectedMac), Buffer.from(mac))) {
+    return null;
+  }
+  let iv, ct;
+  try {
+    iv = Buffer.from(enc.nonce, 'base64url');
+    ct = Buffer.from(enc.ct, 'base64url');
+  } catch (_) { return null; }
+  // 严格形状：12B nonce、32B 密文+16B tag，且 b64url 须规范回编
+  if (iv.length !== 12 || ct.length !== 48 ||
+      iv.toString('base64url') !== enc.nonce ||
+      ct.toString('base64url') !== enc.ct) return null;
+  try {
+    const decipher = crypto.createDecipheriv('aes-256-gcm', encKey, iv);
+    decipher.setAAD(Buffer.from(context, 'utf8'));
+    decipher.setAuthTag(ct.slice(32));
+    const pt = Buffer.concat([
+      decipher.update(ct.slice(0, 32)), decipher.final(),
+    ]);
+    return pt.length === 32 ? pt.toString('hex') : null;
+  } catch (_) { return null; }
 }
 
 /** 规范化令牌：字符串转小写后须恰为 64 hex，否则 null（与手机口径一致）。 */
@@ -600,6 +701,8 @@ function pushOnce(target, pkg, opts) {
   }
   const clientNonce = crypto.randomBytes(32).toString('base64url');
   let serverAuthenticated = false;
+  let serverNonce = '';
+  let headHash = ''; // 完整 head 行哈希，pair-rotate-v1 上下文绑定
   return new Promise((resolve, reject) => {
     const sock = net.connect(target.port, target.host);
     let buf = '', phase = 'wait-accept', settled = false, deadline = null;
@@ -623,7 +726,7 @@ function pushOnce(target, pkg, opts) {
         fileName: pkg.name + '.stardock', size: pkg.buffer.length, sha256: pkg.sha256,
         manifest: pkg.manifest, sender, hot: !!opts.hot,
         // 断点续传协商：接收端已存有同 sha256 的部分分片时 accept 回 have 位图
-        caps: ['chunk-resume', 'pair-auth-v2'],
+        caps: ['chunk-resume', 'pair-auth-v2', 'pair-rotate-v1'],
         chunkSize: opts.chunkSize || DEFAULT_CHUNK_SIZE,
         chunkCount: Math.ceil(pkg.buffer.length / (opts.chunkSize || DEFAULT_CHUNK_SIZE)),
       };
@@ -632,7 +735,10 @@ function pushOnce(target, pkg, opts) {
       if (opts.hot && pairToken) {
         head.pairAuth = { v: 2, clientNonce };
       }
-      sock.write(JSON.stringify(head) + '\n');
+      const headLine = JSON.stringify(head);
+      headHash = crypto.createHash('sha256')
+        .update(headLine, 'utf8').digest('hex');
+      sock.write(headLine + '\n');
     });
     sock.on('data', (chunk) => {
       // 接收缓冲上限：无换行洪水超限即断开，防主进程 OOM
@@ -664,6 +770,7 @@ function pushOnce(target, pkg, opts) {
                 new Error('手机身份验证失败'), { rejected: true }));
             }
             serverAuthenticated = true;
+            serverNonce = msg.serverNonce;
             sock.write(JSON.stringify({
               type: 'auth-proof',
               proof: pairAuthProof(pairToken, 'client', ctx),
@@ -729,16 +836,52 @@ function pushOnce(target, pkg, opts) {
           if (msg.type === 'done') {
             if (!msg.ok) return fail(new Error(msg.error || '手机导入失败'));
             // 手机发放/轮换的配对令牌：校验后存本地（sender+projectId），
-            // 并从结果中剥离——令牌不进日志、不回渲染层。存储失败不算推送失败。
-            const issued = normalizePairToken(msg.pairToken);
+            // 并从结果中剥离——令牌/密文/MAC 不进日志、不回渲染层。
+            // 存储失败不算推送失败。
+            const plainIssued = normalizePairToken(msg.pairToken);
             const issuedExpiresAt = msg.pairTokenExpiresAt;
+            const encIssued = msg.pairTokenEnc;
+            const doneMac = msg.doneMac;
+            const transport = msg.pairTokenTransport;
             delete msg.pairToken;
             delete msg.pairTokenExpiresAt;
-            // 落盘门控：已验明手机的轮换 / 首次手动配对 / 用户显式重新配对。
-            // 未验明的伪造端 done 不能覆盖本地已有令牌。
-            const mayStore = issued && opts.pairTokenStore &&
-              (serverAuthenticated || !pairToken ||
-                opts.allowPairTokenOverwrite === true);
+            delete msg.pairTokenEnc;
+            delete msg.doneMac;
+            delete msg.pairTokenTransport;
+            let issued = null;
+            let mayStore = false;
+            if (encIssued !== undefined || doneMac !== undefined) {
+              // pair-rotate-v1：先验 transcript MAC、再解密，
+              // 全过才落盘；上下文绑完整 head 哈希+双 nonce。
+              // 明文与密文同现视为伪造/降级，整单不落盘。
+              const expiresAt = Number.isInteger(issuedExpiresAt)
+                ? issuedExpiresAt : '';
+              issued = (!plainIssued && serverAuthenticated && pairToken)
+                ? pairRotateDecrypt(pairToken, encIssued, doneMac, {
+                    headHash, clientNonce, serverNonce, sender,
+                    projectId: pkg.projectId, sha256: pkg.sha256,
+                    size: pkg.buffer.length, expiresAt,
+                  })
+                : null;
+              mayStore = !!issued && !!opts.pairTokenStore;
+              if (!mayStore && (encIssued !== undefined)) {
+                msg.pairTokenRotationRejected = 'rotate_mac_invalid';
+              }
+            } else if (plainIssued) {
+              // 明文只许首次/手动配对（无旧令牌，或用户显式
+              // 重新配对且本会话未经双向证明）。已验明会话的
+              // 明文轮换不落盘：防中间人剥 pair-rotate-v1 cap
+              // 降级窃取；旧手机由此失效后走手动重新配对。
+              issued = plainIssued;
+              mayStore = !!opts.pairTokenStore && !serverAuthenticated &&
+                (!pairToken || opts.allowPairTokenOverwrite === true);
+              if (mayStore) {
+                msg.pairTokenTransport = transport === 'manual-plain'
+                  ? 'manual-plain' : 'plain-legacy';
+              } else if (serverAuthenticated) {
+                msg.pairTokenRotationRejected = 'plaintext_rotation';
+              }
+            }
             if (mayStore) {
               try {
                 opts.pairTokenStore.set(sender, pkg.projectId, issued,
@@ -960,7 +1103,8 @@ function qrSvg(text, scale) {
 
 module.exports = { packProject, discoverPhones, pushToPhone, serveOnce, qrMatrix, qrSvg, lanIp, zipStore, SERVICE, MAX_SIZE,
   createPairTokenStore, normalizePairToken, pairAuthProof, pairAuthProofWithKey,
-  verifyPairAuthProof, isPrivateLanAddress,
+  verifyPairAuthProof, pairRotateEncryptWithKey, pairRotateDecrypt,
+  isPrivateLanAddress,
   PAIR_TOKEN_TTL_MS, PAIR_TOKEN_MAX_TTL_MS,
   encodeChunkBitmap, decodeChunkBitmap, missingChunkIndexes, DEFAULT_CHUNK_SIZE,
   _internals: { pushOnce, listFiles, zipStore, MAX_RESPONSE_BYTES } };

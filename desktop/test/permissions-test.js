@@ -100,7 +100,7 @@ for (const [needle, name] of [
   ['onBeforeRequest', 'network gate installed'],
   ['UNDECLARED_DEFAULT_PERMISSIONS.slice()', 'default set persisted on import'],
   ["profileAllowsPermission(findProfile(profileId), 'lan')", 'LAN send gated'],
-  ["ensureTierApproval(profile, 'clipboard')", 'share-to-clipboard gated'],
+  ["ensureTierApproval(profile, 'clipboard', stillValid)", 'share-to-clipboard gated'],
   ["handlers['permissions:revoke']", 'one-tap revoke handler'],
   ["handlers['permissions:global-revoke-sensitive']", 'global revoke handler'],
   ['diffPermissions', 'update permission diff'],

@@ -152,6 +152,11 @@ final class ShellBridge {
 
     @JavascriptInterface
     public void backupResult(String token, String json) {
+        // token 形状先行拒绝（宿主再验会话绑定与时限，见
+        // MainActivity.beginPendingBackup / bridgeBackupResult）
+        if (token == null || token.isEmpty() || token.length() > 128) {
+            return;
+        }
         // 上限防页面塞爆桥线程；超限如实拒绝（备份失败明示）
         if (json != null && json.length() > 64 * 1024 * 1024) {
             host.bridgeBackupResult(token, "{\"error\":\"storage dump too large\"}");

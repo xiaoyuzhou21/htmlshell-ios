@@ -110,8 +110,11 @@ sdcall = main[main.index('- (void)handleSdCall:(NSDictionary *)body'):]
 sdcall = sdcall[:sdcall.index('- (void)handleSdCallAuthorized')]
 check('authorizePermission:perm forUse:YES' in sdcall,
       'direct sdCall enforces tier at the use (no JS authorize needed)')
-check('_sdReplyContexts[sdID]' in sdcall
-      and '@"generation": @(_bridgeGeneration)' in sdcall,
+register = body_of(r'- \(NSNumber \*\)registerSdReplyPageID:\(NSNumber \*\)pageID')
+check('registerSdReplyPageID' in sdcall
+      and '_sdReplyContexts[key]' in register
+      and '@"generation": @(_bridgeGeneration)' in register
+      and '@"profileID": self.currentProfileID' in register,
       'sdCall reply bound to profile + navigation generation')
 reply = body_of(r'- \(void\)replyStarDockID:\(NSNumber \*\)sdID result:\(id\)result')
 check('_sdReplyContexts' in reply

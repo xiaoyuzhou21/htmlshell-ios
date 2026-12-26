@@ -126,6 +126,8 @@ async function main() {
     const reqP = new Promise((r) => host.once('join-request', r));
     const joinP = guest.join({ host: '127.0.0.1', port, approve: true });
     const req = await reqP;
+    ok(req.proofRequired === true && !('verified' in req),
+      'join-request carries proofRequired, not verified');
     host.approveJoin(req.requestId);
     await joinP;
     ok(host.peers().find((p) => p.id === 'sec-g1').trust === 'approve',
@@ -436,20 +438,38 @@ async function main() {
     fake.close();
 
     // 真手机模拟：以 SHA-256(token) 为键回 serverProof，验 clientProof，
-    // accept 后 done 轮换新令牌 → 落盘
+    // accept 后 done 以 pair-rotate-v1 密封轮换新令牌 → 验 MAC 落盘
     const rotated = 'b'.repeat(64);
     let clientProofOk = false;
     const phone = net.createServer((sock) => {
       let buf = Buffer.alloc(0);
       let head = null;
+      let rawHead = '';
       let stage = 'head';
       sock.on('data', (chunk) => {
         buf = Buffer.concat([buf, chunk]);
         for (;;) {
           if (stage === 'body') {
             if (buf.length >= head.size) {
+              const expiresAt = Date.now() + 90 * 24 * 3600 * 1000;
+              const key = crypto.createHash('sha256')
+                .update(token, 'utf8').digest();
+              const sealed = dp.pairRotateEncryptWithKey(
+                key, rotated, {
+                  headHash: crypto.createHash('sha256')
+                    .update(rawHead, 'utf8').digest('hex'),
+                  clientNonce: phone._ctx.clientNonce,
+                  serverNonce: phone._ctx.serverNonce,
+                  sender, projectId: pkg.projectId,
+                  sha256: pkg.sha256, size: pkg.buffer.length,
+                  expiresAt,
+                });
               sock.end(JSON.stringify({
-                type: 'done', ok: true, pairToken: rotated,
+                type: 'done', ok: true,
+                pairTokenEnc: sealed.pairTokenEnc,
+                pairTokenExpiresAt: expiresAt,
+                pairTokenTransport: 'enc-v1',
+                doneMac: sealed.doneMac,
               }) + '\n');
               stage = 'done';
             }
@@ -457,7 +477,9 @@ async function main() {
           }
           const idx = buf.indexOf(10);
           if (idx < 0) return;
-          const line = JSON.parse(buf.slice(0, idx).toString());
+          const rawLine = buf.slice(0, idx).toString();
+          const line = JSON.parse(rawLine);
+          if (stage === 'head') rawHead = rawLine;
           buf = buf.slice(idx + 1);
           if (stage === 'head') {
             head = line;
@@ -490,9 +512,97 @@ async function main() {
       { sender, hot: true, pairTokenStore: store });
     ok(done.ok && clientProofOk, 'pair-auth-v2 mutual proof hot push');
     ok(store.get(sender, pkg.projectId) === rotated,
-      'authenticated rotation stored');
-    ok(!('pairToken' in done), 'done pairToken stripped from result');
+      'authenticated sealed rotation stored after MAC verify');
+    ok(!('pairToken' in done) && !('pairTokenEnc' in done) &&
+      !('doneMac' in done),
+      'done token material stripped from result');
     phone.close();
+
+    // pair-rotate-v1 向量与篡改：MAC/上下文任一不符即拒
+    {
+      const ctx = {
+        headHash: 'c'.repeat(64), clientNonce: 'cn',
+        serverNonce: 'sn', sender: 's', projectId: 'p',
+        sha256: 'd'.repeat(64), size: 123, expiresAt: 999,
+      };
+      const key = crypto.createHash('sha256')
+        .update('a'.repeat(64), 'utf8').digest();
+      const sealed = dp.pairRotateEncryptWithKey(
+        key, 'b'.repeat(64), ctx, Buffer.alloc(12, 7));
+      ok(sealed.pairTokenEnc.nonce === 'BwcHBwcHBwcHBwcH' &&
+        sealed.doneMac ===
+          '3557a2fd6c04c72f9e82d85622d4fef33eede90999fe94b6e60ea0d691dfd165',
+        'pair-rotate-v1 vector matches Android/iOS construction');
+      ok(dp.pairRotateDecrypt('a'.repeat(64),
+        sealed.pairTokenEnc, sealed.doneMac, ctx) ===
+        'b'.repeat(64), 'sealed rotation decrypts with old token');
+      ok(dp.pairRotateDecrypt('a'.repeat(64),
+        sealed.pairTokenEnc, '0'.repeat(64), ctx) === null,
+        'tampered doneMac rejected');
+      ok(dp.pairRotateDecrypt('a'.repeat(64),
+        sealed.pairTokenEnc, sealed.doneMac,
+        { ...ctx, headHash: 'e'.repeat(64) }) === null,
+        'head-hash context mismatch rejected');
+    }
+
+
+    // 已验明会话的明文轮换（旧手机/剥 cap 降级）不落盘
+    {
+      const plainPhone = net.createServer((sock) => {
+        let buf = Buffer.alloc(0);
+        let head = null;
+        let stage = 'head';
+        sock.on('data', (chunk) => {
+          buf = Buffer.concat([buf, chunk]);
+          for (;;) {
+            if (stage === 'body') {
+              if (buf.length >= head.size) {
+                sock.end(JSON.stringify({
+                  type: 'done', ok: true,
+                  pairToken: 'e'.repeat(64),
+                }) + '\n');
+                stage = 'done';
+              }
+              return;
+            }
+            const idx = buf.indexOf(10);
+            if (idx < 0) return;
+            const line = JSON.parse(buf.slice(0, idx).toString());
+            buf = buf.slice(idx + 1);
+            if (stage === 'head') {
+              head = line;
+              const serverNonce =
+                crypto.randomBytes(32).toString('base64url');
+              const key = crypto.createHash('sha256')
+                .update(rotated, 'utf8').digest();
+              const ctx = {
+                clientNonce: head.pairAuth.clientNonce, serverNonce,
+                sender, projectId: pkg.projectId,
+                sha256: pkg.sha256, size: pkg.buffer.length,
+              };
+              sock.write(JSON.stringify({
+                type: 'auth-challenge', serverNonce,
+                proof: dp.pairAuthProofWithKey(key, 'server', ctx),
+              }) + '\n');
+              stage = 'proof';
+            } else if (stage === 'proof') {
+              sock.write(JSON.stringify({ type: 'accept' }) + '\n');
+              stage = 'body';
+            }
+          }
+        });
+        sock.on('error', () => {});
+      });
+      await new Promise((r) => plainPhone.listen(0, '127.0.0.1', r));
+      const plainDone = await dp.pushToPhone(
+        { host: '127.0.0.1', port: plainPhone.address().port }, pkg,
+        { sender, hot: true, pairTokenStore: store });
+      ok(plainDone.pairTokenRotationRejected ===
+          'plaintext_rotation' &&
+        store.get(sender, pkg.projectId) === rotated,
+        'plaintext rotation in authenticated session not stored');
+      plainPhone.close();
+    }
 
     // 伪造端手动 done 覆盖：已有令牌时不落盘
     const evil = 'c'.repeat(64);

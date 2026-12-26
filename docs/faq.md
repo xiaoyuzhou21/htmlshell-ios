@@ -4,7 +4,7 @@
 >
 > *English summary: StarDock is an empty HTML shell for iOS / Android / desktop. You import your own `.html` / `.zip` inside the app — no computer, no repackaging. iOS ships as an unsigned IPA (sign it yourself); Android is experimental; LAN multiplayer is experimental with LAN v2 tiered encryption (QR verified / manual-code unverified / old-peer labelled plaintext). Personal, non-commercial use is free; commercial use needs the author's written permission (see the repo `LICENSE`).*
 
-当前版本：iOS 3.21.0 / Android 1.19.0 / 电脑版 1.13.0（Release `v3.21.0`）（以 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 页最新版为准）。最省事的入口是[安装页](https://xiaoyuzhou21.github.io/htmlshell-ios/)：一键添加自签源、下载 Android / 电脑版、打开 PWA 轻量版。
+当前版本：iOS 3.22.0 / Android 1.20.0 / 电脑版 1.14.0（Release `v3.22.0`）（以 [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases) 页最新版为准）。最省事的入口是[安装页](https://xiaoyuzhou21.github.io/htmlshell-ios/)：一键添加自签源、下载 Android / 电脑版、打开 PWA 轻量版。
 
 ---
 

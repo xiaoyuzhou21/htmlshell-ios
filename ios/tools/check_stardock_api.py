@@ -29,8 +29,8 @@ def check(cond, msg):
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 catalog = (ROOT / 'www/catalog.html').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
-check(info['CFBundleShortVersionString'] == '3.21.0',
-      'version 3.21.0')
+check(info['CFBundleShortVersionString'] == '3.22.0',
+      'version 3.22.0')
 check(info.get('BGTaskSchedulerPermittedIdentifiers') == [
     'com.mystar.htmlshell.sync.refresh',
     'com.mystar.htmlshell.sync.processing'],
@@ -103,7 +103,7 @@ if node and segment:
     bridge_js = ''.join(
         lit.replace('\\"', '"').replace('\\n', '\n')
            .replace('\\\\', '\\') for lit in literals)
-    bridge_js = (bridge_js.replace('__SD_VERSION__', '3.21.0')
+    bridge_js = (bridge_js.replace('__SD_VERSION__', '3.22.0')
                           .replace('__SD_MODEL__', 'iPhone')
                           .replace('__SD_OS__', '18.0')
                           .replace('__SD_WIDGET__', 'false')
@@ -135,7 +135,7 @@ function assert(cond, msg) {
 }
 var SD = window.StarDock;
 assert(SD && SD.available === true && SD.platform === 'ios' &&
-       SD.version === 2 && SD.appVersion === '3.21.0' &&
+       SD.version === 2 && SD.appVersion === '3.22.0' &&
        SD.capabilities().haptics === true &&
        SD.capabilities().device === true &&
        SD.capabilities().widget === false &&

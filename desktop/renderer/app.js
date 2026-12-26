@@ -730,6 +730,7 @@
 
     const pane = {
       profileId, capKey: profileId + ':' + Math.random().toString(36).slice(2, 10),
+      capGeneration: 0, // bumps on every main-frame navigation
       deviceId: deviceId || state.settings.defaultDevice,
       landscape: !!landscape, el: paneEl, webview,
       /* webview 方法在 dom-ready 前调用会同步抛错（Electron 规定），
@@ -964,6 +965,7 @@
       showPaneError(pane, hint, false);
     });
     wv.addEventListener('render-process-gone', (e) => {
+      pane.capGeneration++; // pending replies die with the document
       const now = Date.now();
       pane.crashTimes = pane.crashTimes.filter((ts) => now - ts < 60000);
       pane.crashTimes.push(now);
@@ -989,11 +991,18 @@
     /* domReady 只门控首次 dom-ready 之前的窗口期；之后导航/崩溃竞态下
      * executeJavaScript 的同步抛错由 injectSafeVars 的 try/catch 兜住，
      * 每次 dom-ready 都会按当前 geo 重新注入，不会漏。 */
+    wv.addEventListener('did-start-navigation', (e) => {
+      /* New main-frame document = new capability generation:
+       * replies captured under the old generation are dropped
+       * instead of landing in the new page. In-page (hash/SPA)
+       * navigation keeps the document and the generation. */
+      if (e.isMainFrame && !e.isInPlace) pane.capGeneration++;
+    });
     wv.addEventListener('dom-ready', () => {
       pane.domReady = true;
       hidePaneError(pane);
       injectSafeVars(pane);
-      pushLanToWebview(wv, pane.profileId);
+      pushLanToWebview(pane);
       updateToolbar();
     });
     wv.addEventListener('did-navigate', updateToolbar);
@@ -1002,24 +1011,43 @@
       /* 身份边界：guest 已导航离开本配置源（远程页）时桥失效，
        * 不转发其任何消息；主进程按 webContentsId 再核对一次。 */
       if (!paneOnProfileOrigin(pane)) return;
+      const generation = pane.capGeneration;
+      const stillCurrent = () => generation === pane.capGeneration &&
+        paneOnProfileOrigin(pane) &&
+        (() => { const rec = state.running.get(pane.profileId);
+          return !!rec && rec.panes.includes(pane); })();
       let guestContentsId = null;
       try { guestContentsId = wv.getWebContentsId(); } catch (err) {}
       if (e.channel === 'stardock-lan-send') {
         const { data, to } = e.args[0] || {};
-        try { await api.invoke('lan:send', { data, to: to || null, profileId: pane.profileId, guestContentsId }); }
-        catch (err) { sendLanDetail(wv, { kind: 'error', reason: String(err.message || err) }); }
+        try { await api.invoke('lan:send', { data, to: to || null, profileId: pane.profileId, guestContentsId, generation }); }
+        catch (err) {
+          if (stillCurrent()) {
+            sendLanDetail(wv, { kind: 'error', reason: String(err.message || err) });
+          }
+        }
       } else if (e.channel === 'stardock-lan-ready') {
-        pushLanToWebview(wv, pane.profileId);
+        pushLanToWebview(pane);
       } else if (e.channel === 'stardock-capability') {
         const req = e.args[0] || {};
+        /* id carries the guest document's nonce ("nonce:seq");
+         * anything else is not a reply we may ever send back. */
+        if (typeof req.id !== 'string' ||
+            !/^[A-Za-z0-9_-]{8,64}:\d{1,10}$/.test(req.id) ||
+            typeof req.action !== 'string') return;
         let ok = false; let result = false;
         try {
           const r = await api.invoke('capability:action',
-            { action: req.action, key: pane.capKey, profileId: pane.profileId, guestContentsId, payload: req.payload || {} });
+            { action: req.action, key: pane.capKey, profileId: pane.profileId, guestContentsId, generation, nonce: req.id, payload: req.payload || {} });
           ok = !!(r && r.ok);
           result = r && r.result !== undefined ? r.result : ok;
           if (ok && req.action === 'share') toast(state.lang === 'en' ? 'Share text copied' : '分享文案已复制到剪贴板');
         } catch (err) { ok = false; result = false; }
+        /* Reply re-verification: the guest navigated (or the pane
+         * closed) while the host worked — drop the reply instead
+         * of delivering picker/secure-store/clipboard data into
+         * whatever document is current now. */
+        if (!stillCurrent()) return;
         try { wv.send('stardock-capability', { id: req.id, ok, result }); } catch (err) {}
       }
     });
@@ -1031,7 +1059,8 @@
   function paneOnProfileOrigin(pane) {
     try {
       const u = new URL(pane.webview.getURL());
-      return u.protocol === 'sdock:' &&
+      return u.protocol === 'sdock:' && !u.port &&
+        !u.username && !u.password &&
         u.hostname === 'p-' + pane.profileId;
     } catch (err) { return false; }
   }
@@ -1048,10 +1077,15 @@
       state.lan.boundProfileId === profileId &&
       profileAllowsLan(profileId);
   }
-  function pushLanToWebview(wv, profileId) {
-    if (!lanBoundTo(profileId)) return;
-    sendLanDetail(wv, { kind: 'state', state: state.lan.state });
-    sendLanDetail(wv, { kind: 'peers', peers: state.lan.peers });
+  function pushLanToWebview(pane) {
+    /* Source check at the push itself, not only at call sites:
+     * LAN state/peers only ever go to the bound profile's own
+     * sdock origin — a pane that navigated to a remote page (or
+     * another profile) receives nothing. */
+    if (!pane || !lanBoundTo(pane.profileId) ||
+        !paneOnProfileOrigin(pane)) return;
+    sendLanDetail(pane.webview, { kind: 'state', state: state.lan.state });
+    sendLanDetail(pane.webview, { kind: 'peers', peers: state.lan.peers });
   }
   function broadcastLanDetail(detail) {
     for (const rec of state.running.values()) {
@@ -1894,9 +1928,15 @@
     window.addEventListener('message', async (e) => {
       const d = e.data || {};
       if (d.type !== 'stardock-catalog-import') return;
+      /* 只认精选目录 iframe 本身发来的消息：内容页/其他 frame 伪造
+       * 同 type 的 postMessage 不得触发目录导入（主进程另有白名单
+       * 主机 + sha256 必填校验，这里先把来源钉死）。 */
+      const frame = $('catalog-frame');
+      if (!frame || e.source !== frame.contentWindow) return;
       $('catalog-modal').hidden = true;
       try {
-        const prof = await api.invoke('catalog:import', { url: d.url, name: d.name, sha256: d.sha256 });
+        const prof = await api.invoke('catalog:import',
+          { url: d.url, name: d.name, sha256: d.sha256, size: d.size });
         await refreshProfiles();
         if (prof && prof.id) openProfile(prof.id);
       } catch (err) { status(String(err.message || err)); }
@@ -2078,7 +2118,7 @@
         const rec = state.running.get(state.lan.boundProfileId);
         if (rec) rec.panes.forEach((pane) => {
           if (paneOnProfileOrigin(pane)) {
-            pushLanToWebview(pane.webview, pane.profileId);
+            pushLanToWebview(pane);
           }
         });
       }

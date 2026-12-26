@@ -357,6 +357,14 @@ final class DevPushManager {
             // hot push without pairAuth (bearer era) downgrades
             // to manual confirmation; its pairToken is ignored.
             boolean silent = false;
+            // pair-rotate-v1 transcript inputs, captured before
+            // the nonce fields are stripped below: the sealed
+            // rotation binds the complete head line hash and
+            // both auth nonces under the old tokenHash.
+            String rotateHeadHash = DevPush.headHash(line);
+            String rotateOldTokenHash = null;
+            String rotateClientNonce = null;
+            String rotateServerNonce = null;
             if (header.hot && header.pairAuthClientNonce != null) {
                 String tokenHash =
                         listener.pairAuthTokenHash(header);
@@ -397,6 +405,9 @@ final class DevPushManager {
                     return;
                 }
                 silent = true;
+                rotateOldTokenHash = tokenHash;
+                rotateClientNonce = clientNonce;
+                rotateServerNonce = serverNonce;
             }
             // Bearer/nonce have done their job; never let them
             // reach the confirmation dialog, import or logs.
@@ -500,8 +511,27 @@ final class DevPushManager {
                     issuedToken = null;
                 }
             }
-            sendLine(out, DevPush.doneLine(true, null, issuedToken,
-                    issuedToken == null ? 0 : issuedExpiresAt));
+            if (silent && issuedToken != null) {
+                // Authenticated rotation: sealed under the old
+                // token, never plaintext. Sealing failure
+                // degrades to a token-less done (manual
+                // re-pair next time), not a plaintext leak.
+                String sealed = DevPush.rotateDoneLine(
+                        issuedToken, issuedExpiresAt,
+                        rotateOldTokenHash, rotateHeadHash,
+                        rotateClientNonce, rotateServerNonce,
+                        header.sender, header.projectId,
+                        header.sha256, header.size);
+                sendLine(out, sealed != null ? sealed
+                        : DevPush.doneLine(true, null));
+            } else {
+                // First/manual pairing: plaintext, labelled
+                // manual-plain by doneLine.
+                sendLine(out, DevPush.doneLine(true, null,
+                        issuedToken,
+                        issuedToken == null ? 0
+                                : issuedExpiresAt));
+            }
             listener.onEvent(silent ? "hot_synced" : "imported",
                     header.name);
         } catch (Throwable e) {
