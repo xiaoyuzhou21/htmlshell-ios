@@ -1,4 +1,7 @@
-# Build the UNSIGNED desktop app (macOS DMG + Windows EXE) on GitHub Actions.
+# Build the UNSIGNED desktop app (macOS DMG + Windows EXE + Linux
+# AppImage/deb) on GitHub Actions. The Linux build is the experimental
+# developer edition (preview/debug + MCP/CLI toolchain focus); it is
+# CI-built only and not yet verified on a real Linux desktop.
 #
 # Signing is intentionally NOT done here — same policy as the iOS unsigned
 # IPA: no Apple Developer ID / Windows code-signing certificate is held by
@@ -15,14 +18,14 @@
 #   - electron-builder is a devDependency and package-lock.json is committed
 #     (npm ci + the npm cache below both need the lockfile).
 #   - scripts: "dist:mac" builds the DMG, "dist:win" builds NSIS + portable
-#     EXE, both writing to desktop/dist/.
+#     EXE, "dist:linux" builds AppImage + deb, all writing to desktop/dist/.
 #   - The dist scripts must NOT publish (add `--publish never` to the
 #     electron-builder invocation, or keep no `publish` config): CI must
 #     never create/overwrite a Release on a tag push by itself.
 #   - macOS target arch (arm64 / x64 / universal) is decided by the
 #     electron-builder config in package.json; macos-latest runners are
 #     Apple Silicon, so an x64/universal DMG must be requested there.
-name: Build desktop (unsigned DMG / EXE)
+name: Build desktop (unsigned DMG / EXE / AppImage+deb)
 
 on:
   workflow_dispatch:
@@ -64,6 +67,13 @@ jobs:
             artifact: StarDock-desktop-windows-exe
             # NSIS installer + portable build are both .exe.
             files: desktop/dist/*.exe
+          - os: ubuntu-latest
+            label: Linux AppImage+deb (experimental dev edition)
+            script: dist:linux
+            artifact: StarDock-desktop-linux-appimage-deb
+            files: |
+              desktop/dist/*.AppImage
+              desktop/dist/*.deb
     defaults:
       run:
         working-directory: desktop

@@ -36,7 +36,7 @@
 | 📱 | **屏幕适配** | 灵动岛/刘海/挖孔避让；安全区 / 全屏沉浸 / 全屏+状态栏三模式自由选择；四边边距微调实时预览，按配置独立保存；折叠屏/平板初步适配（见 [docs/screen-fit](docs/screen-fit/屏幕适配规范.md)） |
 | 🌐 | **局域网联机（试验性）** | 同一 Wi-Fi 下建房/加入（4 位配对码），多设备同步状态、联机小游戏消息通道；页面可用 `window.StarDockLAN` API，示例见 [examples/lan-party.html](examples/lan-party.html)，协议见 [docs/lan-protocol.md](docs/lan-protocol.md)。⚠️ LAN v2 加密联机（试验性）：扫码加入为加密已验证、手动 4 位码为加密未验证、旧端明文互通并明确标注，房主可开「仅加密」；勿在公共 Wi-Fi 传敏感数据 |
 | 🛍️ | **星坞精选（App 内）** | 三端 App 内逛精选库、搜索筛选、一键导入（镜像兜底、SHA256 校验、权限确认）；官方精选包加密+水印溯源，普通包不设限 |
-| 💻 | **电脑版** | Mac DMG + Windows EXE：导入/多开/挂起预览与手机端对齐，另有模拟手机界面（灵动岛/刘海/挖孔、多尺寸并排、横竖屏）、文件变化自动刷新、控制台、截图导出，并可与手机同 Wi-Fi 局域网组网（试验性）。未签名，打开方法见[电脑版使用说明](docs/desktop-guide.zh-CN.md) |
+| 💻 | **电脑版** | Mac DMG + Windows EXE + Linux AppImage/deb（实验性开发版，未真机验证，面向开发工具链/MCP/CLI/预览调试）：导入/多开/挂起预览与手机端对齐，另有模拟手机界面（灵动岛/刘海/挖孔、多尺寸并排、横竖屏）、文件变化自动刷新、控制台、截图导出，并可与手机同 Wi-Fi 局域网组网（试验性）。未签名，打开方法见[电脑版使用说明](docs/desktop-guide.zh-CN.md) |
 | 🌏 | **中英双语界面** | 简体中文（默认）+ English，跟随系统语言；系统为其他语言时回退中文 |
 | ✍️ | **自签友好** | iOS 发布未签名 IPA，用你自己的证书或免费 Apple ID 自签安装（见下方指引）；Android 为正式签名 APK，可直接安装（旧 debug 签名版需卸载重装一次） |
 
@@ -82,6 +82,7 @@ GitHub 在国内可能不稳定，镜像与下载加速说明见 [docs/china-acc
 | Android | Android 9+（API 28+） | 正式签名 APK | 可直接安装。**实验版，仅经模拟器轻度验证，邀请社区真机测试** |
 | macOS | macOS 11+（Apple Silicon） | 未签名未公证 DMG | 见[电脑版使用说明](docs/desktop-guide.zh-CN.md)，首次打开需在系统设置「仍要打开」 |
 | Windows | Windows 10+ 64 位 | 未签名 EXE（安装版/便携版） | SmartScreen 点「更多信息→仍要运行」，见[电脑版使用说明](docs/desktop-guide.zh-CN.md) |
+| Linux | x86_64（glibc 发行版） | AppImage / deb（**实验性开发版，未真机验证**） | 面向开发：预览调试 + MCP/CLI 工具链；版本号与下载以正式发版的 Release 页为准，见[电脑版使用说明](docs/desktop-guide.zh-CN.md#linux开发版实验性未真机验证) |
 
 升级覆盖安装即保留原有配置与数据（Bundle / 包名不变）。
 
@@ -121,7 +122,7 @@ Android 版与 iOS 版功能对齐，但**仅经模拟器轻度验证（及少�
 ## 仓库结构
 
 ```
-desktop/   电脑版源码（Electron，Mac DMG / Windows EXE）
+desktop/   电脑版源码（Electron，Mac DMG / Windows EXE / Linux AppImage+deb 实验性开发版）
 ios/       iOS 源码（Objective-C，WKWebView）
 android/   Android 源码（Java，WebView）— 实验版
 docs/      自签指南（中英）、Android 社区测试清单

@@ -46,7 +46,7 @@ function desktopVersionFromRelease(release) {
   const assets = release && Array.isArray(release.assets)
     ? release.assets : [];
   for (const a of assets) {
-    const m = String((a && a.name) || '').match(/^StarDock-(\d+\.\d+\.\d+)-.*\.(dmg|exe)$/i);
+    const m = String((a && a.name) || '').match(/^StarDock-(\d+\.\d+\.\d+)-.*\.(dmg|exe|AppImage|deb)$/i);
     if (m) return m[1];
   }
   return null;

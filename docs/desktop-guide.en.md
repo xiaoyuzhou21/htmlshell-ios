@@ -34,6 +34,8 @@ Get the latest desktop build from
 | macOS | `StarDock-<version>-mac.dmg` (exact name per the Release page) | Unsigned, not notarized; see first-launch steps below |
 | Windows | `StarDock-<version>-win-setup.exe` (NSIS installer) | Unsigned; see SmartScreen steps below |
 | Windows | `StarDock-<version>-win-portable.exe` (portable, no install) | Unsigned; runs directly, still goes through SmartScreen |
+| Linux | `StarDock-<version>-linux-x86_64.AppImage` | **Experimental dev edition, not verified on real hardware**; no install, see below |
+| Linux | `StarDock-<version>-linux-amd64.deb` | **Experimental dev edition, not verified on real hardware**; Debian/Ubuntu family, see below |
 
 Download only from that official repository's Releases page — not from
 file-sharing links, chat attachments, email, or third-party download
@@ -115,6 +117,61 @@ block the app with no **Run anyway** button at all, and
 work/school-managed PCs may forbid unsigned software by policy. In
 either case, talk to whoever manages the device rather than turning
 off system security features to install one app.
+
+## Linux: dev edition (experimental, unverified on real hardware)
+
+> ⚠️ The Linux build is an **experimental developer edition**: built by
+> CI (ubuntu runner) and **not yet verified on a real Linux desktop**.
+> It is developer-focused — HTML preview/debug, the MCP/CLI toolchain,
+> and push-to-phone iteration — not a daily-driver build polished to
+> the same level as Mac/Windows. It shares the desktop version number;
+> `<version>` in file names follows the official Release page, and
+> until a release ships Linux packages this section is an advance
+> entry point only. Developer feedback via Issues (distro / desktop
+> environment / error output) is welcome.
+
+Install (pick one; both x86_64):
+
+```bash
+# AppImage (no install; needs FUSE, some distros need libfuse2 first)
+chmod +x StarDock-<version>-linux-x86_64.AppImage
+./StarDock-<version>-linux-x86_64.AppImage
+
+# deb (Debian/Ubuntu family; apt resolves dependencies)
+sudo apt install ./StarDock-<version>-linux-amd64.deb
+```
+
+Developer workflow (the point of the Linux edition):
+
+- **Preview/debug**: run local `.html` / `.zip` / folders directly,
+  auto-refresh on file changes, isolated multi-profile storage,
+  phone-interface simulation, console and DevTools (F12).
+- **MCP / CLI toolchain**: `tools/stardock-mcp` (MCP server for AI
+  coding assistants: check/pack/preview/share) and
+  `tools/stardock-cli` run natively on Linux; see [mcp.md](mcp.md).
+- **Push to phone**: on the same Wi-Fi, DevPush sends packages to
+  StarDock on your phone for confirmation; see the LAN section below.
+- **From source**: `cd desktop && npm ci && npm start`;
+  package it yourself with `npm run dist:linux`.
+
+Known trade-offs and unverified areas (stated honestly):
+
+- Launch-at-login is not set on Linux (the background-sync autostart
+  toggle has no effect there, and the UI reflects that).
+- The tray icon depends on the desktop environment (some GNOME setups
+  need a tray extension); background residency without a tray is
+  unverified.
+- Encrypted-package keys use the system keyring (libsecret / kwallet);
+  with no keyring or only a plaintext backend, the app refuses to
+  store keys rather than writing them in plaintext.
+- x86_64 only; arm64, native Wayland sessions, and AppImage sandbox
+  compatibility across distros are unverified. If the AppImage fails
+  to start over sandboxing, report your distro and error via Issues
+  instead of living with `--no-sandbox` (it disables the renderer
+  sandbox).
+- `.stardock` / `.html` file associations and the `stardock://`
+  protocol are registered by the deb package; the portable AppImage
+  does not register system associations.
 
 ## Features
 

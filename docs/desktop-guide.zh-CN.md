@@ -24,6 +24,8 @@
 | macOS | `StarDock-<版本>-mac.dmg`（文件名以 Release 页为准） | 未签名、未公证，首次打开见下 |
 | Windows | `StarDock-<版本>-win-setup.exe`（安装版，NSIS） | 未签名，首次运行见下 |
 | Windows | `StarDock-<版本>-win-portable.exe`（便携版，免安装） | 未签名，双击直接运行，同样会过 SmartScreen |
+| Linux | `StarDock-<版本>-linux-x86_64.AppImage` | **实验性开发版，未真机验证**；免安装，见下 |
+| Linux | `StarDock-<版本>-linux-amd64.deb` | **实验性开发版，未真机验证**；Debian/Ubuntu 系，见下 |
 
 只从上面这个官方仓库的 Releases 页下载。不要从网盘、群文件、邮件附件
 或第三方下载站获取——未签名软件无法靠签名验明正身，下载来源就是你
@@ -94,6 +96,56 @@
 公司/学校管理的电脑也可能由管理员策略禁止运行未签名软件——
 这两种情况请联系设备管理员，不要为了装一个 App 去关掉系统的
 安全功能。
+
+## Linux：开发版（实验性，未真机验证）
+
+> ⚠️ Linux 版是**实验性开发版**：由 CI（ubuntu runner）构建，
+> **尚未在真实 Linux 桌面上验证**。定位以开发为主——HTML 预览
+> 调试、MCP/CLI 工具链、推送到手机联调——不是与 Mac/Windows
+> 同等打磨的日常主力版。版本号不在此单独标注：与电脑版共用
+> 版本号，下载文件名中的 `<版本>` 以正式发版的 Release 页为准；
+> 在正式发版附上 Linux 包之前，此处仅为入口预告。欢迎开发者
+> 试用并通过 Issues 反馈发行版 / 桌面环境 / 报错信息。
+
+安装（二选一，均为 x86_64）：
+
+```bash
+# AppImage（免安装；需要 FUSE，部分发行版需先装 libfuse2）
+chmod +x StarDock-<版本>-linux-x86_64.AppImage
+./StarDock-<版本>-linux-x86_64.AppImage
+
+# deb（Debian/Ubuntu 系；apt 会自动补依赖）
+sudo apt install ./StarDock-<版本>-linux-amd64.deb
+```
+
+开发工作流（Linux 版的核心用途）：
+
+- **预览调试**：导入本地 `.html` / `.zip` / 文件夹直接跑，
+  文件变化自动刷新；多开配置隔离存储，可并排模拟手机界面；
+  控制台与 DevTools（F12）照常可用。
+- **MCP / CLI 工具链**：仓库 `tools/stardock-mcp`（MCP server，
+  供支持 MCP 的 AI 编程助手调用检查/打包/预览/分享）与
+  `tools/stardock-cli` 在 Linux 上原生运行，接入见
+  [mcp.md](mcp.md)；Skill 见下方「给 AI 助手用」。
+- **推送到手机联调**：与手机同 Wi-Fi 时可用局域网推送
+  （DevPush）把包发到手机星坞确认导入，见下方局域网一节。
+- **从源码跑**：`cd desktop && npm ci && npm start`；
+  自行打包 `npm run dist:linux`。
+
+已知取舍与未验证项（如实标注，不假装全支持）：
+
+- 登录自启动在 Linux 上不设置（后台同步的「开机启动」开关
+  在 Linux 无效，界面会如实反映）。
+- 托盘图标依赖桌面环境（部分 GNOME 环境需托盘扩展）；
+  无托盘时后台常驻行为未验证。
+- 加密包密钥走系统钥匙环（libsecret / kwallet）；无钥匙环
+  或只有明文后端时，应用会拒绝保存密钥而不是明文落盘。
+- 仅 x86_64；arm64、Wayland 原生会话、各类发行版的
+  AppImage 沙箱兼容均未验证。若 AppImage 因沙箱起不来，
+  先到 Issues 反馈发行版与报错，不要长期用 `--no-sandbox`
+  绕过（那会关掉渲染进程沙箱）。
+- `.stardock` / `.html` 文件关联与 `stardock://` 协议由
+  deb 包注册；AppImage 免安装版不注册系统关联。
 
 ## 功能介绍
 

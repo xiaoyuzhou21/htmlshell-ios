@@ -50,6 +50,7 @@ npm test           # 纯函数自测（含加密包与 tools 互通）
 node test/perf-bench.js  # 性能实测（启动解析/peek/打包加密/解密吞吐/列表虚拟化）
 npm run dist:mac   # macOS DMG（未签名：identity=null，首次打开需右键→打开）
 npm run dist:win   # Windows NSIS 安装包 + portable 单文件（未签名）
+npm run dist:linux # Linux AppImage + deb（实验性开发版，未真机验证；CI ubuntu 构建）
 ```
 
 - appId：`com.mystar.stardock`，productName：星坞 StarDock。

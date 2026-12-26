@@ -28,6 +28,8 @@ const RELEASE = {
   assets: [
     { name: 'StarDock-1.2.4-mac-arm64.dmg' },
     { name: 'StarDock-1.2.4-win-x64.exe' },
+    { name: 'StarDock-1.2.4-linux-x86_64.AppImage' },
+    { name: 'StarDock-1.2.4-linux-amd64.deb' },
     { name: 'htmlshell-ios-3.9.4.ipa' }
   ]
 };
@@ -46,6 +48,11 @@ const MANIFEST = {
     const r = updates.evaluateManifest('1.2.2', MANIFEST);
     assert.strictEqual(r.tag, 'v3.9.4');
     assert.strictEqual(r.url, MANIFEST.releaseUrl);
+  });
+  await ok('Linux AppImage/deb 资产名可提取桌面版本', () => {
+    for (const name of ['StarDock-1.2.4-linux-x86_64.AppImage', 'StarDock-1.2.4-linux-amd64.deb']) {
+      assert.strictEqual(updates.desktopVersionFromRelease({ assets: [{ name }] }), '1.2.4');
+    }
   });
   await ok('desktop 缺失/不可解析返回 null，绝不误报', () => {
     for (const bad of [null, {}, { desktop: '' }, { desktop: 'latest' }, { desktop: 124 }, { ios: '3.9.4' }]) {

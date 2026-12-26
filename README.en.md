@@ -65,6 +65,7 @@ Get the latest build from [Releases](https://github.com/xiaoyuzhou21/htmlshell-i
 | Android | Android 9+ (API 28+) | Release-signed APK | Installs directly. **Experimental — only lightly verified on an emulator; community real-device testing invited** |
 | macOS | macOS 11+ (Apple Silicon) | Unsigned, not notarized DMG | See [desktop guide](docs/desktop-guide.en.md); first open needs System Settings “Open Anyway” |
 | Windows | Windows 10+ 64-bit | Unsigned EXE (installer/portable) | SmartScreen: More info → Run anyway; see [desktop guide](docs/desktop-guide.en.md) |
+| Linux | x86_64 (glibc distros) | AppImage / deb (**experimental dev edition, not verified on real hardware**) | Developer-focused: preview/debug + MCP/CLI toolchain; version and download per the official Release page, see [desktop guide](docs/desktop-guide.en.md) |
 
 Installing over an existing copy keeps your profiles and data (bundle / package IDs unchanged).
 
@@ -105,7 +106,7 @@ report your device model, Android version and the failing step via
 ## Repository layout
 
 ```
-desktop/   Desktop app source (Electron, Mac DMG / Windows EXE)
+desktop/   Desktop app source (Electron, Mac DMG / Windows EXE / Linux AppImage+deb experimental dev edition)
 ios/       iOS app source (Objective-C, WKWebView)
 android/   Android app source (Java, WebView) — experimental
 docs/      signing guide (EN/中文), Android community testing checklist
