@@ -1,8 +1,16 @@
-# .stardock Package Format v1
+# .stardock Package Format (finalized v1 / encrypted v2)
 
 > Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock. Free to implement;
 > please credit ".stardock format by StarDock (xiaoyuzhou21)".
-> 中文：[stardock-package.md](stardock-package.md)
+> 中文：[stardock-package.md](stardock-package.md)（规范性文本以中文定版为准）
+>
+> **Status: finalized.** Conformance: test vectors in
+> [stardock-format-test-vectors.json](stardock-format-test-vectors.json),
+> checked by `tools/check-stardock-conformance.py`
+> (`vectors` runs the suite, `check <pkg>` strictly validates one
+> package with `SD-FMT-*` error codes). Host import validation stays
+> forward-compatible (unknown fields/permissions ignored and noted);
+> conformance validation is stricter (warnings for the same).
 
 A `.stardock` package is a ZIP archive with `manifest.json` at the
 root plus a static HTML site. StarDock shows the icon, name, version
@@ -41,10 +49,10 @@ my-app.stardock (ZIP)
 | `version` | string | no | app version |
 | `author` | string | recommended | authorship / anti-impersonation |
 | `description` | string | no | one-liner |
-| `icon` | string | no | in-package path, PNG ≤ 1 MB |
+| `icon` | string | no | in-package path, PNG/SVG recommended, ≤ 1 MB |
 | `entry` | string | no | entry HTML, default `index.html` |
 | `permissions` | string[] | no | see below; undeclared = denied |
-| `lan` | object | no | `{supported, required, protocol}` |
+| `lan` | object | no | `{supported, required, protocol}`; canonical protocol is the string `"stardock-lan/1"` (legacy integer `1` must also be accepted) |
 | `minAppVersion` | string | no | minimum StarDock version |
 | `themeColor` | string | no | `#RRGGBB` |
 | `homepage` / `license` | string | no | |
@@ -53,8 +61,10 @@ my-app.stardock (ZIP)
 | `provenance` | object | no (recommended) | origin traceability, see below |
 | `encryption` | object | no | encryption fields; curated packages only, normal packages stay unencrypted (see [package-encryption.md](package-encryption.md)) |
 
-Permissions enum: `network`, `lan`, `storage`, `camera`,
-`microphone`, `location`, `clipboard`, `downloads`, `notifications`.
+Permissions enum (16, finalized): `network`, `lan`, `storage`, `camera`,
+`microphone`, `location`, `clipboard`, `downloads`, `notifications`,
+`sensors`, `bluetooth`, `nfc`, `secureStore`, `backgroundSync`,
+`files`, `photos`.
 **Undeclared permissions are denied at runtime** with a notice.
 
 ### Permission model (declared vs undeclared defaults)

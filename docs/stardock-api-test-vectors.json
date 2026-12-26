@@ -1,0 +1,328 @@
+{
+  "format": "stardock-api-test-vectors",
+  "version": 1,
+  "apiVersion": 2,
+  "description": "StarDock API v2 一致性向量：capabilityPermission/methods 为 v2 表面定版（与 api/stardock-api.js 单一真源静态比对，tools/check-stardock-conformance.py api）；behaviors 为运行时行为期望（Node 实测 tools/test-stardock-conformance.py，四端真机 examples/api-conformance 自测页）。saveFile 与 pickFile 同属 files 能力/权限（四端实现一致）；downloads 权限管导航下载拦截，不对应 API 方法。",
+  "capabilityPermission": {
+    "files": "files",
+    "photos": "photos",
+    "camera": "camera",
+    "microphone": "microphone",
+    "location": "location",
+    "sensors": "sensors",
+    "vibrate": null,
+    "haptics": null,
+    "keepAwake": null,
+    "notifications": "notifications",
+    "shortcut": null,
+    "widget": null,
+    "share": null,
+    "bluetooth": "bluetooth",
+    "nfc": "nfc",
+    "lan": "lan",
+    "database": "storage",
+    "secureStore": "secureStore",
+    "backgroundSync": "backgroundSync",
+    "openExternal": null,
+    "device": null,
+    "clipboard": "clipboard"
+  },
+  "methods": [
+    {
+      "name": "capabilities",
+      "kind": "sync",
+      "capability": null,
+      "permission": null
+    },
+    {
+      "name": "permissionState",
+      "kind": "async",
+      "capability": null,
+      "permission": null
+    },
+    {
+      "name": "requestPermission",
+      "kind": "async",
+      "capability": null,
+      "permission": null
+    },
+    {
+      "name": "haptics",
+      "kind": "sync",
+      "capability": "haptics",
+      "permission": null
+    },
+    {
+      "name": "vibrate",
+      "kind": "sync",
+      "capability": "vibrate",
+      "permission": null
+    },
+    {
+      "name": "keepAwake",
+      "kind": "async",
+      "capability": "keepAwake",
+      "permission": null
+    },
+    {
+      "name": "device",
+      "kind": "sync",
+      "capability": "device",
+      "permission": null
+    },
+    {
+      "name": "share",
+      "kind": "async",
+      "capability": "share",
+      "permission": null
+    },
+    {
+      "name": "openExternal",
+      "kind": "async",
+      "capability": "openExternal",
+      "permission": null
+    },
+    {
+      "name": "pickFile",
+      "kind": "async",
+      "capability": "files",
+      "permission": "files"
+    },
+    {
+      "name": "saveFile",
+      "kind": "async",
+      "capability": "files",
+      "permission": "files"
+    },
+    {
+      "name": "pickMedia",
+      "kind": "async",
+      "capability": "photos",
+      "permission": "photos"
+    },
+    {
+      "name": "takePhoto",
+      "kind": "async",
+      "capability": "camera",
+      "permission": "camera"
+    },
+    {
+      "name": "recordAudio",
+      "kind": "async",
+      "capability": "microphone",
+      "permission": "microphone"
+    },
+    {
+      "name": "getLocation",
+      "kind": "async",
+      "capability": "location",
+      "permission": "location"
+    },
+    {
+      "name": "watchLocation",
+      "kind": "subscription",
+      "capability": "location",
+      "permission": "location"
+    },
+    {
+      "name": "onMotion",
+      "kind": "subscription",
+      "capability": "sensors",
+      "permission": "sensors"
+    },
+    {
+      "name": "onOrientation",
+      "kind": "subscription",
+      "capability": "sensors",
+      "permission": "sensors"
+    },
+    {
+      "name": "notify",
+      "kind": "async",
+      "capability": "notifications",
+      "permission": "notifications"
+    },
+    {
+      "name": "addShortcut",
+      "kind": "async",
+      "capability": "shortcut",
+      "permission": null
+    },
+    {
+      "name": "updateWidget",
+      "kind": "async",
+      "capability": "widget",
+      "permission": null
+    },
+    {
+      "name": "clipboard.readText",
+      "kind": "async",
+      "capability": "clipboard",
+      "permission": "clipboard"
+    },
+    {
+      "name": "clipboard.writeText",
+      "kind": "async",
+      "capability": "clipboard",
+      "permission": "clipboard"
+    },
+    {
+      "name": "requestBluetooth",
+      "kind": "async",
+      "capability": "bluetooth",
+      "permission": "bluetooth"
+    },
+    {
+      "name": "readNFC",
+      "kind": "async",
+      "capability": "nfc",
+      "permission": "nfc"
+    },
+    {
+      "name": "writeNFC",
+      "kind": "async",
+      "capability": "nfc",
+      "permission": "nfc"
+    },
+    {
+      "name": "discoverLAN",
+      "kind": "async",
+      "capability": "lan",
+      "permission": "lan"
+    },
+    {
+      "name": "db.put",
+      "kind": "async",
+      "capability": "database",
+      "permission": "storage"
+    },
+    {
+      "name": "db.get",
+      "kind": "async",
+      "capability": "database",
+      "permission": "storage"
+    },
+    {
+      "name": "db.delete",
+      "kind": "async",
+      "capability": "database",
+      "permission": "storage"
+    },
+    {
+      "name": "db.list",
+      "kind": "async",
+      "capability": "database",
+      "permission": "storage"
+    },
+    {
+      "name": "db.clear",
+      "kind": "async",
+      "capability": "database",
+      "permission": "storage"
+    },
+    {
+      "name": "secureStore.get",
+      "kind": "async",
+      "capability": "secureStore",
+      "permission": "secureStore"
+    },
+    {
+      "name": "secureStore.set",
+      "kind": "async",
+      "capability": "secureStore",
+      "permission": "secureStore"
+    },
+    {
+      "name": "secureStore.remove",
+      "kind": "async",
+      "capability": "secureStore",
+      "permission": "secureStore"
+    },
+    {
+      "name": "backgroundSync.register",
+      "kind": "async",
+      "capability": "backgroundSync",
+      "permission": "backgroundSync"
+    },
+    {
+      "name": "backgroundSync.unregister",
+      "kind": "async",
+      "capability": "backgroundSync",
+      "permission": "backgroundSync"
+    },
+    {
+      "name": "backgroundSync.list",
+      "kind": "async",
+      "capability": "backgroundSync",
+      "permission": "backgroundSync"
+    },
+    {
+      "name": "backgroundSync.onSync",
+      "kind": "subscription",
+      "capability": "backgroundSync",
+      "permission": "backgroundSync"
+    }
+  ],
+  "behaviors": [
+    {
+      "id": "api.available-version",
+      "clause": "§表面",
+      "expect": "available===true，version===apiVersion===2，platform 为四端枚举之一，appVersion 为字符串"
+    },
+    {
+      "id": "api.capabilities-shape",
+      "clause": "§能力协商",
+      "expect": "capabilities() 返回全部 22 项能力键，值均为布尔"
+    },
+    {
+      "id": "api.capabilities-reflect-permissions",
+      "clause": "§能力协商",
+      "expect": "未声明/已撤销权限对应能力为 false；撤销后探测立即变 false"
+    },
+    {
+      "id": "api.never-throws",
+      "clause": "§错误模型",
+      "expect": "任意非法参数调用不抛错：同步方法返回 false，异步方法 resolve false"
+    },
+    {
+      "id": "api.denied-returns-false",
+      "clause": "§权限分级",
+      "expect": "未授权能力调用 resolve false，不假装成功、不弹系统权限框绕过声明"
+    },
+    {
+      "id": "api.subscription-contract",
+      "clause": "§表面",
+      "expect": "订阅型方法成功返回取消订阅函数；能力不可用时返回 false 或空取消函数且不回调"
+    },
+    {
+      "id": "api.permission-state-shape",
+      "clause": "§权限分级",
+      "expect": "permissionState() resolve 对象或 false，永不 reject"
+    },
+    {
+      "id": "api.request-permission-unknown",
+      "clause": "§权限分级",
+      "expect": "requestPermission(未知权限) resolve false"
+    },
+    {
+      "id": "api.open-external-scheme",
+      "clause": "§错误模型",
+      "expect": "openExternal 仅接受 http(s)，javascript:/file: 等 resolve false"
+    },
+    {
+      "id": "api.device-shape",
+      "clause": "§表面",
+      "expect": "device() 同步返回对象，含 platform/userAgent/language/screen"
+    },
+    {
+      "id": "api.secure-store-backing",
+      "clause": "§四端一致性",
+      "expect": "secureStore.backing 如实标注后端（keychain/keystore/os-safe-storage/webcrypto/host），不明文冒充加密"
+    },
+    {
+      "id": "api.db-roundtrip",
+      "clause": "§四端一致性",
+      "expect": "声明 storage 且 database 能力为真时 db put/get/delete 往返一致；能力为假时全部 resolve false"
+    }
+  ]
+}

@@ -1,8 +1,20 @@
-# .stardock 包格式规范 v1
+# .stardock 包格式规范（定版 v1 / 加密包 v2）
 
 > Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock。本规范可自由实现，
 > 实现时请注明出处「.stardock format by StarDock (xiaoyuzhou21)」。
 > English: [stardock-package.en.md](stardock-package.en.md)
+>
+> **规范状态：定版。** 本文是 `.stardock` 格式的规范性文档
+> （字段、权限枚举、provenance、版本兼容、严格校验与错误码以本文为准）；
+> 加密包字节级细节见 [package-encryption.md](package-encryption.md)，
+> 运行时能力接口见 [stardock-api-standard.md](stardock-api-standard.md)。
+> 一致性验证：向量集 [stardock-format-test-vectors.json](stardock-format-test-vectors.json)
+> （55 例合法/非法/带警告案例）+ 工具
+> `tools/check-stardock-conformance.py`（`vectors` 跑向量出报告，
+> `check <包>` 严格校验单包）。规范用语：**必须/不得** = 一致性要求，
+> **应** = 强烈建议（偏离须有理由），**可** = 可选。两级校验并存：
+> 宿主导入校验宽容向前兼容（未知字段/权限忽略并标注），
+> 标准一致性校验更严（同类问题以 warning 报告，结构性问题 error）。
 
 `.stardock` 是星坞 StarDock 的应用包格式：一个 ZIP 压缩包，根目录
 放 `manifest.json`，其余为 HTML 整站文件。星坞识别后在导入前显示
@@ -37,7 +49,7 @@ my-app.stardock (ZIP)
 | `version` | 字符串 | 否 | 应用版本，如 `1.0.0` |
 | `author` | 字符串 | 建议 | 作者名，防冒充与版权归属 |
 | `description` | 字符串 | 否 | 一句话介绍 |
-| `icon` | 字符串 | 否 | 包内相对路径，如 `icon.png`（PNG，≤ 1 MB） |
+| `icon` | 字符串 | 否 | 包内相对路径，如 `icon.png`（建议 PNG/SVG，≤ 1 MB） |
 | `entry` | 字符串 | 否 | 入口 HTML 相对路径，默认 `index.html` |
 | `permissions` | 字符串数组 | 否 | 权限声明，见下；未声明默认拒绝 |
 | `networkAllowlist` | 字符串数组 | 否 | 联网域名白名单（精确域名或 `*.example.com` 单层通配）；声明后只许连这些域名，导入确认明示 |
@@ -103,12 +115,16 @@ my-app.stardock (ZIP)
 ### lan 联机标记
 
 ```json
-"lan": { "supported": true, "required": false, "protocol": 1 }
+"lan": { "supported": true, "required": false, "protocol": "stardock-lan/1" }
 ```
 
-`supported` 支持联机；`required` 必须联机才能用；`protocol`
-为星坞 LAN 协议版本（见 [lan-protocol.md](lan-protocol.md)）。
-配置列表对 `supported` 的包显示联机徽标。
+`supported` 支持联机；`required` 必须联机才能用（`required=true`
+时 `supported` 必须为 `true`）；`protocol` 为星坞 LAN 协议版本
+（见 [lan-protocol.md](lan-protocol.md)），**定版写法为字符串
+`"stardock-lan/<主版本>"`**；旧式整数写法（如 `1`）永久兼容，
+读取方必须两者都接受并归一化为同一主版本，打包工具应写字符串形式。
+`supported=true` 的包应同时声明 `lan` 权限，否则联机能力会被
+权限闸拒绝。配置列表对 `supported` 的包显示联机徽标。
 
 ### provenance 溯源（可选，推荐填写）
 
@@ -144,6 +160,7 @@ my-app.stardock (ZIP)
 | `forkedFromAt` | 字符串 | Fork 时间，ISO 8601 带时区 |
 | `forkNote` | 字符串 ≤200 | 二创说明（改了什么） |
 | `distributionId` | 字符串 | 加密分发指纹，32 位小写十六进制，每份分发包唯一，由 `--encrypt` 生成，与 `encryption.watermark.distributionId` 必须一致 |
+| `officialSource` | 字符串 ≤128 | 预留标识（官方目录条目引用）；未经签名验证，读取方不得据此显示官方来源，见防冒充说明 |
 
 `source` 枚举：`app`（星坞 App 内打包/分享导出，也可写更具体的
 `stardock-desktop` / `stardock-ios` / `stardock-android`）·
@@ -226,7 +243,7 @@ author=小明 --provenance source=ai-skill` 自动计算并写入哈希
   "icon": "icon.png",
   "entry": "index.html",
   "permissions": ["lan", "storage"],
-  "lan": { "supported": true, "required": false, "protocol": 1 },
+  "lan": { "supported": true, "required": false, "protocol": "stardock-lan/1" },
   "minAppVersion": "3.7",
   "themeColor": "#0B2A4A",
   "license": "MIT"
@@ -236,18 +253,55 @@ author=小明 --provenance source=ai-skill` 自动计算并写入哈希
 可运行示例：[examples/stardock-hello](../examples/stardock-hello)，
 打包工具：[tools/pack-stardock](../tools/pack-stardock)。
 
-## 校验与兼容
+## 版本兼容规则
 
-- `formatVersion` 高于宿主支持版本：拒绝导入，提示升级星坞。
-- 缺 `name`、manifest 非法 JSON、entry 不存在：拒绝导入并说明原因。
-- 未知字段忽略（向前兼容）。
-- **无 manifest 的普通 ZIP / 裸 HTML / 文件夹 / 粘贴 / 分享**：
-  弹未声明权限确认（默认限制见上「权限模型」），用户确认后才导入，
-  运行只保留 `network` + `storage` 基线；`.stardock` 是默认交付
-  与官方精选上架格式，也是声明敏感权限的唯一途径。
-- `provenance` 缺失显示「来源未知」照常导入；哈希不一致按上节
-  醒目警告、默认取消、明确确认才放行；格式异常只忽略异常字段。
-- `minAppVersion` 高于当前星坞：警告并允许用户取消。
+| 情形 | 读取方（宿主）必须 | 打包方应 |
+|---|---|---|
+| `formatVersion=1` 普通包 | 正常导入流程 | 默认写 1，不加密 |
+| `formatVersion=2` + `encryption` | 按 [package-encryption.md](package-encryption.md) 处理；不支持加密的旧宿主拒绝并提示升级，不得把密文当 HTML 运行 | 仅官方精选/加密分发场景写 2 |
+| `formatVersion` 高于宿主支持 / 非整数 / 缺失 | 拒绝导入并说明原因，提示升级星坞 | 恒写整数 |
+| 未知顶层字段 / 未知权限 / 未知 provenance 子字段 | 忽略并在导入确认标注（向前兼容），不得因此拒绝 | 只写本文已定义字段 |
+| `lan.protocol` 整数旧式 / 字符串定版式 | 两者都接受，归一化为同一主版本 | 写 `"stardock-lan/<主版本>"` |
+| `minAppVersion` 高于当前宿主 | 警告并允许用户取消；注意单值无法表达三端不同版本号，联机包优先声明 `lan.protocol` | 谨慎填写，不写则不限 |
+| 同 `id` 更新包 | 展示权限变更对比，既有用户开关保留（见权限模型） | `id` 一经发布不得改名，改名即新应用 |
+| 无 manifest 的普通 ZIP / 裸 HTML / 文件夹 / 粘贴 / 分享 | 弹未声明权限确认（默认限制见上「权限模型」），用户确认后才导入，运行只保留 `network` + `storage` 基线 | `.stardock` 是默认交付与官方精选上架格式，也是声明敏感权限的唯一途径 |
+| `provenance` 缺失 / 格式异常 | 显示「来源未知」照常导入；异常字段忽略并提示，不拒绝整个包 | 推荐填写且必须如实 |
+| 哈希不一致 | 醒目警告、默认取消、用户明确再次确认才放行，不得静默放行 | 改内容必须重新打包重算哈希 |
+
+新增字段/权限的演进规则：只做加法（新字段可选、新权限默认拒绝），
+不改变既有字段语义；破坏性变更必须升 `formatVersion` 并在本文
+记录迁移路径。旧包在新宿主上必须继续可导入（加密包与
+`formatVersion` 超限除外）。
+
+## 严格校验与错误码
+
+标准一致性校验（`tools/check-stardock-conformance.py check`）
+分三层，结论三档：`valid` / `valid-with-warnings`（可导入，
+有向前兼容或旧写法提示）/ `invalid`（结构性问题，必须拒绝）。
+宿主导入校验至少覆盖全部 error 项；warning 项宿主可忽略或标注。
+
+| 错误码 | 层 | 含义 |
+|---|---|---|
+| `SD-FMT-100`–`109` | 容器 | 非 ZIP、条目过多、符号链接、ZIP 加密条目、非法路径（绝对/穿越/反斜杠）、超限、重名条目、缺 manifest、manifest 解析失败、CRC 失败 |
+| `SD-FMT-110`–`113` | 格式版本 | manifest 非对象、`formatVersion` 非法、与 `encryption` 不匹配、加密结构非法 |
+| `SD-FMT-120`–`123` | 基本字段 | `name` 缺失/超长、`id` 类型/超长、`version` 类型/超长、`author`/`description`/`license` 类型/超长 |
+| `SD-FMT-130`–`133` | 入口与图标 | 入口路径非法/文件不存在、图标路径非法/文件不存在、图标超 1 MB |
+| `SD-FMT-140`–`142` | 权限声明 | `permissions` 非字符串数组/过多、`networkAllowlist` 条目非法、`permissionReasons` 结构/超长 |
+| `SD-FMT-150`–`152` | lan 标记 | `lan` 结构/布尔类型、`required` 与 `supported` 矛盾、`protocol` 写法非法 |
+| `SD-FMT-160`–`162` | 展示字段 | `themeColor` 非 `#RRGGBB`、`homepage` 非 http(s)、`minAppVersion` 类型错误 |
+| `SD-FMT-170`–`171` | 哈希与签名 | `sha256` 非 64 位十六进制、`signature` 类型/超长 |
+| `SD-FMT-180`–`181` | provenance | 子字段格式非法；声明哈希与规范化内容哈希不一致（含顶层与 provenance 互相矛盾） |
+| `SD-FMT-190`–`199` | warning | 未知字段/权限（向前兼容）、`id` 非反域名、版本非点分数字、缺 `author`、图标非 PNG/SVG、重复声明、白名单/理由/lan 与权限声明不一致、`lan.protocol` 整数旧式等 |
+
+字段约束速查：`name` ≤60 字符；`id` ≤128、应反域名形式；
+`version` ≤32、应点分数字；`author` ≤80；`description` ≤500；
+`license` ≤64；`permissions` ≤64 项、单项 ≤48 字符；
+`networkAllowlist` ≤64 条、精确域名或 `*.` 单层通配；
+`permissionReasons` 值 ≤200 字符；`homepage` http(s) ≤2048；
+manifest ≤1 MB；条目 ≤10000；单文件 ≤256 MB；解压总量 ≤512 MB。
+向量集逐条覆盖上表主要情形，运行
+`tools/check-stardock-conformance.py vectors --report 报告.md`
+可生成一致性报告。
 
 ## 安全
 
