@@ -13,16 +13,24 @@ const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 
 (async () => {
   console.log('镜像展开与优选线路');
-  await ok('官方 raw 包地址展开为 5 条镜像候选，镜像优先源站殿后', () => {
+  await ok('官方 raw 包地址展开为 6 条镜像候选，镜像优先源站殿后', () => {
     const c = net.mirrorCandidates(
       'https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/packages/a.stardock');
-    assert.strictEqual(c.length, 5);
+    assert.strictEqual(c.length, 6);
     assert.ok(c[0].startsWith('https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/'));
-    assert.ok(c[4].startsWith('https://raw.githubusercontent.com/'));
-    // 任一镜像形态展开结果一致；第三方地址不造镜像
+    assert.ok(c[4].startsWith('https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/packages/'));
+    assert.ok(c[5].startsWith('https://raw.githubusercontent.com/'));
+    // 任一镜像形态展开结果一致（含 cdn.jsdmirror.com 形态）；第三方地址不造镜像
     assert.deepStrictEqual(net.mirrorCandidates(c[1]), c);
+    assert.deepStrictEqual(net.mirrorCandidates(c[4]), c);
+    assert.deepStrictEqual(net.mirrorCandidates(
+      'https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/packages/a.stardock'), c);
     assert.deepStrictEqual(net.mirrorCandidates('https://example.com/a.stardock'),
       ['https://example.com/a.stardock']);
+  });
+  await ok('精选导入白名单含 cdn.jsdmirror.com', () => {
+    const main = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+    assert.ok(main.includes("'cdn.jsdmirror.com'"), 'main.js 精选导入白名单缺 cdn.jsdmirror.com');
   });
   await ok('优选线路排最前，过期优选失效', () => {
     const urls = net.mirrorCandidates(

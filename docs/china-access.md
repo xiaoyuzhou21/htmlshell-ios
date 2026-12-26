@@ -96,10 +96,15 @@ pending the author's account setup.
 
 ## 版本检查与内容下载兜底链（v3.9.4 起）
 
-- 三端更新自检：GitHub API → jsDelivr 镜像 `version.json` → raw `version.json`，全部失败才报失败；无网静默、不误报。
+- 三端更新自检：GitHub API → 五镜像 `version.json`（jsDelivr 三节点 +
+  Statically + JSDMirror 国内节点）竞速/切换 → raw `version.json`，
+  全部失败才报失败；无网静默、不误报。
 - `version.json` 随每次发版由 Actions 自动同步（`tools/sync-versions.py`），镜像地址：
-  `https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json`
-- 精选库/内容包下载：镜像优先（jsDelivr `stardock-games`），失败回源 GitHub。
+  `https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json`、
+  `https://cdn.jsdmirror.com/gh/xiaoyuzhou21/htmlshell-ios@main/version.json`
+  （完整清单见 `version.json` 的 `mirrors` 字段，JSDMirror 位于 raw 源站之前）。
+- 精选库/内容包下载：五镜像优先（jsDelivr 三节点 + Statically + JSDMirror
+  镜像 `stardock-games`）竞速，失败回源 GitHub。
 - 安装包本体在 Release 资产，国内下载慢时换时段/网络并核对 SHA256。
 
 ## 多源镜像与竞速工具（2026-12-26 审计后落地）
@@ -133,6 +138,7 @@ pending the author's account setup.
 | jsDelivr Gcore 节点 | `https://gcore.jsdelivr.net/gh/<仓库>@main/<路径>` |
 | Statically | `https://cdn.statically.io/gh/<仓库>/main/<路径>` |
 | GitHack | `https://rawcdn.githack.com/<仓库>/main/<路径>` |
+| JSDMirror | `https://cdn.jsdmirror.com/gh/<仓库>@main/<路径>` |
 | GitHub 源站 | `https://raw.githubusercontent.com/<仓库>/main/<路径>` |
 
 `<仓库>` 为 `xiaoyuzhou21/htmlshell-ios`（version.json / apps.json）或

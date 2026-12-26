@@ -9,7 +9,7 @@
 > [Releases](https://github.com/xiaoyuzhou21/htmlshell-ios/releases)
 > 下载，并按下方步骤确认后再放行。来历不明的文件不要照此放行。
 
-> 当前版本锚点：Release `v3.24.0`（桌面 1.16.0）；版本真相源为仓库根
+> 当前版本锚点：Release `v3.24.1`（桌面 1.16.1）；版本真相源为仓库根
 > `version.json`。星坞为源码开放（source-available，非 OSI 开源）非商业
 > 许可：个人自用免费，商业使用须联系作者书面授权。公开上传/投稿审核
 > 已关闭，精选仅官方渠道发布；普通包导入与分享不受限。

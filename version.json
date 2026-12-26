@@ -1,9 +1,9 @@
 {
-  "tag": "v3.24.0",
-  "ios": "3.24.0",
-  "android": "1.22.0",
-  "desktop": "1.16.0",
-  "releaseUrl": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.24.0",
+  "tag": "v3.24.1",
+  "ios": "3.24.1",
+  "android": "1.22.1",
+  "desktop": "1.16.1",
+  "releaseUrl": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.24.1",
   "mirrors": {
     "version": [
       "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
@@ -11,6 +11,7 @@
       "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
       "https://cdn.statically.io/gh/xiaoyuzhou21/htmlshell-ios/main/version.json",
       "https://rawcdn.githack.com/xiaoyuzhou21/htmlshell-ios/main/version.json",
+      "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
       "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json"
     ],
     "appsSource": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json",
@@ -20,6 +21,7 @@
       "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json",
       "https://cdn.statically.io/gh/xiaoyuzhou21/htmlshell-ios/main/apps.json",
       "https://rawcdn.githack.com/xiaoyuzhou21/htmlshell-ios/main/apps.json",
+      "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json",
       "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/apps.json"
     ],
     "catalog": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json",
@@ -29,6 +31,7 @@
       "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json",
       "https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/catalog.json",
       "https://rawcdn.githack.com/xiaoyuzhou21/stardock-games/main/catalog.json",
+      "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/catalog.json",
       "https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json"
     ],
     "packages": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/",
@@ -38,6 +41,7 @@
       "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/",
       "https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/packages/",
       "https://rawcdn.githack.com/xiaoyuzhou21/stardock-games/main/packages/",
+      "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/packages/",
       "https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/packages/"
     ]
   }

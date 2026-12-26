@@ -40,6 +40,20 @@ import java.util.UUID;
  *  - create()/remove()/rename() roll back in-memory state when saving
  *    fails, so a failure is reported to the user and existing profiles
  *    and their data are never lost.
+ *
+ * Corrupt-registry guard (data-loss chain fix): when NEITHER
+ * profiles.json nor profiles.json.bak is readable AND (both hold
+ * unparseable content, or profiles/ still contains real profile
+ * directories), the registry is declared corrupt
+ * ({@link #registryCorrupt}). The old code renamed only the main
+ * file to .corrupt, then the constructor saved a lone default
+ * profile over the .bak evidence, and orphanProfileDirs() cleanup
+ * then deleted every real profile directory as an "orphan". Now:
+ * both unreadable files are preserved as .corrupt evidence, save()
+ * refuses to write (so no valid-but-incomplete registry can be
+ * recreated that a later launch would trust), and orphan cleanup
+ * is skipped. A genuine first install (no registry files, no
+ * profile directories) is unaffected.
  */
 public class Profiles {
     public static final String DEFAULT_ID = "default";
@@ -72,6 +86,18 @@ public class Profiles {
     private final File profilesRoot;
     public final List<Profile> list = new ArrayList<>();
 
+    /**
+     * True when the on-disk registry was unreadable while profile
+     * data may still exist (see class doc). While set, save()
+     * refuses to write and orphanProfileDirs() returns nothing:
+     * the in-memory default profile keeps the app usable, but
+     * nothing on disk is overwritten or deleted until the
+     * preserved .corrupt evidence is recovered by hand. The state
+     * is re-derived on every launch, so it clears by itself once
+     * a readable registry (or a genuinely empty install) exists.
+     */
+    public final boolean registryCorrupt;
+
     /** profiles.json cap: metadata for a sane profile count is
      *  far below this; larger means corruption/bloat and the
      *  .bak copy gets its chance instead of an OOM at startup. */
@@ -79,7 +105,13 @@ public class Profiles {
     static final int MAX_PROFILES = 256;
 
     public Profiles(Context ctx) {
-        profilesRoot = new File(ctx.getFilesDir(), "profiles");
+        this(ctx.getFilesDir());
+    }
+
+    /** Files-dir constructor (desktop-JVM unit tests drive the
+     *  corrupt-registry paths through this without a Context). */
+    Profiles(File filesDir) {
+        profilesRoot = new File(filesDir, "profiles");
         //noinspection ResultOfMethodCallIgnored
         profilesRoot.mkdirs();
         // Interrupted import swap recovery (audit 5.1): if a kill
@@ -98,12 +130,17 @@ public class Profiles {
             }
         } catch (Throwable ignored) {
         }
-        metaFile = new File(ctx.getFilesDir(), "profiles.json");
-        backupFile = new File(ctx.getFilesDir(), "profiles.json.bak");
-        load();
+        metaFile = new File(filesDir, "profiles.json");
+        backupFile = new File(filesDir, "profiles.json.bak");
+        registryCorrupt = load();
         if (list.isEmpty()) {
+            // In-memory default keeps the app usable even when the
+            // registry is corrupt, but it must NOT be persisted
+            // then: save() would overwrite the .bak evidence and
+            // create a valid-but-incomplete registry whose next
+            // launch would orphan-delete every real profile dir.
             list.add(new Profile(DEFAULT_ID, null, null, System.currentTimeMillis()));
-            save();
+            if (!registryCorrupt) save();
         }
     }
 
@@ -204,9 +241,13 @@ public class Profiles {
     }
 
     /** Profile directories on disk with no metadata entry
-     *  (interrupted delete). Caller deletes them off-thread. */
+     *  (interrupted delete). Caller deletes them off-thread.
+     *  Returns nothing while the registry is corrupt: with no
+     *  trustworthy metadata, EVERY real profile directory would
+     *  look like an orphan and be deleted. */
     public List<File> orphanProfileDirs() {
         List<File> orphans = new ArrayList<>();
+        if (registryCorrupt) return orphans;
         try {
             Set<String> live = new HashSet<>();
             for (Profile p : list) live.add(sanitize(p.id));
@@ -243,8 +284,14 @@ public class Profiles {
     private byte[] lastSavedBytes;
     private byte[] lastBackupBytes;
 
-    /** Persist atomically; returns false instead of hiding failures. */
+    /** Persist atomically; returns false instead of hiding failures.
+     *  Refuses outright while the registry is corrupt: any write
+     *  would overwrite the preserved .bak/.corrupt evidence and
+     *  mint a valid-but-incomplete registry that a later launch
+     *  would trust while orphan cleanup deletes the real profile
+     *  directories. Callers already roll back on false. */
     public boolean save() {
+        if (registryCorrupt) return false;
         try {
             JSONArray arr = new JSONArray();
             for (Profile p : list) {
@@ -312,25 +359,118 @@ public class Profiles {
         }
     }
 
-    private void load() {
-        List<Profile> parsed = parseFile(metaFile);
-        if (parsed == null) parsed = parseFile(backupFile);
-        if (parsed != null) {
-            list.addAll(parsed);
-            return;
+    /**
+     * Load the registry; returns true when it is corrupt (see
+     * {@link #registryCorrupt}). A non-empty readable registry
+     * from either file wins (main first); a readable-but-empty
+     * one (valid "[]", the transient state after deleting the
+     * last profile) is still readable and never corrupt. When
+     * neither file is readable, any unparseable content is
+     * preserved as .corrupt evidence BEFORE the constructor can
+     * save a fresh default over it -- including the .bak copy,
+     * which the old code left in place for save() to overwrite.
+     */
+    private boolean load() {
+        List<Profile> fromMeta = parseFile(metaFile);
+        if (fromMeta != null && !fromMeta.isEmpty()) {
+            list.addAll(fromMeta);
+            return false;
         }
-        // Both unreadable: preserve the evidence instead of overwriting
-        // it with a fresh default profile (old behaviour lost profiles).
+        List<Profile> fromBackup = parseFile(backupFile);
+        if (fromBackup != null && !fromBackup.isEmpty()) {
+            // Recovered from the backup; keep the unreadable main
+            // file as evidence instead of letting the next save
+            // silently overwrite it.
+            if (fromMeta == null) preserveAsCorrupt(metaFile);
+            list.addAll(fromBackup);
+            return false;
+        }
+        if (fromMeta != null || fromBackup != null) {
+            return false; // readable empty registry, not corruption
+        }
+        boolean corrupt = isRegistryCorrupt(false, false,
+                hasContent(metaFile), hasContent(backupFile),
+                hasProfileDirs(profilesRoot));
+        // Preserve BOTH files' evidence (main -> profiles.json.corrupt,
+        // backup -> profiles.json.bak.corrupt), corrupt or not: in
+        // the not-corrupt case (single unreadable file, no profile
+        // dirs -- nothing at risk) the constructor's fresh-default
+        // save() would otherwise overwrite the only copy.
+        preserveAsCorrupt(metaFile);
+        preserveAsCorrupt(backupFile);
+        return corrupt;
+    }
+
+    /**
+     * Corrupt-registry decision (pure, unit-tested): corrupt only
+     * when neither file is readable AND data may be at risk --
+     * both files hold unparseable content (double corruption), or
+     * real profile directories still exist under profiles/. A
+     * genuine first install (nothing readable, no content, no
+     * directories) and a single unreadable file with no profile
+     * directories are NOT corrupt, so fresh-default creation
+     * proceeds exactly as before.
+     */
+    static boolean isRegistryCorrupt(boolean metaReadable,
+                                     boolean backupReadable,
+                                     boolean metaHasContent,
+                                     boolean backupHasContent,
+                                     boolean hasProfileDirs) {
+        if (metaReadable || backupReadable) return false;
+        return (metaHasContent && backupHasContent) || hasProfileDirs;
+    }
+
+    /** Non-empty file on disk (evidence worth preserving). */
+    static boolean hasContent(File file) {
         try {
-            if (metaFile.exists() && metaFile.length() > 0) {
-                File corrupt = new File(metaFile.getParentFile(),
-                        "profiles.json.corrupt");
-                //noinspection ResultOfMethodCallIgnored
-                corrupt.delete();
-                //noinspection ResultOfMethodCallIgnored
-                metaFile.renameTo(corrupt);
+            return file != null && file.isFile() && file.length() > 0;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /**
+     * Any real profile directory under profiles/. When the root
+     * exists but cannot be listed, answer true (unknown counts
+     * as "data may exist" -- the safe side for a delete guard).
+     */
+    static boolean hasProfileDirs(File profilesRoot) {
+        try {
+            if (profilesRoot == null || !profilesRoot.isDirectory()) {
+                return false;
             }
-        } catch (Exception ignored) {
+            File[] dirs = profilesRoot.listFiles();
+            if (dirs == null) return true;
+            for (File d : dirs) {
+                if (d.isDirectory()) return true;
+            }
+            return false;
+        } catch (Throwable e) {
+            return true;
+        }
+    }
+
+    /**
+     * Rename an unreadable registry file to "<name>.corrupt"
+     * (profiles.json -> profiles.json.corrupt, profiles.json.bak
+     * -> profiles.json.bak.corrupt) so a later save cannot
+     * overwrite the evidence. Never deletes or overwrites an
+     * earlier .corrupt file: picks the first free ".corrupt.N"
+     * suffix instead. No-op for missing/empty files. Returns
+     * the preserved file, or null when nothing was preserved.
+     */
+    static File preserveAsCorrupt(File file) {
+        try {
+            if (!hasContent(file)) return null;
+            File parent = file.getParentFile();
+            File target = new File(parent, file.getName() + ".corrupt");
+            for (int n = 1; target.exists(); n++) {
+                target = new File(parent,
+                        file.getName() + ".corrupt." + n);
+            }
+            return file.renameTo(target) ? target : null;
+        } catch (Throwable e) {
+            return null;
         }
     }
 
@@ -384,7 +524,13 @@ public class Profiles {
                     // One broken entry must not drop every other profile.
                 }
             }
-            return out.isEmpty() ? null : out;
+            // A valid empty array is a readable (empty) registry --
+            // the transient state after deleting the last profile --
+            // not corruption. Entries present but none usable is
+            // unparseable-as-a-registry and stays null so the
+            // corrupt-registry guard can engage.
+            if (out.isEmpty() && arr.length() > 0) return null;
+            return out;
         } catch (Throwable e) {
             return null;
         }

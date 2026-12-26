@@ -132,7 +132,7 @@ public class DevConvenienceTest {
             log.append("line ").append(i).append('\n');
         }
         String report = DevConvenience.buildDevReport(
-                "Android", "1.22.0", "默认", "index.html",
+                "Android", "1.22.1", "默认", "index.html",
                 decoded, log.toString());
         check(report.contains("```stardock-handoff")
                 && report.contains("\"format\":\"stardock-handoff\"")
@@ -140,7 +140,7 @@ public class DevConvenienceTest {
                 && report.contains("\"nextAction\":\"fix-and-redeliver\""),
                 "report carries machine-readable handoff block");
         String handoff = DevConvenience.buildHandoffInstruction(
-                "Android", "1.22.0", "默认\"x", "index.html", decoded);
+                "Android", "1.22.1", "默认\"x", "index.html", decoded);
         check(handoff.contains("交接指令")
                 && handoff.contains("\"kind\":\"handoff\"")
                 && handoff.contains("默认\\\"x")
@@ -148,7 +148,7 @@ public class DevConvenienceTest {
                 "handoff instruction copyable + JSON-escaped");
         check(report.contains("开发日志回传")
                 && report.contains("Android")
-                && report.contains("1.22.0")
+                && report.contains("1.22.1")
                 && report.contains("最近导入"),
                 "report framing + environment + recent");
         check(report.contains("line 499")

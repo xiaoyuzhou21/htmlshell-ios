@@ -74,14 +74,23 @@ public class UpdateCheckTest {
         checkEq(UpdateCheck.VERSION_JSON_RAW_URL,
                 "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json",
                 "version.json raw url");
+        checkEq(UpdateCheck.VERSION_JSON_JSDMIRROR_URL,
+                "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
+                "version.json jsdmirror url");
         // Mirror-first race order: jsDelivr nodes, Statically,
-        // raw, GitHub API last (mainland-friendly).
-        check(UpdateCheck.UPDATE_SOURCE_URLS.length == 6,
-                "six update sources");
+        // JSDMirror, raw, GitHub API last (mainland-friendly).
+        check(UpdateCheck.UPDATE_SOURCE_URLS.length == 7,
+                "seven update sources");
         checkEq(UpdateCheck.UPDATE_SOURCE_URLS[0],
                 UpdateCheck.VERSION_JSON_JSDELIVR_URL,
                 "source 1 is jsdelivr mirror");
+        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[4],
+                UpdateCheck.VERSION_JSON_JSDMIRROR_URL,
+                "source 5 is jsdmirror mirror");
         checkEq(UpdateCheck.UPDATE_SOURCE_URLS[5],
+                UpdateCheck.VERSION_JSON_RAW_URL,
+                "source 6 is raw");
+        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[6],
                 UpdateCheck.LATEST_RELEASE_API_URL,
                 "github api last");
         // Preferred route first; expired pref ignored.
@@ -113,12 +122,20 @@ public class UpdateCheckTest {
         String[] cand = UpdateCheck.mirrorCandidates(
                 "https://raw.githubusercontent.com/xiaoyuzhou21/"
                         + "stardock-games/main/packages/a.stardock");
-        check(cand.length == 5
+        check(cand.length == 6
                         && cand[0].startsWith(
                                 "https://cdn.jsdelivr.net/")
                         && cand[4].startsWith(
+                                "https://cdn.jsdmirror.com/")
+                        && cand[5].startsWith(
                                 "https://raw.githubusercontent.com/"),
-                "mirror candidates mirror-first");
+                "mirror candidates mirror-first incl jsdmirror");
+        // A jsdmirror-form official URL is recognised as input too.
+        check(UpdateCheck.mirrorCandidates(
+                        "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/"
+                                + "stardock-games@main/packages/a.stardock")
+                        .length == 6,
+                "jsdmirror input url mirrored");
         check(UpdateCheck.mirrorCandidates(
                         "https://example.com/a.stardock").length == 1,
                 "third-party url not mirrored");

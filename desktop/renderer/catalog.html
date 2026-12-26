@@ -50,7 +50,7 @@ dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
 'use strict';
 /* 星坞联邦目录：官方精选为默认源，任何人可托管精选源供用户订阅；
    官方只做审核推荐与安全标记（marks.json 四级标记）。订阅列表只存本机。 */
-/* 国内便利：镜像优先 + 多源竞速。jsDelivr 三节点 + Statically +
+/* 国内便利：镜像优先 + 多源竞速。jsDelivr 三节点 + Statically + JSDMirror +
    GitHub 源站互为备份；镜像只负责送达，可信靠下方形状/签名/哈希校验。 */
 const GAMES_MIRRORS=[
  ['jsdelivr','国内镜像','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/'],
@@ -59,10 +59,11 @@ const GAMES_MIRRORS=[
  ['statically','国内镜像·备3','https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/'],
  ['jsdmirror','国内镜像·备4','https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/'],
  ['raw','GitHub 源站','https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/']];
-const MIRROR=GAMES_MIRRORS[0][2]+'catalog.json';
-const RAW=GAMES_MIRRORS[4][2]+'catalog.json';
-const MARKS_MIRROR=GAMES_MIRRORS[0][2]+'marks.json';
-const MARKS_RAW=GAMES_MIRRORS[4][2]+'marks.json';
+const mirrorBase=id=>GAMES_MIRRORS.find(x=>x[0]===id)[2];
+const MIRROR=mirrorBase('jsdelivr')+'catalog.json';
+const RAW=mirrorBase('raw')+'catalog.json';
+const MARKS_MIRROR=mirrorBase('jsdelivr')+'marks.json';
+const MARKS_RAW=mirrorBase('raw')+'marks.json';
 const OFFICIAL_CATALOG='https://github.com/xiaoyuzhou21/stardock-games';
 /* 官方签名信任锚：须与精选库 keys/official.pub.json 登记公钥一致（SPKI base64）。
    空字符串=作者尚未完成密钥保管仪式（过渡期）：官方目录/标记未签名只警告、如实标注；
@@ -84,7 +85,7 @@ const installedSrc=JSON.parse(localStorage.getItem('sd-installed-src')||'{}');
 let subs=JSON.parse(localStorage.getItem('sd-sources')||'[]'); // [{url,name,publisher,publicKey,addedAt}]
 function saveSubs(){localStorage.setItem('sd-sources',JSON.stringify(subs));}
 function mirrorURLs(u){
- const m=String(u||'').match(/^https:\/\/(?:raw\.githubusercontent\.com\/xiaoyuzhou21\/stardock-games\/main\/|(?:cdn|fastly|gcore)\.jsdelivr\.net\/gh\/xiaoyuzhou21\/stardock-games@main\/|cdn\.statically\.io\/gh\/xiaoyuzhou21\/stardock-games\/main\/)(.+)$/);
+ const m=String(u||'').match(/^https:\/\/(?:raw\.githubusercontent\.com\/xiaoyuzhou21\/stardock-games\/main\/|(?:cdn|fastly|gcore)\.jsdelivr\.net\/gh\/xiaoyuzhou21\/stardock-games@main\/|cdn\.statically\.io\/gh\/xiaoyuzhou21\/stardock-games\/main\/|cdn\.jsdmirror\.com\/gh\/xiaoyuzhou21\/stardock-games@main\/)(.+)$/);
  if(!m)return [String(u||'')];
  return GAMES_MIRRORS.map(x=>x[2]+m[1]);
 }

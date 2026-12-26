@@ -37,7 +37,8 @@ for path in ["ios/README.md", "android/README.md", "desktop/README.md",
                (r"Current version: iOS [\d.]+ / Android [\d.]+ / Desktop [\d.]+ \(Release `v[\d.]+`\)", CUR_EN)])
 sub("ios/README.md", [(r"(# 星坞 StarDock v)[\d.]+( — (?:源码|Source))", rf"\g<1>{tag[1:]}\g<2>")])
 # 镜像多源（国内链路，见 docs/china-access.md）：jsDelivr 三节点互为备份
-# （单节点 @main 缓存可滞后数小时），再加 Statically/GitHack，最后 raw 源站。
+# （单节点 @main 缓存可滞后数小时），再加 Statically/GitHack/JSDMirror，
+# 最后 raw 源站（JSDMirror 位于 raw 之前，既有源顺序不变）。
 # 旧键 appsSource/catalog/packages 保持字符串不变（兼容已发布客户端），
 # 新增 *List 数组键供新客户端竞速/自动切换。发版 push 后须跑
 # `python3 tools/mirror-fetch.py purge` 刷新 jsDelivr 缓存。
@@ -47,6 +48,7 @@ def _mirrors(repo, path):
             f"https://gcore.jsdelivr.net/gh/{repo}@main/{path}",
             f"https://cdn.statically.io/gh/{repo}/main/{path}",
             f"https://rawcdn.githack.com/{repo}/main/{path}",
+            f"https://cdn.jsdmirror.com/gh/{repo}@main/{path}",
             f"https://raw.githubusercontent.com/{repo}/main/{path}"]
 pathlib.Path("version.json").write_text(json.dumps({
     "tag": tag, "ios": ios, "android": android, "desktop": desktop,

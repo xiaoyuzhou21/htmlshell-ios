@@ -26,13 +26,14 @@ UA = {"User-Agent": "StarDock-mirror-fetch/1.0 (+https://github.com/" + REPO + "
 
 # 仓库文件镜像模板：{repo}=owner/name，{path}=仓库内路径（main 分支）。
 # 顺序即推荐顺序：jsDelivr 三节点（cdn/fastly/gcore 互为备份，单节点
-# 缓存滞后时换节点即可）→ Statically → GitHack → GitHub raw 源站。
+# 缓存滞后时换节点即可）→ Statically → GitHack → JSDMirror → GitHub raw 源站。
 MIRROR_TEMPLATES = [
     ("jsdelivr",   "https://cdn.jsdelivr.net/gh/{repo}@main/{path}"),
     ("jsdelivr-fastly", "https://fastly.jsdelivr.net/gh/{repo}@main/{path}"),
     ("jsdelivr-gcore",  "https://gcore.jsdelivr.net/gh/{repo}@main/{path}"),
     ("statically", "https://cdn.statically.io/gh/{repo}/main/{path}"),
     ("githack",    "https://rawcdn.githack.com/{repo}/main/{path}"),
+    ("jsdmirror",  "https://cdn.jsdmirror.com/gh/{repo}@main/{path}"),
     ("github-raw", "https://raw.githubusercontent.com/{repo}/main/{path}"),
 ]
 

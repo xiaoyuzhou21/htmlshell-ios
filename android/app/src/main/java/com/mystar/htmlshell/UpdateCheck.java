@@ -161,15 +161,19 @@ final class UpdateCheck {
             "https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
             "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
             "https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/",
+            "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/",
         };
         for (String prefix : prefixes) {
             if (url.startsWith(prefix)) {
                 String path = url.substring(prefix.length());
+                // Same mirror order as UPDATE_SOURCE_URLS
+                // (jsDelivr nodes, Statically, JSDMirror, raw last).
                 return new String[]{
                     "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/" + path,
+                    "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/" + path,
                 };
             }

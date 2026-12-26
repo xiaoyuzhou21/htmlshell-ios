@@ -2181,7 +2181,7 @@ handlers['catalog:import'] = async (arg) => {
   const url = String((arg && arg.url) || '');
   const u = new URL(url);
   const okHost = (['cdn.jsdelivr.net', 'fastly.jsdelivr.net',
-        'gcore.jsdelivr.net'].includes(u.hostname) &&
+        'gcore.jsdelivr.net', 'cdn.jsdmirror.com'].includes(u.hostname) &&
       u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games@')) ||
     (u.hostname === 'cdn.statically.io' &&
       u.pathname.startsWith('/gh/xiaoyuzhou21/stardock-games/')) ||

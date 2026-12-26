@@ -20,8 +20,8 @@ const MIRROR_HOSTS = [
 ];
 const PREF_TTL_MS = 7 * 24 * 3600 * 1000;
 
-/* 把官方仓库文件地址（raw/jsDelivr/Statically 任一形态）展开成
- * 全部镜像候选；非官方地址返回 [原地址]，不替第三方造镜像。 */
+/* 把官方仓库文件地址（raw/jsDelivr/Statically/jsdmirror 任一形态）
+ * 展开成全部镜像候选；非官方地址返回 [原地址]，不替第三方造镜像。 */
 function mirrorCandidates(url) {
   const u = String(url || '');
   let path = null;
@@ -33,6 +33,10 @@ function mirrorCandidates(url) {
   }
   if (!path) {
     m = u.match(/^https:\/\/cdn\.statically\.io\/gh\/xiaoyuzhou21\/stardock-games\/main\/(.+)$/);
+    if (m) path = m[1];
+  }
+  if (!path) {
+    m = u.match(/^https:\/\/cdn\.jsdmirror\.com\/gh\/xiaoyuzhou21\/stardock-games@main\/(.+)$/);
     if (m) path = m[1];
   }
   if (!path) return [u];

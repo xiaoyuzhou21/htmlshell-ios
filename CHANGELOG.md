@@ -1,9 +1,18 @@
 # Changelog
 
+## v3.24.1 — 地基稳固 (iOS 3.24.1 + Android 1.22.1 + 桌面 1.16.1)
+
+- 桌面打包修复：`net-core.js` 补入 electron-builder files 清单（此前 Mac/Win/Linux 打包版启动即崩），新增 build.files 覆盖守卫测试防再漏，net-core 测试纳入 npm test 链
+- Android 数据不丢：注册表 profiles.json 与 .bak 双损坏时保留 .corrupt 证据、拒绝 save 覆盖备份、跳过孤儿目录清理，不再删光真实配置站点；新增 ProfilesCorruptTest / UpdateCheckTest 并挂入 CI
+- 镜像竞速贯通：JSDMirror 国内节点补齐 Android 包下载竞速、三端目录页 URL 识别与 RAW 索引修正、桌面导入白名单、`version.json` / sync-versions / mirror-fetch 清单同步七源
+- 全量回归：桌面 npm test、文档一致性、标准一致性、Android JVM 地基测试全过；全站版本号同步（Android version-code 46）
+- 出于安全原因，公开上传与投稿审核通道仍关闭，精选内容仅通过官方渠道发布；官方目录签名私钥由作者本人保管、尚未激活
+- 未验证：Linux 版与三端真机联调仍待实测；国内镜像实际速度待国内真网回传
+
 ## v3.24.0 — 国内便利化 + Linux 开发版 (iOS 3.24.0 + Android 1.22.0 + 桌面 1.16.0)
 
 - 国内用户极简指南 `docs/china-guide.md`（三步安装、自签源、镜像与排障）+ README 国内入口；安装页微信/QQ/微博内置浏览器引导（在浏览器打开/复制链接）、三步安装、镜像一键复制、安装页二维码与首屏瘦身，分享/邀请/PWA 页同口径
-- 镜像六源多源竞速：jsDelivr 三节点 + Statically + GitHack + raw 源站，`version.json` 扩六源清单（旧键兼容已发布客户端）；新工具 `tools/mirror-fetch.py`（check 竞速检查 / fetch 多源拉取 / download 断点续传+SHA256 核对 / purge 刷新缓存 / manifest 离线清单 / self-test）
+- 镜像多源竞速：App 内五镜像（jsDelivr 三节点 + Statically + JSDMirror 国内节点）+ raw 源站竞速选优，`version.json` 镜像清单扩至七源（另含 GitHack，JSDMirror 位于 raw 之前；旧键兼容已发布客户端）；新工具 `tools/mirror-fetch.py`（check 竞速检查 / fetch 多源拉取 / download 断点续传+SHA256 核对 / purge 刷新缓存 / manifest 离线清单 / self-test）
 - App 内国内体验：精选目录与更新检查镜像优先多源竞速、超时切换、弱网重试与首启优选线路，精选包离线缓存；三端首页/设置/目录页补主仓库 · 精选仓库 · 安装页 · 国内镜像显眼入口
 - Linux 实验性开发版（桌面 1.16.0）：AppImage + deb（x86_64）随 Release 发布，定位预览调试 + MCP/CLI 工具链 + 推送到手机联调；**CI 构建、未真机验证**，已知取舍（自启动/托盘/钥匙环/Wayland/arm64）见桌面指南 Linux 一节；桌面更新检查识别 Linux 资产名
 - 内核降本：iOS 导出包文本条目 deflate 压缩（本地实测约 -70%）、桌面原生 CRC32 + 单 fd 解压、Android 导出缓冲；安全口径不变（条目/总量/压缩比上限与路径校验照旧）

@@ -31,6 +31,20 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" >/dev/null
+      - name: Foundation regression tests (desktop JVM)
+        working-directory: android
+        run: |
+          JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          mkdir -p "$RUNNER_TEMP/foundation-test"
+          javac -encoding UTF-8 -cp "$JAR" \
+            -sourcepath app/src/main/java \
+            -d "$RUNNER_TEMP/foundation-test" \
+            tests/ProfilesCorruptTest.java \
+            tests/UpdateCheckTest.java
+          java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
+            com.mystar.htmlshell.ProfilesCorruptTest
+          java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
+            com.mystar.htmlshell.UpdateCheckTest
       - name: Decode release keystore from Secrets
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
