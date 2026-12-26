@@ -541,7 +541,7 @@
     <string name="dev_source_other">import</string>
     <string name="update_up_to_date_stale">Offline — by the last check result you are up to date (%1$s)</string>
     <string name="download_mirror_failed">Download failed for now (mirror routes were retried automatically). Check your network and try again; cached packages can be reinstalled offline.</string>
-    <string name="repo_links_title">Official repos & install</string>
+    <string name="repo_links_title">Official repos &amp; install</string>
     <string name="link_games_repo">Picks repo</string>
     <string name="link_games_repo_desc">github.com/xiaoyuzhou21/stardock-games · StarDock Picks content</string>
     <string name="link_mirror_repo">Mirror</string>
