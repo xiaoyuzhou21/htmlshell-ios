@@ -16,19 +16,19 @@
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-example-mobile.png",
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-desktop-home.png"
       ],
-      "size": 1010770,
+      "size": 1023920,
       "subtitle": "在 iPhone 上运行本地 HTML 的源码开放空壳 App（source-available，非商业许可：自用免费，商用需授权）",
       "tintColor": "0B2A4A",
       "version": "3.24.1",
-      "versionDate": "2026-12-26T08:01:18Z",
+      "versionDate": "2026-12-26T09:14:55Z",
       "versionDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
       "versions": [
         {
           "version": "3.24.1",
-          "date": "2026-12-26T08:01:18Z",
+          "date": "2026-12-26T09:14:55Z",
           "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
           "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.24.1/StarDock-3.24.1-unsigned.ipa",
-          "size": 1010770,
+          "size": 1023920,
           "minOSVersion": "15.0"
         },
         {
