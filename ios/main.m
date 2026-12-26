@@ -3589,6 +3589,8 @@ static NSString * const kHSVersionJSONGcoreURL =
     @"https://gcore.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
 static NSString * const kHSVersionJSONStaticallyURL =
     @"https://cdn.statically.io/gh/xiaoyuzhou21/htmlshell-ios/main/version.json";
+static NSString * const kHSVersionJSONJSDMirrorURL =
+    @"https://cdn.jsdmirror.com/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
 static NSString * const kHSVersionJSONRawURL =
     @"https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json";
 // 优选线路 + 更新离线缓存（首启竞速测速，7 天有效）
@@ -3604,6 +3606,7 @@ static NSString *HSRouteIDForURLString(NSString *url) {
     if ([url containsString:@"gcore.jsdelivr.net"]) return @"jsdelivr-gcore";
     if ([url containsString:@"cdn.jsdelivr.net"]) return @"jsdelivr";
     if ([url containsString:@"cdn.statically.io"]) return @"statically";
+    if ([url containsString:@"cdn.jsdmirror.com"]) return @"jsdmirror";
     if ([url containsString:@"raw.githubusercontent.com"]) return @"raw";
     if ([url containsString:@"api.github.com"]) return @"github-api";
     return @"other";
@@ -3617,6 +3620,7 @@ static NSArray<NSURL *> *HSMirrorCandidateURLs(NSURL *url) {
         @"https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
         @"https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
         @"https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/",
+        @"https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/",
     ];
     for (NSString *prefix in prefixes) {
         if ([u hasPrefix:prefix]) {
@@ -3627,6 +3631,7 @@ static NSArray<NSURL *> *HSMirrorCandidateURLs(NSURL *url) {
                     @"https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
                     @"https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
                     @"https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/",
+                    @"https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/",
                     @"https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/"]) {
                 NSURL *cand = [NSURL URLWithString:
                     [base stringByAppendingString:path]];
@@ -3674,6 +3679,8 @@ static NSArray<NSDictionary *> *HSUpdateCheckSources(void) {
           @"url": kHSVersionJSONGcoreURL, @"kind": @"version"},
         @{@"name": @"statically",
           @"url": kHSVersionJSONStaticallyURL, @"kind": @"version"},
+        @{@"name": @"jsdmirror",
+          @"url": kHSVersionJSONJSDMirrorURL, @"kind": @"version"},
         @{@"name": @"raw",
           @"url": kHSVersionJSONRawURL, @"kind": @"version"},
         @{@"name": @"github-api",

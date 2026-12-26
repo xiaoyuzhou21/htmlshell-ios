@@ -63,6 +63,8 @@ final class UpdateCheck {
             "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
     static final String VERSION_JSON_STATICALLY_URL =
             "https://cdn.statically.io/gh/xiaoyuzhou21/htmlshell-ios/main/version.json";
+    static final String VERSION_JSON_JSDMIRROR_URL =
+            "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/htmlshell-ios@main/version.json";
     static final String VERSION_JSON_RAW_URL =
             "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json";
 
@@ -72,6 +74,7 @@ final class UpdateCheck {
             VERSION_JSON_FASTLY_URL,
             VERSION_JSON_GCORE_URL,
             VERSION_JSON_STATICALLY_URL,
+            VERSION_JSON_JSDMIRROR_URL,
             VERSION_JSON_RAW_URL,
             LATEST_RELEASE_API_URL,
     };
@@ -86,6 +89,7 @@ final class UpdateCheck {
         if (url.contains("gcore.jsdelivr.net")) return "jsdelivr-gcore";
         if (url.contains("cdn.jsdelivr.net")) return "jsdelivr";
         if (url.contains("cdn.statically.io")) return "statically";
+        if (url.contains("cdn.jsdmirror.com")) return "jsdmirror";
         if (url.contains("raw.githubusercontent.com")) return "raw";
         if (url.contains("api.github.com")) return "github-api";
         return "other";

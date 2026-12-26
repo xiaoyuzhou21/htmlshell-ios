@@ -27,6 +27,7 @@ const UPDATE_SOURCES = [
   { id: 'jsdelivr-fastly', url: 'https://fastly.jsdelivr.net/gh/' + REPO + '@main/version.json' },
   { id: 'jsdelivr-gcore', url: 'https://gcore.jsdelivr.net/gh/' + REPO + '@main/version.json' },
   { id: 'statically', url: 'https://cdn.statically.io/gh/' + REPO + '/main/version.json' },
+  { id: 'jsdmirror', url: 'https://cdn.jsdmirror.com/gh/' + REPO + '@main/version.json' },
   { id: 'raw', url: 'https://raw.githubusercontent.com/' + REPO + '/main/version.json' },
   { id: 'github-api', url: 'https://api.github.com/repos/' + REPO + '/releases/latest' }
 ];

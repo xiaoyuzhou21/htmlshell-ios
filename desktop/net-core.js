@@ -15,6 +15,7 @@ const MIRROR_HOSTS = [
   { id: 'jsdelivr-fastly', label: '国内镜像·备1', gh: (repo, path) => 'https://fastly.jsdelivr.net/gh/' + repo + '@main/' + path },
   { id: 'jsdelivr-gcore', label: '国内镜像·备2', gh: (repo, path) => 'https://gcore.jsdelivr.net/gh/' + repo + '@main/' + path },
   { id: 'statically', label: '国内镜像·备3', gh: (repo, path) => 'https://cdn.statically.io/gh/' + repo + '/main/' + path },
+  { id: 'jsdmirror', label: '国内镜像·备4', gh: (repo, path) => 'https://cdn.jsdmirror.com/gh/' + repo + '@main/' + path },
   { id: 'raw', label: 'GitHub 源站', gh: (repo, path) => 'https://raw.githubusercontent.com/' + repo + '/main/' + path }
 ];
 const PREF_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -43,6 +44,7 @@ function hostIdOf(url) {
   if (u.includes('gcore.jsdelivr.net')) return 'jsdelivr-gcore';
   if (u.includes('cdn.jsdelivr.net')) return 'jsdelivr';
   if (u.includes('cdn.statically.io')) return 'statically';
+  if (u.includes('cdn.jsdmirror.com')) return 'jsdmirror';
   if (u.includes('raw.githubusercontent.com')) return 'raw';
   if (u.includes('api.github.com')) return 'github-api';
   return 'other';

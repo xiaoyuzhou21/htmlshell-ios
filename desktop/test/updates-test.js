@@ -69,12 +69,12 @@ const MANIFEST = {
 
   console.log('镜像优先竞速');
   const FAST = { staggerMs: 5, graceMs: 30, rounds: 1, sleep: () => Promise.resolve(), rand: () => 0 };
-  await ok('六源顺序为镜像优先、GitHub API 殿后，地址精确', () => {
+  await ok('七源顺序为镜像优先、GitHub API 殿后，地址精确', () => {
     assert.deepStrictEqual(updates.UPDATE_SOURCES.map((x) => x.id),
-      ['jsdelivr', 'jsdelivr-fastly', 'jsdelivr-gcore', 'statically', 'raw', 'github-api']);
+      ['jsdelivr', 'jsdelivr-fastly', 'jsdelivr-gcore', 'statically', 'jsdmirror', 'raw', 'github-api']);
     assert.strictEqual(updates.UPDATE_SOURCES[0].url,
       'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json');
-    assert.strictEqual(updates.UPDATE_SOURCES[5].url,
+    assert.strictEqual(updates.UPDATE_SOURCES[6].url,
       'https://api.github.com/repos/xiaoyuzhou21/htmlshell-ios/releases/latest');
   });
   await ok('① 首选镜像成功即胜（宽限内无更高版本）', async () => {
