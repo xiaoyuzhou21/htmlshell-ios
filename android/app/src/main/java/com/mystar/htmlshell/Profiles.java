@@ -234,6 +234,15 @@ public class Profiles {
         return d;
     }
 
+    /** Bytes of the last successful save (main / backup), so an
+     *  unchanged save is a no-op instead of two fsync'd atomic
+     *  writes. Access-log coalescing (IoCoalescer) already cuts
+     *  call frequency; this cuts the redundant writes that remain
+     *  (e.g. a log flush after a grant already saved the same
+     *  bytes). Compared by content, never by a hash alone. */
+    private byte[] lastSavedBytes;
+    private byte[] lastBackupBytes;
+
     /** Persist atomically; returns false instead of hiding failures. */
     public boolean save() {
         try {
@@ -249,9 +258,19 @@ public class Profiles {
                 arr.put(o);
             }
             byte[] bytes = arr.toString().getBytes(StandardCharsets.UTF_8);
+            if (java.util.Arrays.equals(bytes, lastSavedBytes)
+                    && metaFile.isFile()) {
+                return true; // unchanged: zero writes, zero fsyncs
+            }
             if (!writeAtomically(metaFile, bytes)) return false;
-            // Best-effort backup for torn/corrupt main file recovery.
-            writeAtomically(backupFile, bytes);
+            lastSavedBytes = bytes;
+            // Best-effort backup for torn/corrupt main file recovery;
+            // skipped when the backup already holds these bytes.
+            if (!java.util.Arrays.equals(bytes, lastBackupBytes)) {
+                if (writeAtomically(backupFile, bytes)) {
+                    lastBackupBytes = bytes;
+                }
+            }
             return true;
         } catch (Throwable e) {
             return false;

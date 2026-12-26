@@ -5,6 +5,8 @@
 package com.mystar.htmlshell;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -37,10 +39,26 @@ final class PermissionCore {
     private PermissionCore() {
     }
 
+    // Permission pipeline: this class sits on the per-subresource
+    // intercept path (networkAllowed for every remote fetch) and
+    // the per-bridge-call tier gate, so lookups are hash-based and
+    // allocation-free instead of 16-entry linear scans, effective-
+    // set rebuilds and String.split/regex work per call. Semantics
+    // are unchanged (pinned by PermissionCoreTest + the JS/iOS
+    // ports); only the cost of reaching the same answer changed.
+    private static final Set<String> KNOWN =
+            new HashSet<>(java.util.Arrays.asList(PERMISSIONS));
+    private static final java.util.regex.Pattern HOST_RULE =
+            java.util.regex.Pattern.compile(
+                    "(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+                            + "(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+");
+    private static final java.util.regex.Pattern LOG_DETAIL_BAD =
+            java.util.regex.Pattern.compile("[^a-z _-]");
+    private static final java.util.regex.Pattern LOG_HOST_OK =
+            java.util.regex.Pattern.compile("[A-Za-z0-9.-]{1,253}");
+
     static boolean isKnown(String perm) {
-        if (perm == null) return false;
-        for (String p : PERMISSIONS) if (p.equals(perm)) return true;
-        return false;
+        return perm != null && KNOWN.contains(perm);
     }
 
     /** Case-insensitive canonical name (secureStore/backgroundSync
@@ -111,7 +129,16 @@ final class PermissionCore {
 
     static boolean allows(Set<String> declared,
                           Map<String, Boolean> granted, String perm) {
-        return isKnown(perm) && effective(declared, granted).contains(perm);
+        // Direct form of effective().contains(perm): building the
+        // whole effective set (16 scans + a LinkedHashSet) to
+        // answer one membership question was the hot-path cost.
+        if (!isKnown(perm)) return false;
+        if (declared == null) {
+            return "network".equals(perm) || "storage".equals(perm);
+        }
+        if (!declared.contains(perm)) return false;
+        return granted == null
+                || !Boolean.FALSE.equals(granted.get(perm));
     }
 
     static String tierOf(Map<String, String> tiers, String perm) {
@@ -147,8 +174,7 @@ final class PermissionCore {
             if (host.endsWith(".")) {
                 host = host.substring(0, host.length() - 1);
             }
-            if (!host.matches("(\\*\\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?"
-                    + "(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")) continue;
+            if (!HOST_RULE.matcher(host).matches()) continue;
             if (!out.contains(host)) out.add(host);
             if (out.size() >= 64) break;
         }
@@ -158,16 +184,106 @@ final class PermissionCore {
     static boolean hostMatches(String host, List<String> allowlist) {
         if (allowlist == null) return true;
         if (host == null || host.isEmpty()) return false;
-        String h = host.toLowerCase(Locale.ROOT);
+        String h = lowerIfNeeded(host);
         if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
         for (String rule : allowlist) {
             if (rule.startsWith("*.")) {
-                if (h.endsWith(rule.substring(1))
-                        && h.split("\\.").length
-                        == rule.split("\\.").length) return true;
+                // "*.example.com" matches exactly one extra label:
+                // suffix + equal dot count. Counted in place — the
+                // old form allocated two String[] via split() and a
+                // substring per rule, per subresource request.
+                if (h.length() > rule.length() - 1
+                        && h.regionMatches(
+                                h.length() - (rule.length() - 1),
+                                rule, 1, rule.length() - 1)
+                        && countDots(h) == countDots(rule)) {
+                    return true;
+                }
             } else if (h.equals(rule)) return true;
         }
         return false;
+    }
+
+    /** Hosts from Uri.getHost() are already lower-case; avoid the
+     *  allocation when no upper-case letter is present. */
+    static String lowerIfNeeded(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                return s.toLowerCase(Locale.ROOT);
+            }
+        }
+        return s;
+    }
+
+    private static int countDots(String s) {
+        int dots = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '.') dots++;
+        }
+        return dots;
+    }
+
+    /**
+     * Compiled allowlist matcher (decision cache): exact hosts in
+     * a hash set, wildcard rules as (suffix, dotCount) pairs, so a
+     * lookup is one hash probe plus the wildcard scan with no
+     * per-call string surgery. Immutable; PackageManifest caches
+     * one per allowlist content and rebuilds when the content
+     * changes (validated by exact list equality, never by hash
+     * alone, so a revoke can never be masked by a stale matcher).
+     */
+    static final class HostMatcher {
+        private final Set<String> exact;
+        private final String[] wildcardSuffix;
+        private final int[] wildcardDots;
+        /** Null allowlist = unrestricted (no declared narrowing). */
+        private final boolean unrestricted;
+
+        private HostMatcher(List<String> allowlist) {
+            unrestricted = allowlist == null;
+            exact = new HashSet<>();
+            List<String> suffixes = new ArrayList<>();
+            List<Integer> dots = new ArrayList<>();
+            if (allowlist != null) {
+                for (String rule : allowlist) {
+                    if (rule == null) continue;
+                    if (rule.startsWith("*.")) {
+                        suffixes.add(rule.substring(1));
+                        dots.add(countDots(rule));
+                    } else {
+                        exact.add(rule);
+                    }
+                }
+            }
+            wildcardSuffix = suffixes.toArray(new String[0]);
+            wildcardDots = new int[dots.size()];
+            for (int i = 0; i < dots.size(); i++) {
+                wildcardDots[i] = dots.get(i);
+            }
+        }
+
+        static HostMatcher compile(List<String> allowlist) {
+            return new HostMatcher(allowlist);
+        }
+
+        boolean matches(String host) {
+            if (unrestricted) return true;
+            if (host == null || host.isEmpty()) return false;
+            String h = lowerIfNeeded(host);
+            if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+            if (exact.contains(h)) return true;
+            int hDots = -1;
+            for (int i = 0; i < wildcardSuffix.length; i++) {
+                String suffix = wildcardSuffix[i];
+                if (h.length() > suffix.length()
+                        && h.endsWith(suffix)) {
+                    if (hDots < 0) hDots = countDots(h);
+                    if (hDots == wildcardDots[i]) return true;
+                }
+            }
+            return false;
+        }
     }
 
     static boolean networkAllowed(Set<String> declared,
@@ -230,13 +346,14 @@ final class PermissionCore {
     static String encodeLog(long t, String type, String perm,
                             String host, String result, String detail) {
         String cleanDetail = detail == null ? ""
-                : detail.toLowerCase(Locale.ROOT)
-                        .replaceAll("[^a-z _-]", "").trim();
+                : LOG_DETAIL_BAD.matcher(
+                        detail.toLowerCase(Locale.ROOT))
+                        .replaceAll("").trim();
         if (cleanDetail.length() > 80) {
             cleanDetail = cleanDetail.substring(0, 80);
         }
         String cleanHost = host != null
-                && host.matches("[A-Za-z0-9.-]{1,253}")
+                && LOG_HOST_OK.matcher(host).matches()
                 ? host.toLowerCase(Locale.ROOT) : "";
         return t + "|" + type + "|" + (isKnown(perm) ? perm : "")
                 + "|" + cleanHost + "|"
@@ -247,10 +364,35 @@ final class PermissionCore {
 
     static List<String> appendLog(List<String> log, String entry,
                                   long now) {
+        // Fast path: entries are appended in time order, so when
+        // the oldest entry is inside retention and the cap is not
+        // exceeded, nothing prunes — append in place instead of
+        // copying and re-parsing up to 1000 entries per access-log
+        // write. Any doubt (unparseable head, cap reached, expiry)
+        // falls through to the exact prune below.
+        if (log != null && entry != null
+                && log.size() < LOG_MAX_ENTRIES
+                && (log.isEmpty() || logTime(log.get(0)) >= 0
+                        && logTime(log.get(0))
+                                >= now - LOG_RETENTION_MS)) {
+            log.add(entry);
+            return log;
+        }
         List<String> out = new ArrayList<>();
         if (log != null) out.addAll(log);
         if (entry != null) out.add(entry);
         return pruneLog(out, now);
+    }
+
+    private static long logTime(String entry) {
+        if (entry == null) return -1L;
+        int bar = entry.indexOf('|');
+        if (bar <= 0) return -1L;
+        try {
+            return Long.parseLong(entry.substring(0, bar));
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
     }
 
     static List<String> pruneLog(List<String> log, long now) {

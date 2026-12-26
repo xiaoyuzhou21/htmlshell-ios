@@ -108,4 +108,49 @@ bench('列表虚拟窗口拼 HTML（12 卡）', () => {
   for (let i = range.start; i < range.end; i++) html += card(i);
   return html.length;
 }, 5);
+/* 内核管线：判定缓存 / 服务层解析缓存 / 渲染管线 / 分区缓存 */
+const permCore = require('../permission-core.js');
+const permCache = require('../permission-cache.js');
+const storageCore = require('../storage-core.js');
+const siteProtocol = require('../site-protocol.js');
+const perfCore = require('../perf-core.js');
+const benchProfile = { declared: ['network', 'clipboard'],
+  granted: { network: true, clipboard: true },
+  tiers: { clipboard: 'session' }, networkAllowlist: ['*.example.com', 'api.foo.org'] };
+const decisionCache = permCache.createDecisionCache(permCore, {});
+bench('decide 现算 20万', () => {
+  for (let i = 0; i < 200000; i++) permCore.decide(benchProfile, 'clipboard', new Set(['clipboard']));
+}, 3);
+bench('decide 缓存 20万', () => {
+  for (let i = 0; i < 200000; i++) decisionCache.decide(benchProfile, 'clipboard', new Set(['clipboard']));
+}, 3);
+bench('networkAllowed 现算 20万', () => {
+  for (let i = 0; i < 200000; i++) permCore.networkAllowed(benchProfile, 'https://api.foo.org/x', null);
+}, 3);
+bench('networkAllowed 缓存 20万', () => {
+  for (let i = 0; i < 200000; i++) decisionCache.networkAllowed(benchProfile, 'https://api.foo.org/x', null);
+}, 3);
+const svcRoot = path.join(tmp, 'svc'); fs.mkdirSync(path.join(svcRoot, 'assets'), { recursive: true });
+for (let i = 0; i < 200; i++) fs.writeFileSync(path.join(svcRoot, 'assets', 'f' + i + '.js'), 'x'.repeat(2000));
+fs.writeFileSync(path.join(svcRoot, 'index.html'), '<html>hi');
+const svc = siteProtocol.createSiteService({});
+bench('serveSiteFile 现算 1万（200 资源轮转）', () => {
+  for (let i = 0; i < 10000; i++) siteProtocol.serveSiteFile(svcRoot, 'index.html', '/assets/f' + (i % 200) + '.js', {});
+}, 3);
+bench('服务层缓存 1万（200 资源轮转）', () => {
+  for (let i = 0; i < 10000; i++) svc.serve(svcRoot, 'index.html', '/assets/f' + (i % 200) + '.js', {});
+}, 3);
+console.log('服务层 stats ' + JSON.stringify(svc.stats()));
+const pipeline = perfCore.createRenderPipeline({ requestFrame: () => {}, budgetMs: 1000 });
+bench('渲染管线 schedule 20万（100 key 合并）', () => {
+  for (let i = 0; i < 200000; i++) pipeline.schedule('k' + (i % 100), () => {}, 'normal');
+  pipeline.flush();
+}, 3);
+const partition = storageCore.createPartitionCache({});
+bench('分区缓存 set/get 5万', () => {
+  for (let i = 0; i < 50000; i++) {
+    partition.set('p' + (i % 20), 'k' + (i % 500), 'v'.repeat(100));
+    partition.get('p' + (i % 20), 'k' + (i % 500));
+  }
+}, 3);
 console.log('bench tmp: ' + tmp);

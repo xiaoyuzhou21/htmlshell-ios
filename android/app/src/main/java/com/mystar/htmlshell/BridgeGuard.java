@@ -5,7 +5,6 @@
 package com.mystar.htmlshell;
 
 import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -49,6 +48,10 @@ final class BridgeGuard {
         final String origin;
         final long generation;
         private final String token;
+        /** Token bytes precomputed once at mint: tokenMatches runs
+         *  on every bridge call and used to allocate two UTF-8
+         *  byte arrays per check. */
+        private final byte[] tokenBytes;
 
         Session(String profileId, String origin, long generation,
                 String token) {
@@ -56,6 +59,8 @@ final class BridgeGuard {
             this.origin = origin;
             this.generation = generation;
             this.token = token;
+            this.tokenBytes = token == null ? null
+                    : token.getBytes(StandardCharsets.UTF_8);
         }
 
         /** Token for the injected main-frame closure only.
@@ -65,16 +70,18 @@ final class BridgeGuard {
             return token;
         }
 
-        /** Constant-time token check; null/short tokens fail. */
+        /** Constant-time token check; null/short tokens fail.
+         *  Compares against the precomputed token bytes (one
+         *  allocation for the presented token instead of two). */
         boolean tokenMatches(String presented) {
             if (presented == null || token == null
                     || presented.length() != token.length()
                     || token.length() < 32) {
                 return false;
             }
-            return MessageDigest.isEqual(
+            return java.security.MessageDigest.isEqual(
                     presented.getBytes(StandardCharsets.UTF_8),
-                    token.getBytes(StandardCharsets.UTF_8));
+                    tokenBytes);
         }
 
         /** Same principal + same navigation: async replies and
@@ -98,12 +105,30 @@ final class BridgeGuard {
      */
     static String normalizeOrigin(String urlOrOrigin) {
         if (urlOrOrigin == null) return null;
-        String s = urlOrOrigin.trim();
+        // Fast path: the exact local origin / a local URL is the
+        // overwhelmingly common call (every navigation, dialog,
+        // permission and intercept check). Exact-prefix equality
+        // only — anything that merely resembles the local origin
+        // (userinfo, suffix hosts, ports, case tricks) falls
+        // through to the full validation below, unchanged.
+        if (urlOrOrigin.equals(LOCAL_ORIGIN)
+                || urlOrOrigin.startsWith(LOCAL_ORIGIN + "/")) {
+            return LOCAL_ORIGIN;
+        }
+        String s = urlOrOrigin;
+        if (!s.isEmpty() && (s.charAt(0) <= ' '
+                || s.charAt(s.length() - 1) <= ' ')) {
+            s = s.trim();
+        }
         int schemeEnd = s.indexOf("://");
         if (schemeEnd <= 0) return null;
-        String scheme = s.substring(0, schemeEnd)
-                .toLowerCase(Locale.ROOT);
-        if (!"https".equals(scheme) && !"http".equals(scheme)) {
+        String scheme;
+        if (schemeEnd == 5 && s.regionMatches(true, 0, "https", 0, 5)) {
+            scheme = "https";
+        } else if (schemeEnd == 4
+                && s.regionMatches(true, 0, "http", 0, 4)) {
+            scheme = "http";
+        } else {
             return null;
         }
         String rest = s.substring(schemeEnd + 3);
@@ -136,16 +161,15 @@ final class BridgeGuard {
                 host = authority;
             }
         }
-        host = host.toLowerCase(Locale.ROOT);
+        host = PermissionCore.lowerIfNeeded(host);
         if (host.endsWith(".")) {
             host = host.substring(0, host.length() - 1);
         }
-        if (host.isEmpty() || !host.matches(
-                "\\[[0-9a-f:]+\\]|[a-z0-9]([a-z0-9.-]*[a-z0-9])?")) {
+        if (!isValidHost(host)) {
             return null;
         }
         if (port != null) {
-            if (!port.matches("[0-9]{1,5}")) return null;
+            if (!isValidPort(port)) return null;
             int p;
             try {
                 p = Integer.parseInt(port);
@@ -158,6 +182,49 @@ final class BridgeGuard {
             if (!isDefault) return scheme + "://" + host + ":" + p;
         }
         return scheme + "://" + host;
+    }
+
+    /** Manual equivalent of the previous host regex
+     *  \[[0-9a-f:]+\]|[a-z0-9]([a-z0-9.-]*[a-z0-9])? — regex
+     *  compilation/matching per call was the dominant cost of
+     *  normalizeOrigin (~2.3us measured). Input is already
+     *  lower-cased. Equivalence is pinned by BridgeGuardTest. */
+    private static boolean isValidHost(String host) {
+        int n = host.length();
+        if (n == 0) return false;
+        if (host.charAt(0) == '[') {
+            if (n < 3 || host.charAt(n - 1) != ']') return false;
+            for (int i = 1; i < n - 1; i++) {
+                char c = host.charAt(i);
+                if (!((c >= '0' && c <= '9')
+                        || (c >= 'a' && c <= 'f') || c == ':')) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (!isHostAlnum(host.charAt(0))) return false;
+        if (n == 1) return true;
+        if (!isHostAlnum(host.charAt(n - 1))) return false;
+        for (int i = 1; i < n - 1; i++) {
+            char c = host.charAt(i);
+            if (!isHostAlnum(c) && c != '.' && c != '-') return false;
+        }
+        return true;
+    }
+
+    private static boolean isHostAlnum(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    }
+
+    private static boolean isValidPort(String port) {
+        int n = port.length();
+        if (n == 0 || n > 5) return false;
+        for (int i = 0; i < n; i++) {
+            char c = port.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
     }
 
     static boolean isLocalOrigin(String urlOrOrigin) {

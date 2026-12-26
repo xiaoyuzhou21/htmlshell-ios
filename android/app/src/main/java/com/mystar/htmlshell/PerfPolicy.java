@@ -282,6 +282,12 @@ final class PerfPolicy {
         int t = clampThermal(thermal);
         if (effective <= MODE_ECO || t >= THERMAL_SEVERE) return -1L;
         if (t == THERMAL_MODERATE) return 600L;
+        // LIGHT is already throttling: stretch the re-capture gap
+        // instead of only shrinking the snapshot, so the raster
+        // rate drops before MODERATE forces the eco budget.
+        if (t == THERMAL_LIGHT) {
+            return effective >= MODE_PERFORMANCE ? 200L : 400L;
+        }
         return effective >= MODE_PERFORMANCE ? 120L : 250L;
     }
 
@@ -401,6 +407,108 @@ final class PerfPolicy {
     static long updateCheckDelayMs(int effective) {
         if (effective <= MODE_ECO) return -1L;
         return effective >= MODE_PERFORMANCE ? 2_000L : 4_000L;
+    }
+
+    // ---- kernel pipeline budgets (capture / caches / IO) ----
+
+    /** Hard pixel budget for one glass backdrop capture. The scale
+     *  ladder alone made capture cost grow with panel size and
+     *  display density (a tall panel on a 3x display rasterised
+     *  ~2x the pixels of the same panel at 2x, all of it blurred
+     *  away). Capping pixels bounds raster + blur input + bitmap
+     *  memory per capture on every device. */
+    static int glassCaptureMaxPixels(int effective, int thermal) {
+        if (effective <= MODE_ECO) return 0;
+        int cap = effective >= MODE_PERFORMANCE ? 96 * 1024 : 64 * 1024;
+        int t = clampThermal(thermal);
+        if (t == THERMAL_LIGHT) cap = cap * 3 / 4;
+        else if (t == THERMAL_MODERATE) cap = cap / 2;
+        return cap;
+    }
+
+    /** Capture scale for a concrete panel: the tier/mode scale,
+     *  further reduced only when the panel would exceed the pixel
+     *  budget. Never upscales past the ladder value. */
+    static float glassCaptureScaleForPanel(int tier, int effective,
+                                           int thermal, int panelW,
+                                           int panelH) {
+        float scale = backdropCaptureScale(tier, effective, thermal);
+        int cap = glassCaptureMaxPixels(effective, thermal);
+        if (scale <= 0f || cap <= 0 || panelW <= 0 || panelH <= 0) {
+            return scale;
+        }
+        double pixels = (double) panelW * panelH * scale * scale;
+        if (pixels <= cap) return scale;
+        return (float) (scale * Math.sqrt(cap / pixels));
+    }
+
+    /** Luminance sampling stride so the tint sampler touches
+     *  ~1k pixels regardless of capture size (was a fixed stride
+     *  of 8: sample count grew with the bitmap). */
+    static int luminanceSampleStride(int width, int height) {
+        long pixels = (long) Math.max(1, width) * Math.max(1, height);
+        int stride = (int) Math.sqrt(pixels / 1024.0);
+        return Math.max(1, Math.min(16, stride));
+    }
+
+    /** Byte budget for the LocalSite small-asset cache (repeat
+     *  js/css/img of a page load served from RAM after a
+     *  length+mtime revalidation). Eco keeps a token cache: the
+     *  working set of one page still hits, memory stays bounded. */
+    static long localSiteByteCacheBytes(int effective) {
+        if (effective <= MODE_ECO) return 512L * 1024;
+        return effective >= MODE_PERFORMANCE
+                ? 4L * 1024 * 1024 : 2L * 1024 * 1024;
+    }
+
+    /** Largest single file admitted to the byte cache; bigger
+     *  assets stream from disk (Range/media path unchanged). */
+    static long localSiteByteCacheMaxFileBytes(int effective) {
+        if (effective <= MODE_ECO) return 32L * 1024;
+        return effective >= MODE_PERFORMANCE
+                ? 256L * 1024 : 128L * 1024;
+    }
+
+    /** Bitmap-cache byte budgets (entry caps alone let a few large
+     *  thumbnails/icons blow the intended memory bound).
+     *  kind: 0 = suspended thumbnails, 1 = profile icons. */
+    static long bitmapCacheByteBudget(int tier, int effective,
+                                      int kind) {
+        long base = kind == 0 ? 6L * 1024 * 1024 : 3L * 1024 * 1024;
+        if (effective <= MODE_ECO) base /= 3;
+        else if (effective >= MODE_PERFORMANCE) base = base * 3 / 2;
+        if (tier <= 0) base /= 2;
+        return base;
+    }
+
+    /** Access-log write-coalescing window (IoCoalescer). Eco
+     *  batches longer (fewer fsync wakeups); performance flushes
+     *  sooner so the log the user inspects is fresher. */
+    static long deferredSaveWindowMs(int effective) {
+        if (effective <= MODE_ECO) return 4_000L;
+        return effective >= MODE_PERFORMANCE ? 800L : 1_500L;
+    }
+
+    /** Graded onTrimMemory keep-fraction for decoration caches.
+     *  Levels mirror ComponentCallbacks2.TRIM_MEMORY_* (kept
+     *  Android-free): RUNNING_MODERATE=5, RUNNING_LOW=10,
+     *  RUNNING_CRITICAL=15, UI_HIDDEN=20, BACKGROUND=40,
+     *  MODERATE=60, COMPLETE=80. The old handler ignored
+     *  everything below RUNNING_LOW and then cleared everything;
+     *  shedding half early is cheaper than a full cold rebuild,
+     *  and UI_HIDDEN (app backgrounded, UI not visible) is
+     *  exactly when decoration bitmaps are dead weight. */
+    static double trimKeepFraction(int level) {
+        if (level >= 15) return 0.0;   // RUNNING_CRITICAL and up
+        if (level >= 10) return 0.25;  // RUNNING_LOW
+        if (level >= 5) return 0.5;    // RUNNING_MODERATE
+        return 1.0;
+    }
+
+    /** UI_HIDDEN is reported separately from the running levels
+     *  and is not ordered against them; treat it as a half shed. */
+    static double trimKeepFractionUiHidden() {
+        return 0.5;
     }
 
     /** Backgrounded page timers: eco / severe heat pause them in

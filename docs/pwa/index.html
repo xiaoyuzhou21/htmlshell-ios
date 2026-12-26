@@ -72,12 +72,10 @@ html[data-perf="energy"] *,html[data-perf="energy"] *::before,html[data-perf="en
 </div>
 <div id="viewer"><iframe id="frame" sandbox="allow-scripts allow-modals allow-forms"></iframe></div>
 <button id="closeBtn" type="button">关闭</button>
-<script src="permission-core.js"></script>
-<script src="identity-core.js"></script>
 <script src="perf-core.js"></script>
 <script>
 var KEY='stardock-pwa-pages';
-var PC=window.StarDockPermissionCore,ID=window.StarDockIdentityCore,PF=window.StarDockPerfCore;
+var PC=null,ID=null,PF=window.StarDockPerfCore,decisionCache=null;
 /* 性能模式：三档持久化（localStorage），智能温控只能往下压档。
  * 浏览器没有温度接口：电量低（Battery API，Chrome 系）映射为
  * serious/critical，持续长任务（PerformanceObserver longtask）
@@ -117,6 +115,16 @@ return scriptLoads[src];}
 function ensurePlay(){return window.StarDockPlay?Promise.resolve():loadScriptOnce('../stardock-play.js');}
 function ensureApi(){return window.StarDockAPI?Promise.resolve():loadScriptOnce('stardock-api.js');}
 function ensureBackup(){return window.StarDockBackup?Promise.resolve():loadScriptOnce('backup-core.js');}
+/* 权限/身份/判定缓存冷启动不解析（合计约 21KB），首次打开内容/
+ * 权限面板才载；均衡/性能档空闲预载暖离线缓存，节能档纯按需。
+ * 内容页消息只在 open() 完成（已 ensurePerm）后才可能到达。 */
+function ensurePerm(){
+if(PC&&ID)return Promise.resolve();
+return Promise.all([loadScriptOnce('permission-core.js'),
+loadScriptOnce('identity-core.js'),loadScriptOnce('permission-cache.js')])
+.then(function(){PC=window.StarDockPermissionCore;ID=window.StarDockIdentityCore;
+if(window.StarDockPermissionCache&&!decisionCache)
+decisionCache=window.StarDockPermissionCache.createDecisionCache(PC,{maxEntries:perfPolicy().decisionCacheEntries});});}
 /* 已保存页面缓存：load() 原先每次 render 都整表 JSON.parse
  * （含全部页面 HTML），页面多时是启动/渲染主成本；缓存解析
  * 结果，save() 同步更新缓存。列表按档位分批渲染（增量窗口），
@@ -144,6 +152,7 @@ var currentPrepared=null,currentAppKey=null,currentLabel=null,currentToken=null,
 /* 身份 = 内容哈希（html + 声明权限集），manifest.id/标题只是
  * 标签：冒用别人的 id 继承不到权限，改内容/加权限即新身份。 */
 async function appKeyFor(html,manifest){
+  await ensurePerm();
   var material=String(html||'')+'\u0000'+JSON.stringify((manifest&&manifest.permissions)||[]);
   var buf=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(material));
   var hex=Array.from(new Uint8Array(buf)).map(function(b){return b.toString(16).padStart(2,'0')}).join('');
@@ -249,7 +258,7 @@ function permRecord(appKey,manifest){
 function updatePerm(appKey,fn){var all=loadPerms();var rec=all[appKey];if(!rec)return null;fn(rec);all[appKey]=rec;savePerms(all);return rec;}
 var sessionApproved={};
 window.addEventListener('message',function(e){
-  var d=e.data||{};if(!d.sd||!currentAppKey)return;
+  var d=e.data||{};if(!d.sd||!currentAppKey||!PC||!ID)return;
   var frame=document.getElementById('frame');
   /* 来源绑定：只认当前 iframe 本人 + 本次打开的 token +
    * 沙箱不透明源；其它窗口/页面冒发的消息一律忽略。回复
@@ -272,7 +281,7 @@ window.addEventListener('message',function(e){
   }
   if(d.sd!=='authorize')return;
   var rec=permRecord(currentAppKey,null);
-  var decision=PC.decide(rec,d.perm,new Set(sessionApproved[currentAppKey]||[]));
+  var decision=(decisionCache?decisionCache.decide(rec,d.perm,new Set(sessionApproved[currentAppKey]||[])):PC.decide(rec,d.perm,new Set(sessionApproved[currentAppKey]||[])));
   if(decision==='allow'){updatePerm(currentAppKey,function(r){r.accessLog=PC.appendLog(r.accessLog,{type:'use',perm:d.perm,result:'allow'});});reply(true);return;}
   /* 已声明但未授予（首次/新增敏感默认关）：弹窗由用户主动
    * 授权本次运行；未声明直接拒绝。 */
@@ -286,7 +295,8 @@ window.addEventListener('message',function(e){
   updatePerm(currentAppKey,function(r){r.accessLog=PC.appendLog(r.accessLog,{type:ok?'grant':'use',perm:d.perm,result:ok?'allow':'deny',detail:tier});});
   reply(ok);
 });
-function showPermPanel(appKey,label){
+async function showPermPanel(appKey,label){
+  await ensurePerm();
   var rec=permRecord(appKey,null);
   var card=document.getElementById('permCard'),body=document.getElementById('permBody');
   document.getElementById('permTitle').textContent='权限 · '+(label||'未命名页面');
@@ -679,12 +689,17 @@ function idleRun(cb){
   else setTimeout(cb,1200);
 }
 if(perfEffective()==='performance'){
-  idleRun(function(){ensurePlay();ensureApi().then(exposeShellApi);ensureBackup();});
+  idleRun(function(){ensurePlay();ensureApi().then(exposeShellApi);ensureBackup();ensurePerm();});
+}else if(perfEffective()==='balanced'){
+  idleRun(function(){ensureApi().then(exposeShellApi);ensurePerm();});
 }else{
   idleRun(function(){ensureApi().then(exposeShellApi);});
 }
 if('serviceWorker' in navigator){
-  var registerSw=function(){navigator.serviceWorker.register('sw.js').catch(function(){});};
+  var registerSw=function(){navigator.serviceWorker.register('sw.js').then(function(){
+    if(perfEffective()!=='energy'&&navigator.serviceWorker.controller)
+      navigator.serviceWorker.controller.postMessage({sdWarm:true});
+  }).catch(function(){});};
   if(perfEffective()==='performance')registerSw();else idleRun(registerSw);
 }
 </script>

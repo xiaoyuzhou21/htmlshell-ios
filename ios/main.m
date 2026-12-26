@@ -126,6 +126,7 @@
 #import "HSPackageCrypto.h"
 #import "zip_min.h"
 #import "HSPerformanceCore.h"
+#import "HSPermissionCore.h"
 #import <ImageIO/ImageIO.h>
 #import <CoreImage/CoreImage.h>
 
@@ -941,9 +942,12 @@ static void HSPerfReevaluate(NSString *reason) {
             HSPerfRecoveryBlock = nil;
             HSPerfReevaluate(@"recovery");
         });
+        // Wake when this step's (asymmetric) dwell actually
+        // elapses, not on the base dwell.
+        double dwell = hs_perf_governor_pending_dwell(
+            &HSPerfGov, HS_PERF_RECOVERY_DWELL_SECONDS);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)((HS_PERF_RECOVERY_DWELL_SECONDS + 0.5) *
-                      NSEC_PER_SEC)),
+            (int64_t)((dwell + 0.5) * NSEC_PER_SEC)),
             dispatch_get_main_queue(), HSPerfRecoveryBlock);
     }
     BOOL modeChanged = previous >= 0 &&
@@ -1019,10 +1023,15 @@ static void HSApplyAnimationFrameRate(CAAnimation *animation) {
     if (![animation respondsToSelector:
             @selector(setPreferredFrameRateRange:)])
         return;
-    int fps = HSPerfCurrentParams().animation_fps;
-    CAFrameRateRange range = fps <= 0
-        ? CAFrameRateRangeMake(60, 120, 120)
-        : CAFrameRateRangeMake(fps / 2.0f, (float)fps, (float)fps);
+    // Cap from the core policy against the real display maximum
+    // (a 60Hz phone no longer gets a 120 preferred rate it can
+    // never meet; ProMotion keeps the full range in performance).
+    float displayMax = (float)UIScreen.mainScreen
+        .maximumFramesPerSecond;
+    HSFrameRateRange r = hs_perf_frame_rate_range(
+        (int)HSPerfEffectiveMode(), displayMax);
+    CAFrameRateRange range = CAFrameRateRangeMake(
+        r.min_fps, r.max_fps, r.preferred_fps);
     ((void (*)(id, SEL, CAFrameRateRange))objc_msgSend)(
         animation, @selector(setPreferredFrameRateRange:), range);
 }
@@ -1384,17 +1393,26 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
 // solid translucent fill + rim (also the Reduce Transparency look).
 - (void)applyGlassTier {
     _tier = HSGlassTier();
-    _blurView.hidden = _tier >= 2;
-    _vibrantView.hidden = _tier >= 1;
-    _tintLayer.hidden = _tier >= 1;
-    _shadeLayer.hidden = _tier >= 1;
-    _glossLayer.hidden = _tier >= 2;
-    _innerEdge.hidden = _tier >= 2;
+    HSGlassParams g = hs_perf_glass_params((int)_tier);
+    _blurView.hidden = !g.blur;
+    _vibrantView.hidden = !g.vibrancy;
+    _tintLayer.hidden = !g.tint;
+    _shadeLayer.hidden = !g.shade;
+    _glossLayer.hidden = !g.gloss;
+    _innerEdge.hidden = !g.inner_edge;
     _lastLayoutBounds = CGRectNull; // force rim/shadow-path refresh
     [self setNeedsLayout];
 }
 - (void)glassTierMayHaveChanged {
+    // Every surface observes five notifications and the perf-mode
+    // one fires on every re-evaluation (changed or not); without
+    // this gate each event forced a full relayout + colour rebuild
+    // (~14 UIColor/gradient allocations) on every glass surface.
+    // Tier unchanged => nothing visual can differ; appearance
+    // changes arrive via traitCollectionDidChange instead.
+    if (HSGlassTier() == _tier) return;
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (HSGlassTier() == _tier) return;
         [self applyGlassTier];
         [self refreshGlassColors];
     });
@@ -1442,7 +1460,7 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
         // shadowPath (set in layoutSubviews) avoids alpha-mask
         // recomputation while scrolling/animating.
         self.superview.layer.shadowRadius =
-            _tier >= 2 ? 12 : (_tier == 1 ? 20 : 32);
+            hs_perf_glass_params((int)_tier).shadow_radius;
     }
     if (dark) {
         // Spec 3.2 fill: white .20 -> .09 -> mint .07 -> cream .10,
@@ -1557,8 +1575,8 @@ static void HSInstallGlassBackground(UIView *host, CGFloat radius,
         host.layer.shadowColor =
             [UIColor colorWithWhite:0 alpha:0.22].CGColor;
         host.layer.shadowOpacity = 1;
-        NSInteger tier = HSGlassTier();
-        host.layer.shadowRadius = tier >= 2 ? 12 : (tier == 1 ? 20 : 32);
+        host.layer.shadowRadius =
+            hs_perf_glass_params((int)HSGlassTier()).shadow_radius;
         host.layer.shadowOffset = CGSizeMake(0, 12);
     }
     HSGlassSurfaceView *glass =
@@ -1939,6 +1957,8 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
 @implementation LocalSchemeHandler {
     NSMutableSet<NSValue *> *_stoppedTasks;
     dispatch_queue_t _queue;
+    NSCondition *_serveGate;
+    NSInteger _inFlight;
     // Hot-path caches (all keyed/validated, security checks below
     // still run per request): resolved root directory, guide-page
     // template. Guarded by @synchronized(self).
@@ -1946,11 +1966,29 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     NSString *_cachedRootReal;
     NSString *_guideTemplateKey;
     NSString *_guideTemplate;
+    // L1 body cache: small static assets (the bulk of app://
+    // traffic) served from memory on repeat loads. Keyed by
+    // resolved path + ETag (size+mtime), and only consulted after
+    // the full per-request host/path/symlink checks + fresh stat
+    // below, so a changed or swapped file can never be served
+    // stale. Per-handler instance = per-profile isolation.
+    // NSCache evicts under memory pressure; cost budget follows
+    // the effective performance mode.
+    NSCache<NSString *, NSData *> *_bodyCache;
 }
 - (instancetype)init {
     if ((self = [super init])) {
         _stoppedTasks = [NSMutableSet set];
-        _queue = dispatch_queue_create("shell.scheme", DISPATCH_QUEUE_CONCURRENT);
+        // User-initiated QoS: these bytes are what the page is
+        // waiting on to render. Concurrency is capped by the
+        // semaphore below so a page fetching hundreds of assets
+        // cannot spawn unbounded threads / thrash flash IO.
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
+        _queue = dispatch_queue_create("shell.scheme", attr);
+        _serveGate = [[NSCondition alloc] init];
+        _bodyCache = [[NSCache alloc] init];
+        _bodyCache.name = @"shell.scheme.body";
     }
     return self;
 }
@@ -1981,8 +2019,23 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
 }
 - (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)task {
     // Serve off the main thread; large files must not jank the UI.
+    // In-flight serves are capped per performance mode (saver
+    // trades a little parallelism for IO/thermal headroom);
+    // excess tasks wait on the queue, never dropped.
     dispatch_async(_queue, ^{
+        // Gate on the mode's in-flight cap; re-read per wakeup so
+        // a thermal downgrade tightens the cap for queued tasks.
+        [self->_serveGate lock];
+        while (self->_inFlight >=
+               HSPerfCurrentParams().scheme_max_concurrent)
+            [self->_serveGate wait];
+        self->_inFlight++;
+        [self->_serveGate unlock];
         @autoreleasepool { [self serveTask:task]; }
+        [self->_serveGate lock];
+        self->_inFlight--;
+        [self->_serveGate broadcast];
+        [self->_serveGate unlock];
     });
 }
 - (void)serveTask:(id<WKURLSchemeTask>)task {
@@ -2265,16 +2318,30 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     // performance favours fewer, larger transfers; saver bounds
     // transient memory.
     HSPerfParams perf = HSPerfCurrentParams();
+    _bodyCache.totalCostLimit =
+        (NSUInteger)perf.scheme_cache_mb * 1024 * 1024;
     NSData *fastBody = nil;
     if (length > 0 && !isRange && ![method isEqualToString:@"HEAD"] &&
         length <= (unsigned long long)perf.scheme_fast_path_kb * 1024) {
-        // Bounded single read (never a whole-file read of an
-        // untrusted file: length is capped above and verified).
-        NSFileHandle *handle =
-            [NSFileHandle fileHandleForReadingAtPath:filePath];
-        NSData *data = [handle readDataOfLength:(NSUInteger)length];
-        [handle closeFile];
-        if (data.length == length) fastBody = data;
+        // L1 hit: path+ETag were just revalidated by the checks
+        // and stat above; skip open/read/close entirely.
+        NSString *cacheKey =
+            [NSString stringWithFormat:@"%@|%@", filePath, etag];
+        fastBody = [_bodyCache objectForKey:cacheKey];
+        if (fastBody.length != length) fastBody = nil;
+        if (!fastBody) {
+            // Bounded single read (never a whole-file read of an
+            // untrusted file: length is capped above and verified).
+            NSFileHandle *handle =
+                [NSFileHandle fileHandleForReadingAtPath:filePath];
+            NSData *data = [handle readDataOfLength:(NSUInteger)length];
+            [handle closeFile];
+            if (data.length == length) {
+                fastBody = data;
+                [_bodyCache setObject:data forKey:cacheKey
+                                 cost:(NSUInteger)length];
+            }
+        }
     }
     NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc]
         initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
@@ -2818,6 +2885,7 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (NSString *)profileDirectoryForID:(NSString *)pid;
 - (BOOL)profileHasSite:(NSString *)pid;
 - (void)saveProfiles;
+- (void)saveProfilesNow;
 - (NSMutableDictionary *)createProfileWithName:(NSString *)name;
 - (void)switchToProfileID:(NSString *)pid;
 - (void)switchToProfileID:(NSString *)pid completion:(void (^)(void))completion;
@@ -3272,11 +3340,21 @@ static NSComparisonResult HSCompareVersions(NSString *a, NSString *b) {
 // is NOT treated as a package manifest. Permission confirmation
 // is not a complete sandbox (see SECURITY.md).
 static NSArray<NSString *> *HSPackagePermissionNames(void) {
-    // Canonical list: api/permission-core.js PERMISSIONS (keep in sync).
-    return @[@"network", @"lan", @"storage", @"camera", @"microphone",
-             @"location", @"clipboard", @"downloads", @"notifications",
-             @"sensors", @"bluetooth", @"nfc", @"secureStore",
-             @"backgroundSync", @"files", @"photos"];
+    // Canonical list: HSPermissionCore.h hs_perm_names (keep in
+    // sync with api/permission-core.js PERMISSIONS). Built once:
+    // this used to allocate a fresh 16-element array per call,
+    // and permission checks call it on every gate.
+    static NSArray<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSMutableArray<NSString *> *built =
+            [NSMutableArray arrayWithCapacity:HS_PERM_COUNT];
+        for (int i = 0; i < HS_PERM_COUNT; i++)
+            [built addObject:
+                [NSString stringWithUTF8String:hs_perm_names[i]]];
+        names = [built copy];
+    });
+    return names;
 }
 static NSString *HSCanonicalPermission(NSString *raw) {
     if (![raw isKindOfClass:NSString.class]) return nil;
@@ -3289,17 +3367,15 @@ static NSString *HSCanonicalPermission(NSString *raw) {
     return nil;
 }
 static BOOL HSPermissionIsSensitive(NSString *perm) {
-    return [HSPackagePermissionNames() containsObject:perm] &&
-        ![perm isEqualToString:@"network"] &&
-        ![perm isEqualToString:@"storage"];
+    return hs_perm_is_sensitive(
+        hs_perm_index(perm.UTF8String)) ? YES : NO;
 }
 static NSString *HSDefaultTier(NSString *perm) {
-    if ([@[@"camera", @"microphone", @"location", @"bluetooth", @"nfc"]
-            containsObject:perm]) return @"once";
-    if ([@[@"clipboard", @"notifications", @"sensors", @"files",
-           @"photos", @"secureStore"] containsObject:perm])
-        return @"session";
-    return @"always";
+    switch (hs_perm_default_tier(hs_perm_index(perm.UTF8String))) {
+        case HS_PERM_TIER_ONCE: return @"once";
+        case HS_PERM_TIER_SESSION: return @"session";
+        default: return @"always";
+    }
 }
 static NSDictionary *HSDefaultTiers(NSArray *declared) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
@@ -3403,19 +3479,35 @@ static NSArray<NSString *> *HSProfileDeclaredPermissions(
 }
 // Effective = declared ∩ granted (granted missing = on, legacy
 // migration; explicit NO = revoked). See docs/permission-audit.md.
-static NSArray<NSString *> *HSProfileEffectivePermissions(
+// Computed as a bitmask (HSPermissionCore.h); the array form is
+// derived from the mask so both consumers share one semantics.
+static HSPermMask HSProfileEffectivePermissionMask(
         NSDictionary *profile) {
     NSArray *declared = HSProfileDeclaredPermissions(profile);
     NSDictionary *granted =
         [profile[@"pkgGranted"] isKindOfClass:NSDictionary.class]
             ? profile[@"pkgGranted"] : nil;
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSString *perm in HSPackagePermissionNames()) {
-        if (![declared containsObject:perm]) continue;
-        if (granted && [granted[perm] isKindOfClass:NSNumber.class] &&
-            ![(NSNumber *)granted[perm] boolValue]) continue;
-        [out addObject:perm];
+    HSPermMask declaredMask = 0;
+    HSPermMask revokedMask = 0;
+    for (id item in declared) {
+        if (![item isKindOfClass:NSString.class]) continue;
+        declaredMask |= hs_perm_bit(
+            hs_perm_index([(NSString *)item UTF8String]));
     }
+    for (NSString *perm in HSPackagePermissionNames()) {
+        if (granted && [granted[perm] isKindOfClass:NSNumber.class] &&
+            ![(NSNumber *)granted[perm] boolValue])
+            revokedMask |= hs_perm_bit(hs_perm_index(perm.UTF8String));
+    }
+    return hs_perm_effective_mask(declaredMask, revokedMask);
+}
+static NSArray<NSString *> *HSProfileEffectivePermissions(
+        NSDictionary *profile) {
+    HSPermMask mask = HSProfileEffectivePermissionMask(profile);
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSString *perm in HSPackagePermissionNames())
+        if (hs_perm_mask_allows(mask, hs_perm_index(perm.UTF8String)))
+            [out addObject:perm];
     return out;
 }
 
@@ -4216,6 +4308,18 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSTimeInterval _sdLastOpenExternal;
     NSTimeInterval _lastShareCardTime;
     NSString *_lastPackageDenyPermission;
+    // Permission-gate fast path: cached effective mask for
+    // (_permCacheProfileID, _permGeneration). Generation bumps on
+    // every saveProfiles (all permission mutations save), so a
+    // revocation is never served from a stale mask.
+    NSUInteger _permGeneration;
+    NSUInteger _permCacheGeneration;
+    NSString *_permCacheProfileID;
+    HSPermMask _permCacheMask;
+    // Profile-store write coalescing (see saveProfiles).
+    dispatch_block_t _saveProfilesBlock;
+    NSTimeInterval _saveFirstDirtyAt;
+    NSData *_lastSavedProfilesData;
     NSMutableSet<NSString *> *_sdSessionApproved; // profile|origin|perm keys
     NSMutableDictionary<NSString *, NSDictionary *> *_sdOnceGrants;
     NSMutableDictionary<NSNumber *, NSDictionary *> *_sdReplyContexts;
@@ -4705,8 +4809,54 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
           p[@"name"], pid, (unsigned long)self.profiles.count);
     return p;
 }
+// Profile-store writes are coalesced: bursts (access-log entries,
+// permission toggles, dock/layout saves) used to each pay a full
+// pretty-printed JSON serialize + read-back compare + atomic
+// write on the calling thread. saveProfiles now marks dirty and
+// flushes after a short debounce (per-mode window), capped by a
+// hard max delay so a continuous burst still lands. Durability
+// points (flushPageData on exit/switch/background, terminate)
+// call saveProfilesNow and stay fully synchronous; worst case a
+// crash inside the window loses only the last metadata change,
+// never site data (www/ + website data store are separate).
 - (void)saveProfiles {
     if (!self.profiles) return;
+    // Every permission mutation funnels through here; bump the
+    // gate generation synchronously so no check can observe a
+    // pre-mutation mask, even while the write is coalesced.
+    @synchronized (self) { _permGeneration++; }
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self saveProfiles];
+        });
+        return;
+    }
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (_saveFirstDirtyAt <= 0) _saveFirstDirtyAt = now;
+    HSPerfParams perf = HSPerfCurrentParams();
+    NSTimeInterval deadline = MIN(_saveFirstDirtyAt +
+                                      perf.save_max_delay_s,
+                                  now + perf.save_coalesce_s);
+    if (_saveProfilesBlock) dispatch_block_cancel(_saveProfilesBlock);
+    __weak typeof(self) weakSelf = self;
+    _saveProfilesBlock = dispatch_block_create(0, ^{
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2) return;
+        self2->_saveProfilesBlock = nil;
+        [self2 saveProfilesNow];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(MAX(0.0, deadline - now) * NSEC_PER_SEC)),
+        dispatch_get_main_queue(), _saveProfilesBlock);
+}
+- (void)saveProfilesNow {
+    if (!self.profiles) return;
+    @synchronized (self) { _permGeneration++; }
+    if (_saveProfilesBlock) {
+        dispatch_block_cancel(_saveProfilesBlock);
+        _saveProfilesBlock = nil;
+    }
+    _saveFirstDirtyAt = 0;
     NSMutableDictionary *root = [@{@"profiles": self.profiles,
         @"current": self.currentProfileID ?: @""} mutableCopy];
     if (_v1SyncSignature) root[@"v1Sync"] = _v1SyncSignature;
@@ -4718,13 +4868,21 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         [clean addObject:c];
     }
     root[@"profiles"] = clean;
+    // Compact JSON: the file is machine-read only (backup/restore
+    // go through the same parser); pretty-printing inflated both
+    // serialize time and bytes written on every save.
     NSData *data = [NSJSONSerialization dataWithJSONObject:root
-                                                   options:NSJSONWritingPrettyPrinted
+                                                   options:0
                                                      error:nil];
-    NSData *existing = HSLimitedFileData([self profilesFilePath],
-                                         4 * 1024 * 1024, NULL);
-    if (data && ![existing isEqualToData:data])
-        [data writeToFile:[self profilesFilePath] atomically:YES];
+    if (!data) return;
+    // Compare against the last bytes we wrote (seeded from disk
+    // once) instead of re-reading up to 4MB per save.
+    if (!_lastSavedProfilesData)
+        _lastSavedProfilesData = HSLimitedFileData(
+            [self profilesFilePath], 4 * 1024 * 1024, NULL);
+    if (![_lastSavedProfilesData isEqualToData:data] &&
+        [data writeToFile:[self profilesFilePath] atomically:YES])
+        _lastSavedProfilesData = data;
 }
 - (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name {
     if (name.length == 0) return;
@@ -5683,7 +5841,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // Best effort only: iOS often kills suspended apps without this
     // notification, which is why every exit/switch/background flushes.
     [self saveInteractionState];
-    [self saveProfiles];
+    [self saveProfilesNow];
     [HSLANManager.sharedManager disconnect]; // v3.6: say bye, clean up
     [HSDevPushManager.sharedManager stopForBackground];
     [NSUserDefaults.standardUserDefaults setBool:NO
@@ -6440,7 +6598,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             blurActiveElement:(BOOL)blur
                    completion:(void (^)(void))completion {
     [self saveInteractionState];
-    [self saveProfiles];
+    [self saveProfilesNow]; // exit/switch/background: synchronous
     // v3.4: resign-active and enter-background fire back-to-back
     // with the same reason; the second JS flush within 2s is pure
     // duplicate work (save hook + form snapshot + cookie enum).
@@ -14296,8 +14454,32 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 // profiles with no stored set) get only network+storage defaults,
 // so having no manifest never grants more than declaring.
 - (BOOL)packageAllowsPermission:(NSString *)permission {
-    return [HSProfileEffectivePermissions(self.currentProfile)
-        containsObject:permission];
+    int index = hs_perm_index(permission.UTF8String);
+    if (index < 0) return NO; // unknown permission = denied
+    NSString *pid = self.currentProfileID;
+    if (pid.length) {
+        @synchronized (self) {
+            if (_permCacheGeneration == _permGeneration &&
+                [_permCacheProfileID isEqualToString:pid])
+                return hs_perm_mask_allows(_permCacheMask, index)
+                    ? YES : NO;
+        }
+    }
+    // Cache miss (first check, profile switch, or any profile
+    // mutation since): rebuild from HSProfileEffectivePermissions
+    // exactly as before, then serve hits from the mask.
+    NSDictionary *profile = self.currentProfile;
+    HSPermMask mask = 0;
+    for (NSString *perm in HSProfileEffectivePermissions(profile))
+        mask |= hs_perm_bit(hs_perm_index(perm.UTF8String));
+    if (pid.length && [profile[@"id"] isEqualToString:pid]) {
+        @synchronized (self) {
+            _permCacheProfileID = [pid copy];
+            _permCacheGeneration = _permGeneration;
+            _permCacheMask = mask;
+        }
+    }
+    return hs_perm_mask_allows(mask, index) ? YES : NO;
 }
 - (BOOL)networkHostAllowed:(NSString *)host {
     if (![self packageAllowsPermission:@"network"]) return NO;
@@ -14327,8 +14509,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     NSMutableArray *log = [HSPruneLog(profile[@"pkgAccessLog"])
         mutableCopy];
     [log addObject:HSEncodeLogEntry(type, perm, host, result, detail)];
-    profile[@"pkgAccessLog"] = HSPruneLog(log);
-    [self saveProfiles];
+    while (log.count > 1000) [log removeObjectAtIndex:0];
+    profile[@"pkgAccessLog"] = log;
+    [self saveProfiles]; // coalesced: deny bursts = one write
 }
 - (NSString *)packagePermissionDeniedText:(NSString *)permission {
     return [NSString stringWithFormat:

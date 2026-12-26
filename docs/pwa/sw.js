@@ -1,7 +1,13 @@
-const CACHE = 'stardock-pwa-v6';
-const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.png', '../stardock-play.js', './stardock-api.js', './permission-core.js', './identity-core.js', './perf-core.js', './backup-core.js', './widget-template.json', './widget-data.json'];
+/* 冷启动瘦身：install 只预缓存外壳核心（首屏必需），其余脚本
+ * 空闲暖缓存（页面 sdWarm 消息）或首次使用时经 fetch 运行时缓存；
+ * 离线能力在暖缓存完成后与旧版一致，install 不再被大脚本拖住。 */
+const CACHE = 'stardock-pwa-v7';
+const CORE_ASSETS = ['./', './index.html', './manifest.webmanifest', './perf-core.js'];
+const WARM_ASSETS = ['./icon.png', '../stardock-play.js', './stardock-api.js', './permission-core.js', './identity-core.js', './permission-cache.js', './storage-core.js', './backup-core.js', './widget-template.json', './widget-data.json'];
+const ASSETS = CORE_ASSETS.concat(WARM_ASSETS);
+const FRESH_MS = 5 * 60 * 1000;
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(CORE_ASSETS)).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', (e) => {
   e.waitUntil(caches.keys().then((keys) =>
@@ -10,14 +16,29 @@ self.addEventListener('activate', (e) => {
       .map((k) => caches.delete(k)))
   ).then(() => self.clients.claim()));
 });
-/* stale-while-revalidate：先给缓存秒开，后台刷新，下次就是新版；
- * 纯 cache-first 会让 PWA 永远停在旧版。只缓存同源 GET。 */
+async function stampAndPut(cache, request, res) {
+  try {
+    const headers = new Headers(res.headers);
+    headers.set('x-sd-cached-at', String(Date.now()));
+    const body = await res.clone().arrayBuffer();
+    await cache.put(request, new Response(body, {
+      status: res.status, statusText: res.statusText, headers }));
+  } catch (err) { /* 缓存失败不阻断响应 */ }
+}
+/* stale-while-revalidate + 新鲜度窗口：5 分钟内命中直接给缓存、
+ * 不回源（省电省流量）；超窗先给缓存、后台刷新，下次就是新版。
+ * 导航请求（index.html）恒回源校验，避免停在旧外壳。只缓存同源 GET。 */
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
   e.respondWith(caches.open(CACHE).then(async (cache) => {
     const hit = await cache.match(e.request);
+    const isNav = e.request.mode === 'navigate';
+    if (hit && !isNav) {
+      const at = Number(hit.headers.get('x-sd-cached-at') || 0);
+      if (at && Date.now() - at < FRESH_MS) return hit;
+    }
     const refresh = fetch(e.request).then((res) => {
-      if (res.ok) cache.put(e.request, res.clone());
+      if (res.ok) stampAndPut(cache, e.request, res);
       return res;
     }).catch(() => hit);
     return hit || refresh;
@@ -107,6 +128,12 @@ self.addEventListener('widgetclick', (e) => {
 });
 self.addEventListener('message', (e) => {
   const data = e.data || {};
+  if (data.sdWarm) {
+    e.waitUntil(caches.open(CACHE).then((c) =>
+      Promise.all(WARM_ASSETS.map((a) =>
+        c.match(a).then((hit) => hit || c.add(a).catch(() => null))))));
+    return;
+  }
   if (data.sdWidgetUpdate) {
     e.waitUntil(sdUpdateWidget(
       data.sdWidgetUpdate.title, data.sdWidgetUpdate.text));

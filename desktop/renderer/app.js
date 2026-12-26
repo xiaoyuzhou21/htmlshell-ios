@@ -57,7 +57,10 @@
    * 驱动运行上限、虚拟列表预渲染、控制台上限与后台冻结。
    * 内容页不注入任何降级代码（安全边界不变）。 */
   const perfPolicy = () => PC.policyFor(state.perf.effectiveMode);
-  const frameCoalescer = PC.createCoalescer((cb) => requestAnimationFrame(cb));
+  const frameCoalescer = PC.createRenderPipeline({
+    requestFrame: (cb) => requestAnimationFrame(cb),
+    now: () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
+    budgetMs: 8 });
   const lastActiveAt = new Map(); // profileId -> 最后激活时间（冻结判定）
   let perfAppliedOnce = false;
   function perfModeLabel(mode) {
@@ -77,6 +80,7 @@
     const prevLevel = state.perf.level;
     state.perf = Object.assign({}, state.perf, payload);
     document.documentElement.dataset.perf = state.perf.effectiveMode;
+    frameCoalescer.setBudgetMs(perfPolicy().renderBudgetMs);
     renderPerfStatus();
     if (perfAppliedOnce && state.perf.level !== prevLevel) {
       toast(state.perf.level > prevLevel ? t('perfDegraded') : t('perfRecovered'));
@@ -99,6 +103,7 @@
         lanBound: state.lan.boundProfileId === id,
         lastActiveAt: lastActiveAt.get(id) || now, now
       })) {
+        frameCoalescer.freezePane(id);
         await suspendProfile(id);
         frozen++;
       }
@@ -483,6 +488,7 @@
     activate(id);
   }
   function activate(id) {
+    frameCoalescer.thawPane(id);
     state.activeId = id;
     lastActiveAt.set(id, Date.now());
     for (const [pid, rec] of state.running) {
@@ -965,7 +971,7 @@
     return '';
   }
   function renderLan() {
-    frameCoalescer.schedule('lan', renderLanNow);
+    frameCoalescer.schedule('lan', renderLanNow, 'normal');
   }
   function renderLanNow() {
     const lan = state.lan;
@@ -1308,7 +1314,7 @@
         const filePath = api.pathForFile(file);
         if (!filePath) { skippedNoPath++; continue; }
         try {
-          if (window.StarDockSkill && window.StarDockSkill.isSkillFileName(filePath)) {
+          if (/\.stardock-skill$/i.test(filePath.trim())) {
             const pkg = await api.invoke('skill:import-path', filePath);
             if (pkg) confirmSkillPackage(pkg);
             continue;
@@ -1322,7 +1328,7 @@
     });
     window.addEventListener('dragend', () => { dragDepth = 0; $('drop-overlay').hidden = true; });
 
-    window.addEventListener('resize', () => frameCoalescer.schedule('layout', layoutPanes));
+    window.addEventListener('resize', () => frameCoalescer.schedule('layout', layoutPanes, 'critical'));
 
     /* 主进程事件 */
     api.on('evt:perf', (payload) => applyPerf(payload));
@@ -1474,7 +1480,21 @@
 
 
   /* ---------------- Skill 中心 ---------------- */
-  const SK = window.StarDockSkill;
+  let SK = window.StarDockSkill || null;
+  let skillLoad = null;
+  function ensureSkill() {
+    if (SK) return Promise.resolve(SK);
+    if (!skillLoad) {
+      skillLoad = new Promise((resolve, reject) => {
+        const el = document.createElement('script');
+        el.src = '../skill.js';
+        el.onload = () => { SK = window.StarDockSkill; resolve(SK); };
+        el.onerror = () => { skillLoad = null; reject(new Error('skill.js')); };
+        document.head.appendChild(el);
+      });
+    }
+    return skillLoad;
+  }
   let skillHighlightId = '';
   let skillImported = null; // {manifest, markdown}
   function renderSkillList() {
@@ -1515,7 +1535,9 @@
       });
     });
   }
-  function openSkillCenter(highlightId, confirm) {
+  async function openSkillCenter(highlightId, confirm) {
+    await ensureSkill().catch(() => null);
+    if (!SK) return;
     skillHighlightId = highlightId || '';
     renderSkillList();
     const banner = $('skill-confirm');
@@ -1543,7 +1565,9 @@
     $('skill-imported').hidden = false;
     openSkillCenter('', false);
   }
-  function confirmSkillPackage(pkg) {
+  async function confirmSkillPackage(pkg) {
+    await ensureSkill().catch(() => null);
+    if (!SK) return;
     const m = pkg.manifest;
     const meta = [m.name, m.version ? 'v' + m.version : '',
       SK.platformLabel(m.platform, state.lang)].filter(Boolean).join(' · ');
@@ -1552,7 +1576,6 @@
     }
   }
   function bindSkillCenter() {
-    if (!SK) return;
     $('btn-skill-center').addEventListener('click', () => {
       $('settings-modal').hidden = true;
       openSkillCenter('', false);

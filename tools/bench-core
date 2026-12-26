@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+# Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock
+# PolyForm Noncommercial License 1.0.0 — personal use free,
+# commercial use requires the author's written permission.
+"""bench-core — 星坞工具链性能基准（pack-stardock / stardock-cli）。
+
+确定性语料（固定种子）+ 每项多次运行取中位数 + 子进程峰值 RSS，
+输出 JSON，可与历史基线对比。设计目标是「改前/改后可比」：
+同一台机器、同一语料指纹下跑两次，--compare 直接给出涨跌。
+
+用法:
+  tools/bench-core                          # 默认语料，JSON 打到 stdout
+  tools/bench-core -o bench.json            # JSON 写文件，摘要打到 stderr
+  tools/bench-core --quick                  # 小语料冒烟（CI/自测）
+  tools/bench-core --runs 5                 # 每项运行次数（取中位数）
+  tools/bench-core --compare old.json new.json
+                                            # 对比两份结果，回归 >10% 退出 1
+  tools/bench-core --compare old.json new.json --threshold 0.05
+
+语料（默认档）:
+  text   200 个 JS/HTML 文本文件（可压缩、含权限 API 命中）约 13 MB
+  media  16 个不可压缩媒体文件（.png/.mp4 扩展名）约 32 MB
+  small  1500 个小文件约 3 MB
+每项测: pack-stardock 打包（含打包后自检）、pack-stardock --check、
+stardock-cli check、stardock-cli pack。打包产物另验内容哈希
+（manifest provenance.packageSha256）跨运行一致，防「快但打错」。
+
+注意: 绝对数字只对本机有意义；跨机器只比相对涨跌。峰值 RSS 为
+子进程 ru_maxrss（Linux KiB / macOS 字节，已归一为 MiB）。
+"""
+import argparse
+import hashlib
+import json
+import os
+import platform
+import random
+import resource
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SCHEMA = "stardock-bench-core/1"
+SEED = 20261226
+
+# 默认 / quick 两档语料规模: (文件数, 单文件字节)
+CORPORA = {
+    "default": {"text": (200, 64 * 1024), "media": (16, 2 * 1024 * 1024),
+                "small": (1500, 2 * 1024)},
+    "quick": {"text": (30, 16 * 1024), "media": (4, 256 * 1024),
+              "small": (200, 1024)},
+}
+
+TEXT_SNIPPET = (
+    "function tick{n}(t){{ const el=document.getElementById('app');"
+    " localStorage.setItem('k{n}', String(t));"
+    " fetch('/api/state?n={n}').then(r=>r.json());"
+    " requestAnimationFrame(tick{n}); }}\n"
+    "const config{n}={{name:'星坞示例{n}',speed:60,levels:[1,2,3,4,5]}};\n"
+)
+
+
+def _rand_bytes(rng, n):
+    """确定性伪随机字节（不可压缩，模拟已压缩媒体）。"""
+    return rng.randbytes(n)
+
+
+def build_corpus(root, scale):
+    """在 root 下建 text/media/small 三个项目目录，返回语料元信息。"""
+    rng = random.Random(SEED)
+    meta = {}
+    for kind, (count, size) in CORPORA[scale].items():
+        proj = os.path.join(root, kind)
+        os.makedirs(proj)
+        manifest = {
+            "formatVersion": 1, "name": f"bench-{kind}", "version": "1.0.0",
+            "author": "bench-core", "entry": "index.html",
+            "permissions": ["network", "storage"],
+        }
+        with open(os.path.join(proj, "manifest.json"), "w",
+                  encoding="utf-8") as f:
+            json.dump(manifest, f, ensure_ascii=False)
+        with open(os.path.join(proj, "index.html"), "w",
+                  encoding="utf-8") as f:
+            f.write("<!DOCTYPE html><html lang=\"zh-CN\"><head>"
+                    "<meta charset=\"utf-8\">"
+                    "<meta name=\"viewport\" content=\"width=device-width,"
+                    " initial-scale=1, viewport-fit=cover\">"
+                    f"<title>bench {kind}</title></head>"
+                    "<body><div id=\"app\"></div>"
+                    + ("<script src=\"app0.js\"></script>"
+                       if kind == "text" else "")
+                    + "</body></html>\n")
+        total = 0
+        digest = hashlib.sha256()
+        for i in range(count):
+            if kind == "text":
+                name = f"app{i}.js"
+                body = "".join(TEXT_SNIPPET.format(n=i * 1000 + j)
+                               for j in range(size // 200 + 1))
+                data = body.encode("utf-8")[:size]
+            elif kind == "media":
+                name = f"asset{i}.png" if i % 2 == 0 else f"clip{i}.mp4"
+                data = _rand_bytes(rng, size)
+            else:
+                name = f"data/mod{i % 20}/f{i}.json"
+                os.makedirs(os.path.join(proj, os.path.dirname(name)),
+                            exist_ok=True)
+                data = json.dumps(
+                    {"i": i, "pad": "星" * (size // 4)},
+                    ensure_ascii=False).encode("utf-8")[:size]
+            path = os.path.join(proj, *name.split("/"))
+            with open(path, "wb") as f:
+                f.write(data)
+            total += len(data)
+            digest.update(name.encode("utf-8"))
+            digest.update(hashlib.sha256(data).digest())
+        meta[kind] = {"files": count + 2, "bytes": total,
+                      "sha256": digest.hexdigest()}
+    return meta
+
+
+def _peak_rss_mb():
+    rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    # Linux: KiB；macOS: 字节
+    return rss / 1024.0 if sys.platform.startswith("linux") else rss / 1048576.0
+
+
+def _measure_one(argv):
+    """内部模式: 跑一条命令，打印 {ms, peakRssMB, returncode} JSON。
+
+    每项测量在独立子进程里做，ru_maxrss 才不会被先前更大的
+    子进程污染（该值是历史最大值、只增不减）。
+    """
+    start = time.perf_counter()
+    proc = subprocess.run(argv, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+    ms = (time.perf_counter() - start) * 1000.0
+    print(json.dumps({"ms": round(ms, 2),
+                      "peakRssMB": round(_peak_rss_mb(), 2),
+                      "returncode": proc.returncode}))
+    return 0
+
+
+def measure(argv, runs):
+    samples = []
+    for _ in range(runs):
+        out = subprocess.run(
+            [sys.executable, os.path.realpath(__file__), "--measure-one",
+             "--"] + argv,
+            capture_output=True, text=True)
+        if out.returncode != 0:
+            raise RuntimeError(f"测量子进程失败: {out.stderr.strip()}")
+        sample = json.loads(out.stdout.strip().splitlines()[-1])
+        if sample["returncode"] != 0:
+            raise RuntimeError(
+                f"被测命令退出码 {sample['returncode']}: {' '.join(argv)}")
+        samples.append(sample)
+    return {
+        "runsMs": [s["ms"] for s in samples],
+        "medianMs": round(statistics.median(s["ms"] for s in samples), 2),
+        "peakRssMB": max(s["peakRssMB"] for s in samples),
+    }
+
+
+def package_content_hash(path):
+    with zipfile.ZipFile(path) as z:
+        manifest = json.loads(z.read("manifest.json").decode("utf-8"))
+    return (manifest.get("provenance") or {}).get("packageSha256")
+
+
+def run_bench(scale, runs, keep=False, workdir=None):
+    # 语料+产物峰值约 3 倍语料体积；/tmp 为小 tmpfs 的机器
+    # 用 --workdir 指到真实磁盘（也避免 tmpfs 把 IO 测成内存速度）
+    root = tempfile.mkdtemp(prefix="stardock-bench-", dir=workdir)
+    try:
+        corpus = build_corpus(root, scale)
+        pack_tool = os.path.join(HERE, "pack-stardock")
+        cli_tool = os.path.join(HERE, "stardock-cli")
+        results = []
+        for kind in CORPORA[scale]:
+            proj = os.path.join(root, kind)
+            out_pkg = os.path.join(root, f"{kind}.stardock")
+            cli_pkg = os.path.join(root, f"{kind}-cli.stardock")
+
+            def pack_argv():
+                if os.path.exists(out_pkg):
+                    os.unlink(out_pkg)
+                return [sys.executable, pack_tool, proj, "-o", out_pkg,
+                        "--provenance"]
+
+            # pack 每轮删旧包重打；measure 的 argv 固定，删除动作
+            # 放在轮次之间做不到，故打包项逐轮单独 measure(1)
+            pack_samples = []
+            hashes = set()
+            for _ in range(runs):
+                pack_samples.append(measure(pack_argv(), 1))
+                hashes.add(package_content_hash(out_pkg))
+            if len(hashes) != 1 or None in hashes:
+                raise RuntimeError(
+                    f"{kind} 打包内容哈希跨运行不一致: {hashes}")
+            results.append({
+                "name": f"pack-stardock/{kind}",
+                "runsMs": [s["runsMs"][0] for s in pack_samples],
+                "medianMs": round(statistics.median(
+                    s["medianMs"] for s in pack_samples), 2),
+                "peakRssMB": max(s["peakRssMB"] for s in pack_samples),
+                "outputBytes": os.path.getsize(out_pkg),
+                "contentSha256": hashes.pop(),
+            })
+            results.append(dict(
+                {"name": f"pack-check/{kind}"},
+                **measure([sys.executable, pack_tool, "--check", out_pkg],
+                          runs)))
+            results.append(dict(
+                {"name": f"cli-check/{kind}"},
+                **measure([sys.executable, cli_tool, "check", proj, "--json"],
+                          runs)))
+            cli_samples = []
+            for _ in range(runs):
+                if os.path.exists(cli_pkg):
+                    os.unlink(cli_pkg)
+                cli_samples.append(measure(
+                    [sys.executable, cli_tool, "pack", proj, "-o", cli_pkg],
+                    1))
+            results.append({
+                "name": f"cli-pack/{kind}",
+                "runsMs": [s["runsMs"][0] for s in cli_samples],
+                "medianMs": round(statistics.median(
+                    s["medianMs"] for s in cli_samples), 2),
+                "peakRssMB": max(s["peakRssMB"] for s in cli_samples),
+                "outputBytes": os.path.getsize(cli_pkg),
+            })
+        return {
+            "schema": SCHEMA,
+            "scale": scale,
+            "runs": runs,
+            "seed": SEED,
+            "env": {
+                "python": platform.python_version(),
+                "platform": platform.platform(),
+                "cpuCount": os.cpu_count(),
+            },
+            "corpus": corpus,
+            "results": results,
+        }
+    finally:
+        if not keep:
+            shutil.rmtree(root, ignore_errors=True)
+        else:
+            print(f"语料保留在 {root}", file=sys.stderr)
+
+
+def compare(old, new, threshold):
+    """返回 (行列表, 是否有超阈值回归)。语料指纹不同直接报错。"""
+    for kind, meta in old["corpus"].items():
+        if new["corpus"].get(kind, {}).get("sha256") != meta["sha256"]:
+            raise ValueError(f"语料 {kind} 指纹不一致，两份结果不可比")
+    new_by_name = {r["name"]: r for r in new["results"]}
+    rows, regressed = [], False
+    for r in old["results"]:
+        n = new_by_name.get(r["name"])
+        if n is None:
+            rows.append((r["name"], r["medianMs"], None, None, "缺失"))
+            regressed = True
+            continue
+        delta = (n["medianMs"] - r["medianMs"]) / r["medianMs"] \
+            if r["medianMs"] else 0.0
+        flag = ""
+        if delta > threshold:
+            flag = "回归"
+            regressed = True
+        elif delta < -threshold:
+            flag = "改善"
+        rows.append((r["name"], r["medianMs"], n["medianMs"], delta, flag))
+    return rows, regressed
+
+
+def print_compare(old, new, threshold):
+    rows, regressed = compare(old, new, threshold)
+    print(f"{'项目':<24} {'旧中位数ms':>12} {'新中位数ms':>12} {'变化':>9}")
+    for name, old_ms, new_ms, delta, flag in rows:
+        if new_ms is None:
+            print(f"{name:<24} {old_ms:>12.1f} {'—':>12} {'—':>9} {flag}")
+        else:
+            print(f"{name:<24} {old_ms:>12.1f} {new_ms:>12.1f} "
+                  f"{delta * 100:>+8.1f}% {flag}")
+    return 1 if regressed else 0
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv[:1] == ["--measure-one"]:
+        rest = argv[1:]
+        if rest[:1] == ["--"]:
+            rest = rest[1:]
+        return _measure_one(rest)
+    parser = argparse.ArgumentParser(
+        description="星坞工具链性能基准（确定性语料，JSON 输出）")
+    parser.add_argument("--quick", action="store_true", help="小语料冒烟")
+    parser.add_argument("--runs", type=int, default=3,
+                        help="每项运行次数，取中位数（默认 3）")
+    parser.add_argument("-o", "--output", help="JSON 写到文件（默认 stdout）")
+    parser.add_argument("--keep", action="store_true", help="保留临时语料")
+    parser.add_argument("--workdir", help="语料临时目录的父目录（默认系统临时目录）")
+    parser.add_argument("--compare", nargs=2, metavar=("OLD", "NEW"),
+                        help="对比两份 bench JSON，回归超阈值退出 1")
+    parser.add_argument("--threshold", type=float, default=0.10,
+                        help="回归阈值（默认 0.10 = 10%%）")
+    args = parser.parse_args(argv)
+    if args.compare:
+        with open(args.compare[0], encoding="utf-8") as f:
+            old = json.load(f)
+        with open(args.compare[1], encoding="utf-8") as f:
+            new = json.load(f)
+        try:
+            return print_compare(old, new, args.threshold)
+        except ValueError as e:
+            print(f"✗ {e}", file=sys.stderr)
+            return 2
+    if args.runs < 1:
+        parser.error("--runs 至少 1")
+    report = run_bench("quick" if args.quick else "default",
+                       args.runs, keep=args.keep, workdir=args.workdir)
+    text = json.dumps(report, ensure_ascii=False, indent=2)
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+        for r in report["results"]:
+            print(f"{r['name']:<24} 中位数 {r['medianMs']:>9.1f} ms  "
+                  f"峰值 RSS {r['peakRssMB']:.1f} MiB", file=sys.stderr)
+        print(f"JSON 已写入 {args.output}", file=sys.stderr)
+    else:
+        print(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

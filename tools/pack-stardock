@@ -136,6 +136,35 @@ def content_sha256(manifest, files):
         h.update(b"\x00")
     return h.hexdigest()
 
+# 已压缩媒体/归档格式: deflate 收益≈0 却烧满 CPU，大文件直存
+# (ZIP store 方法 0，三端解包器均支持；内容哈希与压缩方式无关)。
+# 小文件仍 deflate：压缩便宜，省体积。见 docs/architecture.md §3.3。
+STORE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif",
+              ".mp4", ".m4v", ".mov", ".webm", ".mkv",
+              ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac",
+              ".zip", ".gz", ".bz2", ".xz", ".7z", ".rar",
+              ".woff", ".woff2"}
+STORE_MIN_BYTES = 64 * 1024
+STREAM_CHUNK = 256 * 1024
+# 哈希遍顺带缓存小文件字节供写 ZIP 复用（省第二次读盘），
+# 总量封顶保证内存有界；大文件始终流式、从不入缓存。
+HASH_CACHE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def compress_type_for(name, size):
+    if size >= STORE_MIN_BYTES and \
+            os.path.splitext(name)[1].lower() in STORE_EXTS:
+        return zipfile.ZIP_STORED
+    return zipfile.ZIP_DEFLATED
+
+
+def _hash_header(h, path, length):
+    h.update(path.encode("utf-8"))
+    h.update(b"\x00")
+    h.update(str(length).encode("ascii"))
+    h.update(b"\x00")
+
+
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_ENTRIES = 10000
 MAX_TOTAL_BYTES = 512 * 1024 * 1024
@@ -289,25 +318,50 @@ def check_package(path, key_path=None, device_fingerprint=None):
         with z.open("manifest.json") as f:
             raw = f.read(MAX_MANIFEST_BYTES + 1)
         manifest = parse_manifest(raw)
-        # 全部条目流式验 CRC + 实际解压量计数（声明撒谎也兜得住）
+        # 单遍流式校验: 按内容哈希的规范顺序（路径 UTF-8 字节序）
+        # 逐条目解压一次，同时验 CRC（zipfile 读到 EOF 时校验）、
+        # 计数实际解压量（声明撒谎也兜得住）、喂内容哈希。
+        # 普通包不整包入内存、不重复解压；加密包的 framing/解密
+        # 需要密文字节，只在加密时收集条目内容（总量上限仍兜底）。
+        encrypted = isinstance(manifest, dict) and "encryption" in manifest
+        files = {} if encrypted else None
+        canon = canonical_manifest_bytes(manifest) \
+            if isinstance(manifest, dict) else b""
+        h = hashlib.sha256()
         actual_total = 0
-        for info in infos:
-            if info.is_dir():
-                continue
+        entries = [i for i in infos if not i.is_dir()]
+        for info in sorted(entries, key=lambda i: i.filename.encode("utf-8")):
+            is_manifest = info.filename == "manifest.json"
+            _hash_header(h, info.filename,
+                         len(canon) if is_manifest else info.file_size)
+            seen = 0
+            kept = bytearray() if encrypted and not is_manifest else None
             with z.open(info) as f:
                 while True:
                     chunk = f.read(1024 * 1024)
                     if not chunk:
                         break
+                    seen += len(chunk)
                     actual_total += len(chunk)
                     if actual_total > MAX_TOTAL_BYTES:
                         print(f"✗ 实际解压总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
                         return 1
+                    if kept is not None:
+                        kept += chunk
+                    if not is_manifest:
+                        h.update(chunk)
+            if seen != info.file_size:
+                print(f"✗ 条目实际大小与声明不符: {clean(info.filename)}")
+                return 1
+            if is_manifest:
+                h.update(canon)
+            elif kept is not None:
+                files[info.filename] = bytes(kept)
+            h.update(b"\x00")
+        actual = h.hexdigest()
         if len(names) != len(set(names)):
             print("✗ 包内有重复条目（重名），内容哈希无法确定")
             return 1
-        # 总量已由上限兜底，读入内容做溯源哈希校验
-        files = {info.filename: z.read(info) for info in infos if not info.is_dir()}
     errors, warnings = validate(manifest, names)
     # 加密包：framing 结构校验；带 --key 时全量解密验签 + 水印核对。
     # 无密钥只能验结构与溯源哈希（哈希 over 密文），不能证明可解开。
@@ -342,7 +396,7 @@ def check_package(path, key_path=None, device_fingerprint=None):
     elif key_path:
         errors.append("此包未加密，--key 无意义（普通包默认不加密、不设限）")
     # 溯源哈希校验：声明了就必须与规范化内容哈希一致
-    actual = content_sha256(manifest, files)
+    # actual 已在上方单遍流式校验中算出
     prov = manifest.get("provenance") if isinstance(manifest, dict) else None
     declared = []
     if isinstance(prov, dict) and prov.get("packageSha256"):
@@ -422,6 +476,45 @@ def parse_provenance_args(values):
     return fields, notes
 
 
+def _content_sha256_disk(folder, manifest, names, sizes):
+    """content_sha256 的流式版: 从磁盘分块读，内存与文件大小解耦。
+
+    sizes 为扫描时 lstat 的大小（哈希头需要先写长度）；实际读到的
+    字节数与之不符说明打包期间文件被改，抛错中止而不是打出
+    哈希与内容对不上的包。返回 (digest, cache)，cache 为有界
+    小文件字节缓存（写 ZIP 时复用，免第二次读盘）。
+    """
+    canon = canonical_manifest_bytes(manifest)
+    h = hashlib.sha256()
+    cache, cache_bytes = {}, 0
+    for path in sorted(names, key=lambda p: p.encode("utf-8")):
+        if path == "manifest.json":
+            _hash_header(h, path, len(canon))
+            h.update(canon)
+        else:
+            _hash_header(h, path, sizes[path])
+            seen = 0
+            keep = (sizes[path] <= STREAM_CHUNK
+                    and cache_bytes + sizes[path] <= HASH_CACHE_MAX_BYTES)
+            kept = bytearray() if keep else None
+            with open(os.path.join(folder, *path.split("/")), "rb") as f:
+                while True:
+                    chunk = f.read(STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    seen += len(chunk)
+                    h.update(chunk)
+                    if kept is not None:
+                        kept += chunk
+            if seen != sizes[path]:
+                raise ValueError(f"打包期间文件大小变化，已中止: {clean(path)}")
+            if kept is not None:
+                cache[path] = bytes(kept)
+                cache_bytes += seen
+        h.update(b"\x00")
+    return h.hexdigest(), cache
+
+
 def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
          bind_device=None, plain_paths=()):
     manifest_path = os.path.join(folder, "manifest.json")
@@ -435,7 +528,7 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
         manifest = parse_manifest(f.read(MAX_MANIFEST_BYTES + 1))
     out = out or (os.path.basename(os.path.abspath(folder)) + ".stardock")
     out_abs = os.path.abspath(out)
-    names, total = [], 0
+    names, sizes, total = [], {}, 0
     for root, dirs, files in os.walk(folder):
         rel_root = os.path.relpath(root, folder)
         depth = 0 if rel_root == "." else rel_root.count(os.sep) + 1
@@ -475,14 +568,15 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
             if total > MAX_TOTAL_BYTES:
                 print(f"✗ 文件夹总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
                 return 1
-            names.append(os.path.relpath(full, folder).replace(os.sep, "/"))
+            rel = os.path.relpath(full, folder).replace(os.sep, "/")
+            names.append(rel)
+            sizes[rel] = st.st_size
             if len(names) > MAX_ENTRIES:
                 print(f"✗ 文件数量过多（>{MAX_ENTRIES}）")
                 return 1
-    files = {}
-    for n in names:
-        with open(os.path.join(folder, *n.split("/")), "rb") as f:
-            files[n] = f.read()
+    # 普通包全程流式（哈希/写 ZIP 都分块读磁盘），不整包入内存；
+    # 只有加密路径需要逐文件变换内容，才读入内存（总量上限兜底）。
+    files = None
 
     if "encryption" in manifest:
         print("✗ 源 manifest 带 encryption 字段：这是加密包的 manifest，"
@@ -536,7 +630,13 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
         prov = {"source": "cli", "createdAt": _now_iso()}
 
     key_material = None
+    manifest_final = None
+    hash_cache = {}
     if encrypt:
+        files = {}
+        for n in names:
+            with open(os.path.join(folder, *n.split("/")), "rb") as f:
+                files[n] = f.read()
         # 每份分发包唯一：随机 distributionId + 随机 CEK/secret/nonce，
         # 破解/泄露一份不波及其他份，水印指纹可溯源到这一份。
         distribution_id = os.urandom(sp.DISTRIBUTION_ID_BYTES).hex()
@@ -580,16 +680,22 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
     if prov is not None:
         # 加密包的哈希 over 密文 + 含 encryption 的规范化 manifest，
         # 标识这一份分发包；明文包行为不变。
-        digest = content_sha256(manifest, files)
+        if encrypt:
+            digest = content_sha256(manifest, files)
+        else:
+            digest, hash_cache = _content_sha256_disk(
+                folder, manifest, names, sizes)
         if prov.get("packageSha256") and prov["packageSha256"].lower() != digest:
             print("⚠ 已刷新 provenance.packageSha256 为当前内容哈希")
         prov["packageSha256"] = digest
         manifest["provenance"] = prov
         if manifest.get("sha256"):
             manifest["sha256"] = digest
-        files["manifest.json"] = (
+        manifest_final = (
             json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
         ).encode("utf-8")
+        if encrypt:
+            files["manifest.json"] = manifest_final
 
     errors, warnings = validate(manifest, names)
     for w in warnings:
@@ -599,14 +705,43 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
             print("✗", e)
         return 1
     encrypted_set = set(manifest.get("encryption", {}).get("encryptedFiles", []))
-    with zipfile.ZipFile(out, "w") as z:
-        for n in sorted(names):
-            info = zipfile.ZipInfo(n, time.localtime()[:6])
-            # 密文已逐块压缩过，ZIP 层存原文，避免对密文白做 deflate
-            info.compress_type = (zipfile.ZIP_STORED if n in encrypted_set
-                                  else zipfile.ZIP_DEFLATED)
-            info.external_attr = 0o644 << 16
-            z.writestr(info, files[n])
+    try:
+        with zipfile.ZipFile(out, "w") as z:
+            for n in sorted(names):
+                info = zipfile.ZipInfo(n, time.localtime()[:6])
+                # 密文已逐块压缩过、已压缩媒体 deflate 无收益：
+                # 两者 ZIP 层存原文，避免白做 deflate（内容哈希不变）
+                info.compress_type = (zipfile.ZIP_STORED
+                                      if n in encrypted_set
+                                      else compress_type_for(n, sizes[n]))
+                info.external_attr = 0o644 << 16
+                if encrypt:
+                    z.writestr(info, files[n])
+                elif n == "manifest.json" and manifest_final is not None:
+                    z.writestr(info, manifest_final)
+                elif n in hash_cache:
+                    z.writestr(info, hash_cache[n])
+                else:
+                    # 流式拷贝进 ZIP，校验大小与扫描时一致
+                    seen = 0
+                    with open(os.path.join(folder, *n.split("/")), "rb") as src, \
+                            z.open(info, "w") as dst:
+                        while True:
+                            chunk = src.read(STREAM_CHUNK)
+                            if not chunk:
+                                break
+                            seen += len(chunk)
+                            dst.write(chunk)
+                    if seen != sizes[n]:
+                        raise ValueError(
+                            f"打包期间文件大小变化，已中止: {clean(n)}")
+    except BaseException:
+        # 半成品包绝不留在原地冒充成品
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+        raise
     print(f"✓ 已打包 {clean(out)}（{os.path.getsize(out)} 字节，{len(names)} 个文件）")
     if encrypt:
         license_secret, distribution_id, binding_type, fingerprint_hash = \

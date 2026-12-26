@@ -281,6 +281,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      *  not recycled (one may still be on screen). */
     private final int[] thumbCacheCap =
             {PerfPolicy.thumbCacheMaxEntries(1)};
+    private final long[] thumbCacheByteCap =
+            {PerfPolicy.bitmapCacheByteBudget(1, 1, 0)};
     private final Map<String, Bitmap> thumbCache =
             lruBitmapCache(thumbCacheCap);
     private final ExecutorService bgExecutor =
@@ -396,6 +398,23 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private ObjectAnimator dockAnimator;
     private ValueAnimator sweepAnimator;
     private Bitmap backdropBitmap;
+    /** Reused luminance sample buffer (was a fresh int[w*h] per
+     *  glass capture) and the cached backdrop RenderEffect chain
+     *  keyed by radius+mode (was rebuilt on every throttled
+     *  re-apply, allocating ColorMatrices per frame tick). */
+    private int[] luminancePixels;
+    private android.graphics.RenderEffect backdropEffect;
+    private int backdropEffectRadius = -1;
+    private boolean backdropEffectDark;
+    /** Access-log write coalescer: log-only saves batch inside a
+     *  perf-mode window instead of two fsync'd writes per entry. */
+    private final IoCoalescer logSaveCoalescer = new IoCoalescer();
+    private final Runnable logSaveFlush = () -> {
+        if (logSaveCoalescer.consumeDue(
+                System.currentTimeMillis())) {
+            profiles.save();
+        }
+    };
     private View switchingOverlay;
     private Uri captureUri;
     private File captureFile;
@@ -448,6 +467,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      *  non-null. */
     private final int[] profileIconCacheCap =
             {PerfPolicy.profileIconCacheMaxEntries(1)};
+    private final long[] profileIconCacheByteCap =
+            {PerfPolicy.bitmapCacheByteBudget(1, 1, 1)};
     private final Map<String, Bitmap> profileIconCache =
             lruBitmapCache(profileIconCacheCap);
 
@@ -472,10 +493,31 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     private static void trimLruToCap(Map<String, Bitmap> cache,
                                      int cap) {
+        trimLruToCap(cache, cap, Long.MAX_VALUE);
+    }
+
+    /** Entry cap AND byte budget: evict eldest (access-order)
+     *  until both hold. A single bitmap larger than the whole
+     *  budget is kept (it is presumably on screen); evicted
+     *  bitmaps are never recycled here (audit 3.9). */
+    private static void trimLruToCap(Map<String, Bitmap> cache,
+                                     int cap, long byteCap) {
         synchronized (cache) {
-            java.util.Iterator<String> it = cache.keySet().iterator();
-            while (cache.size() > cap && it.hasNext()) {
-                it.next();
+            long bytes = 0;
+            for (Bitmap b : cache.values()) {
+                if (b != null && !b.isRecycled()) {
+                    bytes += b.getByteCount();
+                }
+            }
+            java.util.Iterator<Map.Entry<String, Bitmap>> it =
+                    cache.entrySet().iterator();
+            while ((cache.size() > cap || bytes > byteCap)
+                    && cache.size() > 1 && it.hasNext()) {
+                Map.Entry<String, Bitmap> eldest = it.next();
+                Bitmap b = eldest.getValue();
+                if (b != null && !b.isRecycled()) {
+                    bytes -= b.getByteCount();
+                }
                 it.remove();
             }
         }
@@ -1296,24 +1338,39 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // the next resume instead of firing (and toasting) while
         // backgrounded.
         cancelPerfUpgrade();
+        flushDeferredLogSave();
         super.onPause();
     }
 
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
-        if (level >= TRIM_MEMORY_RUNNING_LOW) {
-            // Shed decoration bitmaps first; never site data.
+        // Graded shed (PerfPolicy.trimKeepFraction): half the
+        // decoration caches at RUNNING_MODERATE / UI_HIDDEN, most
+        // at RUNNING_LOW, all at RUNNING_CRITICAL+. The old
+        // handler ignored early pressure and then cleared
+        // everything, paying a full cold rebuild afterwards.
+        // Never site data; drop references only (ImageViews may
+        // still display these bitmaps, audit 3.9).
+        double keep = level == TRIM_MEMORY_UI_HIDDEN
+                ? PerfPolicy.trimKeepFractionUiHidden()
+                : PerfPolicy.trimKeepFraction(level);
+        if (keep >= 1.0) return;
+        if (keep <= 0.0) {
             releaseDockBackdrop();
-            // Drop cache references only: ImageViews may still be
-            // displaying these bitmaps, and recycling a displayed
-            // bitmap crashes the next draw (audit 3.9). GC reclaims
-            // them once unreferenced.
             thumbCache.clear();
             profileIconCache.clear();
             suspendedSignature = "";
-            log("trim memory level=" + level + " (bitmaps released)");
+        } else {
+            trimLruToCap(thumbCache,
+                    (int) (thumbCache.size() * keep),
+                    thumbCacheByteCap[0]);
+            trimLruToCap(profileIconCache,
+                    (int) (profileIconCache.size() * keep),
+                    profileIconCacheByteCap[0]);
         }
+        if (site != null) site.trimCaches(keep);
+        log("trim memory level=" + level + " keep=" + keep);
     }
 
     @Override
@@ -3476,12 +3533,26 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 return;
             }
             lastGlassCaptureAt = nowMs;
-            float scale = PerfPolicy.backdropCaptureScale(
-                    perfTier, perfEffective, thermalStatus);
-            Bitmap crop = Bitmap.createBitmap(
-                    Math.max(1, (int) (panelW * scale)),
-                    Math.max(1, (int) (panelH * scale)),
-                    Bitmap.Config.ARGB_8888);
+            // Pixel-budgeted scale: capture cost no longer grows
+            // with panel size x display density (PerfPolicy).
+            float scale = PerfPolicy.glassCaptureScaleForPanel(
+                    perfTier, perfEffective, thermalStatus,
+                    panelW, panelH);
+            int cropW = Math.max(1, (int) (panelW * scale));
+            int cropH = Math.max(1, (int) (panelH * scale));
+            // Reuse the previous bitmap when the size matches:
+            // allocate+recycle per expand was pure GC/native churn
+            // on the animation's first frame.
+            Bitmap crop = backdropBitmap;
+            boolean reused = crop != null && !crop.isRecycled()
+                    && crop.getWidth() == cropW
+                    && crop.getHeight() == cropH;
+            if (!reused) {
+                crop = Bitmap.createBitmap(cropW, cropH,
+                        Bitmap.Config.ARGB_8888);
+            } else {
+                crop.eraseColor(Color.TRANSPARENT);
+            }
             Canvas canvas = new Canvas(crop);
             canvas.scale(scale, scale);
             canvas.translate(-pp.leftMargin, -pp.topMargin);
@@ -3502,8 +3573,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             }
             Bitmap old = backdropBitmap;
             backdropBitmap = crop;
-            dockBackdrop.setBackground(new BitmapDrawable(
-                    getResources(), crop));
+            if (!reused) {
+                dockBackdrop.setBackground(new BitmapDrawable(
+                        getResources(), crop));
+            } else {
+                dockBackdrop.invalidate();
+            }
             if (old != null && old != crop && !old.isRecycled()) {
                 old.recycle();
             }
@@ -3511,16 +3586,22 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             // wider sampling step than 1.2 (blur hides detail anyway).
             float luminance = 0.5f;
             try {
-                // 1.8.2: one bulk getPixels instead of a JNI
-                // getPixel per sample on the expand path.
+                // One bulk getPixels into a reused buffer, sampled
+                // at a stride that touches ~1k pixels whatever
+                // the capture size.
                 int w = crop.getWidth(), h = crop.getHeight();
-                int[] pixels = new int[w * h];
+                if (luminancePixels == null
+                        || luminancePixels.length < w * h) {
+                    luminancePixels = new int[w * h];
+                }
+                int[] pixels = luminancePixels;
                 crop.getPixels(pixels, 0, w, 0, 0, w, h);
+                int stride = PerfPolicy.luminanceSampleStride(w, h);
                 long sum = 0;
                 int count = 0;
-                for (int yy = 0; yy < h; yy += 8) {
+                for (int yy = 0; yy < h; yy += stride) {
                     int row = yy * w;
-                    for (int xx = 0; xx < w; xx += 8) {
+                    for (int xx = 0; xx < w; xx += stride) {
                         int px = pixels[row + xx];
                         sum += (int) (0.299f * Color.red(px)
                                 + 0.587f * Color.green(px)
@@ -3554,22 +3635,32 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             return;
         }
         try {
-            ColorMatrix sat = new ColorMatrix();
-            sat.setSaturation(darkMode ? 1.85f : 1.6f);
-            float bright = darkMode ? 1.09f : 1.05f;
-            ColorMatrix lift = new ColorMatrix(new float[]{
-                    bright, 0, 0, 0, 0,
-                    0, bright, 0, 0, 0,
-                    0, 0, bright, 0, 0,
-                    0, 0, 0, 1, 0});
-            sat.postConcat(lift);
             int radius = dp(PerfPolicy.backdropBlurDp(
                     perfTier, animating, perfEffective));
-            dockBackdrop.setRenderEffect(RenderEffect.createChainEffect(
-                    RenderEffect.createColorFilterEffect(
-                            new ColorMatrixColorFilter(sat)),
-                    RenderEffect.createBlurEffect(radius, radius,
-                            android.graphics.Shader.TileMode.CLAMP)));
+            // Cache the effect chain by (radius, mode): throttled
+            // re-applies during the expand animation used to
+            // rebuild ColorMatrices + effects every tick.
+            if (backdropEffect == null
+                    || backdropEffectRadius != radius
+                    || backdropEffectDark != darkMode) {
+                ColorMatrix sat = new ColorMatrix();
+                sat.setSaturation(darkMode ? 1.85f : 1.6f);
+                float bright = darkMode ? 1.09f : 1.05f;
+                ColorMatrix lift = new ColorMatrix(new float[]{
+                        bright, 0, 0, 0, 0,
+                        0, bright, 0, 0, 0,
+                        0, 0, bright, 0, 0,
+                        0, 0, 0, 1, 0});
+                sat.postConcat(lift);
+                backdropEffect = RenderEffect.createChainEffect(
+                        RenderEffect.createColorFilterEffect(
+                                new ColorMatrixColorFilter(sat)),
+                        RenderEffect.createBlurEffect(radius, radius,
+                                android.graphics.Shader.TileMode.CLAMP));
+                backdropEffectRadius = radius;
+                backdropEffectDark = darkMode;
+            }
+            dockBackdrop.setRenderEffect(backdropEffect);
         } catch (Throwable ignored) {
         }
     }
@@ -3588,6 +3679,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             backdropBitmap.recycle();
         }
         backdropBitmap = null;
+        backdropEffect = null;
+        backdropEffectRadius = -1;
+        luminancePixels = null;
     }
 
     private void installDockDrag() {
@@ -5626,8 +5720,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     invalidateBridgeSession();
                     sdSessionApproved.clear();
                     site = new LocalSite(profiles.wwwDir(current.id), current.entry);
-                    site.setPathCacheMax(PerfPolicy
-                            .localSitePathCacheMax(perfEffective));
+                    site.setCacheBudgets(perfEffective);
                     refreshGuide();
                     if (ensureWebView()) {
                         applyPackageStorageSettings();
@@ -6248,7 +6341,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (cached == null && p.pkg != null && p.pkg.icon != null) {
             Thread loader = new Thread(() -> {
                 Bitmap icon = profilePackageIcon(p);
-                if (icon != null) profileIconCache.put(p.id, icon);
+                if (icon != null) {
+                    profileIconCache.put(p.id, icon);
+                    trimLruToCap(profileIconCache,
+                            profileIconCacheCap[0],
+                            profileIconCacheByteCap[0]);
+                }
                 runOnUiThread(() -> {
                     if (!destroyed) requestProfileShortcut(p, icon);
                 });
@@ -6399,6 +6497,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     Bitmap icon = profilePackageIcon(p);
                     if (icon != null) {
                         profileIconCache.put(p.id, icon);
+                        trimLruToCap(profileIconCache,
+                                profileIconCacheCap[0],
+                                profileIconCacheByteCap[0]);
                     }
                 }
                 runOnUiThread(() -> {
@@ -9234,14 +9335,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void applyPerfBudgets() {
         thumbCacheCap[0] = PerfPolicy.thumbCacheMaxEntries(
                 perfTier, perfEffective);
-        trimLruToCap(thumbCache, thumbCacheCap[0]);
+        thumbCacheByteCap[0] = PerfPolicy.bitmapCacheByteBudget(
+                perfTier, perfEffective, 0);
+        trimLruToCap(thumbCache, thumbCacheCap[0],
+                thumbCacheByteCap[0]);
         profileIconCacheCap[0] =
                 PerfPolicy.profileIconCacheMaxEntries(
                         perfTier, perfEffective);
-        trimLruToCap(profileIconCache, profileIconCacheCap[0]);
+        profileIconCacheByteCap[0] =
+                PerfPolicy.bitmapCacheByteBudget(
+                        perfTier, perfEffective, 1);
+        trimLruToCap(profileIconCache, profileIconCacheCap[0],
+                profileIconCacheByteCap[0]);
         if (site != null) {
-            site.setPathCacheMax(
-                    PerfPolicy.localSitePathCacheMax(perfEffective));
+            site.setCacheBudgets(perfEffective);
         }
         if (web != null) applyWebViewPerfSettings(web);
         if (!PerfPolicy.decorAnimations(perfEffective,
@@ -9871,6 +9978,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 // Replace reference only; the old bitmap may
                 // still be on screen in another card.
                 thumbCache.put(entry.id, bitmap);
+                trimLruToCap(thumbCache, thumbCacheCap[0],
+                        thumbCacheByteCap[0]);
                 if (entry.id.equals(target.getTag())) {
                     target.setImageBitmap(bitmap);
                     if (animationsEnabled()) {
@@ -10094,16 +10203,34 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             return PackageManifest.undeclaredAllows(
                     PackageManifest.PERM_NETWORK);
         }
-        boolean ok = PermissionCore.networkAllowed(
-                current.pkg.declaredPermissions(), current.pkg.granted,
-                current.pkg.networkAllowlist,
-                current.pkg.userAllowlist, host);
+        boolean ok = current.pkg.networkHostAllowed(host);
         if (!ok && current.pkg.networkAllowlist != null) {
             current.pkg.logAccess("network", "network", host,
                     "deny", "blocked");
-            profiles.save();
+            scheduleLogSave();
         }
         return ok;
+    }
+
+    /** Batch access-log persistence (IoCoalescer): the first log
+     *  entry arms a perf-mode window, the rest are absorbed, one
+     *  save flushes them. Grant/revoke/metadata saves stay
+     *  synchronous; only the metadata-only log is deferred, and
+     *  onPause flushes it (flushDeferredLogSave). */
+    private void scheduleLogSave() {
+        long delay = logSaveCoalescer.markDirty(
+                System.currentTimeMillis(),
+                PerfPolicy.deferredSaveWindowMs(perfEffective));
+        if (delay >= 0) {
+            handler.postDelayed(logSaveFlush, delay);
+        }
+    }
+
+    private void flushDeferredLogSave() {
+        handler.removeCallbacks(logSaveFlush);
+        if (logSaveCoalescer.consumePending()) {
+            profiles.save();
+        }
     }
 
     private boolean pkgAllows(String perm) {
@@ -10336,13 +10463,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 justAuthorized);
         if ("allow".equals(decision)) {
             pkg.logAccess("use", perm, null, "allow", null);
-            profiles.save();
+            scheduleLogSave();
             onAllow.run();
             return;
         }
         if ("deny".equals(decision)) {
             pkg.logAccess("deny", perm, null, "deny", null);
-            profiles.save();
+            scheduleLogSave();
             denyPkgPermission(perm);
             if (onDeny != null) onDeny.run();
             return;
@@ -10375,7 +10502,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         if ("deny".equals(decision)) {
             pkg.logAccess("deny", perm, null, "deny", null);
-            profiles.save();
+            scheduleLogSave();
             denyPkgPermission(perm);
             return false;
         }
@@ -11370,7 +11497,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         if ("deny".equals(decision)) {
             pkg.logAccess("deny", perm, null, "deny", null);
-            profiles.save();
+            scheduleLogSave();
             sdReply(caller, callbackId, "false");
             return;
         }

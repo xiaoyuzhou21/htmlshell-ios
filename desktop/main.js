@@ -13,6 +13,11 @@
  */
 const { app, BrowserWindow, ipcMain, dialog, shell, session, protocol, nativeTheme, globalShortcut, clipboard, safeStorage, powerSaveBlocker, Notification, Tray, Menu, powerMonitor, net, webContents } = require('electron');
 const siteProtocol = require('./site-protocol.js');
+/* 内核服务层/判定缓存：guards/perf 加载后初始化（见 perfCore 处），
+ * 处理器只在 app ready 后触发，届时必已就绪；未就绪时回退现算。 */
+let siteService = null;
+let decisionCache = null;
+let partitionCache = null;
 const identity = require('./identity-core.js');
 /* Virtual secure origin for imported sites (file:// breaks modules/
  * fetch/workers). sdock://p-<profileId>/... per partition session. */
@@ -60,7 +65,8 @@ function ensureSiteProtocol(partition) {
       if (!perms.length) return true;
       const approved = sessionApproved.get(profile.id) || new Set();
       return perms.every((perm) =>
-        guards.permCore.decide(profile, perm, approved) === 'allow');
+        (decisionCache ? decisionCache.decide(profile, perm, approved)
+          : guards.permCore.decide(profile, perm, approved)) === 'allow');
     });
     ses.on('will-download', (event, item, wc) => {
       const profile = profileOfPartition();
@@ -77,8 +83,10 @@ function ensureSiteProtocol(partition) {
       { urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] },
       (details, callback) => {
         const prof = profileOfPartition();
-        const allowed = guards.permCore.networkAllowed(
-          prof, details.url, prof && prof.userAllowlist);
+        const allowed = decisionCache
+          ? decisionCache.networkAllowed(prof, details.url, prof && prof.userAllowlist)
+          : guards.permCore.networkAllowed(
+            prof, details.url, prof && prof.userAllowlist);
         if (!allowed && prof) {
           logAccess(prof, { type: 'network', result: 'deny',
             host: safeHost(details.url), detail: 'blocked' });
@@ -102,8 +110,11 @@ function ensureSiteProtocol(partition) {
           return new Response('<!doctype html><title>StarDock backup</title>',
             { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
         }
-        const r = siteProtocol.serveSiteFile(siteDir(id), prof.entry, u.pathname, headers,
-          { allowedOrigin: identity.profileOrigin(id) });
+        const r = siteService
+          ? await siteService.serveAsync(siteDir(id), prof.entry, u.pathname, headers,
+              { allowedOrigin: identity.profileOrigin(id) })
+          : siteProtocol.serveSiteFile(siteDir(id), prof.entry, u.pathname, headers,
+              { allowedOrigin: identity.profileOrigin(id) });
         const body = r.body !== undefined ? r.body : fs.createReadStream(r.file, { start: r.start, end: r.end });
         return new Response(body, { status: r.status, headers: r.headers });
       } catch (e) { return new Response('500', { status: 500 }); }
@@ -120,6 +131,11 @@ const profileSnapshots = require('./profile-snapshots.js');
 const fullBackup = require('./full-backup.js');
 const bgSync = require('./background-sync.js');
 const perfCore = require('./perf-core.js');
+const permissionCache = require('./permission-cache.js');
+const storageCore = require('./storage-core.js');
+siteService = siteProtocol.createSiteService({});
+decisionCache = permissionCache.createDecisionCache(guards.permCore, {});
+partitionCache = storageCore.createPartitionCache({});
 /* 性能档位启动开关：GPU 光栅化/光栅线程/磁盘缓存/堆上限只能在
  * app ready 前 appendSwitch。settings.json 在此只读窥视 perfMode
  * 一个枚举（限读 1MiB、解析失败回退均衡），不写盘、不替代
@@ -323,6 +339,9 @@ function loadState() {
   } catch (e) {}
 }
 function saveProfiles() {
+  // 权限/站点变更后主动失效（判定缓存另有哨兵兜底，见 permission-cache）
+  if (decisionCache) decisionCache.invalidate();
+  if (siteService) siteService.invalidate();
   if (stateDegraded.profiles) {
     throw new Error('配置注册表已隔离保护，本次运行不回写（修复 profiles.json 后重启）');
   }
@@ -372,6 +391,17 @@ function applyPerfRuntime() {
       } catch (e) {}
     }
   } catch (e) {}
+  // 内核管线按生效档收放：服务层并发/缓存、判定缓存、分区缓存
+  try {
+    if (siteService) siteService.configure({
+      concurrency: r.policy.serviceConcurrency,
+      maxBytes: r.policy.serviceCacheBytes });
+    if (decisionCache) decisionCache.configure({
+      maxEntries: r.policy.decisionCacheEntries });
+    if (partitionCache) partitionCache.configure({
+      maxBytes: r.policy.partitionCacheBytes,
+      perPartitionBytes: Math.floor(r.policy.partitionCacheBytes / 4) });
+  } catch (e) {}
   restartBgTimer();
   restartPerfSampler();
   sendToRenderer('evt:perf', perfStatePayload());
@@ -396,9 +426,16 @@ function samplePerf() {
     thermal, cpuPercent, onBattery
   }, Date.now());
   if (perfGovernor.level !== prevLevel) applyPerfRuntime();
+  else schedulePerfSample(); // 自适应间隔：凉爽拉长、降频中缩短
+}
+function schedulePerfSample() {
+  if (perfSampleTimer) { clearTimeout(perfSampleTimer); perfSampleTimer = null; }
+  if (settings.perfAutoThermal === false) return;
+  perfSampleTimer = setTimeout(samplePerf,
+    perfCore.nextSampleMs(perfGovernor, perfResolved().policy));
 }
 function restartPerfSampler() {
-  if (perfSampleTimer) { clearInterval(perfSampleTimer); perfSampleTimer = null; }
+  if (perfSampleTimer) { clearTimeout(perfSampleTimer); perfSampleTimer = null; }
   if (settings.perfAutoThermal === false) {
     if (perfGovernor.level !== 0) {
       perfGovernor = perfCore.governorStep(
@@ -409,7 +446,7 @@ function restartPerfSampler() {
   // getAppMetrics 首次调用的 CPU% 是自进程启动的累计口径，
   // 先空采样一次，后续才是区间口径。
   try { app.getAppMetrics(); } catch (e) {}
-  perfSampleTimer = setInterval(samplePerf, perfResolved().policy.sampleMs);
+  schedulePerfSample();
 }
 /* ---- 细粒度权限（permission-audit.md）：日志/会话授权/安全存储 ---- */
 const sessionApproved = new Map(); // profileId -> Set<perm>（不落盘）
@@ -2007,7 +2044,7 @@ async function fireSyncRegistration(reg, now) {
   let status = 'fired';
   if (reg.url) {
     const profile = findProfile(reg.profileId);
-    const allowed = profile && guards.permCore.networkAllowed(
+    const allowed = profile && (decisionCache ? decisionCache.networkAllowed : guards.permCore.networkAllowed)(
       profile, reg.url, profile.userAllowlist);
     if (!allowed) {
       status = 'denied';
@@ -2380,7 +2417,7 @@ handlers['capability:action'] = async (arg) => {
     const reg = bgSync.sanitizeRegistration(payload, profile.id,
       Date.now());
     if (!reg) return fail;
-    if (reg.url && !guards.permCore.networkAllowed(
+    if (reg.url && !(decisionCache ? decisionCache.networkAllowed : guards.permCore.networkAllowed)(
         profile, reg.url, profile.userAllowlist)) return fail;
     bgState.registrations = bgState.registrations.filter((r) =>
       !(r.profileId === reg.profileId && r.tag === reg.tag));

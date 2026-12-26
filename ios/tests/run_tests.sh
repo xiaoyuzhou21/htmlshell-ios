@@ -15,6 +15,9 @@ trap 'rm -rf "$WORK"' EXIT
 "$CC" -O2 -Wall -Wextra -Werror -o "$WORK/test_performance" \
     tests/test_performance.c
 "$WORK/test_performance"
+"$CC" -O2 -Wall -Wextra -Werror -o "$WORK/test_permissions_core" \
+    tests/test_permissions_core.c
+"$WORK/test_permissions_core"
 mkdir -p "$WORK/ziptest"
 "$WORK/test_zip" "$WORK/ziptest"
 mkdir -p "$WORK/regressions"

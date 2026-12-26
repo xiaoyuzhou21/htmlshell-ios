@@ -85,6 +85,7 @@ CURRENT = ["README.md", "README.en.md", "SECURITY.md", "CONTRIBUTING.md",
            "docs/community.md", "docs/distribution.md", "docs/official-source.md",
            "docs/signing-guide.md", "docs/signing-guide.zh-CN.md",
            "docs/lan-protocol.md", "docs/lan-protocol.en.md",
+           "docs/architecture.md", "docs/architecture.en.md",
            "skills/stardock-mobile/SKILL.md", "skills/stardock-desktop/SKILL.md",
            "skills/universal-prompt.md", "examples/README.md",
            ".github/ISSUE_TEMPLATE/bug_report.md"]

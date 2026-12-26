@@ -194,25 +194,95 @@ final class PackageManifest {
         return false;
     }
 
+    // ---- decision caches (permission pipeline) ----
+    // declaredPermissions() used to copy the declared set on every
+    // call, and hasPermission copied it again whenever the lan
+    // block declared LAN; both sit on per-request/per-bridge-call
+    // paths. The caches below are validated by exact content
+    // equality against a snapshot copy, so any mutation of the
+    // source collections (import construction, grant/revoke,
+    // allowlist edits) is seen on the very next call — a cached
+    // decision can never outlive the state it was computed from.
+    // Callers must treat the returned declared set as read-only
+    // (all current callers only read / diff it).
+    private transient java.util.Set<String> declaredCache;
+    private transient java.util.Set<String> declaredCacheSource;
+    private transient boolean declaredCacheLan;
+    private transient PermissionCore.HostMatcher allowMatcher;
+    private transient java.util.List<String> allowMatcherSource;
+    private transient PermissionCore.HostMatcher userMatcher;
+    private transient java.util.List<String> userMatcherSource;
+
     /** Declared permissions only; undeclared is denied by default.
      *  "lan" also counts as declared when lan.supported is true —
      *  the lan block is itself a declaration of LAN capability. */
     boolean hasPermission(String perm) {
         if (perm == null) return false;
-        java.util.Set<String> declared = permissions;
-        if (lanSupported && !permissions.contains(PERM_LAN)) {
-            declared = new java.util.LinkedHashSet<>(permissions);
-            declared.add(PERM_LAN);
-        }
-        return PermissionCore.allows(declared, granted, perm);
+        if (!PermissionCore.isKnown(perm)) return false;
+        boolean declared = permissions.contains(perm)
+                || (lanSupported && PERM_LAN.equals(perm));
+        if (!declared) return false;
+        return granted == null
+                || !Boolean.FALSE.equals(granted.get(perm));
     }
 
-    /** Declared set including the lan-block declaration. */
+    /** Declared set including the lan-block declaration.
+     *  Cached; treat as read-only. */
     java.util.Set<String> declaredPermissions() {
+        java.util.Set<String> cached = declaredCache;
+        if (cached != null && declaredCacheLan == lanSupported
+                && permissions.equals(declaredCacheSource)) {
+            return cached;
+        }
         java.util.Set<String> declared =
                 new java.util.LinkedHashSet<>(permissions);
         if (lanSupported) declared.add(PERM_LAN);
+        declaredCache = declared;
+        declaredCacheSource =
+                new java.util.LinkedHashSet<>(permissions);
+        declaredCacheLan = lanSupported;
         return declared;
+    }
+
+    private PermissionCore.HostMatcher matcherFor(
+            java.util.List<String> allowlist, boolean user) {
+        PermissionCore.HostMatcher cached =
+                user ? userMatcher : allowMatcher;
+        java.util.List<String> source =
+                user ? userMatcherSource : allowMatcherSource;
+        boolean same = allowlist == null ? source == null
+                : allowlist.equals(source);
+        if (cached != null && same) return cached;
+        PermissionCore.HostMatcher compiled =
+                PermissionCore.HostMatcher.compile(allowlist);
+        java.util.List<String> snapshot = allowlist == null ? null
+                : new java.util.ArrayList<>(allowlist);
+        if (user) {
+            userMatcher = compiled;
+            userMatcherSource = snapshot;
+        } else {
+            allowMatcher = compiled;
+            allowMatcherSource = snapshot;
+        }
+        return compiled;
+    }
+
+    /**
+     * Network gate for one remote host: effective network
+     * permission plus the declared/user allowlists, via the
+     * compiled matchers. Same decision as
+     * PermissionCore.networkAllowed(declaredPermissions(), granted,
+     * networkAllowlist, userAllowlist, host) — pinned by tests —
+     * without rebuilding sets or re-scanning rules per subresource.
+     */
+    boolean networkHostAllowed(String host) {
+        if (!hasPermission(PERM_NETWORK)) return false;
+        if (networkAllowlist == null) return true;
+        if (matcherFor(networkAllowlist, false).matches(host)) {
+            return true;
+        }
+        return userAllowlist != null && !userAllowlist.isEmpty()
+                && matcherFor(userAllowlist, true).matches(host);
     }
 
     void logAccess(String type, String perm, String host,

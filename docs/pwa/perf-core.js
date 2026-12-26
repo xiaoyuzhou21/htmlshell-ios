@@ -48,7 +48,10 @@
       preload: 'idle', catalogKeepAlive: true,
       sampleMs: 10000,
       diskCacheBytes: 512 * 1024 * 1024,
-      rasterThreads: 4, zeroCopy: true, jsHeapMB: 0
+      rasterThreads: 4, zeroCopy: true, jsHeapMB: 0,
+      renderBudgetMs: 12, paneThrottleMs: 0,
+      serviceConcurrency: 32, serviceCacheBytes: 32 * 1024 * 1024,
+      decisionCacheEntries: 1024, partitionCacheBytes: 16 * 1024 * 1024
     },
     balanced: {
       backgroundThrottling: true,
@@ -60,7 +63,10 @@
       preload: 'none', catalogKeepAlive: true,
       sampleMs: 15000,
       diskCacheBytes: 256 * 1024 * 1024,
-      rasterThreads: 2, zeroCopy: false, jsHeapMB: 0
+      rasterThreads: 2, zeroCopy: false, jsHeapMB: 0,
+      renderBudgetMs: 8, paneThrottleMs: 1000,
+      serviceConcurrency: 16, serviceCacheBytes: 16 * 1024 * 1024,
+      decisionCacheEntries: 512, partitionCacheBytes: 8 * 1024 * 1024
     },
     energy: {
       backgroundThrottling: true,
@@ -72,7 +78,10 @@
       preload: 'none', catalogKeepAlive: false,
       sampleMs: 30000,
       diskCacheBytes: 64 * 1024 * 1024,
-      rasterThreads: 1, zeroCopy: false, jsHeapMB: 1024
+      rasterThreads: 1, zeroCopy: false, jsHeapMB: 1024,
+      renderBudgetMs: 4, paneThrottleMs: 5000,
+      serviceConcurrency: 6, serviceCacheBytes: 4 * 1024 * 1024,
+      decisionCacheEntries: 256, partitionCacheBytes: 2 * 1024 * 1024
     }
   };
 
@@ -148,7 +157,7 @@
   function governorInit() {
     return {
       level: 0, hotStreak: 0, veryHotStreak: 0, coolStreak: 0,
-      lastChangeAt: 0, reason: 'off'
+      lastChangeAt: 0, reason: 'off', cpuEwma: null
     };
   }
 
@@ -167,6 +176,10 @@
       ? smp.cpuPercent : null;
     const hotAt = smp.onBattery ? GOV.hotCpuOnBattery : GOV.hotCpu;
     if (cpu !== null) {
+      // EWMA 平滑（α=0.4）：单样本尖峰不拉高均值，持续负载均值
+      // 先于 streak 计数触阈时可提前一档预判；无历史时以首样本播种。
+      s.cpuEwma = s.cpuEwma === null || s.cpuEwma === undefined
+        ? cpu : s.cpuEwma + 0.4 * (cpu - s.cpuEwma);
       s.hotStreak = cpu >= hotAt ? s.hotStreak + 1 : 0;
       s.veryHotStreak = cpu >= GOV.veryHotCpu ? s.veryHotStreak + 1 : 0;
       s.coolStreak = cpu < GOV.coolCpu ? s.coolStreak + 1 : 0;
@@ -175,6 +188,12 @@
     let reason = 'ok';
     if (thermal === 'critical') { desired = 2; reason = 'thermal-critical'; }
     else if (thermal === 'serious') { desired = 1; reason = 'thermal-serious'; }
+    // 可选代理信号（PWA 无温度/CPU 接口时）：长任务持续占用或
+    // 内存压力 critical 与 serious 同级；缺失时行为与旧版一致。
+    if (desired < 1 && ((typeof smp.longTaskMs === 'number' &&
+        smp.longTaskMs >= 2000) || smp.memoryPressure === 'critical')) {
+      desired = 1; reason = 'longtask-pressure';
+    }
     if (s.veryHotStreak >= GOV.veryHotStreakNeeded && desired < 2) {
       desired = 2; reason = 'cpu-very-hot';
     } else if (s.hotStreak >= GOV.hotStreakNeeded && desired < 1) {
@@ -225,23 +244,134 @@
   function createCoalescer(requestFrame) {
     const pending = new Map();
     let scheduled = false;
+    const st = { scheduled: 0, coalesced: 0, flushed: 0, cancelled: 0 };
     function flush() {
       scheduled = false;
       const jobs = Array.from(pending.values());
       pending.clear();
+      st.flushed += jobs.length;
       for (const fn of jobs) fn();
     }
     return {
       schedule(key, fn) {
+        if (pending.has(key)) st.coalesced++;
+        st.scheduled++;
         pending.set(key, fn);
         if (!scheduled) {
           scheduled = true;
           requestFrame(flush);
         }
       },
+      cancel(key) {
+        if (pending.delete(key)) st.cancelled++;
+      },
+      clear() { st.cancelled += pending.size; pending.clear(); },
       flush: flush,
-      pendingCount: function () { return pending.size; }
+      pendingCount: function () { return pending.size; },
+      stats: function () { return Object.assign({}, st); }
     };
+  }
+
+  /*
+   * 渲染管线：合并（同 key 只跑最后一次）+ 优先级车道
+   * （critical>normal>low）+ 帧预算时间切片（超预算的低优先
+   * 任务顺延下一帧，不阻塞输入）+ 窗格冻结（freezePane 后该
+   * 窗格的 normal/low 任务只排队不执行，thaw 后合并跑一次；
+   * critical 永不冻结，保证关闭/激活等控制动作即时）。
+   * schedule(key, fn, priority, paneId)；key 建议 'paneId:kind'。
+   * now/requestFrame 由宿主注入（rAF + performance.now）。
+   */
+  function createRenderPipeline(opts) {
+    const o = opts || {};
+    const requestFrame = o.requestFrame || function (cb) { return setTimeout(cb, 16); };
+    const now = o.now || function () { return Date.now(); };
+    let budgetMs = o.budgetMs > 0 ? o.budgetMs : 8;
+    const pending = new Map(); // key -> {fn, lane, paneId}，单表保调度 O(1)
+    const frozenPanes = new Set();
+    let frameQueued = false;
+    const st = { scheduled: 0, coalesced: 0, ran: 0, deferred: 0,
+                 frozenHeld: 0, cancelled: 0, frames: 0 };
+    function queueFrame() {
+      if (!frameQueued) { frameQueued = true; requestFrame(flush); }
+    }
+    function schedule(key, fn, priority, paneId) {
+      if (pending.has(key)) st.coalesced++;
+      st.scheduled++;
+      pending.set(key, { fn: fn,
+        lane: (priority === 'critical' || priority === 'low') ? priority : 'normal',
+        paneId: paneId || null });
+      queueFrame();
+    }
+    function flush() {
+      frameQueued = false;
+      st.frames++;
+      const deadline = now() + budgetMs;
+      for (const laneName of ['critical', 'normal', 'low']) {
+        for (const entry of Array.from(pending.entries())) {
+          const key = entry[0], job = entry[1];
+          if (job.lane !== laneName || pending.get(key) !== job) continue;
+          if (laneName !== 'critical' && job.paneId &&
+              frozenPanes.has(job.paneId)) { st.frozenHeld++; continue; }
+          if (laneName !== 'critical' && now() >= deadline) {
+            st.deferred++; queueFrame(); return;
+          }
+          pending.delete(key);
+          st.ran++;
+          job.fn();
+        }
+      }
+      // 仍有被冻结任务时不空转排帧，thaw 时再排
+      if (pending.size > 0) {
+        let runnable = false;
+        for (const job of pending.values()) {
+          if (job.lane === 'critical' || !job.paneId ||
+              !frozenPanes.has(job.paneId)) { runnable = true; break; }
+        }
+        if (runnable) queueFrame();
+      }
+    }
+    return {
+      schedule: schedule,
+      flush: flush,
+      cancel(key) { if (pending.delete(key)) st.cancelled++; },
+      freezePane(paneId) { if (paneId) frozenPanes.add(paneId); },
+      thawPane(paneId) {
+        if (paneId && frozenPanes.delete(paneId)) queueFrame();
+      },
+      isFrozen(paneId) { return frozenPanes.has(paneId); },
+      setBudgetMs(ms) { if (ms > 0) budgetMs = ms; },
+      pendingCount() { return pending.size; },
+      stats() {
+        return Object.assign({}, st, { frozenPanes: frozenPanes.size,
+          pending: pending.size, budgetMs: budgetMs });
+      }
+    };
+  }
+
+  /*
+   * 窗格节流判定（纯函数）：活跃窗格永不节流；LAN 绑定不节流
+   * （联机房间心跳）；其余后台窗格按策略 paneThrottleMs 给出
+   * 宿主应施加的最小唤醒间隔（0=不节流，性能档）。
+   */
+  function paneThrottle(opts) {
+    const o = opts || {};
+    if (o.isActive || o.lanBound) return { throttled: false, intervalMs: 0 };
+    const ms = Math.max(0, o.paneThrottleMs || 0);
+    return { throttled: ms > 0, intervalMs: ms };
+  }
+
+  /*
+   * 温控采样自适应间隔：凉爽稳定时拉长（省采样开销本身），
+   * 已降频时缩短（更快感知冷却/恶化）。下限 5s、上限 60s，
+   * 恒为策略 sampleMs 的 0.5x~2x，不改变调速器判定语义。
+   */
+  function nextSampleMs(state, policy) {
+    const base = (policy && policy.sampleMs) || 15000;
+    const s = state || {};
+    let ms = base;
+    if (s.level > 0) ms = Math.floor(base / 2);
+    else if ((s.coolStreak || 0) >= 4) ms = base * 2;
+    return Math.max(5000, Math.min(60000, ms));
   }
 
   /* 增量列表窗口（PWA 已保存列表）：返回本轮应渲染条数与是否还有更多。 */
@@ -259,6 +389,8 @@
     effectiveMode: effectiveMode, resolve: resolve,
     GOV: GOV, governorInit: governorInit, governorStep: governorStep,
     shouldFreeze: shouldFreeze,
-    createCoalescer: createCoalescer, listWindow: listWindow
+    createCoalescer: createCoalescer, listWindow: listWindow,
+    createRenderPipeline: createRenderPipeline,
+    paneThrottle: paneThrottle, nextSampleMs: nextSampleMs
   };
 });

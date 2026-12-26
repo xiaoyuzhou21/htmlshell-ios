@@ -398,16 +398,25 @@ final class Glass {
             paint.setColorFilter(colorFilter);
             canvas.drawPath(path, paint);
 
-            canvas.save();
-            canvas.clipPath(path);
+            // Clip only when a clipped layer actually draws: the
+            // save/clip/restore pair forces a layer boundary on
+            // every glass surface every frame.
+            boolean clipped = spec.glossAlpha > 0
+                    || (cachedInnerPath != null
+                            && r.height() > spec.strokePx * 24f);
+            if (clipped) {
+                canvas.save();
+                canvas.clipPath(path);
+            }
 
             // 2) Specular sheen at 115 deg: .34 -> .10 at 26% -> 0 at
             //    46% (spec 3.4). glossShift sweeps it during the dock
             //    expand/collapse so light flows over the surface.
             if (spec.glossAlpha > 0) {
-                // 1.8.2: quantize 24 -> 12 steps; the sweep
-                // rebuilds half as many gradient shaders.
-                float quantized = Math.round(glossShift * 12f) / 12f;
+                // Quantize to 8 steps: under the blur/tint the
+                // sweep rebuilds at most 8 gradient shaders per
+                // animation instead of one per vsync.
+                float quantized = Math.round(glossShift * 8f) / 8f;
                 if (glossShader == null || quantized != glossShaderShift) {
                     float[] ge = gradientEnds(r, 115f);
                     float shift = quantized * r.width() * 0.35f;
@@ -448,7 +457,7 @@ final class Glass {
                 paint.setShader(innerHighlightShader);
                 canvas.drawPath(cachedInnerPath, paint);
             }
-            canvas.restore();
+            if (clipped) canvas.restore();
 
             // 4) Mirror rim at 140 deg, five stops (spec 3.3): near
             //    white top-left, vanishing mid-curve, mint -> cream
@@ -471,13 +480,15 @@ final class Glass {
 
         @Override
         public void setAlpha(int alpha) {
+            if (this.alpha == alpha) return;
             this.alpha = alpha;
             invalidateSelf();
         }
 
         @Override
         public void setColorFilter(ColorFilter cf) {
-            this.colorFilter = cf;
+            if (colorFilter == cf) return;
+            colorFilter = cf;
             invalidateSelf();
         }
 

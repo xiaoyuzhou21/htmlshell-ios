@@ -72,6 +72,26 @@ final class SuspendedStore {
     private final File metaFile;
     private final File snapshotDir;
     final List<Entry> entries = new ArrayList<>();
+    /** (profileId + '\0' + url) -> entry index: upsert/has/newest
+     *  were linear scans; the list stays the ordered source of
+     *  truth (newest first), the index only accelerates lookup
+     *  and is rebuilt whenever entries are bulk-removed. */
+    private final java.util.Map<String, Entry> byKey =
+            new java.util.HashMap<>();
+    private byte[] lastSavedBytes;
+
+    private static String keyOf(String profileId, String url) {
+        return profileId + "\0" + url;
+    }
+
+    private void rebuildIndex() {
+        byKey.clear();
+        for (Entry e : entries) {
+            if (e.profileId != null && e.url != null) {
+                byKey.put(keyOf(e.profileId, e.url), e);
+            }
+        }
+    }
 
     SuspendedStore(Context ctx) {
         metaFile = new File(ctx.getFilesDir(), "suspended.json");
@@ -105,10 +125,10 @@ final class SuspendedStore {
     }
 
     synchronized boolean hasForProfile(String profileId) {
-        for (Entry e : entries) {
-            if (e.profileId != null && e.profileId.equals(profileId)) {
-                return true;
-            }
+        if (profileId == null) return false;
+        String prefix = profileId + "\0";
+        for (String k : byKey.keySet()) {
+            if (k.startsWith(prefix)) return true;
         }
         return false;
     }
@@ -129,14 +149,8 @@ final class SuspendedStore {
      */
     synchronized Entry upsert(String profileId, String url, String title,
                               long now) {
-        Entry found = null;
-        for (Entry e : entries) {
-            if (e.profileId != null && e.profileId.equals(profileId)
-                    && e.url != null && e.url.equals(url)) {
-                found = e;
-                break;
-            }
-        }
+        Entry found = profileId == null || url == null ? null
+                : byKey.get(keyOf(profileId, url));
         if (found == null) {
             found = new Entry(UUID.randomUUID().toString()
                     .replace("-", ""), profileId, url,
@@ -147,6 +161,9 @@ final class SuspendedStore {
             found.suspendedAt = now;
         }
         entries.add(0, found);
+        if (found.profileId != null && found.url != null) {
+            byKey.put(keyOf(found.profileId, found.url), found);
+        }
         evictOverflow();
         save();
         return found;
@@ -165,6 +182,7 @@ final class SuspendedStore {
     /** Remove one entry and its snapshot. Returns true if it existed. */
     synchronized boolean remove(Entry e) {
         if (e == null || !entries.remove(e)) return false;
+        rebuildIndex();
         deleteSnapshotFile(e.snapshot);
         save();
         return true;
@@ -182,7 +200,10 @@ final class SuspendedStore {
                 removed++;
             }
         }
-        if (removed > 0) save();
+        if (removed > 0) {
+            rebuildIndex();
+            save();
+        }
         return removed;
     }
 
@@ -197,12 +218,19 @@ final class SuspendedStore {
                 changed = true;
             }
         }
-        if (changed) save();
+        if (changed) {
+            rebuildIndex();
+            save();
+        }
     }
 
     private void evictOverflow() {
         while (entries.size() > MAX_ENTRIES) {
             Entry evicted = entries.remove(entries.size() - 1);
+            if (evicted.profileId != null && evicted.url != null) {
+                byKey.remove(keyOf(evicted.profileId, evicted.url),
+                        evicted);
+            }
             deleteSnapshotFile(evicted.snapshot);
         }
     }
@@ -286,10 +314,12 @@ final class SuspendedStore {
                     // Skip a broken entry, keep the rest of the list.
                 }
             }
+            rebuildIndex();
         } catch (Throwable ignored) {
             // A corrupt suspended.json must never block startup; the
             // boolean markers + last-URL records still restore pages.
             entries.clear();
+            byKey.clear();
         }
     }
 
@@ -306,8 +336,15 @@ final class SuspendedStore {
                 if (e.snapshot != null) o.put("snapshot", e.snapshot);
                 arr.put(o);
             }
-            Profiles.writeAtomically(metaFile,
-                    arr.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] bytes = arr.toString()
+                    .getBytes(StandardCharsets.UTF_8);
+            if (java.util.Arrays.equals(bytes, lastSavedBytes)
+                    && metaFile.isFile()) {
+                return; // unchanged: skip the fsync'd rewrite
+            }
+            if (Profiles.writeAtomically(metaFile, bytes)) {
+                lastSavedBytes = bytes;
+            }
         } catch (Exception ignored) {
             // Best-effort: previews are a convenience layer, never a
             // reason to crash or lose the underlying page/data.

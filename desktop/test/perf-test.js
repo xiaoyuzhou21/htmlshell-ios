@@ -240,10 +240,10 @@ ok('PWA：三档持久化、脚本懒加载、增量列表、SW 预缓存 perf-c
   const sw = read('../../docs/pwa/sw.js');
   assert.ok(sw.includes("'./perf-core.js'"));
 });
-ok('package.json 打包清单含 perf-core 且版本号为桌面 1.10.0', () => {
+ok('package.json 打包清单含 perf-core 且版本号为桌面 1.11.0', () => {
   const pkg = JSON.parse(read('../package.json'));
   assert.ok(pkg.build.files.includes('perf-core.js'));
-  assert.strictEqual(pkg.version, '1.10.0');
+  assert.strictEqual(pkg.version, '1.11.0');
 });
 
 console.log('\nperf-test: ' + passed + ' passed');

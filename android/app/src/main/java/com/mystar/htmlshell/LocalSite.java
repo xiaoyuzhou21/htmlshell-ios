@@ -17,9 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -52,41 +50,85 @@ public class LocalSite {
     private final File wwwDir;
     private final String entry;
     private volatile String rootCanon;
-    /** 1.8.2: resolved path -> file cache. resolve() used to run
+    /** Resolved path -> file cache. resolve() used to run
      *  getCanonicalPath() (filesystem round-trip) on EVERY request,
      *  including every image/script of a page load. A re-import or
      *  profile switch builds a fresh LocalSite, so cached entries
      *  cannot go stale across sites; existence is still rechecked
-     *  by the caller (isFile) on each serve. True access-order LRU
-     *  (was cleared wholesale at the cap, which made the request
-     *  after every clear pay full canonicalisation for the whole
-     *  working set again); the cap follows the perf mode via
-     *  setPathCacheMax. Synchronized because access order mutates
-     *  on get and resolve() runs on WebView intercept threads. */
-    private volatile int pathCacheMax =
-            PerfPolicy.localSitePathCacheMax();
-    private final Map<String, File> pathCache =
-            Collections.synchronizedMap(
-                    new LinkedHashMap<String, File>(64, 0.75f, true) {
-                        @Override
-                        protected boolean removeEldestEntry(
-                                Map.Entry<String, File> eldest) {
-                            return size() > pathCacheMax;
-                        }
-                    });
+     *  by the caller (isFile) on each serve. KernelCache replaces
+     *  the synchronized access-order LinkedHashMap: intercept
+     *  threads no longer serialise on one lock per subresource,
+     *  and eviction is approximate-LRU under an entry cap that
+     *  follows the perf mode. */
+    private final KernelCache<String, File> pathCache =
+            new KernelCache<>(PerfPolicy.localSitePathCacheMax(),
+                    Long.MAX_VALUE / 4, f -> 1L);
 
-    /** Perf-mode cap for the resolved-path LRU; trims immediately
-     *  when shrinking so eco/severe-heat actually releases memory. */
-    void setPathCacheMax(int max) {
-        pathCacheMax = Math.max(16, max);
-        synchronized (pathCache) {
-            java.util.Iterator<String> it =
-                    pathCache.keySet().iterator();
-            while (pathCache.size() > pathCacheMax && it.hasNext()) {
-                it.next();
-                it.remove();
-            }
+    /** One cached small-asset body, revalidated by length+mtime
+     *  on every serve so a changed file is never served stale. */
+    private static final class CachedBody {
+        final byte[] bytes;
+        final long length;
+        final long modified;
+        final String encoding;
+
+        CachedBody(byte[] bytes, long length, long modified,
+                   String encoding) {
+            this.bytes = bytes;
+            this.length = length;
+            this.modified = modified;
+            this.encoding = encoding;
         }
+    }
+
+    /** Small static assets (js/css/img/font of a page load) served
+     *  from RAM on repeat loads: one length+mtime stat pair
+     *  instead of open+read+close per subresource. Byte-budgeted
+     *  by perf mode; files above the per-file cap stream from
+     *  disk exactly as before (Range/media included). Concurrent
+     *  duplicate loads of the same asset are benign (last put
+     *  wins, both validated against the same length+mtime). */
+    private final KernelCache<String, CachedBody> bodyCache =
+            new KernelCache<>(512,
+                    PerfPolicy.localSiteByteCacheBytes(
+                            PerfPolicy.MODE_BALANCED),
+                    b -> b.bytes.length);
+    private volatile long bodyCacheMaxFile =
+            PerfPolicy.localSiteByteCacheMaxFileBytes(
+                    PerfPolicy.MODE_BALANCED);
+
+    /** Perf-mode caps; trims immediately when shrinking so
+     *  eco/severe-heat actually releases memory. */
+    void setPathCacheMax(int max) {
+        pathCache.setBudgets(Math.max(16, max), Long.MAX_VALUE / 4);
+    }
+
+    /** Push the whole perf-mode cache budget set at once. */
+    void setCacheBudgets(int effective) {
+        pathCache.setBudgets(
+                PerfPolicy.localSitePathCacheMax(effective),
+                Long.MAX_VALUE / 4);
+        bodyCache.setBudgets(512,
+                PerfPolicy.localSiteByteCacheBytes(effective));
+        bodyCacheMaxFile =
+                PerfPolicy.localSiteByteCacheMaxFileBytes(effective);
+    }
+
+    /** Graded memory shed (onTrimMemory): keep a fraction of
+     *  both caches, coldest first. Path entries are cheap to
+     *  rebuild; bodies are the memory that matters. */
+    void trimCaches(double keepFraction) {
+        pathCache.trimToFraction(keepFraction);
+        bodyCache.trimToFraction(keepFraction);
+    }
+
+    /** Cache counters for the self-check log / measurability. */
+    String cacheStats() {
+        return "path " + pathCache.hits() + "/" + pathCache.misses()
+                + " body " + bodyCache.hits() + "/"
+                + bodyCache.misses() + " " + bodyCache.bytes()
+                + "B evict " + (pathCache.evictions()
+                + bodyCache.evictions());
     }
 
     public LocalSite(File wwwDir, String entry) {
@@ -122,10 +164,13 @@ public class LocalSite {
         try {
             Map<String, String> reqHeaders =
                     request.getRequestHeaders();
-            String requestOrigin = header(reqHeaders, "Origin");
+            // Single-pass header extraction: the old header()
+            // helper rescanned the whole map case-insensitively
+            // for each of ~6 names on every subresource request.
+            Headers hdrs = Headers.of(reqHeaders);
+            String requestOrigin = hdrs.origin;
             if (BridgeGuard.crossSiteBlocked(requestOrigin,
-                    header(reqHeaders, "Sec-Fetch-Site"),
-                    header(reqHeaders, "Sec-Fetch-Dest"))) {
+                    hdrs.secFetchSite, hdrs.secFetchDest)) {
                 return text(403, "Forbidden", "403");
             }
             String path = Uri.decode(request.getUrl().getPath());
@@ -154,8 +199,7 @@ public class LocalSite {
                 // SPA fallback: navigation requests only (Accept
                 // html), never /api/ or asset-like paths.
                 String last = path.substring(path.lastIndexOf('/') + 1);
-                String accept = header(request.getRequestHeaders(),
-                        "Accept");
+                String accept = hdrs.accept;
                 boolean nav = accept != null
                         && accept.contains("text/html");
                 if (nav && !path.startsWith("/api/")
@@ -188,7 +232,7 @@ public class LocalSite {
                         "No Content", headers,
                         new ByteArrayInputStream(new byte[0]));
             }
-            return fileResponse(file, reqHeaders);
+            return fileResponse(file, hdrs);
         } catch (Throwable e) {
             return text(500, "Error", "500");
         }
@@ -199,7 +243,6 @@ public class LocalSite {
         if (cached != null) return cached;
         File resolved = resolveUncached(path);
         if (resolved != null) {
-            // LRU eviction happens inside the map (removeEldestEntry).
             pathCache.put(path, resolved);
         }
         return resolved;
@@ -265,8 +308,59 @@ public class LocalSite {
         return f;
     }
 
-    private WebResourceResponse fileResponse(File file,
-                                             Map<String, String> reqHeaders)
+    /** The request headers this server actually reads, extracted
+     *  in one pass over the (small) header map. */
+    private static final class Headers {
+        String origin;
+        String secFetchSite;
+        String secFetchDest;
+        String accept;
+        String range;
+        String ifNoneMatch;
+
+        static Headers of(Map<String, String> map) {
+            Headers h = new Headers();
+            if (map == null) return h;
+            for (Map.Entry<String, String> e : map.entrySet()) {
+                String k = e.getKey();
+                if (k == null) continue;
+                // Length-first dispatch: most header names are
+                // rejected by length alone, no string compare.
+                switch (k.length()) {
+                    case 5:
+                        if (k.equalsIgnoreCase("Range")) {
+                            h.range = e.getValue();
+                        }
+                        break;
+                    case 6:
+                        if (k.equalsIgnoreCase("Origin")) {
+                            h.origin = e.getValue();
+                        } else if (k.equalsIgnoreCase("Accept")) {
+                            h.accept = e.getValue();
+                        }
+                        break;
+                    case 13:
+                        if (k.equalsIgnoreCase("If-None-Match")) {
+                            h.ifNoneMatch = e.getValue();
+                        } else if (k.equalsIgnoreCase(
+                                "Sec-Fetch-Dest")) {
+                            h.secFetchDest = e.getValue();
+                        }
+                        break;
+                    case 14:
+                        if (k.equalsIgnoreCase("Sec-Fetch-Site")) {
+                            h.secFetchSite = e.getValue();
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
+            return h;
+        }
+    }
+
+    private WebResourceResponse fileResponse(File file, Headers req)
             throws IOException {
         String mime = mimeOf(file.getName());
         long len = file.length();
@@ -283,8 +377,8 @@ public class LocalSite {
         // Profile files belong to the local origin only: reflect
         // CORS for that origin alone (never "*"), and tell the
         // browser to refuse no-cors embedding from other sites.
-        String allowOrigin = BridgeGuard.corsAllowOrigin(
-                header(reqHeaders, "Origin"));
+        String allowOrigin =
+                BridgeGuard.corsAllowOrigin(req.origin);
         if (allowOrigin != null) {
             headers.put("Access-Control-Allow-Origin", allowOrigin);
             headers.put("Vary", "Origin");
@@ -301,9 +395,9 @@ public class LocalSite {
             headers.put("X-Frame-Options", "SAMEORIGIN");
         }
 
-        String range = header(reqHeaders, "Range");
+        String range = req.range;
         if (range == null) {
-            String ifNoneMatch = header(reqHeaders, "If-None-Match");
+            String ifNoneMatch = req.ifNoneMatch;
             if (ifNoneMatch != null && ifNoneMatch.contains(etag)) {
                 return new WebResourceResponse(mime, null, 304,
                         "Not Modified", headers,
@@ -317,44 +411,51 @@ public class LocalSite {
                 || mime.contains("javascript") || mime.contains("json")
                 ? "UTF-8" : null;
 
+        // Small-asset body cache: revalidate length+mtime (already
+        // statted above for the ETag) and serve from RAM. The 304
+        // path above already returned for unchanged validators;
+        // this covers the full-body repeat load (cache cleared,
+        // hard reload, second profile view of the same site).
+        String cacheKey = file.getPath();
+        CachedBody cached = len <= bodyCacheMaxFile
+                ? bodyCache.get(cacheKey) : null;
+        if (cached != null && cached.length == len
+                && cached.modified == modified) {
+            if (range != null && range.startsWith("bytes=")) {
+                return rangeResponse(mime, cached.encoding, headers,
+                        len, range,
+                        new ByteArrayInputStream(cached.bytes));
+            }
+            headers.put("Content-Length", String.valueOf(len));
+            return new WebResourceResponse(mime, cached.encoding,
+                    200, "OK", headers,
+                    new ByteArrayInputStream(cached.bytes));
+        }
+        if (cached != null) {
+            // Changed on disk: never serve the stale body.
+            bodyCache.remove(cacheKey);
+        }
         if (range != null && range.startsWith("bytes=")) {
-            long start = 0, end = len - 1;
-            try {
-                String spec = range.substring(6).split(",")[0].trim();
-                int dash = spec.indexOf('-');
-                if (dash > 0) start = Long.parseLong(spec.substring(0, dash));
-                if (dash >= 0 && dash < spec.length() - 1) {
-                    end = Math.min(Long.parseLong(spec.substring(dash + 1)), len - 1);
-                }
-                if (dash == 0) { // suffix range
-                    long suffix = Long.parseLong(spec.substring(1));
-                    start = Math.max(0, len - suffix);
-                }
-            } catch (NumberFormatException ignored) {
-                start = 0;
-                end = len - 1;
-            }
-            if (start > end || start >= len) {
-                headers.put("Content-Range", "bytes */" + len);
-                return new WebResourceResponse(mime, encoding, 416,
-                        "Range Not Satisfiable", headers,
-                        new ByteArrayInputStream(new byte[0]));
-            }
-            long count = end - start + 1;
-            headers.put("Content-Range", "bytes " + start + "-" + end + "/" + len);
-            headers.put("Content-Length", String.valueOf(count));
-            FileInputStream in = new FileInputStream(file);
-            // Seek instead of read-and-discard for media ranges.
-            try {
-                in.getChannel().position(start);
-            } catch (IOException e) {
-                skipFully(in, start);
-            }
-            return new WebResourceResponse(mime, encoding, 206, "Partial Content",
-                    headers, new LimitedInputStream(
-                            new BufferedInputStream(in, 64 * 1024), count));
+            return rangeResponse(mime, encoding, headers, len, range,
+                    null, file);
         }
         headers.put("Content-Length", String.valueOf(len));
+        if (len <= bodyCacheMaxFile) {
+            // Read once into RAM, cache, and serve the same bytes:
+            // the next load of this asset skips the file entirely.
+            byte[] bytes = readFully(file, (int) len);
+            if (bytes != null) {
+                String enc = sniffCharset && bytes.length > 0
+                        ? sniffCharset(bytes,
+                                Math.min(bytes.length, 8192))
+                        : encoding;
+                bodyCache.put(cacheKey,
+                        new CachedBody(bytes, len, modified, enc));
+                return new WebResourceResponse(mime, enc, 200, "OK",
+                        headers, new ByteArrayInputStream(bytes));
+            }
+            // Short read / IO error: fall through to streaming.
+        }
         InputStream body = new BufferedInputStream(
                 new FileInputStream(file), 64 * 1024);
         if (sniffCharset && len > 0) {
@@ -375,16 +476,78 @@ public class LocalSite {
         return new WebResourceResponse(mime, encoding, 200, "OK", headers, body);
     }
 
-    private static String header(Map<String, String> headers, String name) {
-        if (headers == null) return null;
-        String v = headers.get(name);
-        if (v != null) return v;
-        for (Map.Entry<String, String> e : headers.entrySet()) {
-            if (e.getKey() != null && e.getKey().equalsIgnoreCase(name)) {
-                return e.getValue();
+    /** Range response over either a cached body stream or the
+     *  file itself (seek, not read-and-discard, for media). */
+    private WebResourceResponse rangeResponse(
+            String mime, String encoding,
+            Map<String, String> headers, long len, String range,
+            InputStream cachedStream) throws IOException {
+        return rangeResponse(mime, encoding, headers, len, range,
+                cachedStream, null);
+    }
+
+    private WebResourceResponse rangeResponse(
+            String mime, String encoding,
+            Map<String, String> headers, long len, String range,
+            InputStream cachedStream, File file) throws IOException {
+        long start = 0, end = len - 1;
+        try {
+            String spec = range.substring(6).split(",")[0].trim();
+            int dash = spec.indexOf('-');
+            if (dash > 0) start = Long.parseLong(spec.substring(0, dash));
+            if (dash >= 0 && dash < spec.length() - 1) {
+                end = Math.min(Long.parseLong(spec.substring(dash + 1)), len - 1);
             }
+            if (dash == 0) { // suffix range
+                long suffix = Long.parseLong(spec.substring(1));
+                start = Math.max(0, len - suffix);
+            }
+        } catch (NumberFormatException ignored) {
+            start = 0;
+            end = len - 1;
         }
-        return null;
+        if (start > end || start >= len) {
+            headers.put("Content-Range", "bytes */" + len);
+            return new WebResourceResponse(mime, encoding, 416,
+                    "Range Not Satisfiable", headers,
+                    new ByteArrayInputStream(new byte[0]));
+        }
+        long count = end - start + 1;
+        headers.put("Content-Range",
+                "bytes " + start + "-" + end + "/" + len);
+        headers.put("Content-Length", String.valueOf(count));
+        InputStream in = cachedStream;
+        if (in == null) {
+            FileInputStream fin = new FileInputStream(file);
+            try {
+                fin.getChannel().position(start);
+            } catch (IOException e) {
+                skipFully(fin, start);
+            }
+            in = new BufferedInputStream(fin, 64 * 1024);
+        } else if (start > 0) {
+            skipFully(in, start);
+        }
+        return new WebResourceResponse(mime, encoding, 206,
+                "Partial Content", headers,
+                new LimitedInputStream(in, count));
+    }
+
+    /** Exact-length read for the body cache; null on any short
+     *  read or IO error (caller falls back to streaming). */
+    private static byte[] readFully(File file, int len) {
+        byte[] bytes = new byte[len];
+        try (FileInputStream in = new FileInputStream(file)) {
+            int read = 0;
+            while (read < len) {
+                int n = in.read(bytes, read, len - read);
+                if (n < 0) return null;
+                read += n;
+            }
+            return bytes;
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     /** Strong validator from size + mtime (pure, unit-tested). */
@@ -437,6 +600,12 @@ public class LocalSite {
                 || ((head[0] & 0xFF) == 0xFE && (head[1] & 0xFF) == 0xFF))) {
             return "UTF-16";
         }
+        // Most heads declare no charset: a byte scan for the
+        // literal avoids allocating an 8KB ISO-8859-1 string and
+        // running the regex on every HTML/text serve.
+        if (!containsAsciiIgnoreCase(head, length, "charset")) {
+            return isValidUtf8(head, length) ? "UTF-8" : "GB18030";
+        }
         String ascii = new String(head, 0, length,
                 StandardCharsets.ISO_8859_1);
         Matcher m = META_CHARSET.matcher(ascii);
@@ -445,6 +614,27 @@ public class LocalSite {
             if (declared != null) return declared;
         }
         return isValidUtf8(head, length) ? "UTF-8" : "GB18030";
+    }
+
+    private static boolean containsAsciiIgnoreCase(
+            byte[] hay, int length, String needle) {
+        int n = needle.length();
+        for (int i = 0; i + n <= length; i++) {
+            int first = hay[i] & 0xFF;
+            if (first >= 'A' && first <= 'Z') first += 'a' - 'A';
+            if (first != needle.charAt(0)) continue;
+            boolean match = true;
+            for (int j = 1; j < n; j++) {
+                int c = hay[i + j] & 0xFF;
+                if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+                if (c != needle.charAt(j)) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return true;
+        }
+        return false;
     }
 
     static String normalizeCharset(String name) {
@@ -491,6 +681,16 @@ public class LocalSite {
      *  rest of the file continues it). Pure, unit-tested. */
     static boolean isValidUtf8(byte[] b, int length) {
         int i = 0;
+        // ASCII fast skip, unrolled: most heads are pure ASCII
+        // markup, and the per-byte branch loop dominated sniffing.
+        while (i + 8 <= length) {
+            if (((b[i] | b[i + 1] | b[i + 2] | b[i + 3]
+                    | b[i + 4] | b[i + 5] | b[i + 6] | b[i + 7])
+                    & 0x80) != 0) {
+                break;
+            }
+            i += 8;
+        }
         while (i < length) {
             int c = b[i] & 0xFF;
             if (c < 0x80) {
@@ -551,9 +751,11 @@ public class LocalSite {
     }
 
     static String mimeOf(String name) {
-        String n = name.toLowerCase(Locale.ROOT);
-        int dot = n.lastIndexOf('.');
-        String ext = dot >= 0 ? n.substring(dot + 1) : "";
+        // Lower-case only the extension, not the whole file name.
+        int dot = name.lastIndexOf('.');
+        String ext = dot >= 0
+                ? PermissionCore.lowerIfNeeded(name.substring(dot + 1))
+                : "";
         switch (ext) {
             case "html": case "htm": return "text/html";
             case "xhtml": return "application/xhtml+xml";

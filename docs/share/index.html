@@ -74,7 +74,6 @@ background:rgba(7,26,48,.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:
 <div id="viewerBar"><button id="viewerClose" type="button" class="ghost">关闭试玩</button><button id="viewerInstall" type="button">装进星坞，保存进度</button></div>
 <p class="note"><a href="https://github.com/xiaoyuzhou21/htmlshell-ios">GitHub</a> · PolyForm Noncommercial · <span id="footNote">中文默认，中英双语</span></p>
 </div>
-<script src="../stardock-play.js"></script>
 <script>
 'use strict';
 /* 分享落地页：?id=<精选id> 或 ?name=&author=&desc=[&url=<https直链>]
@@ -276,6 +275,15 @@ async function render() {
   if (apps3) renderPicks(apps3);
   else $('itemNote').textContent = t('loadFail');
 }
+var playLoad=null;
+function ensurePlay(){
+  if(window.StarDockPlay)return Promise.resolve();
+  if(!playLoad)playLoad=new Promise(function(res,rej){
+    var el=document.createElement('script');el.src='../stardock-play.js';
+    el.onload=function(){res();};el.onerror=function(){playLoad=null;rej(new Error('play'));};
+    document.head.appendChild(el);});
+  return playLoad;
+}
 var playTarget = null; /* {urls:[], kind:'package'|'html'} */
 var autoPlayed = false;
 var currentPrepared = null;
@@ -288,6 +296,7 @@ $('playBtn').onclick = async function () {
   $('playBtn').disabled = true;
   $('playStatus').textContent = t('playing');
   try {
+    await ensurePlay();
     var prepared = await StarDockPlay.preparePlay(playTarget.urls, playTarget.kind);
     StarDockPlay.revoke(currentPrepared); currentPrepared = prepared;
     var frame = $('playFrame');
@@ -307,7 +316,7 @@ $('viewerClose').onclick = function () {
   $('viewer').style.display = 'none';
   $('viewerBar').style.display = 'none';
   $('playFrame').srcdoc = '';
-  StarDockPlay.revoke(currentPrepared); currentPrepared = null;
+  if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared); currentPrepared = null;
 };
 /* 深链导入：装了星坞直接进 App 确认导入；没装则页面不跳走，
  * 1.8 秒后仍可见就滚到安装卡并提示，不让用户对着没反应发愣。 */

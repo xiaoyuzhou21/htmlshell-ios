@@ -12,7 +12,7 @@ fails=[]
 def check(cond,msg):
     print(('OK   ' if cond else 'FAIL ')+msg)
     if not cond: fails.append(msg)
-check(info['CFBundleShortVersionString']=='3.18.0' and info['CFBundleVersion']=="3180",'version 3.18.0 (3180)')
+check(info['CFBundleShortVersionString']=='3.19.0' and info['CFBundleVersion']=="3190",'version 3.19.0 (3190)')
 check(info['CFBundleIdentifier']=='com.mystar.htmlshell','Bundle ID unchanged')
 for token,msg in [
  ('takeSnapshotWithConfiguration','suspended snapshot via takeSnapshot'),

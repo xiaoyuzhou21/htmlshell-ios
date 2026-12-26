@@ -57,17 +57,29 @@ global.CustomEvent = class {
 let sendResult = true;
 let sendError = '';
 const sent = [];
+// Bridge methods are token-first (per-navigation capability token
+// lives in the injected closure as __sdTok); the harness provides
+// it and asserts every call presents it.
+global.__sdTok = 'test-token';
 const bridgeObj = {
-  lanSend(data, to) { sent.push([data, to]); return sendResult; },
-  lanSendError() { return sendError; },
-  lanState() {
+  lanSend(tok, data, to) {
+    if (tok !== 'test-token') throw new Error('lanSend token');
+    sent.push([data, to]); return sendResult;
+  },
+  lanSendError(tok) {
+    if (tok !== 'test-token') throw new Error('lanSendError token');
+    return sendError;
+  },
+  lanState(tok) {
+    if (tok !== 'test-token') throw new Error('lanState token');
     return JSON.stringify({
       connected: true, role: 'peer', room: 'r', selfId: 'me',
       peerCount: 2, state: 'connected', id: 'me', name: 'Me',
       isHost: false, peers: 2, v: 1,
     });
   },
-  lanPeers() {
+  lanPeers(tok) {
+    if (tok !== 'test-token') throw new Error('lanPeers token');
     return JSON.stringify([
       { id: 'host1', name: 'Host', host: true, self: false, away: false },
       { id: 'me', name: 'Me', host: false, self: true, away: false },

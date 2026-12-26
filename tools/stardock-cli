@@ -31,7 +31,9 @@ MCP 客户端）完成，本工具负责推断、检查、打包、预览与分�
 退出码: 0 通过；1 有错误级问题或操作失败；2 --strict 时有警告。
 """
 import argparse
+import bisect
 import hashlib
+import itertools
 import html as html_mod
 import json
 import os
@@ -114,6 +116,9 @@ class Project:
         self.unsafe = []
         self.symlinks = []
         self._scan_budget = MAX_SCAN_TOTAL
+        # 扫描结果缓存: check/pack 流程会反复要 refs/inferred/compat，
+        # 同一 Project 内容不变，算一次复用（返回值按只读对待）。
+        self._cache = {}
 
     @property
     def paths(self):
@@ -233,42 +238,95 @@ INFER_RULES = [
 ]
 
 
+# 与 INFER_RULES 同序的字面量预筛 hint（模式命中的必要子串）
+_INFER_HINTS = [
+    ("StarDockLAN",), ("localStorage", "sessionStorage"), ("indexedDB",),
+    ("cookie",), ("caches",), ("getDirectory",),
+    ("fetch",), ("XMLHttpRequest",), ("WebSocket",), ("EventSource",),
+    ("sendBeacon",), ("geolocation",), ("clipboard", "execCommand"),
+    ("MediaRecorder", "SpeechRecognition"), ("Notification",),
+    ("showSaveFilePicker",), ("download",),
+]
+assert len(_INFER_HINTS) == len(INFER_RULES)
+_INFER_COMPILED = [(perm, re.compile(pat), label, hints)
+                   for (perm, pat, label), hints
+                   in zip(INFER_RULES, _INFER_HINTS)]
+_GETUSERMEDIA_RE = re.compile(r"getUserMedia\s*\(")
+_CREATE_OBJECT_URL_RE = re.compile(r"\.download\s*=")
+
+
 def _line_of(text, pos):
     return text.count("\n", 0, pos) + 1
 
 
+class _LineTracker:
+    """换行偏移表 + 二分查行号: 建表 O(全文) 一遍，之后每次
+    O(log 行数)，代替每命中一次 _line_of 从头数换行。"""
+
+    def __init__(self, text):
+        self._newlines = [m.start() for m in re.finditer("\n", text)]
+
+    def line_at(self, pos):
+        return bisect.bisect_left(self._newlines, pos) + 1
+
+
+def _hinted(text, hints):
+    """字面量预筛: hints 为任一命中才可能匹配的必要子串（小写比对
+    由调用方传 lower 文本）。正则全扫前先用 str.__contains__ 挡掉
+    绝大多数不相关文件，语义不变（hint 是模式的必要条件）。"""
+    return any(h in text for h in hints)
+
+
+_ATTR_REF_RE = re.compile(
+    r"<(script|link|img|iframe|video|audio|source|embed|form|a)\b[^>]*?"
+    r"\b(?:src|href|action|poster)\s*=\s*([\"'])(.*?)\2",
+    re.IGNORECASE | re.DOTALL)
+_CSS_REF_RE = re.compile(
+    r"url\(\s*([\"']?)([^\"')]+)\1\s*\)|@import\s+([\"'])(.*?)\3",
+    re.IGNORECASE)
+_STYLE_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.I | re.S)
+
+
 def extract_refs(proj):
-    """提取资源引用: [{file, line, url, tag}]。"""
+    """提取资源引用: [{file, line, url, tag}]（结果缓存在 proj 上）。"""
+    cached = proj._cache.get("refs")
+    if cached is not None:
+        return cached
     refs = []
-    attr_re = re.compile(
-        r"<(script|link|img|iframe|video|audio|source|embed|form|a)\b[^>]*?"
-        r"\b(?:src|href|action|poster)\s*=\s*([\"'])(.*?)\2",
-        re.IGNORECASE | re.DOTALL)
-    css_re = re.compile(r"url\(\s*([\"']?)([^\"')]+)\1\s*\)|@import\s+([\"'])(.*?)\3",
-                        re.IGNORECASE)
     for path, text in proj.texts.items():
+        tracker = _LineTracker(text)
         if path.lower().endswith((".html", ".htm")):
-            for m in attr_re.finditer(text):
-                refs.append({"file": path, "line": _line_of(text, m.start()),
-                             "url": m.group(3).strip(), "tag": m.group(1).lower()})
+            for m in _ATTR_REF_RE.finditer(text):
+                refs.append({"file": path, "line": tracker.line_at(m.start()),
+                             "url": m.group(3).strip(),
+                             "tag": m.group(1).lower()})
         css_chunks = []
         if path.lower().endswith(".css"):
             css_chunks = [(0, text)]
         elif path.lower().endswith((".html", ".htm")):
-            css_chunks = [(m.start(1), m.group(1)) for m in re.finditer(
-                r"<style\b[^>]*>(.*?)</style>", text, re.I | re.S)]
+            css_chunks = [(m.start(1), m.group(1))
+                          for m in _STYLE_RE.finditer(text)]
         for offset, chunk in css_chunks:
-            for m in css_re.finditer(chunk):
+            for m in _CSS_REF_RE.finditer(chunk):
                 url = (m.group(2) or m.group(4) or "").strip()
                 if url:
                     refs.append({"file": path,
-                                 "line": _line_of(text, offset + m.start()),
+                                 "line": tracker.line_at(offset + m.start()),
                                  "url": url, "tag": "css"})
+    proj._cache["refs"] = refs
     return refs
 
 
 def infer_permissions(proj):
-    """返回 {permission: [evidence...]}，evidence 含 file/line/rule。"""
+    """返回 {permission: [evidence...]}，evidence 含 file/line/rule。
+
+    结果缓存在 proj 上（check/build_manifest/pack 反复调用）。
+    每权限证据封顶 20 条：封顶后立即停扫该规则——后续命中本来
+    就被丢弃，停扫不改变结果，只省时间。
+    """
+    cached = proj._cache.get("inferred")
+    if cached is not None:
+        return cached
     found = {}
 
     def add(perm, file, line, rule):
@@ -277,38 +335,57 @@ def infer_permissions(proj):
         if item not in ev and len(ev) < 20:
             ev.append(item)
 
+    def full(perm):
+        return len(found.get(perm, ())) >= 20
+
     for path, text in proj.texts.items():
         if os.path.splitext(path)[1].lower() not in CODE_EXTS:
             continue
-        for perm, pattern, label in INFER_RULES:
-            for m in re.finditer(pattern, text):
-                add(perm, path, _line_of(text, m.start()), label)
+        tracker = _LineTracker(text)
+        for perm, pattern, label, hints in _INFER_COMPILED:
+            if full(perm) or not _hinted(text, hints):
+                continue
+            for m in pattern.finditer(text):
+                add(perm, path, tracker.line_at(m.start()), label)
+                if full(perm):
+                    break
         # getUserMedia 按约束区分相机/麦克风，无法区分时两者都报
-        for m in re.finditer(r"getUserMedia\s*\(", text):
-            window = text[m.start():m.start() + 300]
-            line = _line_of(text, m.start())
-            has_video = bool(re.search(r"\bvideo\s*[:=]", window))
-            has_audio = bool(re.search(r"\baudio\s*[:=]", window))
-            if has_video or not has_audio:
-                add("camera", path, line,
-                    "getUserMedia(video)" if has_video else "getUserMedia（约束不明，保守报相机）")
-            if has_audio or not has_video:
-                add("microphone", path, line,
-                    "getUserMedia(audio)" if has_audio else "getUserMedia（约束不明，保守报麦克风）")
+        if "getUserMedia" in text and not (full("camera")
+                                           and full("microphone")):
+            for m in _GETUSERMEDIA_RE.finditer(text):
+                window = text[m.start():m.start() + 300]
+                line = tracker.line_at(m.start())
+                has_video = bool(re.search(r"\bvideo\s*[:=]", window))
+                has_audio = bool(re.search(r"\baudio\s*[:=]", window))
+                if has_video or not has_audio:
+                    add("camera", path, line,
+                        "getUserMedia(video)" if has_video
+                        else "getUserMedia（约束不明，保守报相机）")
+                if has_audio or not has_video:
+                    add("microphone", path, line,
+                        "getUserMedia(audio)" if has_audio
+                        else "getUserMedia（约束不明，保守报麦克风）")
+                if full("camera") and full("microphone"):
+                    break
         # createObjectURL + download 属性组合才算下载
-        if "createObjectURL" in text and re.search(r"\.download\s*=", text):
-            m = re.search(r"\.download\s*=", text)
-            add("downloads", path, _line_of(text, m.start()),
-                "createObjectURL + a.download")
+        if not full("downloads") and "createObjectURL" in text:
+            m = _CREATE_OBJECT_URL_RE.search(text)
+            if m:
+                add("downloads", path, tracker.line_at(m.start()),
+                    "createObjectURL + a.download")
     # 外部子资源（非 <a> 导航）需要 network
     for ref in extract_refs(proj):
+        if full("network"):
+            break
         url = ref["url"]
         if ref["tag"] in ("a",):
             continue
         if re.match(r"(https?:)?//", url):
             add("network", ref["file"], ref["line"],
                 f"外部资源 <{ref['tag']}> {url[:80]}")
-    return {p: found[p] for p in PERMISSIONS if p in found}
+    result = {p: found[p] for p in PERMISSIONS if p in found}
+    proj._cache["inferred"] = result
+    return result
 
 
 # ---------------------------------------------------------------- 自动检查
@@ -335,6 +412,25 @@ SECURITY_RULES = [
 ]
 
 
+# 与 SECRET_RULES / SECURITY_RULES 同序的预筛 hint（小写，配 lower 文本）
+_SECRET_HINTS = [("private key",), ("sk-",), ("ghp_", "github_pat_"),
+                 ("akia",), ("api", "secret", "password", "passwd", "token")]
+_SECURITY_HINTS = [("eval",), ("function",), ("document.write",),
+                   ("innerhtml",), ("postmessage",), ("ws://",),
+                   ("http://",)]
+assert len(_SECRET_HINTS) == len(SECRET_RULES)
+assert len(_SECURITY_HINTS) == len(SECURITY_RULES)
+_SECRET_COMPILED = [(re.compile(pat), label, hints)
+                    for (pat, label), hints in zip(SECRET_RULES, _SECRET_HINTS)]
+_SECURITY_COMPILED = [(level, code, re.compile(pat), msg, hints)
+                      for (level, code, pat, msg), hints
+                      in zip(SECURITY_RULES, _SECURITY_HINTS)]
+_IFRAME_RE = re.compile(r"<iframe\b[^>]*>", re.I)
+_EXT_SCRIPT_RE = re.compile(r"<script\b[^>]*\bsrc\s*=\s*[\"']https://[^>]*>",
+                            re.I)
+_B64_BLOB_RE = re.compile(r"[A-Za-z0-9+/=]{5000,}")
+
+
 def _content_sha256(manifest, files):
     """provenance.packageSha256 规范算法（docs/stardock-package.md）。"""
     core = {k: v for k, v in manifest.items()
@@ -348,6 +444,47 @@ def _content_sha256(manifest, files):
         h.update(str(len(content)).encode("ascii")); h.update(b"\x00")
         h.update(content); h.update(b"\x00")
     return h.hexdigest()
+
+
+def _content_sha256_zip(z, manifest):
+    """_content_sha256 的流式版: 按规范顺序逐条目分块解压喂哈希，
+    内存与包大小解耦（同 pack-stardock --check 的单遍做法）。"""
+    core = {k: v for k, v in manifest.items()
+            if k not in ("provenance", "sha256", "signature")}
+    canon = json.dumps(core, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False).encode("utf-8")
+    h = hashlib.sha256()
+    entries = [i for i in z.infolist() if not i.is_dir()]
+    for info in sorted(entries, key=lambda i: i.filename.encode("utf-8")):
+        is_manifest = info.filename == "manifest.json"
+        content_len = len(canon) if is_manifest else info.file_size
+        h.update(info.filename.encode("utf-8")); h.update(b"\x00")
+        h.update(str(content_len).encode("ascii")); h.update(b"\x00")
+        if is_manifest:
+            h.update(canon)
+            with z.open(info) as f:  # 仍须读完验 CRC
+                while f.read(1024 * 1024):
+                    pass
+        else:
+            with z.open(info) as f:
+                while True:
+                    chunk = f.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+        h.update(b"\x00")
+    return h.hexdigest()
+
+
+def _all_code_text(proj):
+    """全部代码文本拼接（缓存在 proj 上，check 内多处复用）。"""
+    cached = proj._cache.get("all_text")
+    if cached is None:
+        cached = "\n".join(
+            t for pth, t in proj.texts.items()
+            if os.path.splitext(pth)[1].lower() in CODE_EXTS)
+        proj._cache["all_text"] = cached
+    return cached
 
 
 def check_project(proj, effective_manifest=None):
@@ -528,16 +665,14 @@ def check_project(proj, effective_manifest=None):
         elif "viewport-fit=cover" not in vp.group(0):
             add("warn", "compat-viewport-fit",
                 "viewport 未含 viewport-fit=cover，刘海/灵动岛区域留黑边", entry)
-        if "safe-area-inset" not in "".join(proj.texts.values()):
+        if "safe-area-inset" not in _all_code_text(proj):
             add("info", "compat-safe-area",
                 "未使用 safe-area-inset 安全区变量，固定顶/底栏可能被刘海遮挡", entry)
         if re.search(r"user-scalable\s*=\s*no|maximum-scale\s*=\s*1(\.0)?\b", entry_text):
             add("warn", "compat-zoom", "禁止缩放（user-scalable=no）损害可访问性", entry)
         if not re.search(r"<title>[^<]+</title>", entry_text, re.I):
             add("info", "compat-title", "入口缺 <title>，打包时无法自动取应用名", entry)
-    all_text = "\n".join(t for pth, t in proj.texts.items()
-                         if os.path.splitext(pth)[1].lower() in CODE_EXTS) \
-        if not encrypted else ""
+    all_text = _all_code_text(proj) if not encrypted else ""
     if re.search(r"(?<!\d)100vh\b", all_text):
         add("info", "compat-100vh",
             "使用 100vh：移动浏览器地址栏伸缩会跳动，建议 100dvh/100svh")
@@ -588,27 +723,36 @@ def check_project(proj, effective_manifest=None):
         for path, text in proj.texts.items():
             if os.path.splitext(path)[1].lower() not in CODE_EXTS:
                 continue
-            for pattern, label in SECRET_RULES:
-                m = re.search(pattern, text)
+            lower = text.lower()
+            tracker = _LineTracker(text)
+            for pattern, label, hints in _SECRET_COMPILED:
+                if not _hinted(lower, hints):
+                    continue
+                m = pattern.search(text)
                 if m:
                     add("error", "sec-secret",
                         f"疑似{label}硬编码在源码中（已脱敏不回显），"
-                        "分享前必须移除并轮换", path, _line_of(text, m.start()))
-            for level, code, pattern, msg in SECURITY_RULES:
-                for m in list(re.finditer(pattern, text))[:3]:
-                    add(level, code, msg, path, _line_of(text, m.start()))
-            for m in re.finditer(r"<iframe\b[^>]*>", text, re.I):
-                if "sandbox" not in m.group(0).lower():
-                    add("warn", "sec-iframe",
-                        "iframe 未设 sandbox，嵌入页权限过大",
-                        path, _line_of(text, m.start()))
-            for m in re.finditer(r"<script\b[^>]*\bsrc\s*=\s*[\"']https://[^>]*>",
-                                 text, re.I):
-                if "integrity" not in m.group(0).lower():
-                    add("info", "sec-sri",
-                        "外部脚本无 SRI integrity，CDN 被篡改即全站沦陷",
-                        path, _line_of(text, m.start()))
-            if re.search(r"[A-Za-z0-9+/=]{5000,}", text):
+                        "分享前必须移除并轮换", path,
+                        tracker.line_at(m.start()))
+            for level, code, pattern, msg, hints in _SECURITY_COMPILED:
+                if not _hinted(lower, hints):
+                    continue
+                # 只取前 3 处: islice 惰性迭代，不物化全部命中
+                for m in itertools.islice(pattern.finditer(text), 3):
+                    add(level, code, msg, path, tracker.line_at(m.start()))
+            if "<iframe" in lower:
+                for m in _IFRAME_RE.finditer(text):
+                    if "sandbox" not in m.group(0).lower():
+                        add("warn", "sec-iframe",
+                            "iframe 未设 sandbox，嵌入页权限过大",
+                            path, tracker.line_at(m.start()))
+            if "https://" in lower:
+                for m in _EXT_SCRIPT_RE.finditer(text):
+                    if "integrity" not in m.group(0).lower():
+                        add("info", "sec-sri",
+                            "外部脚本无 SRI integrity，CDN 被篡改即全站沦陷",
+                            path, tracker.line_at(m.start()))
+            if _B64_BLOB_RE.search(text):
                 add("info", "sec-obfuscated",
                     "存在超长 Base64 块（可能内嵌资源或混淆代码），请确认来源", path)
 
@@ -624,9 +768,7 @@ def check_project(proj, effective_manifest=None):
         if declared_hashes:
             try:
                 with zipfile.ZipFile(proj.source) as z:
-                    files = {i.filename: z.read(i) for i in z.infolist()
-                             if not i.is_dir()}
-                actual = _content_sha256(manifest, files)
+                    actual = _content_sha256_zip(z, manifest)
                 for label, value in declared_hashes:
                     if isinstance(value, str) and value.lower() != actual:
                         add("error", "provenance-hash",
@@ -798,7 +940,12 @@ def pack_project(source, out=None, name=None, author=None, description=None,
                     continue
                 dst = os.path.join(stage, *e["path"].split("/"))
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copyfile(src, dst)
+                try:
+                    # 硬链接零拷贝 staging（pack-stardock 只读 stage）；
+                    # 跨文件系统/不支持时回退拷贝
+                    os.link(src, dst)
+                except OSError:
+                    shutil.copyfile(src, dst)
         elif proj.kind == "html":
             shutil.copyfile(source, os.path.join(stage, "index.html"))
             manifest["entry"] = "index.html"
@@ -1443,19 +1590,41 @@ INCOMPATIBLE_APIS = [
 ]
 
 
+# 与 INCOMPATIBLE_APIS 同序的预筛 hint（模式命中的必要子串）
+_INCOMPAT_HINTS = [
+    ("FilePicker", "DirectoryPicker"), ("navigator.",), ("PaymentRequest",),
+    ("navigator.credentials",), ("serviceWorker",), ("SharedArrayBuffer",),
+    ("navigator.gpu",), ("SpeechRecognition",), ("window.open",),
+    ("beforeinstallprompt", "getInstalledRelatedApps"),
+    ("BroadcastChannel",), ("from", "require"), ("from", "import"),
+    ("text/babel",), ("RTCPeerConnection",), ("Notification",),
+]
+assert len(_INCOMPAT_HINTS) == len(INCOMPATIBLE_APIS)
+_INCOMPAT_COMPILED = [(code, level, re.compile(pat), why, fix, hints)
+                      for (code, level, pat, why, fix), hints
+                      in zip(INCOMPATIBLE_APIS, _INCOMPAT_HINTS)]
+
+
 def compat_api_scan(proj):
-    """专项扫描不兼容 API，返回 findings（与 check 同形）。"""
+    """专项扫描不兼容 API，返回 findings（与 check 同形，缓存在 proj 上）。"""
+    cached = proj._cache.get("compat")
+    if cached is not None:
+        return cached
     findings = []
     for path, text in sorted(proj.texts.items()):
         if os.path.splitext(path)[1].lower() not in CODE_EXTS:
             continue
-        for code, level, pattern, why, fix in INCOMPATIBLE_APIS:
-            for m in re.finditer(pattern, text):
+        tracker = _LineTracker(text)
+        for code, level, pattern, why, fix, hints in _INCOMPAT_COMPILED:
+            if not _hinted(text, hints):
+                continue
+            m = pattern.search(text)  # 每文件每规则只报首处，避免刷屏
+            if m:
                 findings.append({
                     "level": level, "code": code,
                     "message": f"{why}。替代：{fix}",
-                    "file": path, "line": _line_of(text, m.start())})
-                break  # 每文件每规则只报首处，避免刷屏
+                    "file": path, "line": tracker.line_at(m.start())})
+    proj._cache["compat"] = findings
     return findings
 
 

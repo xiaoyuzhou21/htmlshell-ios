@@ -74,25 +74,65 @@ int main(void) {
               == HSPerfModeSaver && changed == 0,
           "cooling starts dwell, still saver");
     CHECK(hs_perf_governor_update(&g, HSPerfModePerformance,
-              HSThermalNominal, 0, 121.9,
+              HSThermalNominal, 0, 131.9,
               HS_PERF_RECOVERY_DWELL_SECONDS, &changed)
               == HSPerfModeSaver && changed == 0,
-          "dwell not yet met: still saver");
+          "serious-peak dwell (1.5x base) not yet met: still saver");
     CHECK(hs_perf_governor_update(&g, HSPerfModePerformance,
-              HSThermalNominal, 0, 122.0,
+              HSThermalNominal, 0, 132.0,
               HS_PERF_RECOVERY_DWELL_SECONDS, &changed)
               == HSPerfModeBalanced && changed == 1,
           "one recovery step after dwell (saver -> balanced)");
     CHECK(hs_perf_governor_update(&g, HSPerfModePerformance,
-              HSThermalNominal, 0, 141.9,
+              HSThermalNominal, 0, 143.9,
               HS_PERF_RECOVERY_DWELL_SECONDS, &changed)
               == HSPerfModeBalanced && changed == 0,
-          "second step needs its own dwell");
+          "second step needs its own (shorter) dwell");
     CHECK(hs_perf_governor_update(&g, HSPerfModePerformance,
-              HSThermalNominal, 0, 142.0,
+              HSThermalNominal, 0, 144.0,
               HS_PERF_RECOVERY_DWELL_SECONDS, &changed)
               == HSPerfModePerformance && changed == 1,
           "fully recovered to selected performance mode");
+    // Critical peak: leaving saver waits 2.25x base (45s).
+    hs_perf_governor_init(&g);
+    hs_perf_governor_update(&g, HSPerfModePerformance,
+        HSThermalNominal, 0, 0.0, HS_PERF_RECOVERY_DWELL_SECONDS,
+        &changed);
+    hs_perf_governor_update(&g, HSPerfModePerformance,
+        HSThermalCritical, 0, 1.0, HS_PERF_RECOVERY_DWELL_SECONDS,
+        &changed);
+    hs_perf_governor_update(&g, HSPerfModePerformance,
+        HSThermalNominal, 0, 2.0, HS_PERF_RECOVERY_DWELL_SECONDS,
+        &changed);
+    CHECK(hs_perf_governor_pending_dwell(
+              &g, HS_PERF_RECOVERY_DWELL_SECONDS) == 45.0,
+          "critical peak schedules a 45s recovery dwell");
+    CHECK(hs_perf_governor_update(&g, HSPerfModePerformance,
+              HSThermalNominal, 0, 46.9,
+              HS_PERF_RECOVERY_DWELL_SECONDS, &changed)
+              == HSPerfModeSaver,
+          "critical-peak dwell not met at 44.9s: still saver");
+    CHECK(hs_perf_governor_update(&g, HSPerfModePerformance,
+              HSThermalNominal, 0, 47.0,
+              HS_PERF_RECOVERY_DWELL_SECONDS, &changed)
+              == HSPerfModeBalanced,
+          "critical-peak dwell met at 45s: one step up");
+    CHECK(hs_perf_recovery_dwell(20.0, HSPerfModeSaver,
+              HSThermalFair) == 20.0 &&
+          hs_perf_recovery_dwell(20.0, HSPerfModeBalanced,
+              HSThermalSerious) == 12.0 &&
+          hs_perf_recovery_dwell(0.0, HSPerfModeSaver,
+              HSThermalCritical) == 0.0,
+          "recovery dwell scales by step + peak, zero base = zero");
+    CHECK(hs_perf_thermal_pressure(HSThermalNominal, 0) == 0 &&
+          hs_perf_thermal_pressure(HSThermalFair, 1) == 2 &&
+          hs_perf_thermal_pressure(HSThermalCritical, 1) == 4,
+          "thermal pressure combines heat + low power, capped");
+    hs_perf_governor_update(&g, HSPerfModePerformance,
+        HSThermalNominal, 0, 59.0, HS_PERF_RECOVERY_DWELL_SECONDS,
+        &changed);
+    CHECK(g.effective == HSPerfModePerformance,
+          "balanced -> performance after the short dwell");
     // Boundary flap: fair/nominal oscillation must not bounce the
     // effective mode back up between downgrades.
     hs_perf_governor_update(&g, HSPerfModePerformance,
@@ -194,6 +234,53 @@ int main(void) {
           !hs_perf_silent_update_allowed(HSThermalSerious) &&
           !hs_perf_silent_update_allowed(HSThermalCritical),
           "silent update check paused while seriously hot");
+
+    // --- app:// cache/concurrency + save coalescing budgets ---
+    CHECK(perf.scheme_cache_mb > bal.scheme_cache_mb &&
+          bal.scheme_cache_mb > sav.scheme_cache_mb &&
+          sav.scheme_cache_mb > 0,
+          "app:// L1 body-cache budget scales down per mode");
+    CHECK(perf.scheme_max_concurrent > bal.scheme_max_concurrent &&
+          bal.scheme_max_concurrent > sav.scheme_max_concurrent &&
+          sav.scheme_max_concurrent > 0,
+          "app:// serve concurrency cap scales down per mode");
+    CHECK(perf.save_coalesce_s < bal.save_coalesce_s &&
+          bal.save_coalesce_s < sav.save_coalesce_s &&
+          perf.save_max_delay_s < bal.save_max_delay_s &&
+          bal.save_max_delay_s < sav.save_max_delay_s &&
+          perf.save_coalesce_s < perf.save_max_delay_s,
+          "profile-save coalescing widens as mode gets thriftier");
+
+    // --- frame-rate range scheduling ---
+    HSFrameRateRange r120 =
+        hs_perf_frame_rate_range(HSPerfModePerformance, 120.0f);
+    HSFrameRateRange r60 =
+        hs_perf_frame_rate_range(HSPerfModePerformance, 60.0f);
+    HSFrameRateRange rBal =
+        hs_perf_frame_rate_range(HSPerfModeBalanced, 120.0f);
+    HSFrameRateRange rSav =
+        hs_perf_frame_rate_range(HSPerfModeSaver, 120.0f);
+    CHECK(r120.max_fps == 120.0f && r120.min_fps == 60.0f &&
+          r60.max_fps == 60.0f && rBal.max_fps == 60.0f &&
+          rSav.max_fps == 30.0f && rSav.min_fps == 15.0f,
+          "frame-rate cap: display max / 60 / 30 by mode");
+    CHECK(hs_perf_frame_rate_range(HSPerfModeBalanced, 0).max_fps
+              == 60.0f,
+          "unknown display max falls back to 60Hz");
+
+    // --- glass layer budget ---
+    HSGlassParams g0 = hs_perf_glass_params(0);
+    HSGlassParams g1 = hs_perf_glass_params(1);
+    HSGlassParams g2 = hs_perf_glass_params(2);
+    CHECK(g0.blur && g0.vibrancy && g0.tint && g0.gloss &&
+          g0.shadow_radius == 32,
+          "full glass: blur+vibrancy+tint+gloss, 32pt shadow");
+    CHECK(g1.blur && !g1.vibrancy && !g1.tint && g1.gloss &&
+          g1.shadow_radius == 20,
+          "balanced glass: blur+gloss only, 20pt shadow");
+    CHECK(!g2.blur && !g2.gloss && !g2.inner_edge &&
+          g2.shadow_radius == 12,
+          "lite glass: no blur/gloss/edge, 12pt shadow");
 
     printf(failures ? "FAILURES %d\n" : "ALL PERFORMANCE TESTS OK\n",
            failures);
