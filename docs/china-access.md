@@ -101,3 +101,72 @@ pending the author's account setup.
   `https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json`
 - 精选库/内容包下载：镜像优先（jsDelivr `stardock-games`），失败回源 GitHub。
 - 安装包本体在 Release 资产，国内下载慢时换时段/网络并核对 SHA256。
+
+## 多源镜像与竞速工具（2026-12-26 审计后落地）
+
+审计发现的国内卡点与对应修法：
+
+1. **单镜像节点缓存滞后**：jsDelivr `@main` 分支缓存可滞后数小时。
+   2026-12-26 实测（本机网络，非国内网络，仅证链路与缓存行为）：
+   `cdn.jsdelivr.net` 的 apps.json（14099B，Age≈3701s）与 catalog.json
+   （28878B）一度是旧内容，源站已是 14596B / 29976B；fastly 节点当时
+   已是最新。修法：① 多节点互备（下表）；② 发版 push 后跑
+   `python3 tools/mirror-fetch.py purge` 刷新缓存（实测 purge 后约 1 秒
+   再拉即为最新哈希）。
+2. **GitHub raw 直连不稳定**：同日实测 raw 拉 version.json 出现过
+   13.66s（其余镜像 0.5–1.7s）；Statically 慢且偶有超时（8.9–21.4s），
+   只作靠后兜底；gcore 节点偶发断连。单一源都不可靠，必须竞速/切换。
+3. **Release 大包无镜像**：桌面 DMG 约 102MB、EXE 约 82MB，jsDelivr
+   不镜像 Release 资产、单文件上限也装不下。修法：断点续传下载工具
+   （下），中断保留 `.part`、重跑同命令续传，下完自动核 SHA256。
+4. **失败无降级提示**：工具每步失败都说明原因与下一步（换源/续传/
+   人工核哈希），不静默吞错。
+
+仓库文件镜像多源（内容一致，任选其一；`version.json` 的 `mirrors`
+字段已同步提供 `version` / `appsSourceList` / `catalogList` /
+`packagesList` 数组供客户端竞速）：
+
+| 源 | 地址模板 |
+| --- | --- |
+| jsDelivr 主节点 | `https://cdn.jsdelivr.net/gh/<仓库>@main/<路径>` |
+| jsDelivr Fastly 节点 | `https://fastly.jsdelivr.net/gh/<仓库>@main/<路径>` |
+| jsDelivr Gcore 节点 | `https://gcore.jsdelivr.net/gh/<仓库>@main/<路径>` |
+| Statically | `https://cdn.statically.io/gh/<仓库>/main/<路径>` |
+| GitHack | `https://rawcdn.githack.com/<仓库>/main/<路径>` |
+| GitHub 源站 | `https://raw.githubusercontent.com/<仓库>/main/<路径>` |
+
+`<仓库>` 为 `xiaoyuzhou21/htmlshell-ios`（version.json / apps.json）或
+`xiaoyuzhou21/stardock-games`（catalog.json / packages/*.stardock）。
+各源在国内的实际速度未经国内网络实测，不做保证；哪个快用哪个，
+可用下面工具在自己网络上竞速实测。
+
+### 工具：tools/mirror-fetch.py（零依赖，Python 3）
+
+```bash
+python3 tools/mirror-fetch.py check            # 竞速全部镜像：状态/耗时/哈希，标缓存滞后，推荐最快最新源
+python3 tools/mirror-fetch.py fetch apps -o apps.json   # 多源竞速拉文件，先到且校验通过者胜
+python3 tools/mirror-fetch.py download StarDock-1.15.0-win-x64.exe   # 大包断点续传+重试+自动核 SHA256
+python3 tools/mirror-fetch.py manifest         # 离线包清单（资产/哈希/直链/镜像，可存档转发）
+python3 tools/mirror-fetch.py purge            # 发版 push 后刷新 jsDelivr 缓存（维护者）
+```
+
+- `download` 默认经镜像读最新版本号、自动取同 Release 的 SHA256SUMS
+  校验；哈希不符明确拦截并提示勿用。`--mirror-prefix` 可加自备加速
+  前缀多源切换；工具**不内置任何第三方代理**——来路不明的代下/代理
+  可能篡改安装包，即便使用也必须过 SHA256 校验。
+- 离线清单示例（v3.23.0，哈希前 16 位，完整值见 Release 的
+  SHA256SUMS 或 `manifest` 输出）：DMG `ef3a3b49658059b7…`、
+  win-x64 EXE `d12e638e2a0927fd…`、win-portable EXE
+  `7f3b2b4647ba37c0…`、IPA `645d41c5332b2df7…`、
+  APK `e6922e1440d5951d…`。
+
+### 仍待作者拍板（需注册国内/第三方平台，未擅自开通）
+
+- **Gitee 镜像仓**：国内直连通常最稳，可镜像仓库文件甚至放安装包；
+  需作者注册 Gitee 账号并授权导入/同步，且大文件与流量有平台限额。
+- **Cloudflare Pages 备选托管**：见上文待办，需作者注册账号。
+- **国内对象存储 + CDN（阿里云 OSS / 腾讯云 COS 等）**：可真正镜像
+  桌面大包，但涉及实名、付费与（绑定自有域名时）备案，属长期投入，
+  前期不做。
+- 在以上任一落地前，桌面大包国内下载仍靠直连 + 断点续传工具兜底，
+  如实说明、不夸大。

@@ -35,5 +35,29 @@ for path in ["ios/README.md", "android/README.md", "desktop/README.md",
     sub(path, [(r"当前版本：iOS [\d.]+ / Android [\d.]+ / 电脑版 [\d.]+（Release `v[\d.]+`）", CUR_ZH),
                (r"Current version: iOS [\d.]+ / Android [\d.]+ / Desktop [\d.]+ \(Release `v[\d.]+`\)", CUR_EN)])
 sub("ios/README.md", [(r"(# 星坞 StarDock v)[\d.]+( — (?:源码|Source))", rf"\g<1>{tag[1:]}\g<2>")])
-pathlib.Path("version.json").write_text(json.dumps({"tag":tag,"ios":ios,"android":android,"desktop":desktop,"releaseUrl":f"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/{tag}","mirrors":{"version":["https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json","https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/version.json"],"appsSource":"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json","catalog":"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json","packages":"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/"}},ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
+# 镜像多源（国内链路，见 docs/china-access.md）：jsDelivr 三节点互为备份
+# （单节点 @main 缓存可滞后数小时），再加 Statically/GitHack，最后 raw 源站。
+# 旧键 appsSource/catalog/packages 保持字符串不变（兼容已发布客户端），
+# 新增 *List 数组键供新客户端竞速/自动切换。发版 push 后须跑
+# `python3 tools/mirror-fetch.py purge` 刷新 jsDelivr 缓存。
+def _mirrors(repo, path):
+    return [f"https://cdn.jsdelivr.net/gh/{repo}@main/{path}",
+            f"https://fastly.jsdelivr.net/gh/{repo}@main/{path}",
+            f"https://gcore.jsdelivr.net/gh/{repo}@main/{path}",
+            f"https://cdn.statically.io/gh/{repo}/main/{path}",
+            f"https://rawcdn.githack.com/{repo}/main/{path}",
+            f"https://raw.githubusercontent.com/{repo}/main/{path}"]
+pathlib.Path("version.json").write_text(json.dumps({
+    "tag": tag, "ios": ios, "android": android, "desktop": desktop,
+    "releaseUrl": f"https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/{tag}",
+    "mirrors": {
+        "version": _mirrors("xiaoyuzhou21/htmlshell-ios", "version.json"),
+        "appsSource": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/apps.json",
+        "appsSourceList": _mirrors("xiaoyuzhou21/htmlshell-ios", "apps.json"),
+        "catalog": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json",
+        "catalogList": _mirrors("xiaoyuzhou21/stardock-games", "catalog.json"),
+        "packages": "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/",
+        "packagesList": [u + "packages/" if u.endswith("main/") else u
+                         for u in _mirrors("xiaoyuzhou21/stardock-games", "")],
+    }}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 print(f"versions synced: {tag} iOS {ios} Android {android} Desktop {desktop}")
