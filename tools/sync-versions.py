@@ -31,6 +31,7 @@ CUR_ZH = f"当前版本：iOS {ios} / Android {android} / 电脑版 {desktop}（
 CUR_EN = f"Current version: iOS {ios} / Android {android} / Desktop {desktop} (Release `{tag}`)"
 for path in ["ios/README.md", "android/README.md", "desktop/README.md",
              "docs/faq.md", "docs/quickstart.md", "docs/roadmap.md",
+             "docs/china-guide.md",
              "docs/dev-to-phone.md", "docs/dev-to-phone.en.md"]:
     sub(path, [(r"当前版本：iOS [\d.]+ / Android [\d.]+ / 电脑版 [\d.]+（Release `v[\d.]+`）", CUR_ZH),
                (r"Current version: iOS [\d.]+ / Android [\d.]+ / Desktop [\d.]+ \(Release `v[\d.]+`\)", CUR_EN)])
