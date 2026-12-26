@@ -1,4 +1,5 @@
 {
+  "formatVersion": 1,
   "id": "api-v2-demo",
   "name": "StarDock API v2 示例",
   "version": "1.0.0",

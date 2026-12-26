@@ -40,8 +40,11 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import stardock_pkg as sp  # noqa: E402  加密共享实现，与本工具同目录
 
+# 权限枚举定版 16 项，与 docs/stardock-package.md / api/permission-core.js 一致
 PERMISSIONS = {"network", "lan", "storage", "camera", "microphone",
-               "location", "clipboard", "downloads", "notifications"}
+               "location", "clipboard", "downloads", "notifications",
+               "sensors", "bluetooth", "nfc", "secureStore",
+               "backgroundSync", "files", "photos"}
 PROVENANCE_SOURCES = {"app", "stardock-desktop", "stardock-ios",
                       "stardock-android", "ai-skill", "website", "cli",
                       "manual", "unknown"}
@@ -246,9 +249,16 @@ def validate(manifest, names):
             for k in ("supported", "required"):
                 if k in lan and not isinstance(lan[k], bool):
                     errors.append(f"lan.{k} 必须是布尔值")
-            if "protocol" in lan and (isinstance(lan["protocol"], bool)
-                                      or not isinstance(lan["protocol"], int)):
-                errors.append("lan.protocol 必须是整数")
+            # 定版写法 "stardock-lan/<主版本>"（docs/lan-protocol.md）；
+            # 旧式整数（如 1）永久兼容，读取方归一化为同一主版本。
+            proto = lan.get("protocol")
+            if proto is not None and not (
+                    (isinstance(proto, int) and not isinstance(proto, bool)
+                     and proto >= 1)
+                    or (isinstance(proto, str)
+                        and re.match(r"^stardock-lan/\d+$", proto))):
+                errors.append('lan.protocol 必须是 "stardock-lan/<主版本>"'
+                              "（旧式整数亦可）")
     if not manifest.get("author"):
         warnings.append("建议填写 author（版权归属/防冒充）")
     sha = manifest.get("sha256")

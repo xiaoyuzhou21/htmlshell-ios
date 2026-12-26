@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>StarDock API 一致性自测</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:20px;line-height:1.6}
+.pass{color:#0a7d2c}.fail{color:#c00}.skip{color:#888}
+li{margin:4px 0}code{background:#0001;padding:0 4px;border-radius:3px}
+</style></head>
+<body>
+<h1>StarDock API 一致性自测</h1>
+<p>对应向量集 <code>docs/stardock-api-test-vectors.json</code> 的 behaviors，
+规范 <code>docs/stardock-api-standard.md</code>。本包只声明
+<code>storage</code>：其余敏感能力应如实报 <code>false</code>，
+永不抛错、永不假装成功。</p>
+<p id="summary">运行中…</p>
+<ul id="results"></ul>
+<script>
+(function () {
+  var results = [];
+  function record(id, status, detail) {
+    results.push({ id: id, status: status, detail: detail || '' });
+  }
+  function check(id, cond, detail) {
+    record(id, cond ? 'pass' : 'fail', detail);
+  }
+  async function main() {
+    var SD = window.StarDock;
+    if (!SD || !SD.available) {
+      record('api.available-version', 'skip',
+        'window.StarDock 不可用（请在星坞或 PWA 中打开本页）');
+      return render();
+    }
+    check('api.available-version',
+      SD.version === 2 && SD.apiVersion === 2 &&
+      ['ios', 'android', 'desktop', 'pwa'].indexOf(SD.platform) >= 0 &&
+      typeof SD.appVersion === 'string',
+      'version=' + SD.version + ' platform=' + SD.platform +
+      ' appVersion=' + SD.appVersion);
+
+    var caps = SD.capabilities();
+    var keys = Object.keys(caps);
+    check('api.capabilities-shape',
+      keys.length === 22 && keys.every(function (k) {
+        return typeof caps[k] === 'boolean';
+      }), keys.length + ' 项能力键');
+
+    // 只声明 storage：敏感能力应为 false（PWA 权限由浏览器管时跳过此项）
+    if (SD.platform === 'pwa') {
+      record('api.capabilities-reflect-permissions', 'skip',
+        'PWA 有效权限集由浏览器管理，不做声明集断言');
+    } else {
+      check('api.capabilities-reflect-permissions',
+        caps.camera === false && caps.location === false &&
+        caps.secureStore === false,
+        'camera/location/secureStore 未声明应为 false');
+    }
+
+    var threw = false, denied;
+    try {
+      denied = await SD.notify({ title: '自测', body: '不应发出' });
+      await SD.requestPermission('telepathy');
+      await SD.openExternal('javascript:alert(1)');
+      SD.haptics(); SD.vibrate('bad'); SD.device();
+    } catch (e) { threw = true; }
+    check('api.never-throws', !threw, '非法参数/未授权调用不抛错');
+    if (SD.platform === 'pwa') {
+      record('api.denied-returns-false', 'skip', 'PWA 通知权限由浏览器管理');
+    } else {
+      check('api.denied-returns-false', denied === false,
+        '未声明 notifications 时 notify 应 resolve false，实际 ' + denied);
+    }
+
+    var off = SD.watchLocation(function () {});
+    check('api.subscription-contract',
+      off === false || typeof off === 'function',
+      'watchLocation 返回 false 或取消函数');
+    if (typeof off === 'function') off();
+
+    var state = await SD.permissionState();
+    check('api.permission-state-shape',
+      state === false || (state && typeof state === 'object'),
+      JSON.stringify(state).slice(0, 120));
+
+    check('api.request-permission-unknown',
+      (await SD.requestPermission('telepathy')) === false,
+      '未知权限应 resolve false');
+    check('api.open-external-scheme',
+      (await SD.openExternal('javascript:alert(1)')) === false &&
+      (await SD.openExternal('file:///etc/passwd')) === false,
+      '非 http(s) 应 resolve false');
+
+    var dev = SD.device();
+    check('api.device-shape',
+      !!dev && dev.platform === SD.platform && !!dev.screen,
+      JSON.stringify(dev).slice(0, 120));
+
+    check('api.secure-store-backing',
+      typeof SD.secureStore.backing === 'string' &&
+      SD.secureStore.backing.length > 0,
+      'backing=' + SD.secureStore.backing);
+
+    if (caps.database) {
+      var okPut = await SD.db.put('conformance', 'probe', 'ok');
+      var got = await SD.db.get('conformance', 'probe');
+      await SD.db.delete('conformance', 'probe');
+      check('api.db-roundtrip', !!okPut && got === 'ok',
+        'put=' + okPut + ' get=' + got);
+    } else {
+      check('api.db-roundtrip',
+        (await SD.db.get('conformance', 'probe')) === false,
+        'database 能力为 false 时 db 应 resolve false');
+    }
+    render();
+  }
+  function render() {
+    var pass = results.filter(function (r) { return r.status === 'pass'; }).length;
+    var fail = results.filter(function (r) { return r.status === 'fail'; }).length;
+    var skip = results.filter(function (r) { return r.status === 'skip'; }).length;
+    document.getElementById('summary').textContent =
+      '通过 ' + pass + ' · 失败 ' + fail + ' · 跳过 ' + skip +
+      '（共 ' + results.length + ' 项）';
+    document.getElementById('results').innerHTML = results.map(function (r) {
+      return '<li class="' + r.status + '">' +
+        (r.status === 'pass' ? '✓' : r.status === 'fail' ? '✗' : '–') +
+        ' <code>' + r.id + '</code> ' +
+        String(r.detail).replace(/</g, '&lt;') + '</li>';
+    }).join('');
+    window.__stardockConformance = results;
+  }
+  main().catch(function (e) {
+    record('api.never-throws', 'fail', '自测页自身异常: ' + e);
+    render();
+  });
+})();
+</script></body></html>

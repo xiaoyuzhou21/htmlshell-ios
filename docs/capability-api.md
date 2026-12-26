@@ -1,5 +1,9 @@
 # StarDock API v2（原生能力统一接口）
 
+> 规范性标准（表面/能力协商/权限分级/错误模型/四端一致性）见
+> [stardock-api-standard.md](stardock-api-standard.md)；本文是逐方法
+> 用法与四端能力矩阵。真机自测：[examples/api-conformance](../examples/api-conformance)。
+
 内容页面通过 `window.StarDock` 调用宿主能力：文件、相册、相机、
 麦克风、定位、传感器、震动、通知、快捷指令、小组件、分享、蓝牙、
 NFC、局域网发现、本地数据库、加密存储、后台同步。四端（iOS /
@@ -47,7 +51,7 @@ SD.capabilities();       // {haptics:true, widget:false, ...}
 | `permissionState()` | — | Promise：`{declared,granted,effective,tiers,networkAllowlist}` |
 | `requestPermission(perm)` | — | Promise<boolean>：预授权（触发时效确认弹窗） |
 | `pickFile({accept,multiple})` | `files` | 系统文件选取，返回文件数组 |
-| `saveFile({name,type,dataUrl})` | `downloads` | 系统保存对话框 |
+| `saveFile({name,type,dataUrl})` | `files` | 系统保存对话框（与 `pickFile` 同属 `files`；`downloads` 管导航下载拦截） |
 | `pickMedia({kind:'image'\|'video'})` | `photos` | 相册选取 |
 | `takePhoto()` | `camera` | 拍照返回图片 |
 | `recordAudio({maxSeconds})` | `microphone` | 定长录音 ≤60s，返回音频 |

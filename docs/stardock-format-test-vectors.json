@@ -1,0 +1,766 @@
+{
+  "format": "stardock-format-test-vectors",
+  "version": 1,
+  "description": ".stardock 格式一致性测试向量：manifestPatch 中 null 表示删除该字段；filesPatch 中 null 表示删除该文件；rawManifest/rawEntries 绕过拼装直接构造容器；__PACKAGE_SHA256__/__WRONG_SHA256__ 由运行器按规范算法回填。运行: tools/check-stardock-conformance.py vectors",
+  "baseManifest": {
+    "formatVersion": 1,
+    "id": "com.example.conformance",
+    "name": "一致性示例",
+    "version": "1.0.0",
+    "author": "example",
+    "description": "格式一致性向量基线包",
+    "entry": "index.html",
+    "permissions": [
+      "lan",
+      "storage"
+    ],
+    "lan": {
+      "supported": true,
+      "required": false,
+      "protocol": "stardock-lan/1"
+    },
+    "themeColor": "#0B2A4A",
+    "license": "MIT"
+  },
+  "baseFiles": {
+    "index.html": "<!doctype html><meta charset=utf-8><title>conformance</title>"
+  },
+  "vectors": [
+    {
+      "id": "valid.base",
+      "clause": "§字段",
+      "expect": "valid"
+    },
+    {
+      "id": "valid.minimal",
+      "clause": "§字段",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-194"
+      ],
+      "manifestPatch": {
+        "id": null,
+        "version": null,
+        "author": null,
+        "description": null,
+        "permissions": null,
+        "lan": null,
+        "themeColor": null,
+        "license": null
+      }
+    },
+    {
+      "id": "valid.all-permissions",
+      "clause": "§permissions 枚举",
+      "expect": "valid",
+      "manifestPatch": {
+        "permissions": [
+          "network",
+          "lan",
+          "storage",
+          "camera",
+          "microphone",
+          "location",
+          "clipboard",
+          "downloads",
+          "notifications",
+          "sensors",
+          "bluetooth",
+          "nfc",
+          "secureStore",
+          "backgroundSync",
+          "files",
+          "photos"
+        ]
+      }
+    },
+    {
+      "id": "valid.provenance-hash",
+      "clause": "§provenance",
+      "expect": "valid",
+      "manifestPatch": {
+        "provenance": {
+          "author": "示例作者",
+          "source": "cli",
+          "createdAt": "2026-12-26T00:00:00Z",
+          "packageSha256": "__PACKAGE_SHA256__"
+        }
+      }
+    },
+    {
+      "id": "valid.top-sha256",
+      "clause": "§provenance",
+      "expect": "valid",
+      "manifestPatch": {
+        "sha256": "__PACKAGE_SHA256__"
+      }
+    },
+    {
+      "id": "valid.network-allowlist",
+      "clause": "§字段",
+      "expect": "valid",
+      "manifestPatch": {
+        "permissions": [
+          "network",
+          "storage"
+        ],
+        "lan": null,
+        "networkAllowlist": [
+          "example.com",
+          "*.example.com"
+        ],
+        "permissionReasons": {
+          "network": "读取示例数据"
+        }
+      }
+    },
+    {
+      "id": "valid.icon-svg",
+      "clause": "§字段",
+      "expect": "valid",
+      "manifestPatch": {
+        "icon": "icon.svg"
+      },
+      "filesPatch": {
+        "icon.svg": "<svg xmlns='http://www.w3.org/2000/svg'/>"
+      }
+    },
+    {
+      "id": "valid.entry-subdir",
+      "clause": "§结构",
+      "expect": "valid",
+      "manifestPatch": {
+        "entry": "app/index.html"
+      },
+      "filesPatch": {
+        "app/index.html": "<!doctype html><title>x</title>",
+        "index.html": null
+      }
+    },
+    {
+      "id": "valid.lan-protocol-string",
+      "clause": "§lan 联机标记",
+      "expect": "valid"
+    },
+    {
+      "id": "warn.unknown-field",
+      "clause": "§版本兼容",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-190"
+      ],
+      "manifestPatch": {
+        "futureField": {
+          "x": 1
+        }
+      }
+    },
+    {
+      "id": "warn.unknown-permission",
+      "clause": "§permissions 枚举",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-197"
+      ],
+      "manifestPatch": {
+        "permissions": [
+          "storage",
+          "telepathy"
+        ]
+      }
+    },
+    {
+      "id": "warn.lan-protocol-legacy-int",
+      "clause": "§lan 联机标记",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-199"
+      ],
+      "manifestPatch": {
+        "lan": {
+          "supported": true,
+          "required": false,
+          "protocol": 1
+        }
+      }
+    },
+    {
+      "id": "warn.id-not-reverse-domain",
+      "clause": "§字段",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-191"
+      ],
+      "manifestPatch": {
+        "id": "my-app"
+      }
+    },
+    {
+      "id": "warn.duplicate-permission",
+      "clause": "§严格校验",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-196"
+      ],
+      "manifestPatch": {
+        "permissions": [
+          "storage",
+          "storage",
+          "lan"
+        ]
+      }
+    },
+    {
+      "id": "warn.allowlist-without-network",
+      "clause": "§严格校验",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-198"
+      ],
+      "manifestPatch": {
+        "networkAllowlist": [
+          "example.com"
+        ]
+      }
+    },
+    {
+      "id": "warn.reason-for-undeclared",
+      "clause": "§严格校验",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-198"
+      ],
+      "manifestPatch": {
+        "permissionReasons": {
+          "camera": "未声明却写理由"
+        }
+      }
+    },
+    {
+      "id": "warn.lan-without-permission",
+      "clause": "§lan 联机标记",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-198"
+      ],
+      "manifestPatch": {
+        "permissions": [
+          "storage"
+        ]
+      }
+    },
+    {
+      "id": "warn.signature-reserved",
+      "clause": "§字段",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-193"
+      ],
+      "manifestPatch": {
+        "signature": "reserved-placeholder"
+      }
+    },
+    {
+      "id": "warn.provenance-unknown-source",
+      "clause": "§provenance",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-193"
+      ],
+      "manifestPatch": {
+        "provenance": {
+          "source": "some-new-tool"
+        }
+      }
+    },
+    {
+      "id": "warn.version-freeform",
+      "clause": "§字段",
+      "expect": "valid-with-warnings",
+      "expectCodes": [
+        "SD-FMT-192"
+      ],
+      "manifestPatch": {
+        "version": "final-v2"
+      }
+    },
+    {
+      "id": "invalid.missing-manifest",
+      "clause": "§结构",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-107"
+      ],
+      "rawEntries": [
+        [
+          "index.html",
+          "<!doctype html>"
+        ]
+      ]
+    },
+    {
+      "id": "invalid.manifest-not-object",
+      "clause": "§结构",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-110"
+      ],
+      "rawManifest": "[]"
+    },
+    {
+      "id": "invalid.manifest-bad-json",
+      "clause": "§结构",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-108"
+      ],
+      "rawManifest": "{oops"
+    },
+    {
+      "id": "invalid.manifest-nan-constant",
+      "clause": "§结构",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-108"
+      ],
+      "rawManifest": "{\"formatVersion\":1,\"name\":NaN}"
+    },
+    {
+      "id": "invalid.format-version-missing",
+      "clause": "§版本兼容",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-111"
+      ],
+      "manifestPatch": {
+        "formatVersion": null
+      }
+    },
+    {
+      "id": "invalid.format-version-string",
+      "clause": "§版本兼容",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-111"
+      ],
+      "manifestPatch": {
+        "formatVersion": "1"
+      }
+    },
+    {
+      "id": "invalid.format-version-future",
+      "clause": "§版本兼容",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-111"
+      ],
+      "manifestPatch": {
+        "formatVersion": 3
+      }
+    },
+    {
+      "id": "invalid.format-version-bool",
+      "clause": "§版本兼容",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-111"
+      ],
+      "manifestPatch": {
+        "formatVersion": true
+      }
+    },
+    {
+      "id": "invalid.fv2-without-encryption",
+      "clause": "§版本兼容",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-112"
+      ],
+      "manifestPatch": {
+        "formatVersion": 2
+      }
+    },
+    {
+      "id": "invalid.encryption-with-fv1",
+      "clause": "§版本兼容",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-112",
+        "SD-FMT-113"
+      ],
+      "manifestPatch": {
+        "encryption": {
+          "version": 1
+        }
+      }
+    },
+    {
+      "id": "invalid.name-missing",
+      "clause": "§字段",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-120"
+      ],
+      "manifestPatch": {
+        "name": null
+      }
+    },
+    {
+      "id": "invalid.name-too-long",
+      "clause": "§字段",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-120"
+      ],
+      "manifestPatch": {
+        "name": "星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星星"
+      }
+    },
+    {
+      "id": "invalid.entry-missing-file",
+      "clause": "§结构",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-131"
+      ],
+      "manifestPatch": {
+        "entry": "nope.html"
+      }
+    },
+    {
+      "id": "invalid.entry-traversal",
+      "clause": "§安全",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-130"
+      ],
+      "manifestPatch": {
+        "entry": "../index.html"
+      }
+    },
+    {
+      "id": "invalid.icon-missing-file",
+      "clause": "§字段",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-132"
+      ],
+      "manifestPatch": {
+        "icon": "icon.png"
+      }
+    },
+    {
+      "id": "invalid.permissions-not-array",
+      "clause": "§permissions 枚举",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-140"
+      ],
+      "manifestPatch": {
+        "permissions": "storage"
+      }
+    },
+    {
+      "id": "invalid.permission-non-string",
+      "clause": "§permissions 枚举",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-140"
+      ],
+      "manifestPatch": {
+        "permissions": [
+          42
+        ]
+      }
+    },
+    {
+      "id": "invalid.allowlist-bad-host",
+      "clause": "§严格校验",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-141"
+      ],
+      "manifestPatch": {
+        "permissions": [
+          "network"
+        ],
+        "lan": null,
+        "networkAllowlist": [
+          "https://example.com"
+        ]
+      }
+    },
+    {
+      "id": "invalid.allowlist-bare-wildcard",
+      "clause": "§严格校验",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-141"
+      ],
+      "manifestPatch": {
+        "permissions": [
+          "network"
+        ],
+        "lan": null,
+        "networkAllowlist": [
+          "*.com"
+        ]
+      }
+    },
+    {
+      "id": "invalid.reason-too-long",
+      "clause": "§严格校验",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-142"
+      ],
+      "manifestPatch": {
+        "permissionReasons": {
+          "storage": "理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理理"
+        }
+      }
+    },
+    {
+      "id": "invalid.lan-required-not-supported",
+      "clause": "§lan 联机标记",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-151"
+      ],
+      "manifestPatch": {
+        "lan": {
+          "supported": false,
+          "required": true,
+          "protocol": "stardock-lan/1"
+        }
+      }
+    },
+    {
+      "id": "invalid.lan-protocol-bad",
+      "clause": "§lan 联机标记",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-152"
+      ],
+      "manifestPatch": {
+        "lan": {
+          "supported": true,
+          "required": false,
+          "protocol": "lan/1"
+        }
+      }
+    },
+    {
+      "id": "invalid.theme-color",
+      "clause": "§字段",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-160"
+      ],
+      "manifestPatch": {
+        "themeColor": "blue"
+      }
+    },
+    {
+      "id": "invalid.homepage-scheme",
+      "clause": "§字段",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-161"
+      ],
+      "manifestPatch": {
+        "homepage": "javascript:alert(1)"
+      }
+    },
+    {
+      "id": "invalid.duplicate-entry",
+      "clause": "§安全",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-106"
+      ],
+      "rawEntries": [
+        [
+          "manifest.json",
+          "{\"formatVersion\":1,\"name\":\"x\",\"author\":\"a\"}"
+        ],
+        [
+          "index.html",
+          "a"
+        ],
+        [
+          "index.html",
+          "b"
+        ]
+      ]
+    },
+    {
+      "id": "invalid.traversal-entry",
+      "clause": "§安全",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-104"
+      ],
+      "rawEntries": [
+        [
+          "manifest.json",
+          "{\"formatVersion\":1,\"name\":\"x\",\"author\":\"a\"}"
+        ],
+        [
+          "index.html",
+          "a"
+        ],
+        [
+          "../evil.txt",
+          "x"
+        ]
+      ]
+    },
+    {
+      "id": "invalid.absolute-entry",
+      "clause": "§安全",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-104"
+      ],
+      "rawEntries": [
+        [
+          "manifest.json",
+          "{\"formatVersion\":1,\"name\":\"x\",\"author\":\"a\"}"
+        ],
+        [
+          "index.html",
+          "a"
+        ],
+        [
+          "/etc/passwd",
+          "x"
+        ]
+      ]
+    },
+    {
+      "id": "invalid.backslash-entry",
+      "clause": "§安全",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-104"
+      ],
+      "rawEntries": [
+        [
+          "manifest.json",
+          "{\"formatVersion\":1,\"name\":\"x\",\"author\":\"a\"}"
+        ],
+        [
+          "index.html",
+          "a"
+        ],
+        [
+          "dir\\evil.txt",
+          "x"
+        ]
+      ]
+    },
+    {
+      "id": "invalid.symlink-entry",
+      "clause": "§安全",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-102"
+      ],
+      "rawEntries": [
+        [
+          "manifest.json",
+          "{\"formatVersion\":1,\"name\":\"x\",\"author\":\"a\"}"
+        ],
+        [
+          "index.html",
+          "a"
+        ],
+        {
+          "name": "link.txt",
+          "symlink": true,
+          "target": "/etc/passwd"
+        }
+      ]
+    },
+    {
+      "id": "invalid.provenance-hash-mismatch",
+      "clause": "§provenance",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-181"
+      ],
+      "manifestPatch": {
+        "provenance": {
+          "author": "示例作者",
+          "source": "cli",
+          "packageSha256": "__WRONG_SHA256__"
+        }
+      }
+    },
+    {
+      "id": "invalid.top-sha256-mismatch",
+      "clause": "§provenance",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-181"
+      ],
+      "manifestPatch": {
+        "sha256": "__WRONG_SHA256__"
+      }
+    },
+    {
+      "id": "invalid.provenance-hash-malformed",
+      "clause": "§provenance",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-180"
+      ],
+      "manifestPatch": {
+        "provenance": {
+          "packageSha256": "xyz"
+        }
+      }
+    },
+    {
+      "id": "invalid.provenance-time-malformed",
+      "clause": "§provenance",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-180"
+      ],
+      "manifestPatch": {
+        "provenance": {
+          "createdAt": "yesterday"
+        }
+      }
+    },
+    {
+      "id": "invalid.distribution-id-malformed",
+      "clause": "§provenance",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-180"
+      ],
+      "manifestPatch": {
+        "provenance": {
+          "distributionId": "ABC123"
+        }
+      }
+    },
+    {
+      "id": "invalid.sha256-vs-provenance-differ",
+      "clause": "§provenance",
+      "expect": "invalid",
+      "expectCodes": [
+        "SD-FMT-181"
+      ],
+      "manifestPatch": {
+        "sha256": "__PACKAGE_SHA256__",
+        "provenance": {
+          "packageSha256": "__WRONG_SHA256__"
+        }
+      }
+    }
+  ]
+}
