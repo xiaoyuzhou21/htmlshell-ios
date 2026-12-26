@@ -3,7 +3,7 @@
 HTML 空壳 App 的桌面版：导入 HTML / ZIP 整站 / 文件夹 / 粘贴代码，多开配置各自独立
 目录 + 独立 session partition 存储，冷启动进主界面，挂起快照预览卡片展开/收起，
 中文默认双语跟随系统，液态玻璃 UI（深蓝 + 奶油黄 + 薄荷，对齐仓库
-`docs/design-system.zh-CN.md`）。当前版本：iOS 3.17.2 / Android 1.15.2 / 电脑版 1.9.2（Release `v3.17.2`）。
+`docs/design-system.zh-CN.md`）。当前版本：iOS 3.18.0 / Android 1.16.0 / 电脑版 1.10.0（Release `v3.18.0`）。
 
 电脑特色：模拟手机界面（机型预设含 iPhone 17 Pro Max 灵动岛、刘海、挖孔，
 横竖屏、安全区模拟 + `--stardock-safe-*` CSS 变量注入）、多尺寸并排对比、

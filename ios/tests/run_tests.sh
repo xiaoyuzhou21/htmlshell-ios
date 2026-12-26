@@ -12,6 +12,9 @@ trap 'rm -rf "$WORK"' EXIT
     tests/test_unzip.c unzip_min.c zip_min.c -lz
 "$CC" -O2 -Wall -Wextra -Werror -o "$WORK/test_unzip_regressions" \
     tests/test_unzip_regressions.c unzip_min.c zip_min.c -lz
+"$CC" -O2 -Wall -Wextra -Werror -o "$WORK/test_performance" \
+    tests/test_performance.c
+"$WORK/test_performance"
 mkdir -p "$WORK/ziptest"
 "$WORK/test_zip" "$WORK/ziptest"
 mkdir -p "$WORK/regressions"

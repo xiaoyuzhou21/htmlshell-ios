@@ -83,6 +83,123 @@ public class PerfLogicTest {
         check(PerfPolicy.sheetStaggerMaxRows() == 16,
                 "sheet stagger row cap");
 
+        // Perf modes + thermal caps.
+        check(PerfPolicy.clampMode(99) == PerfPolicy.MODE_PERFORMANCE,
+                "mode clamp high");
+        check(PerfPolicy.clampMode(-5) == PerfPolicy.MODE_BALANCED,
+                "mode clamp bad -> balanced");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_NONE,
+                false, 2) == 2, "perf cool flagship full");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_LIGHT,
+                false, 2) == 2, "light thermal keeps perf");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_MODERATE,
+                false, 2) == 1, "moderate caps to balanced");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_SEVERE,
+                false, 2) == 0, "severe caps to eco");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_CRITICAL,
+                false, 2) == 0, "critical caps to eco");
+        check(PerfPolicy.effectiveLevel(1, PerfPolicy.THERMAL_SEVERE,
+                false, 2) == 0, "balanced severe -> eco");
+        check(PerfPolicy.effectiveLevel(0, PerfPolicy.THERMAL_NONE,
+                false, 2) == 0, "eco stays eco");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_UNKNOWN,
+                false, 2) == 2, "unknown thermal (API28) no cap");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_NONE,
+                true, 2) == 0, "powerSave caps to eco");
+        check(PerfPolicy.effectiveLevel(2, PerfPolicy.THERMAL_NONE,
+                false, 0) == 1, "tier0 perf capped balanced");
+        check(PerfPolicy.downgradeReason(2, PerfPolicy.THERMAL_SEVERE,
+                false, 2) == PerfPolicy.REASON_THERMAL_SEVERE,
+                "reason severe");
+        check(PerfPolicy.downgradeReason(2, PerfPolicy.THERMAL_NONE,
+                true, 2) == PerfPolicy.REASON_POWER_SAVE,
+                "reason powerSave");
+        check(PerfPolicy.downgradeReason(1, PerfPolicy.THERMAL_NONE,
+                false, 2) == PerfPolicy.REASON_NONE, "reason none");
+        // Mode budgets: eco sheds decoration, perf releases, balanced legacy.
+        check(!PerfPolicy.useBackdropBlur(34, 2, 0, 0), "eco no blur");
+        check(PerfPolicy.useBackdropBlur(34, 2, 2, 0), "perf blur");
+        check(!PerfPolicy.useBackdropBlur(34, 2, 2, 3),
+                "severe no blur even perf");
+        check(PerfPolicy.backdropCaptureScale(2, 0, 0) == 0f,
+                "eco no capture");
+        check(PerfPolicy.backdropCaptureScale(2, 2, 0) == 0.28f,
+                "perf capture 0.28");
+        check(PerfPolicy.backdropCaptureScale(2, 1, 0) == 0.22f,
+                "balanced capture legacy");
+        check(PerfPolicy.backdropCaptureScale(2, 2, 1) < 0.28f,
+                "light thermal shrinks capture");
+        check(PerfPolicy.glassCaptureMinIntervalMs(0, 0) == -1L,
+                "eco glass never");
+        check(PerfPolicy.glassCaptureMinIntervalMs(2, 3) == -1L,
+                "severe glass never");
+        check(PerfPolicy.glassCaptureMinIntervalMs(1, 2)
+                > PerfPolicy.glassCaptureMinIntervalMs(1, 0),
+                "moderate glass slower");
+        check(PerfPolicy.backdropBlurDp(2, false, 0) == 0, "eco blur 0");
+        check(PerfPolicy.backdropBlurDp(2, false, 2) == 24,
+                "perf blur 24");
+        check(PerfPolicy.backdropBlurDp(2, false, 1) == 22,
+                "balanced blur legacy");
+        check(PerfPolicy.dockStaggerMs(2, 0) == 0, "eco no stagger");
+        check(PerfPolicy.dockExpandMs(2, 0)
+                < PerfPolicy.dockExpandMs(2, 1), "eco expand shorter");
+        check(PerfPolicy.sheetStaggerMaxRows(0) == 0, "eco sheet rows 0");
+        check(PerfPolicy.sheetStaggerMaxRows(1) == 16,
+                "balanced sheet rows legacy");
+        check(!PerfPolicy.decorAnimations(0, 0), "eco no decor anim");
+        check(PerfPolicy.decorAnimations(2, 1), "perf decor anim");
+        check(!PerfPolicy.offscreenPreRaster(2, 0), "eco no preraster");
+        check(PerfPolicy.offscreenPreRaster(2, 2), "perf preraster");
+        check(!PerfPolicy.offscreenPreRaster(0, 2),
+                "tier0 no preraster even perf");
+        check(PerfPolicy.snapshotWidthPx(2, 4000, 0) == 320,
+                "eco snapshot 320");
+        check(PerfPolicy.snapshotWidthPx(2, 4000, 2) == 560,
+                "perf snapshot 560");
+        check(PerfPolicy.snapshotWidthPx(2, 4000, 1) == 480,
+                "balanced snapshot legacy");
+        check(PerfPolicy.snapshotAllowed(3), "severe snapshot allowed");
+        check(!PerfPolicy.snapshotAllowed(4), "critical snapshot skipped");
+        check(PerfPolicy.thumbCacheMaxEntries(2, 0)
+                < PerfPolicy.thumbCacheMaxEntries(2, 1)
+                && PerfPolicy.thumbCacheMaxEntries(2, 1)
+                < PerfPolicy.thumbCacheMaxEntries(2, 2),
+                "thumb cache ladder");
+        check(PerfPolicy.profileIconCacheMaxEntries(2, 0)
+                < PerfPolicy.profileIconCacheMaxEntries(2, 2),
+                "icon cache ladder");
+        check(PerfPolicy.localSitePathCacheMax(0) == 256
+                && PerfPolicy.localSitePathCacheMax(1) == 512
+                && PerfPolicy.localSitePathCacheMax(2) == 1024,
+                "path cache ladder");
+        check(PerfPolicy.webCacheMode(0) == 1, "eco cache-else-network");
+        check(PerfPolicy.webCacheMode(1) == -1
+                && PerfPolicy.webCacheMode(2) == -1,
+                "balanced/perf cache default");
+        check(!PerfPolicy.mediaAutoplayAllowed(0), "eco no autoplay");
+        check(PerfPolicy.mediaAutoplayAllowed(1), "balanced autoplay");
+        check(!PerfPolicy.shouldPrewarm(2, 0, 0, false),
+                "eco no prewarm");
+        check(PerfPolicy.shouldPrewarm(2, 2, 0, false), "perf prewarm");
+        check(PerfPolicy.shouldPrewarm(2, 1, -1, false),
+                "unknown thermal prewarm ok");
+        check(!PerfPolicy.shouldPrewarm(2, 2, 2, false),
+                "moderate no prewarm");
+        check(!PerfPolicy.shouldPrewarm(2, 2, 0, true),
+                "powerSave no prewarm");
+        check(PerfPolicy.importProgressIntervalMs(0)
+                > PerfPolicy.importProgressIntervalMs(1),
+                "eco import progress slower");
+        check(PerfPolicy.updateCheckDelayMs(0) == -1L,
+                "eco skips silent update check");
+        check(PerfPolicy.backgroundPauseTimers(0, 0),
+                "eco background timers paused");
+        check(!PerfPolicy.backgroundPauseTimers(1, 0),
+                "balanced background timers legacy");
+        check(PerfPolicy.backgroundPauseTimers(2, 3),
+                "severe background timers paused");
+
         // Suspended store policy.
         check(SuspendedStore.evictionCount(15, 12) == 3, "evict 3 over cap");
         check(SuspendedStore.evictionCount(5, 12) == 0, "no evict under cap");

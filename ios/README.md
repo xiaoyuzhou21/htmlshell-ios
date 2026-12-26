@@ -1,4 +1,4 @@
-# 星坞 StarDock v3.17.2 — 源码
+# 星坞 StarDock v3.18.0 — 源码
 
 **星坞 StarDock · HTML 运行空壳**（HTML runner shell）
 
@@ -7,7 +7,7 @@
 iOS HTML 运行空壳：星坞默认是空的，不用预先打包。App 内导入 HTML / ZIP /
 文件夹 / 链接 / 剪贴板 / 粘贴代码，整站全解析加载；App 内多开多配置，
 每配置单独存储。产出**未签名 IPA**，用全能签等工具 + 你自己的 p12 证书
-在手机上签名安装。Bundle ID `com.mystar.htmlshell`，当前版本：iOS 3.17.2 / Android 1.15.2 / 电脑版 1.9.2（Release `v3.17.2`），
+在手机上签名安装。Bundle ID `com.mystar.htmlshell`，当前版本：iOS 3.18.0 / Android 1.16.0 / 电脑版 1.10.0（Release `v3.18.0`），
 覆盖安装即升级、保留原有配置与数据。最低 iOS 15；每配置独立
 `WKWebsiteDataStore` 需 iOS 17+（低版本按独立 origin 隔离）。
 
@@ -277,7 +277,7 @@ Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock）：个人自用免费，
 
 <a id="english"></a>
 
-# 星坞 StarDock v3.17.2 — Source
+# 星坞 StarDock v3.18.0 — Source
 
 **星坞 StarDock · HTML runner shell**（HTML 运行空壳）
 
@@ -288,7 +288,7 @@ ZIP / folders / links / clipboard / pasted code inside the app and the
 whole site loads fully parsed; multiple in-app profiles, each with
 separate storage. Produces an **unsigned IPA** that you sign on-device
 with your own p12 certificate (e.g. via a sideloading signer) — no
-computer needed. Bundle ID `com.mystar.htmlshell`. Current version: iOS 3.17.2 / Android 1.15.2 / Desktop 1.9.2 (Release `v3.17.2`);
+computer needed. Bundle ID `com.mystar.htmlshell`. Current version: iOS 3.18.0 / Android 1.16.0 / Desktop 1.10.0 (Release `v3.18.0`);
 installing over the old version upgrades in place and keeps all
 profiles and data. Minimum iOS 15; per-profile `WKWebsiteDataStore`
 needs iOS 17+ (older versions isolate by separate origin).

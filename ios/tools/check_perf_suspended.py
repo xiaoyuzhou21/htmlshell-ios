@@ -12,7 +12,7 @@ fails=[]
 def check(cond,msg):
     print(('OK   ' if cond else 'FAIL ')+msg)
     if not cond: fails.append(msg)
-check(info['CFBundleShortVersionString']=='3.17.2' and info['CFBundleVersion']=="3172",'version 3.17.2 (3172)')
+check(info['CFBundleShortVersionString']=='3.18.0' and info['CFBundleVersion']=="3180",'version 3.18.0 (3180)')
 check(info['CFBundleIdentifier']=='com.mystar.htmlshell','Bundle ID unchanged')
 for token,msg in [
  ('takeSnapshotWithConfiguration','suspended snapshot via takeSnapshot'),
@@ -41,6 +41,30 @@ for token,msg in [
  ('收起挂起的页面（%lu）','collapse a11y label with count'),
 ]:
     check(token in main,msg)
+for token,msg in [
+ ('HSPerformanceCore.h','performance core header included'),
+ ('perf.mode','global performance mode key'),
+ ('perfMode','per-profile performance mode override'),
+ ('NSProcessInfoThermalStateDidChangeNotification','thermal state listener'),
+ ('NSProcessInfoPowerStateDidChangeNotification','low-power listener'),
+ ('HSPerfModeChangedNotification','perf mode change notification'),
+ ('hs_perf_governor_update','thermal governor with recovery dwell'),
+ ('HSApplyAnimationFrameRate','native animation frame-rate cap'),
+ ('HSPerfApplyURLCacheBudget','URL cache budget per mode'),
+ ('hs_perf_background_defer_minutes','background sync thermal deferral'),
+ ('HSCharsetForFileCached','charset sniff cache'),
+ ('scheme_fast_path_kb','app:// small-file fast path'),
+ ('CADisableMinimumFrameDurationOnPhone','ProMotion frame duration unlocked'),
+]:
+    check(token in main or token in open(ROOT/'Info.plist',encoding='utf-8').read(),msg)
+core=(ROOT/'HSPerformanceCore.h').read_text(encoding='utf-8')
+for token,msg in [
+ ('HS_PERF_RECOVERY_DWELL_SECONDS','recovery dwell constant'),
+ ('hs_perf_floor','thermal/low-power floor'),
+ ('hs_perf_params','per-mode cost budget'),
+ ('hs_perf_glass_tier','glass tier per mode'),
+]:
+    check(token in core,msg)
 check('nonPersistent' not in main,'no non-persistent data store')
 check('malloc(cdSize' not in unz and 'free(cd)' not in unz,'unzip streams central directory')
 check('llvm-strip' in build and '-Os' in build,'build -Os + strip')

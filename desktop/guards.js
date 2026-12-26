@@ -85,6 +85,8 @@ const SETTINGS_SCHEMA = {
   defaultDevice: { type: 'string', max: 64 },
   deviceId: { type: 'string', max: 128 },
   updateCheck: { type: 'boolean' },
+  perfMode: { type: 'enum', values: ['performance', 'balanced', 'energy'] },
+  perfAutoThermal: { type: 'boolean' },
   dismissedUpdateVersion: { type: 'string', max: 32 },
   lastProjectPath: { type: 'string', max: 4096 },
   devPushHot: { type: 'boolean' }

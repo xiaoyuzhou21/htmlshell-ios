@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.18.0 — 内核性能三档 + 智能温控 (iOS 3.18.0 + Android 1.16.0 + 桌面 1.10.0)
+
+- 四端（iOS/Android/桌面/PWA）统一性能模式：用户三档「性能 / 均衡（默认）/ 节能」+ 智能温控开关（默认开）。温控只能往下压、永不越过用户选择往上提，用户档位本身不被改写；降档立即生效，恢复带迟滞 stepwise 升回，避免阈值附近反复横跳。性能模式只治理壳自身开销（玻璃、动画、缓存、后台任务、预渲染），不限制导入页面帧率/脚本；按键、返回语义、数据安全、配置隔离三档一致。语义与验收口径见 docs/perf-modes.md
+- iOS：纯 C 性能核心 `HSPerformanceCore.h`（宿主单测覆盖）+ 全局/每配置档位；性能档原生动画放开至 120Hz（`CADisableMinimumFrameDurationOnPhone` + frame-rate range）、均衡 60fps、节能 30fps 且无实时模糊/常驻动画；URL 缓存预算、装饰缓存上限随档；WebContent 预热、本地站点字符集缓存减重复 IO。温控：fair 至少均衡、serious/critical 节能（critical 清装饰缓存/跳过快照），低电量至少均衡且变化实时监听，恢复每步驻留 20 秒
+- Android：`PerfPolicy` 纯逻辑三档 + 设备能力封顶；热状态监听（API 29+，moderate 至少均衡、severe 及以上节能、critical 及以上跳过快照；API 28 退化为省电信号）、省电模式广播实时监听；节能关玻璃模糊/装饰动画/媒体自动播放、后台暂停页面定时器，离屏预渲染与快照宽度随档
+- 桌面/PWA：同份 `perf-core.js` 策略表 + 调速器（单测断言两份逐字一致）；桌面启动期按档注入 Chromium 内核开关（GPU 光栅化/光栅线程/零拷贝/磁盘缓存/JS 堆上限，重启完全生效）、后台窗格节流、节能 5 分钟冻结空闲后台窗格、运行/窗格上限与列表分页随档；智能温控采样系统热状态/CPU/电池状态自动降档恢复
+- 安全分批暂停：本版不含安全审计新批次，仅性能/温控与版本号同步；既有身份边界、LAN 设备证明、DevPush 配对证明口径不变
+- 未验证：真机帧率/发热/耗电基线、热模拟降档手感、120Hz 实机表现待实测回传；对外只宣称已实现分档与降档策略，不宣称具体改善数字
+
 ## v3.17.2 — 安全审计第二批：LAN 设备证明统一 + DevPush 配对证明 (iOS 3.17.2 + Android 1.15.2 + 桌面 1.9.2)
 
 - LAN 设备身份三端统一为 `device-proof` 一套语义：hello 带 devicePub，房主只回 enc-hello 并扣留 welcome/成员表/resumeToken/replay，密封 enc-ack 内 ECDSA 设备证明（transcript 绑 peerId 与双握手 nonce）验过才入席；QR/code/approve/trusted/resume 全路径同门控，批准并信任延后到证明验过才登记，resume 席位绑已证明设备（token 单独不够），拉黑全路径生效，角色房主指派、观战延迟有界。旧端无此 cap 降级配对码/QR/手动批准，永不自动信任（旧桌面 trust-challenge、旧 iOS hello 签名变体已移除）

@@ -4,6 +4,7 @@
 /* 星坞 StarDock 电脑版 — 渲染层（vanilla JS，无构建步骤） */
 (function () {
   const S = window.StarDockShared;
+  const PC = window.StarDockPerfCore;
   const api = window.stardock;
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
@@ -16,6 +17,8 @@
     running: new Map(),   // id -> {container, panes:[pane]}
     suspended: new Map(), // id -> {snapshot(dataURL|null), at}
     dockCollapsed: false,
+    perf: { userMode: 'balanced', effectiveMode: 'balanced', level: 0,
+      reason: 'ok', freezeBackground: false, restartNeeded: false },
     lan: { available: false, state: { connected: false, role: 'none', room: '', selfId: '', peerCount: 0 }, peers: [], code: '', qrSvg: '', boundProfileId: null },
     rooms: []
   };
@@ -41,13 +44,69 @@
     cardHeights.clear(); // 语言切换后卡片高度变化，虚拟列表重新实测
     $('paste-code').placeholder = t('pastePlaceholder');
     $('btn-dock-toggle').textContent = state.dockCollapsed ? t('expand') : t('collapse');
-    renderProfiles(); renderSuspended(); renderLan(); updateToolbar();
+    renderProfiles(); renderSuspended(); renderLan(); updateToolbar(); renderPerfStatus();
   }
   function applyTheme() {
     const theme = state.settings.theme;
     const dark = theme === 'dark' || (theme === 'auto' && (!state.info || state.info.systemDark));
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
   }
+  /* ---------------- 性能模式 ----------------
+   * 生效档由主进程裁决（用户档 + 温控降频），渲染层只执行：
+   * dataset.perf 驱动外壳模糊/动画降级（styles.css），策略表
+   * 驱动运行上限、虚拟列表预渲染、控制台上限与后台冻结。
+   * 内容页不注入任何降级代码（安全边界不变）。 */
+  const perfPolicy = () => PC.policyFor(state.perf.effectiveMode);
+  const frameCoalescer = PC.createCoalescer((cb) => requestAnimationFrame(cb));
+  const lastActiveAt = new Map(); // profileId -> 最后激活时间（冻结判定）
+  let perfAppliedOnce = false;
+  function perfModeLabel(mode) {
+    return t(mode === 'performance' ? 'perfPerformance'
+      : mode === 'energy' ? 'perfEnergy' : 'perfBalanced');
+  }
+  function renderPerfStatus() {
+    const el = $('perf-status');
+    if (!el) return;
+    let text = t('perfEffective') + '：' + perfModeLabel(state.perf.effectiveMode);
+    if (state.perf.level > 0) text += '（' + t('perfDegraded') + '）';
+    if (state.perf.restartNeeded) text += ' · ' + t('perfRestartHint');
+    el.textContent = text;
+  }
+  function applyPerf(payload) {
+    if (!payload) return;
+    const prevLevel = state.perf.level;
+    state.perf = Object.assign({}, state.perf, payload);
+    document.documentElement.dataset.perf = state.perf.effectiveMode;
+    renderPerfStatus();
+    if (perfAppliedOnce && state.perf.level !== prevLevel) {
+      toast(state.perf.level > prevLevel ? t('perfDegraded') : t('perfRecovered'));
+    }
+    perfAppliedOnce = true;
+  }
+  /* 后台冻结：节能档（或温控压满）下闲置超时的后台窗格自动挂起
+   * 释放渲染进程；LAN 绑定窗格永不冻结。检查走单个 30s 定时器
+   * 合并判定，不逐窗格设定时器。 */
+  async function freezeIdleBackground() {
+    const resolved = PC.resolve(state.perf.userMode, state.perf.level);
+    if (!resolved.freezeBackground) return;
+    const now = Date.now();
+    let frozen = 0;
+    for (const id of Array.from(state.running.keys())) {
+      if (PC.shouldFreeze({
+        freezeBackground: resolved.freezeBackground,
+        freezeAfterMs: resolved.policy.freezeAfterMs,
+        isActive: id === state.activeId,
+        lanBound: state.lan.boundProfileId === id,
+        lastActiveAt: lastActiveAt.get(id) || now, now
+      })) {
+        await suspendProfile(id);
+        frozen++;
+      }
+    }
+    if (frozen) toast(t('perfFrozen') + '（' + frozen + '）');
+  }
+  setInterval(() => { freezeIdleBackground().catch(() => {}); }, 30000);
+
   /* 弹窗统一开关：焦点进弹窗、关闭还原、Esc 关闭、Tab 不逃逸 */
   const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal', 'permission-modal'];
   let modalReturnFocus = null;
@@ -151,8 +210,14 @@
       const h = cardHeights.get(p.id) || 186;
       virtualOffsets.push(virtualOffsets[virtualOffsets.length - 1] + h + CARD_GAP);
     }
+    if (cardHeights.size > state.profiles.length * 2) {
+      const alive = new Set(state.profiles.map((p) => p.id));
+      for (const id of Array.from(cardHeights.keys())) {
+        if (!alive.has(id)) cardHeights.delete(id);
+      }
+    }
     const range = S.virtualRange(virtualOffsets, list.scrollTop,
-      list.clientHeight || 600, 400);
+      list.clientHeight || 600, perfPolicy().virtualOverscanPx);
     virtualWindow = range;
     const slice = state.profiles.slice(range.start, range.end);
     list.innerHTML = '<div class="profile-list-spacer" style="height:' +
@@ -189,7 +254,7 @@
         scrollRaf = 0;
         if (!virtualOffsets) return;
         const range = S.virtualRange(virtualOffsets, list.scrollTop,
-          list.clientHeight || 600, 400);
+          list.clientHeight || 600, perfPolicy().virtualOverscanPx);
         if (range.start !== virtualWindow.start || range.end !== virtualWindow.end) {
           renderProfiles();
         }
@@ -371,7 +436,7 @@
   }
 
   /* ---------------- 运行 / 挂起 / 关闭 ---------------- */
-  const MAX_RUNNING = 8, MAX_PANES_TOTAL = 12;
+  /* 运行上限按生效档：性能/均衡 8 配置 12 窗格，节能 4/6 */
   function totalPanes() {
     let n = 0;
     for (const rec of state.running.values()) n += rec.panes.length;
@@ -399,8 +464,8 @@
   function openProfile(id) {
     if (!profileById(id)) return;
     if (!state.running.has(id)) {
-      if (state.running.size >= MAX_RUNNING) { toast('同时运行的配置已达上限（' + MAX_RUNNING + '），先挂起或关闭一些'); return; }
-      if (totalPanes() >= MAX_PANES_TOTAL) { toast('窗格总数已达上限（' + MAX_PANES_TOTAL + '），先关闭一些窗格'); return; }
+      if (state.running.size >= perfPolicy().maxRunning) { toast('同时运行的配置已达上限（' + perfPolicy().maxRunning + '），先挂起或关闭一些'); return; }
+      if (totalPanes() >= perfPolicy().maxPanes) { toast('窗格总数已达上限（' + perfPolicy().maxPanes + '），先关闭一些窗格'); return; }
       const container = document.createElement('div');
       container.className = 'profile-stage';
       container.style.display = 'contents';
@@ -419,6 +484,7 @@
   }
   function activate(id) {
     state.activeId = id;
+    lastActiveAt.set(id, Date.now());
     for (const [pid, rec] of state.running) {
       rec.container.style.display = pid === id ? 'contents' : 'none';
     }
@@ -472,6 +538,7 @@
     });
     rec.container.remove();
     state.running.delete(id);
+    lastActiveAt.delete(id);
   }
   function reloadProfile(id, hard) {
     const rec = state.running.get(id);
@@ -509,7 +576,7 @@
     const rec = state.running.get(profileId);
     const p = profileById(profileId);
     if (!rec || !p) return null;
-    if (totalPanes() >= MAX_PANES_TOTAL) { toast('窗格总数已达上限（' + MAX_PANES_TOTAL + '）'); return null; }
+    if (totalPanes() >= perfPolicy().maxPanes) { toast('窗格总数已达上限（' + perfPolicy().maxPanes + '）'); return null; }
     const paneEl = document.createElement('div');
     paneEl.className = 'device-pane';
     paneEl.innerHTML =
@@ -864,16 +931,29 @@
   }
 
   /* ---------------- 控制台面板 ---------------- */
+  const consoleQueue = [];
   function logConsole(level, message, source) {
-    const log = $('console-log');
-    const line = document.createElement('div');
-    line.className = 'log-line lvl-' + level;
-    const time = new Date().toLocaleTimeString(state.lang === 'en' ? 'en-US' : 'zh-CN', { hour12: false });
-    line.innerHTML = '<span class="log-src">[' + time + ' ' + level + ']</span> ' + esc(message) +
-      (source ? ' <span class="log-src">' + esc(source) + '</span>' : '');
-    log.appendChild(line);
-    while (log.children.length > 500) log.firstChild.remove();
-    log.scrollTop = log.scrollHeight;
+    consoleQueue.push({ level, message, source });
+    if (consoleQueue.length > perfPolicy().consoleMax) {
+      consoleQueue.splice(0, consoleQueue.length - perfPolicy().consoleMax);
+    }
+    frameCoalescer.schedule('console', () => {
+      const log = $('console-log');
+      const frag = document.createDocumentFragment();
+      for (const item of consoleQueue.splice(0)) {
+        const line = document.createElement('div');
+        line.className = 'log-line lvl-' + item.level;
+        const time = new Date().toLocaleTimeString(
+          state.lang === 'en' ? 'en-US' : 'zh-CN', { hour12: false });
+        line.innerHTML = '<span class="log-src">[' + time + ' ' + item.level +
+          ']</span> ' + esc(item.message) +
+          (item.source ? ' <span class="log-src">' + esc(item.source) + '</span>' : '');
+        frag.appendChild(line);
+      }
+      log.appendChild(frag);
+      while (log.children.length > perfPolicy().consoleMax) log.firstChild.remove();
+      if (!$('console-panel').hidden) log.scrollTop = log.scrollHeight;
+    });
   }
 
   /* ---------------- LAN UI ---------------- */
@@ -885,6 +965,9 @@
     return '';
   }
   function renderLan() {
+    frameCoalescer.schedule('lan', renderLanNow);
+  }
+  function renderLanNow() {
     const lan = state.lan;
     const connected = lan.state.connected;
     $('lan-dot').classList.toggle('on', connected);
@@ -1080,6 +1163,9 @@
       $('set-theme').value = state.settings.theme;
       fillDeviceSelect($('set-device'), state.settings.defaultDevice);
       $('set-device-name').value = state.settings.deviceName;
+      $('set-perf-mode').value = state.settings.perfMode || 'balanced';
+      $('set-perf-thermal').checked = state.settings.perfAutoThermal !== false;
+      renderPerfStatus();
       $('set-autoreload').checked = !!state.settings.autoReload;
       $('set-update-check').checked = state.settings.updateCheck !== false;
       $('about-line').textContent = t('about') + ' · ' + t('version') + ' ' + state.info.version +
@@ -1093,12 +1179,15 @@
         defaultDevice: $('set-device').value,
         deviceName: $('set-device-name').value.trim() || state.settings.deviceName,
         autoReload: $('set-autoreload').checked,
+        perfMode: $('set-perf-mode').value,
+        perfAutoThermal: $('set-perf-thermal').checked,
         updateCheck: $('set-update-check').checked
       });
+      applyPerf(await api.invoke('perf:state').catch(() => null));
       state.lang = S.resolveLang(state.settings.language, state.info.systemLocale);
       applyTheme(); applyI18n();
     };
-    ['set-language', 'set-theme', 'set-device', 'set-autoreload', 'set-update-check'].forEach((id) =>
+    ['set-language', 'set-theme', 'set-device', 'set-autoreload', 'set-update-check', 'set-perf-mode', 'set-perf-thermal'].forEach((id) =>
       $(id).addEventListener('change', saveSettings));
     $('set-device-name').addEventListener('change', saveSettings);
     $('btn-settings-close').addEventListener('click', () => closeModal('settings-modal'));
@@ -1140,8 +1229,22 @@
     state.runUpdateCheck = runUpdateCheck;
 
     /* Curated catalog in-app */
-    $('btn-catalog').addEventListener('click', () => { $('catalog-modal').hidden = false; });
-    $('btn-catalog-close').addEventListener('click', () => { $('catalog-modal').hidden = true; });
+    /* 精选目录懒加载：冷启动不加载 catalog.html 及其网络目录；
+     * 首次打开才载入。节能档关闭即卸载释放内存，性能/均衡保留
+     * 已载页面秒开（性能档另在空闲时预加载，见 init）。 */
+    const loadCatalog = () => {
+      const frame = $('catalog-frame');
+      if (!frame.getAttribute('src')) frame.src = frame.dataset.src;
+    };
+    $('btn-catalog').addEventListener('click', () => {
+      loadCatalog();
+      $('catalog-modal').hidden = false;
+    });
+    $('btn-catalog-close').addEventListener('click', () => {
+      $('catalog-modal').hidden = true;
+      if (!perfPolicy().catalogKeepAlive) $('catalog-frame').removeAttribute('src');
+    });
+    state.loadCatalog = loadCatalog;
     window.addEventListener('message', async (e) => {
       const d = e.data || {};
       if (d.type !== 'stardock-catalog-import') return;
@@ -1219,9 +1322,10 @@
     });
     window.addEventListener('dragend', () => { dragDepth = 0; $('drop-overlay').hidden = true; });
 
-    window.addEventListener('resize', layoutPanes);
+    window.addEventListener('resize', () => frameCoalescer.schedule('layout', layoutPanes));
 
     /* 主进程事件 */
+    api.on('evt:perf', (payload) => applyPerf(payload));
     api.on('evt:theme', ({ systemDark }) => {
       if (state.info) state.info.systemDark = !!systemDark;
       if (state.settings) applyTheme();
@@ -1483,12 +1587,14 @@
   /* ---------------- 冷启动：默认主界面，不自动打开配置 ---------------- */
   async function init() {
     // 四路 IPC 并行拉取（互不依赖），只渲染一遍，不再串行等待+重复渲染
-    const [info, settings, lan, profiles] = await Promise.all([
+    const [info, settings, lan, profiles, perf] = await Promise.all([
       api.invoke('app:info'),
       api.invoke('settings:get'),
       api.invoke('lan:snapshot').catch(() => state.lan),
-      api.invoke('profiles:list')
+      api.invoke('profiles:list'),
+      api.invoke('perf:state').catch(() => null)
     ]);
+    applyPerf(perf);
     state.info = info;
     state.settings = settings;
     state.lan = lan;
@@ -1501,6 +1607,12 @@
     bindSkillCenter();
     applyI18n(); // 内含 renderProfiles/renderSuspended/renderLan/updateToolbar 各一遍
     syncStageEmpty();
+    // 性能档：空闲预加载精选目录，打开秒开；均衡/节能不预付成本
+    if (perfPolicy().preload === 'idle' && state.loadCatalog) {
+      const idle = window.requestIdleCallback ||
+        ((cb) => setTimeout(cb, 1500));
+      idle(() => state.loadCatalog());
+    }
     try {
       const pending = await api.invoke('skill:pending');
       if (pending && pending.kind === 'open') openSkillCenter(pending.id, true);

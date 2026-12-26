@@ -17,7 +17,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.SequenceInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -55,11 +57,37 @@ public class LocalSite {
      *  including every image/script of a page load. A re-import or
      *  profile switch builds a fresh LocalSite, so cached entries
      *  cannot go stale across sites; existence is still rechecked
-     *  by the caller (isFile) on each serve. Bounded: cleared
-     *  wholesale at the cap instead of LRU bookkeeping on the
-     *  request path. */
-    private final java.util.concurrent.ConcurrentHashMap<String, File>
-            pathCache = new java.util.concurrent.ConcurrentHashMap<>();
+     *  by the caller (isFile) on each serve. True access-order LRU
+     *  (was cleared wholesale at the cap, which made the request
+     *  after every clear pay full canonicalisation for the whole
+     *  working set again); the cap follows the perf mode via
+     *  setPathCacheMax. Synchronized because access order mutates
+     *  on get and resolve() runs on WebView intercept threads. */
+    private volatile int pathCacheMax =
+            PerfPolicy.localSitePathCacheMax();
+    private final Map<String, File> pathCache =
+            Collections.synchronizedMap(
+                    new LinkedHashMap<String, File>(64, 0.75f, true) {
+                        @Override
+                        protected boolean removeEldestEntry(
+                                Map.Entry<String, File> eldest) {
+                            return size() > pathCacheMax;
+                        }
+                    });
+
+    /** Perf-mode cap for the resolved-path LRU; trims immediately
+     *  when shrinking so eco/severe-heat actually releases memory. */
+    void setPathCacheMax(int max) {
+        pathCacheMax = Math.max(16, max);
+        synchronized (pathCache) {
+            java.util.Iterator<String> it =
+                    pathCache.keySet().iterator();
+            while (pathCache.size() > pathCacheMax && it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
+    }
 
     public LocalSite(File wwwDir, String entry) {
         this.wwwDir = wwwDir;
@@ -171,9 +199,7 @@ public class LocalSite {
         if (cached != null) return cached;
         File resolved = resolveUncached(path);
         if (resolved != null) {
-            if (pathCache.size() >= PerfPolicy.localSitePathCacheMax()) {
-                pathCache.clear();
-            }
+            // LRU eviction happens inside the map (removeEldestEntry).
             pathCache.put(path, resolved);
         }
         return resolved;

@@ -20,6 +20,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 const shared = require('../shared.js');
+const perfCore = require('../perf-core.js');
 
 const ROOT = path.join(__dirname, '..');
 let passed = 0;
@@ -291,6 +292,7 @@ const api = {
 const rafQueue = [];
 const windowObj = {
   StarDockShared: shared,
+  StarDockPerfCore: perfCore,
   stardock: api,
   addEventListener: () => {}
 };
@@ -300,6 +302,8 @@ const sandbox = {
   console,
   setTimeout,
   clearTimeout,
+  setInterval: () => 0,
+  clearInterval: () => {},
   confirm: () => true,
   requestAnimationFrame: (cb) => { rafQueue.push(cb); return rafQueue.length; }
 };

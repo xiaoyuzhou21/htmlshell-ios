@@ -119,6 +119,27 @@ const cryptoPkg = require('./crypto-package.js');
 const profileSnapshots = require('./profile-snapshots.js');
 const fullBackup = require('./full-backup.js');
 const bgSync = require('./background-sync.js');
+const perfCore = require('./perf-core.js');
+/* 性能档位启动开关：GPU 光栅化/光栅线程/磁盘缓存/堆上限只能在
+ * app ready 前 appendSwitch。settings.json 在此只读窥视 perfMode
+ * 一个枚举（限读 1MiB、解析失败回退均衡），不写盘、不替代
+ * loadState 的完整净化与 degraded 保护；运行时改档的其余策略
+ * 立即生效，这组开关重启后按新档生效（UI 明示）。 */
+let bootPerfMode = perfCore.DEFAULT_MODE;
+try {
+  const setFile = path.join(app.getPath('userData'), 'settings.json');
+  const st = fs.statSync(setFile);
+  if (st.isFile() && st.size <= 1024 * 1024) {
+    const raw = JSON.parse(fs.readFileSync(setFile, 'utf8'));
+    bootPerfMode = perfCore.normalizeMode(raw && raw.perfMode);
+  }
+} catch (e) { /* 首次启动/文件损坏：均衡档启动，loadState 再正式处理 */ }
+for (const [name, value] of perfCore.electronSwitches(bootPerfMode)) {
+  try {
+    if (value === null) app.commandLine.appendSwitch(name);
+    else app.commandLine.appendSwitch(name, value);
+  } catch (e) { /* 单个开关不被当前 Electron 接受不阻断启动 */ }
+}
 /* 非核心模块懒加载：启动只解析 shared/guards/crypto-package，
  * lan/devpush/skill/provenance/updates 首次用到才 require（冷启动
  * 少解析约 4000 行）；损坏时降级而不是主进程起不来（UI 经 IPC 报错明示）。 */
@@ -249,7 +270,8 @@ const stateDegraded = { profiles: false, settings: false };
 let settings = {
   language: 'auto', theme: 'auto', autoReload: true, // 默认跟随系统（与移动端一致）；已存设置不受影响
   deviceName: '', defaultDevice: 'iphone-17-pro-max', deviceId: '',
-  updateCheck: true, dismissedUpdateVersion: '', lastPhone: null, lastProjectPath: '', devPushHot: false
+  updateCheck: true, perfMode: 'balanced', perfAutoThermal: true,
+  dismissedUpdateVersion: '', lastPhone: null, lastProjectPath: '', devPushHot: false
 };
 
 function loadState() {
@@ -313,6 +335,82 @@ function saveSettings() {
   guards.writeJsonAtomic(settingsFile(), settings);
 }
 function findProfile(id) { return profiles.find((p) => p.id === id) || null; }
+
+/* ---------------- 性能模式 / 智能温控 ----------------
+ * 用户档 settings.perfMode 是上限；调速器按系统温度（macOS
+ * powerMonitor 热状态）+ 全应用 CPU 持续负载往下压档，冷却后
+ * 迟滞恢复。生效策略驱动：后台节流（主窗/窗格/小窗）、后台同步
+ * 间隔、文件监听防抖；渲染层经 evt:perf 拿生效档做外壳特效
+ * 降级、运行上限与后台冻结。采样定时器本身按档位拉长间隔，
+ * 关智能温控即停采样。 */
+let perfGovernor = perfCore.governorInit();
+let perfSampleTimer = null;
+function perfResolved() {
+  return perfCore.resolve(settings.perfMode, perfGovernor.level);
+}
+function perfStatePayload() {
+  const r = perfResolved();
+  return {
+    userMode: r.userMode, effectiveMode: r.effectiveMode,
+    level: r.level, reason: perfGovernor.reason,
+    freezeBackground: r.freezeBackground,
+    autoThermal: settings.perfAutoThermal !== false,
+    bootMode: bootPerfMode,
+    restartNeeded: bootPerfMode !== r.userMode
+  };
+}
+function applyPerfRuntime() {
+  const r = perfResolved();
+  // 后台节流：性能档关（后台窗格全速），均衡/节能开（Chromium
+  // 对隐藏页定时器/rAF 节流）。只动节流开关，不动安全偏好。
+  try {
+    for (const wc of webContents.getAllWebContents()) {
+      try {
+        if (!wc.isDestroyed() && wc.setBackgroundThrottling) {
+          wc.setBackgroundThrottling(r.policy.backgroundThrottling);
+        }
+      } catch (e) {}
+    }
+  } catch (e) {}
+  restartBgTimer();
+  restartPerfSampler();
+  sendToRenderer('evt:perf', perfStatePayload());
+}
+function samplePerf() {
+  let cpuPercent = null;
+  try {
+    cpuPercent = app.getAppMetrics().reduce(
+      (sum, m) => sum + ((m.cpu && m.cpu.percentCPUUsage) || 0), 0);
+  } catch (e) {}
+  let thermal = 'unknown';
+  try {
+    if (powerMonitor.getCurrentThermalState) {
+      thermal = powerMonitor.getCurrentThermalState() || 'unknown';
+    }
+  } catch (e) {}
+  let onBattery = false;
+  try { onBattery = !!powerMonitor.isOnBatteryPower(); } catch (e) {}
+  const prevLevel = perfGovernor.level;
+  perfGovernor = perfCore.governorStep(perfGovernor, {
+    autoThermal: settings.perfAutoThermal !== false,
+    thermal, cpuPercent, onBattery
+  }, Date.now());
+  if (perfGovernor.level !== prevLevel) applyPerfRuntime();
+}
+function restartPerfSampler() {
+  if (perfSampleTimer) { clearInterval(perfSampleTimer); perfSampleTimer = null; }
+  if (settings.perfAutoThermal === false) {
+    if (perfGovernor.level !== 0) {
+      perfGovernor = perfCore.governorStep(
+        perfGovernor, { autoThermal: false }, Date.now());
+    }
+    return;
+  }
+  // getAppMetrics 首次调用的 CPU% 是自进程启动的累计口径，
+  // 先空采样一次，后续才是区间口径。
+  try { app.getAppMetrics(); } catch (e) {}
+  perfSampleTimer = setInterval(samplePerf, perfResolved().policy.sampleMs);
+}
 /* ---- 细粒度权限（permission-audit.md）：日志/会话授权/安全存储 ---- */
 const sessionApproved = new Map(); // profileId -> Set<perm>（不落盘）
 /* LAN 房间应用绑定：房间只属于一个 profile（建房/加入时由
@@ -792,7 +890,7 @@ function startWatch(profile) {
       clearTimeout(rec.timer);
       rec.timer = setTimeout(() => {
         sendToRenderer('evt:files-changed', { profileId: profile.id });
-      }, 250);
+      }, perfResolved().policy.watchDebounceMs);
     });
   } catch (e) {
     return; // 平台不支持 recursive watch 时静默降级（手动刷新仍可用）
@@ -922,7 +1020,8 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      webviewTag: true
+      webviewTag: true,
+      backgroundThrottling: perfResolved().policy.backgroundThrottling
     }
   });
   const win = mainWindow;
@@ -962,6 +1061,8 @@ function createWindow() {
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
+    webPreferences.backgroundThrottling =
+      perfResolved().policy.backgroundThrottling;
     webPreferences.preload = path.join(__dirname, 'guest-preload.js');
     const ownerId = identity.profileIdOfPartition(params.partition || '');
     if (!ownerId || !findProfile(ownerId) ||
@@ -1190,14 +1291,25 @@ const handlers = {
   }),
   'settings:get': () => Object.assign({}, settings),
   'settings:set': (patch) => {
-    const allowed = ['language', 'theme', 'autoReload', 'deviceName', 'defaultDevice', 'updateCheck', 'dismissedUpdateVersion'];
+    const allowed = ['language', 'theme', 'autoReload', 'deviceName', 'defaultDevice', 'updateCheck', 'perfMode', 'perfAutoThermal', 'dismissedUpdateVersion'];
     const clean = {};
     for (const k of allowed) if (k in asObj(patch)) clean[k] = patch[k];
     const prev = settings;
     settings = guards.sanitizeSettings(Object.assign({}, settings, clean), settings);
     try { saveSettings(); } catch (e) { settings = prev; throw e; }
+    if (prev.perfMode !== settings.perfMode ||
+        prev.perfAutoThermal !== settings.perfAutoThermal) {
+      // 关智能温控立即回用户档；改档立即应用运行时策略
+      // （启动开关组除外，重启生效，perf:state 明示）。
+      if (settings.perfAutoThermal === false) {
+        perfGovernor = perfCore.governorStep(
+          perfGovernor, { autoThermal: false }, Date.now());
+      }
+      applyPerfRuntime();
+    }
     return Object.assign({}, settings);
   },
+  'perf:state': () => perfStatePayload(),
   'update:check': async () => {
     try { return await updates.checkForUpdate(app.getVersion()); }
     catch (e) { return { current: app.getVersion(), latest: null, hasUpdate: false, error: String(e && e.message || e), url: updates.LINKS.releases }; }
@@ -1937,7 +2049,18 @@ async function checkDueSync() {
     for (const reg of due) await fireSyncRegistration(reg, Date.now());
   } finally { bgFiring = false; }
 }
+let bgSyncStarted = false;
+function restartBgTimer() {
+  if (!bgSyncStarted) return; // startBackgroundSync 前改档不提前起调度
+  if (bgTimer) { clearInterval(bgTimer); bgTimer = null; }
+  // 间隔按生效档：性能 15s / 均衡 30s / 节能 120s（节能档后台
+  // 同步最迟约 2 分钟触发，resume 时仍立即补查）。
+  bgTimer = setInterval(() => {
+    checkDueSync().catch((e) => logCrash('checkDueSync', e));
+  }, perfResolved().policy.bgSyncIntervalMs);
+}
 function startBackgroundSync() {
+  bgSyncStarted = true;
   loadBgState();
   // 旧版 profile.syncTags（登记派发）迁移为常驻调度注册。
   let migrated = false;
@@ -1962,11 +2085,7 @@ function startBackgroundSync() {
   }
   ensureTray();
   if (bgState.widget && bgState.widget.open) showWidgetWindow();
-  if (!bgTimer) {
-    bgTimer = setInterval(() => {
-      checkDueSync().catch((e) => logCrash('checkDueSync', e));
-    }, 30000);
-  }
+  restartBgTimer();
   try {
     powerMonitor.on('resume', () => {
       checkDueSync().catch((e) => logCrash('checkDueSync', e));
@@ -1993,7 +2112,8 @@ function showWidgetWindow() {
     backgroundColor: '#0A0F24',
     icon: path.join(__dirname, 'assets', 'icon.png'),
     webPreferences: {
-      contextIsolation: true, nodeIntegration: false, sandbox: true
+      contextIsolation: true, nodeIntegration: false, sandbox: true,
+      backgroundThrottling: perfResolved().policy.backgroundThrottling
     }
   });
   const win = widgetWindow;
@@ -2626,18 +2746,35 @@ if (!gotLock) {
     }
     registerIpc();
     createWindow();
+    // 生效档运行时策略（后台节流/采样器/同步间隔）+ 系统热状态
+    // 与电源变化即时采样，不等下一个采样周期。
+    try { applyPerfRuntime(); } catch (e) { logCrash('applyPerfRuntime', e); }
+    try {
+      powerMonitor.on('thermal-state-change', () => samplePerf());
+      powerMonitor.on('on-battery', () => samplePerf());
+      powerMonitor.on('on-ac', () => samplePerf());
+    } catch (e) {}
+    // 性能档空闲预热 LAN 模块（129KB 解析移出首次打开联机面板的
+    // 关键路径）；均衡/节能保持懒加载，冷启动不付这个成本。
+    if (perfResolved().effectiveMode === 'performance') {
+      setImmediate(() => { try { loadLanModule(); } catch (e) {} });
+    }
     try { startBackgroundSync(); }
     catch (e) { logCrash('startBackgroundSync', e); }
     // auto 主题跟随系统变化（日落切换等），推给渲染层即时重绘
     nativeTheme.on('updated', () => {
       sendToRenderer('evt:theme', { systemDark: nativeTheme.shouldUseDarkColors });
     });
-    // 文件监听延后到首帧之后逐个建立，不堵冷启动（自动刷新晚几十毫秒无感）
-    setImmediate(() => {
-      for (const profile of profiles) {
+    // 文件监听延后到首帧之后分批建立（每 tick 4 个），配置再多
+    // 也不在冷启动一次性递归 watch 全部目录堵住主进程。
+    const watchQueue = profiles.slice();
+    const startWatchBatch = () => {
+      for (const profile of watchQueue.splice(0, 4)) {
         try { startWatch(profile); } catch (e) { logCrash('startWatch', e); }
       }
-    });
+      if (watchQueue.length) setImmediate(startWatchBatch);
+    };
+    setImmediate(startWatchBatch);
     try {
       globalShortcut.register('CommandOrControl+Shift+I', async () => {
         try {

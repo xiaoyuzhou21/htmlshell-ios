@@ -112,7 +112,7 @@
   </main>
   <div id="catalog-modal" class="modal" hidden style="position:fixed;inset:24px;z-index:60;border-radius:24px;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,.45)">
     <button id="btn-catalog-close" class="btn btn-glass btn-sm" style="position:absolute;top:12px;right:12px;z-index:2">✕</button>
-    <iframe id="catalog-frame" src="catalog.html" style="width:100%;height:100%;border:0"></iframe>
+    <iframe id="catalog-frame" data-src="catalog.html" title="catalog" style="width:100%;height:100%;border:0"></iframe>
   </div>
 </div>
 
@@ -155,6 +155,19 @@
       <span><span data-i18n="autoReload">文件变化自动刷新</span>
       <small data-i18n="autoReloadHint">监听导入目录，文件保存后自动刷新页面</small></span>
     </label>
+    <label class="field"><span data-i18n="perfMode">性能模式</span>
+      <select id="set-perf-mode" class="select">
+        <option value="performance" data-i18n="perfPerformance">性能（全速，后台不节流）</option>
+        <option value="balanced" data-i18n="perfBalanced">均衡（推荐）</option>
+        <option value="energy" data-i18n="perfEnergy">节能（后台冻结、降特效）</option>
+      </select>
+      <small data-i18n="perfHint"></small>
+    </label>
+    <label class="check field-check"><input type="checkbox" id="set-perf-thermal">
+      <span><span data-i18n="perfAutoThermal">智能温控降频</span>
+      <small data-i18n="perfAutoThermalHint"></small></span>
+    </label>
+    <p class="about" id="perf-status"></p>
     <label class="check field-check"><input type="checkbox" id="set-update-check">
       <span><span data-i18n="autoUpdateCheck">启动时自动检查更新</span>
       <small data-i18n="autoUpdateCheckHint">只查 GitHub 公开 Release，不上传任何数据；可随时关闭</small></span>
@@ -310,6 +323,7 @@
 <div id="drop-overlay" hidden><span data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</span></div>
 
 <script src="../shared.js"></script>
+<script src="../perf-core.js"></script>
 <script src="../skill.js"></script>
 <script src="app.js"></script>
 </body>

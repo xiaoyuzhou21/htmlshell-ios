@@ -125,6 +125,7 @@
 #import "HSSkillCenter.h"
 #import "HSPackageCrypto.h"
 #import "zip_min.h"
+#import "HSPerformanceCore.h"
 #import <ImageIO/ImageIO.h>
 #import <CoreImage/CoreImage.h>
 
@@ -784,16 +785,36 @@ static void HSApplyMaxContentSize(UIView *view) {
     }
 }
 
-// MARK: v3.4 performance tier (glass quality)
-// 0 full / 1 balanced / 2 lite. Auto = device model + RAM, then
-// downgraded by Low Power Mode / thermal pressure. Reduce
+// MARK: performance modes + smart thermal control
+// Three user-selectable modes (Settings > 性能与温控): performance /
+// balanced (default) / saver, globally or per profile (profile
+// dict key "perfMode", absent = follow global). The effective mode
+// is the selected mode raised to a floor from ProcessInfo thermal
+// state + Low Power Mode (fair/low-power -> at least balanced,
+// serious/critical -> saver); downgrades are immediate, recovery
+// is stepwise after a dwell so the UI does not flap on a thermal
+// boundary. Pure rules + per-mode cost budget: HSPerformanceCore.h
+// (host-tested in tests/test_performance.c). The selected mode is
+// never rewritten by thermal control.
+// Glass quality (v3.4) is one lever of the budget: tier 0 full /
+// 1 balanced / 2 lite. Balanced keeps the device-model+RAM tier
+// exactly, performance lifts one tier, saver is lite. Reduce
 // Transparency always wins (accessibility): no live blur at all.
 // Settings override: ui.glassQuality 0 auto / 1 full / 2 balanced /
 // 3 lite. The override can raise quality on an old device, but it
-// cannot re-enable blur under Reduce Transparency.
+// cannot re-enable blur under Reduce Transparency, and thermal /
+// low-power caps still apply on top of it.
 static NSString * const kGlassQuality = @"ui.glassQuality";
 static NSString * const HSGlassQualityChangedNotification =
     @"HSGlassQualityChanged";
+static NSString * const kPerfMode = @"perf.mode"; // global 0/1/2
+static NSString * const HSPerfModeChangedNotification =
+    @"HSPerfModeChanged";
+// HSPerfModeChangedNotification userInfo keys.
+static NSString * const HSPerfModeKey = @"mode";
+static NSString * const HSPerfPreviousModeKey = @"previousMode";
+static NSString * const HSPerfReasonKey = @"reason";
+static NSString * const HSPerfChangedKey = @"changed";
 static NSInteger HSDeviceAutoTier(void) {
     static NSInteger tier = -1;
     if (tier >= 0) return tier;
@@ -826,18 +847,220 @@ static NSInteger HSDeviceAutoTier(void) {
     else if (ram > 0 && ram < 3700ULL * 1024 * 1024) tier = MAX(tier, 1);
     return tier;
 }
+// --- Thermal governor state (main thread only, except the cached
+// effective mode which any thread may read) ---
+static NSInteger HSPerfProfileOverride = -1; // -1 = follow global
+static HSPerfGovernor HSPerfGov;
+static NSInteger HSPerfLastEffective = -1;
+static dispatch_block_t HSPerfRecoveryBlock = nil;
+
+static NSInteger HSPerfGlobalMode(void) {
+    NSNumber *saved = [NSUserDefaults.standardUserDefaults
+        objectForKey:kPerfMode];
+    // Absent key (defaults not registered yet / first run) is
+    // balanced, never performance.
+    return saved ? hs_perf_clamp_mode((int)saved.integerValue)
+                 : HSPerfModeBalanced;
+}
+static NSInteger HSPerfSelectedMode(void) {
+    return HSPerfProfileOverride >= 0
+        ? hs_perf_clamp_mode((int)HSPerfProfileOverride)
+        : HSPerfGlobalMode();
+}
+static NSInteger HSPerfThermalLevel(void) {
+    return hs_perf_clamp_thermal(
+        (int)NSProcessInfo.processInfo.thermalState);
+}
+// Effective mode right now. Before HSPerfStart runs (early glass
+// surfaces) this is the pure target; afterwards it is the
+// governor's hysteresis-filtered value.
+static NSInteger HSPerfEffectiveMode(void) {
+    if (HSPerfLastEffective >= 0) return HSPerfLastEffective;
+    return hs_perf_target((int)HSPerfSelectedMode(),
+                          (int)HSPerfThermalLevel(),
+                          NSProcessInfo.processInfo
+                              .isLowPowerModeEnabled ? 1 : 0);
+}
+static HSPerfParams HSPerfCurrentParams(void) {
+    return hs_perf_params((int)HSPerfEffectiveMode());
+}
+static NSString *HSPerfModeName(NSInteger mode) {
+    switch (hs_perf_clamp_mode((int)mode)) {
+        case HSPerfModePerformance:
+            return NSLocalizedString(@"性能模式", nil);
+        case HSPerfModeSaver:
+            return NSLocalizedString(@"节能模式", nil);
+        default:
+            return NSLocalizedString(@"均衡模式", nil);
+    }
+}
+static NSString *HSPerfThermalName(void) {
+    switch (HSPerfThermalLevel()) {
+        case HSThermalFair: return NSLocalizedString(@"偏热", nil);
+        case HSThermalSerious: return NSLocalizedString(@"较热", nil);
+        case HSThermalCritical: return NSLocalizedString(@"过热", nil);
+        default: return NSLocalizedString(@"正常", nil);
+    }
+}
+// Native URL cache budget per mode (update check, sync, catalog
+// and other URLSession traffic; WKWebView keeps its own cache in
+// the per-profile data store).
+static void HSPerfApplyURLCacheBudget(void) {
+    HSPerfParams p = HSPerfCurrentParams();
+    NSURLCache *cache = NSURLCache.sharedURLCache;
+    cache.memoryCapacity =
+        (NSUInteger)p.url_cache_memory_mb * 1024 * 1024;
+    cache.diskCapacity =
+        (NSUInteger)p.url_cache_disk_mb * 1024 * 1024;
+}
+static void HSPerfReevaluate(NSString *reason) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            HSPerfReevaluate(reason);
+        });
+        return;
+    }
+    NSInteger previous = HSPerfLastEffective;
+    int changed = 0;
+    double now = NSDate.date.timeIntervalSinceReferenceDate;
+    hs_perf_governor_update(&HSPerfGov, (int)HSPerfSelectedMode(),
+                            (int)HSPerfThermalLevel(),
+                            NSProcessInfo.processInfo
+                                .isLowPowerModeEnabled ? 1 : 0,
+                            now, HS_PERF_RECOVERY_DWELL_SECONDS,
+                            &changed);
+    HSPerfLastEffective = HSPerfGov.effective;
+    // Recovery is dwell-gated; wake up to take the next step even
+    // if no further thermal notification arrives.
+    if (HSPerfRecoveryBlock) {
+        dispatch_block_cancel(HSPerfRecoveryBlock);
+        HSPerfRecoveryBlock = nil;
+    }
+    if (HSPerfGov.pending_target >= 0) {
+        HSPerfRecoveryBlock = dispatch_block_create(0, ^{
+            HSPerfRecoveryBlock = nil;
+            HSPerfReevaluate(@"recovery");
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)((HS_PERF_RECOVERY_DWELL_SECONDS + 0.5) *
+                      NSEC_PER_SEC)),
+            dispatch_get_main_queue(), HSPerfRecoveryBlock);
+    }
+    BOOL modeChanged = previous >= 0 &&
+        HSPerfLastEffective != previous;
+    if (previous < 0 || modeChanged) HSPerfApplyURLCacheBudget();
+    if (modeChanged) {
+        HSLog(NSLocalizedString(@"性能模式：%@ → %@（%@，温度%@）", nil),
+              HSPerfModeName(previous),
+              HSPerfModeName(HSPerfLastEffective), reason,
+              HSPerfThermalName());
+        // Glass surfaces key off the effective mode; refresh them
+        // through the existing channel.
+        [NSNotificationCenter.defaultCenter
+            postNotificationName:HSGlassQualityChangedNotification
+                          object:nil];
+    }
+    // Posted on every re-evaluation (thermal/low-power edges
+    // included) so status UI stays live; observers that toast or
+    // purge must check HSPerfChangedKey / compare modes.
+    [NSNotificationCenter.defaultCenter
+        postNotificationName:HSPerfModeChangedNotification
+                      object:nil
+                    userInfo:@{
+                        HSPerfModeKey: @(HSPerfLastEffective),
+                        HSPerfPreviousModeKey:
+                            @(previous >= 0 ? previous
+                                            : HSPerfLastEffective),
+                        HSPerfReasonKey: reason ?: @"",
+                        HSPerfChangedKey: @(modeChanged),
+                    }];
+}
+// Explicit selection change (Settings switch or profile switch):
+// apply immediately, still under the thermal/low-power floor.
+static void HSPerfSelectionDidChange(NSString *reason) {
+    hs_perf_governor_reset(&HSPerfGov);
+    HSPerfReevaluate(reason);
+}
+static void HSPerfSetProfileOverride(NSInteger mode) {
+    NSInteger clamped = mode < 0 ? -1 : hs_perf_clamp_mode((int)mode);
+    if (clamped == HSPerfProfileOverride && HSPerfLastEffective >= 0)
+        return;
+    HSPerfProfileOverride = clamped;
+    HSPerfSelectionDidChange(@"profile");
+}
+// Start listening to thermal + low-power changes. Idempotent;
+// called from the shell's viewDidLoad.
+static void HSPerfStart(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        hs_perf_governor_init(&HSPerfGov);
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserverForName:
+                NSProcessInfoThermalStateDidChangeNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+            HSPerfReevaluate(@"thermal");
+        }];
+        [nc addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+            HSPerfReevaluate(@"lowPower");
+        }];
+    });
+    if (HSPerfLastEffective < 0) HSPerfReevaluate(@"launch");
+}
+// Cap a native CAAnimation's frame rate per effective mode
+// (performance = display maximum incl. ProMotion, balanced 60,
+// saver 30). Web-content rAF is governed by WebKit plus the
+// system thermal/low-power display throttling, not by this.
+static void HSApplyAnimationFrameRate(CAAnimation *animation) {
+    if (![animation respondsToSelector:
+            @selector(setPreferredFrameRateRange:)])
+        return;
+    int fps = HSPerfCurrentParams().animation_fps;
+    CAFrameRateRange range = fps <= 0
+        ? CAFrameRateRangeMake(60, 120, 120)
+        : CAFrameRateRangeMake(fps / 2.0f, (float)fps, (float)fps);
+    ((void (*)(id, SEL, CAFrameRateRange))objc_msgSend)(
+        animation, @selector(setPreferredFrameRateRange:), range);
+}
+
+// One shared process pool so profile switches / popups reuse a
+// warm WebContent process instead of cold-spawning one. Storage
+// isolation is governed by websiteDataStore (per-profile on
+// iOS 17+), not by the pool.
+static WKProcessPool *HSSharedProcessPool(void) {
+    static WKProcessPool *pool;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ pool = [[WKProcessPool alloc] init]; });
+    return pool;
+}
+
 static NSInteger HSGlassTier(void) {
     if (UIAccessibilityIsReduceTransparencyEnabled()) return 2;
     NSInteger manual = [NSUserDefaults.standardUserDefaults
         integerForKey:kGlassQuality];
-    NSInteger tier = (manual >= 1 && manual <= 3)
-        ? manual - 1 : HSDeviceAutoTier();
+    if (manual >= 1 && manual <= 3) {
+        // Manual glass override: pre-existing behaviour, with
+        // low-power/thermal caps still applied on top.
+        NSInteger tier = manual - 1;
+        if (NSProcessInfo.processInfo.isLowPowerModeEnabled)
+            tier = MAX(tier, 1);
+        NSProcessInfoThermalState thermal =
+            NSProcessInfo.processInfo.thermalState;
+        if (thermal == NSProcessInfoThermalStateCritical) tier = 2;
+        else if (thermal == NSProcessInfoThermalStateSerious)
+            tier = MAX(tier, 1);
+        return tier;
+    }
+    NSInteger tier = hs_perf_glass_tier((int)HSPerfEffectiveMode(),
+                                        (int)HSDeviceAutoTier());
+    // Low Power Mode also caps glass one tier (pre-existing
+    // behaviour; the mode floor alone would leave balanced-mode
+    // glass full on a modern device).
     if (NSProcessInfo.processInfo.isLowPowerModeEnabled)
-        tier = MAX(tier, 1);
-    NSProcessInfoThermalState thermal =
-        NSProcessInfo.processInfo.thermalState;
-    if (thermal == NSProcessInfoThermalStateCritical) tier = 2;
-    else if (thermal == NSProcessInfoThermalStateSerious)
         tier = MAX(tier, 1);
     return tier;
 }
@@ -1142,6 +1365,11 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
                    name:NSProcessInfoThermalStateDidChangeNotification
                  object:nil];
         [nc addObserver:self selector:@selector(glassTierMayHaveChanged)
+                   name:NSProcessInfoPowerStateDidChangeNotification
+                 object:nil];
+        [nc addObserver:self selector:@selector(glassTierMayHaveChanged)
+                   name:HSPerfModeChangedNotification object:nil];
+        [nc addObserver:self selector:@selector(glassTierMayHaveChanged)
                    name:UIAccessibilityReduceTransparencyStatusDidChangeNotification
                  object:nil];
     }
@@ -1379,14 +1607,27 @@ static void HSGlassSetPressed(UIView *host, BOOL pressed) {
         _glow2.endPoint = CGPointMake(0.72, 0.45);
         [self.layer addSublayer:_glow2];
         // v3.4: radial glows are full-screen gradient fills; drop
-        // the second one on balanced, both on lite.
-        NSInteger tier = HSGlassTier();
-        _glow.hidden = tier >= 2;
-        _glow2.hidden = tier >= 1;
+        // the second one on balanced, both on lite. Follows the
+        // effective performance mode live (thermal downgrade /
+        // recovery / Settings switch), not just at creation.
+        [self applyGlowTier];
         _lastBounds = CGRectNull;
         [self refreshColors];
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(applyGlowTier)
+                   name:HSPerfModeChangedNotification object:nil];
+        [nc addObserver:self selector:@selector(applyGlowTier)
+                   name:HSGlassQualityChangedNotification object:nil];
     }
     return self;
+}
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+- (void)applyGlowTier {
+    NSInteger tier = HSGlassTier();
+    _glow.hidden = tier >= 2;
+    _glow2.hidden = tier >= 1;
 }
 - (void)refreshColors {
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
@@ -1451,7 +1692,13 @@ static void HSAnimateEntrance(UIView *view) {
 // No-op under Reduce Motion. Safe to call repeatedly (keyed anim).
 static void HSStartStarBreathing(UIView *star) {
     if (UIAccessibilityIsReduceMotionEnabled()) return;
-    if (HSGlassTier() >= 2) return; // lite: no perpetual animation
+    // Saver (incl. thermal downgrade) and lite glass: no
+    // perpetual animation at all.
+    if (!HSPerfCurrentParams().perpetual_animations ||
+        HSGlassTier() >= 2) {
+        [star.layer removeAnimationForKey:@"hsBreath"];
+        return;
+    }
     if ([star.layer animationForKey:@"hsBreath"]) return;
     CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
     scale.fromValue = @1.0;
@@ -1466,6 +1713,7 @@ static void HSStartStarBreathing(UIView *star) {
     group.repeatCount = HUGE_VALF;
     group.timingFunction = [CAMediaTimingFunction
         functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    HSApplyAnimationFrameRate(group);
     [star.layer addAnimation:group forKey:@"hsBreath"];
 }
 
@@ -1551,6 +1799,24 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
     }
     if ([[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding]) return @"utf-8";
     return @"gb18030";
+}
+// Charset sniffing re-reads the file head + runs a regex on every
+// text response; cache by path+ETag (size+mtime from the attrs the
+// caller already fetched). Bounded; nil charset cached as "".
+static NSString *HSCharsetForFileCached(NSString *path, NSString *mime,
+                                        NSString *etag) {
+    static NSCache<NSString *, NSString *> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [[NSCache alloc] init];
+        cache.countLimit = 256;
+    });
+    NSString *key = [NSString stringWithFormat:@"%@|%@", path, etag];
+    NSString *hit = [cache objectForKey:key];
+    if (hit) return hit.length ? hit : nil;
+    NSString *charset = HSCharsetForFile(path, mime);
+    [cache setObject:charset ?: @"" forKey:key];
+    return charset;
 }
 
 // Import content sniffing (WeChat compatibility): files forwarded
@@ -1673,6 +1939,13 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
 @implementation LocalSchemeHandler {
     NSMutableSet<NSValue *> *_stoppedTasks;
     dispatch_queue_t _queue;
+    // Hot-path caches (all keyed/validated, security checks below
+    // still run per request): resolved root directory, guide-page
+    // template. Guarded by @synchronized(self).
+    NSString *_cachedRoot;
+    NSString *_cachedRootReal;
+    NSString *_guideTemplateKey;
+    NSString *_guideTemplate;
 }
 - (instancetype)init {
     if ((self = [super init])) {
@@ -1737,7 +2010,21 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     if (relativePath.length == 0) relativePath = @"/";
 
     NSString *root = [self.rootDirectory stringByStandardizingPath];
-    NSString *rootReal = [root stringByResolvingSymlinksInPath];
+    // Resolving the root's symlinks is several syscalls and the
+    // root only changes on profile switch; cache it. The per-file
+    // symlink-escape check below still runs on every request.
+    NSString *rootReal = nil;
+    @synchronized (self) {
+        if ([_cachedRoot isEqualToString:root])
+            rootReal = _cachedRootReal;
+    }
+    if (!rootReal) {
+        rootReal = [root stringByResolvingSymlinksInPath];
+        @synchronized (self) {
+            _cachedRoot = root;
+            _cachedRootReal = rootReal;
+        }
+    }
     NSString *filePath = [[root stringByAppendingPathComponent:relativePath]
         stringByStandardizingPath];
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -1827,8 +2114,27 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     // Guide page: inject profile name + bridge token placeholders.
     if (self.guideToken.length && isHTML &&
         [filePath.lastPathComponent isEqualToString:@"index.html"]) {
-        NSString *html = [NSString stringWithContentsOfFile:filePath
-                                                   encoding:NSUTF8StringEncoding error:nil];
+        // Template cache: the guide HTML is re-read on every Home
+        // load; cache the raw text keyed by path+ETag (size+mtime),
+        // placeholder substitution still runs per request.
+        NSString *templateKey =
+            [NSString stringWithFormat:@"%@|%@", filePath, etag];
+        NSString *html = nil;
+        @synchronized (self) {
+            if ([_guideTemplateKey isEqualToString:templateKey])
+                html = _guideTemplate;
+        }
+        if (!html) {
+            html = [NSString stringWithContentsOfFile:filePath
+                                             encoding:NSUTF8StringEncoding
+                                                error:nil];
+            if (html) {
+                @synchronized (self) {
+                    _guideTemplateKey = templateKey;
+                    _guideTemplate = html;
+                }
+            }
+        }
         if (html) {
             NSString *name = self.guideProfileName ?: NSLocalizedString(@"默认", nil);
             name = [name stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
@@ -1913,7 +2219,7 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
 
     unsigned long long length = fileSize == 0 ? 0 : (end - start + 1);
     NSString *contentType = mime;
-    NSString *charset = HSCharsetForFile(filePath, mime);
+    NSString *charset = HSCharsetForFileCached(filePath, mime, etag);
     if (charset) contentType = [NSString stringWithFormat:@"%@; charset=%@", mime, charset];
     NSMutableDictionary *headers = [@{
         @"Content-Type": contentType,
@@ -1950,16 +2256,39 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
             @"bytes %llu-%llu/%llu", start, end, fileSize];
     }
     if ([self isStopped:task]) return;
+    // Small-file fast path: one mapped read + one didReceiveData
+    // instead of the NSFileHandle chunk loop (most app assets are
+    // well under the ceiling). Verified against the advertised
+    // length before the response goes out; any mismatch (file
+    // changed under us) falls back to streaming. Ceiling and
+    // stream chunk scale with the effective performance mode:
+    // performance favours fewer, larger transfers; saver bounds
+    // transient memory.
+    HSPerfParams perf = HSPerfCurrentParams();
+    NSData *fastBody = nil;
+    if (length > 0 && !isRange && ![method isEqualToString:@"HEAD"] &&
+        length <= (unsigned long long)perf.scheme_fast_path_kb * 1024) {
+        // Bounded single read (never a whole-file read of an
+        // untrusted file: length is capped above and verified).
+        NSFileHandle *handle =
+            [NSFileHandle fileHandleForReadingAtPath:filePath];
+        NSData *data = [handle readDataOfLength:(NSUInteger)length];
+        [handle closeFile];
+        if (data.length == length) fastBody = data;
+    }
     NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc]
         initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:headers];
     @try {
         [task didReceiveResponse:response];
-        if (length > 0 && ![method isEqualToString:@"HEAD"]) {
+        if (fastBody) {
+            if (![self isStopped:task]) [task didReceiveData:fastBody];
+        } else if (length > 0 && ![method isEqualToString:@"HEAD"]) {
             NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:filePath];
             if (handle) {
                 [handle seekToFileOffset:start];
                 unsigned long long remaining = length;
-                const NSUInteger chunkSize = 256 * 1024;
+                const NSUInteger chunkSize =
+                    (NSUInteger)perf.scheme_chunk_kb * 1024;
                 while (remaining > 0) {
                     if ([self isStopped:task]) break;
                     @autoreleasepool {
@@ -2481,6 +2810,10 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 // Profiles / import API used by child VCs
 - (NSDictionary *)currentProfile;
 - (NSDictionary *)profileWithID:(NSString *)pid;
+// Per-profile performance mode override: -1 follow global, else
+// 0 performance / 1 balanced / 2 saver (persisted in the profile).
+- (NSInteger)perfModeOverrideForCurrentProfile;
+- (void)setPerfModeOverrideForCurrentProfile:(NSInteger)mode;
 - (NSString *)wwwDirectoryForProfileID:(NSString *)pid;
 - (NSString *)profileDirectoryForID:(NSString *)pid;
 - (BOOL)profileHasSite:(NSString *)pid;
@@ -2810,6 +3143,7 @@ static void HSRegisterDefaults(void) {
         kSPAFallback: @YES,
         kCrossOriginIsolation: @NO,
         kGlassQuality: @0, // auto
+        kPerfMode: @(HSPerfModeBalanced), // global performance mode
         kSuspendedExpanded: @YES, // v3.4.1: previews expanded by default
     }];
 }
@@ -3234,6 +3568,18 @@ static BOOL HSSubmitSyncTasks(void) {
         : [NSDate dateWithTimeIntervalSinceNow:15 * 60];
     if ([begin timeIntervalSinceNow] < 60) {
         begin = [NSDate dateWithTimeIntervalSinceNow:60];
+    }
+    // Performance mode / thermal deferral: saver and serious or
+    // critical heat postpone background sync (never drop it; the
+    // registration and its nextAt are untouched, only the OS
+    // wake-up floor moves).
+    int deferMinutes = hs_perf_background_defer_minutes(
+        (int)HSPerfEffectiveMode(), (int)HSPerfThermalLevel());
+    if (deferMinutes > 0) {
+        NSDate *deferred = [NSDate dateWithTimeIntervalSinceNow:
+            deferMinutes * 60];
+        if ([deferred compare:begin] == NSOrderedDescending)
+            begin = deferred;
     }
     NSError *error = nil;
     if (needsProcessing) {
@@ -3688,6 +4034,13 @@ static NSMutableDictionary *HSSanitizedProfile(NSDictionary *raw,
     if ([raw[@"pkgFormatVersion"] isKindOfClass:NSNumber.class])
         p[@"pkgFormatVersion"] =
             @(HSIntegerValue(raw[@"pkgFormatVersion"], 0));
+    // Per-profile performance mode override (0/1/2); absent or
+    // out of range = follow the global mode.
+    if ([raw[@"perfMode"] isKindOfClass:NSNumber.class]) {
+        NSInteger perfMode = HSIntegerValue(raw[@"perfMode"], -1);
+        if (perfMode >= 0 && perfMode <= 2)
+            p[@"perfMode"] = @(perfMode);
+    }
     NSString *pkgEntry = HSPackageSafeRelativePath(raw[@"pkgEntry"]);
     if (pkgEntry.length) p[@"pkgEntry"] = pkgEntry;
     NSString *pkgIcon = HSPackageSafeRelativePath(raw[@"pkgIconPath"]);
@@ -4010,6 +4363,74 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 }
 - (NSDictionary *)currentProfile {
     return [self profileWithID:self.currentProfileID] ?: self.profiles.firstObject;
+}
+- (NSInteger)perfModeOverrideForCurrentProfile {
+    id value = self.currentProfile[@"perfMode"];
+    if (![value isKindOfClass:NSNumber.class]) return -1;
+    NSInteger mode = [value integerValue];
+    return (mode >= 0 && mode <= 2) ? mode : -1;
+}
+- (void)applyPerfOverrideForCurrentProfile {
+    HSPerfSetProfileOverride([self perfModeOverrideForCurrentProfile]);
+}
+- (void)setPerfModeOverrideForCurrentProfile:(NSInteger)mode {
+    NSMutableDictionary *profile = nil;
+    for (NSMutableDictionary *p in self.profiles) {
+        if ([p[@"id"] isEqualToString:self.currentProfileID])
+            profile = p;
+    }
+    if (!profile) return;
+    if (mode < 0) [profile removeObjectForKey:@"perfMode"];
+    else profile[@"perfMode"] = @(hs_perf_clamp_mode((int)mode));
+    [self saveProfiles];
+    [self applyPerfOverrideForCurrentProfile];
+}
+// Effective-mode side effects that need the shell: suspended
+// preview cache budget, perpetual animation, cache purge on
+// thermal saver, background-sync deferral, and a user-visible
+// note when thermal control (not the user) moved the mode.
+- (void)perfModeChanged:(NSNotification *)note {
+    if (![note.userInfo[HSPerfChangedKey] boolValue]) return;
+    NSInteger mode = [note.userInfo[HSPerfModeKey] integerValue];
+    NSInteger previous =
+        [note.userInfo[HSPerfPreviousModeKey] integerValue];
+    NSString *reason = note.userInfo[HSPerfReasonKey] ?: @"";
+    HSPerfParams params = hs_perf_params((int)mode);
+    if (_suspendedThumbCache) {
+        _suspendedThumbCache.countLimit =
+            (NSUInteger)params.thumb_cache_count;
+        _suspendedThumbCache.totalCostLimit =
+            (NSUInteger)params.thumb_cache_cost_mb * 1024 * 1024;
+    }
+    if (self.dockHandle.starView)
+        HSStartStarBreathing(self.dockHandle.starView);
+    // Entering saver under serious/critical heat: shed recreatable
+    // caches now instead of waiting for a memory warning.
+    if (mode == HSPerfModeSaver &&
+        HSPerfThermalLevel() >= HSThermalSerious) {
+        [_suspendedThumbCache removeAllObjects];
+        [HSSymbolCache() removeAllObjects];
+        [NSURLCache.sharedURLCache removeAllCachedResponses];
+    }
+    // Re-submit background sync so the deferral for the new mode /
+    // thermal state takes effect (postponed, never dropped).
+    HSSubmitSyncTasks();
+    BOOL thermalDriven = [reason isEqualToString:@"thermal"] ||
+                         [reason isEqualToString:@"lowPower"] ||
+                         [reason isEqualToString:@"recovery"];
+    if (thermalDriven &&
+        UIApplication.sharedApplication.applicationState ==
+            UIApplicationStateActive) {
+        if (mode > previous) {
+            [self showToast:[NSString stringWithFormat:
+                NSLocalizedString(@"设备%@，已自动降到%@，降温后自动恢复", nil),
+                HSPerfThermalName(), HSPerfModeName(mode)]];
+        } else if (mode < previous) {
+            [self showToast:[NSString stringWithFormat:
+                NSLocalizedString(@"设备已降温，恢复%@", nil),
+                HSPerfModeName(mode)] success:YES];
+        }
+    }
 }
 - (BOOL)profileHasSite:(NSString *)pid {
     NSString *index = [[self wwwDirectoryForProfileID:pid]
@@ -4890,6 +5311,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     self.guideToken = [NSUUID.UUID.UUIDString stringByReplacingOccurrencesOfString:@"-"
                                                                         withString:@""];
     [self loadProfiles];
+    // Performance mode + thermal governor: start before chrome is
+    // built so the first frame already uses the right glass tier.
+    HSPerfStart();
+    [self applyPerfOverrideForCurrentProfile];
+    [NSNotificationCenter.defaultCenter
+        addObserver:self selector:@selector(perfModeChanged:)
+               name:HSPerfModeChangedNotification object:nil];
     {
         NSMutableArray<NSString *> *ids = [NSMutableArray array];
         for (NSDictionary *p in self.profiles) {
@@ -4965,13 +5393,35 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
           self.currentProfile[@"name"]);
     // v3.6.1: delayed silent update check (never blocks launch;
     // no network / no update / ignored tag all stay quiet).
+    // Delay scales with the performance mode, and the silent
+    // check is skipped entirely while the device is seriously
+    // hot (manual check in Settings always runs).
     {
         __weak typeof(self) weakSelf = self;
+        int delay = HSPerfCurrentParams().update_check_delay_s;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(3 * NSEC_PER_SEC)),
+                                     (int64_t)(delay * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
+            if (!hs_perf_silent_update_allowed(
+                    (int)HSPerfThermalLevel()))
+                return;
             [weakSelf checkForUpdateManual:NO completion:nil];
         });
+    }
+    // Preload/warm-up after first frame, per mode budget:
+    // performance warms the shared process pool + default data
+    // store so the first profile switch/popup reuses a warm
+    // WebContent process; balanced warms the pool only; saver
+    // warms nothing.
+    {
+        int preload = HSPerfCurrentParams().preload_level;
+        if (preload > 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                (void)HSSharedProcessPool();
+                if (preload >= 2)
+                    (void)WKWebsiteDataStore.defaultDataStore;
+            });
+        }
     }
 }
 - (void)dealloc {
@@ -5785,6 +6235,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     return [apiJs stringByAppendingString:script];
 }
 - (void)rebuildWebViewAndLoad {
+    // Profile switches land here: apply the incoming profile's
+    // performance-mode override before building its WebView.
+    [self applyPerfOverrideForCurrentProfile];
     _bridgeGeneration++;
     [self resetStarDockPageState]; // v3.12: page exit resets keepAwake
     if (self.webView) {
@@ -5806,14 +6259,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     self.schemeHandler.crossOriginIsolation = [defaults boolForKey:kCrossOriginIsolation];
 
     WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
-    // v3.4: one shared process pool so profile switches / popups can
-    // reuse a warm WebContent process instead of cold-spawning one.
-    // Storage isolation is governed by websiteDataStore below
-    // (per-profile on iOS 17+), not by the pool.
-    static WKProcessPool *sharedPool;
-    static dispatch_once_t poolOnce;
-    dispatch_once(&poolOnce, ^{ sharedPool = [[WKProcessPool alloc] init]; });
-    config.processPool = sharedPool;
+    config.processPool = HSSharedProcessPool();
     [config setURLSchemeHandler:self.schemeHandler forURLScheme:@"app"];
     config.suppressesIncrementalRendering = NO; // first paint ASAP
     config.allowsInlineMediaPlayback = YES;
@@ -5833,11 +6279,14 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     if ([config.preferences respondsToSelector:@selector(setElementFullscreenEnabled:)]) {
         [config.preferences setValue:@YES forKey:@"elementFullscreenEnabled"];
     }
-    // Data detectors scan the whole page; scale with perf tier.
-    NSInteger tier = HSGlassTier();
-    config.dataDetectorTypes = tier >= 2 ? WKDataDetectorTypeNone
-        : (tier == 1 ? (WKDataDetectorTypePhoneNumber | WKDataDetectorTypeLink)
-                     : WKDataDetectorTypeAll);
+    // Data detectors scan the whole page; scale with the
+    // effective performance mode (applies on WebView rebuild,
+    // i.e. profile switch / reload-from-home, not mid-page).
+    NSInteger detectors = HSPerfCurrentParams().data_detector_level;
+    config.dataDetectorTypes = detectors <= 0 ? WKDataDetectorTypeNone
+        : (detectors == 1
+               ? (WKDataDetectorTypePhoneNumber | WKDataDetectorTypeLink)
+               : WKDataDetectorTypeAll);
     if ([config.preferences respondsToSelector:
             @selector(setFraudulentWebsiteWarningEnabled:)])
         config.preferences.fraudulentWebsiteWarningEnabled = YES;
@@ -6416,10 +6865,17 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 - (void)captureSuspendedSnapshotForProfileID:(NSString *)pid
                                  suspendedAt:(NSTimeInterval)suspendedAt {
     if (!self.webView || self.guideShowing) return;
+    // Critical heat: skip the snapshot render entirely; the card
+    // falls back to the star placeholder and the page state is
+    // unaffected.
+    if (HSPerfThermalLevel() >= HSThermalCritical) return;
+    HSPerfParams perf = HSPerfCurrentParams();
     WKSnapshotConfiguration *cfg = [[WKSnapshotConfiguration alloc] init];
     cfg.rect = self.webView.bounds;
-    // Cap the render width; the card is ~152pt wide, 360pt is >2x.
-    cfg.snapshotWidth = @(MIN(360.0, MAX(1.0, self.webView.bounds.size.width)));
+    // Cap the render width per mode; the card is ~152pt wide, so
+    // even saver's 240pt stays sharp enough.
+    cfg.snapshotWidth = @(MIN((CGFloat)perf.snapshot_width,
+                              MAX(1.0, self.webView.bounds.size.width)));
     cfg.afterScreenUpdates = NO;
     NSString *path = [self suspendedPreviewPathForProfileID:pid];
     __weak typeof(self) weakSelf = self;
@@ -6432,11 +6888,13 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             return;
         }
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            // Downscale to <=480px wide, <=720px tall (top crop),
+            // Downscale to the mode's snapshot width (top crop),
             // JPEG with a size ceiling; re-encode smaller if needed.
-            CGFloat scale = MIN(1.0, 480.0 / MAX(1.0, image.size.width));
+            CGFloat targetW = perf.snapshot_width;
+            CGFloat scale = MIN(1.0, targetW / MAX(1.0, image.size.width));
             CGSize size = CGSizeMake(image.size.width * scale,
-                                     MIN(720.0, image.size.height * scale));
+                                     MIN(targetW * 1.5,
+                                         image.size.height * scale));
             UIGraphicsImageRendererFormat *format =
                 [[UIGraphicsImageRendererFormat alloc] init];
             format.scale = 1;
@@ -6449,7 +6907,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                 [image drawInRect:CGRectMake(0, 0,
                     image.size.width * scale, image.size.height * scale)];
             }];
-            NSData *jpeg = UIImageJPEGRepresentation(thumb, 0.72);
+            NSData *jpeg = UIImageJPEGRepresentation(
+                thumb, perf.snapshot_jpeg_percent / 100.0);
             if (jpeg.length > 160 * 1024)
                 jpeg = UIImageJPEGRepresentation(thumb, 0.52);
             if (!jpeg.length) return;
@@ -6746,9 +7205,11 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     _suspendedSignature = [sig copy];
     if (!_suspendedThumbCache) {
         _suspendedThumbCache = [[NSCache alloc] init];
-        _suspendedThumbCache.countLimit = 60;
-        _suspendedThumbCache.totalCostLimit = 24 * 1024 * 1024;
-        _suspendedThumbCache.countLimit = 12;
+        HSPerfParams perf = HSPerfCurrentParams();
+        _suspendedThumbCache.countLimit =
+            (NSUInteger)perf.thumb_cache_count;
+        _suspendedThumbCache.totalCostLimit =
+            (NSUInteger)perf.thumb_cache_cost_mb * 1024 * 1024;
     }
     for (UIView *sub in [self.suspendedScroll.subviews copy])
         [sub removeFromSuperview];
@@ -7465,6 +7926,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     }
     _dockTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:NO
         block:^(NSTimer *t) { if (action) action(); }];
+    // Auto-hide timing is not user-critical: let the system
+    // coalesce the wake-up with other timers per mode budget.
+    _dockTimer.tolerance = HSPerfCurrentParams().timer_tolerance_s;
 }
 - (void)dockWakeBright {
     if (self.videoFullscreen) return;
@@ -16092,6 +16556,10 @@ static UILabel *HSSectionTitle(NSString *title) {
 @property (nonatomic, strong) UILabel *devPushStatusLabel; // v3.7
 @property (nonatomic, strong) UISwitch *devPushEnabledSwitch;
 @property (nonatomic, strong) UISwitch *devPushAutoSyncSwitch;
+// Performance mode / thermal status (live)
+@property (nonatomic, strong) UISegmentedControl *perfGlobalSeg;
+@property (nonatomic, strong) UISegmentedControl *perfProfileSeg;
+@property (nonatomic, strong) UILabel *perfStatusLabel;
 @property (nonatomic, assign) BOOL previewExpanded;
 // v3.5 screen adaptation controls
 @property (nonatomic, strong) UISegmentedControl *screenModeSeg;
@@ -16132,6 +16600,10 @@ static UILabel *HSSectionTitle(NSString *title) {
     [NSNotificationCenter.defaultCenter
         addObserver:self selector:@selector(refreshDevPushStatus)
                name:HSDevPushStateChangedNotification object:nil];
+    // Thermal/low-power status stays live while Settings is open.
+    [NSNotificationCenter.defaultCenter
+        addObserver:self selector:@selector(refreshPerfStatus)
+               name:HSPerfModeChangedNotification object:nil];
 }
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -16145,6 +16617,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     [super viewWillAppear:animated];
     HSAnimateEntrance(self.scrollView);
     [self refreshDevPushStatus];
+    [self refreshPerfStatus];
 }
 - (CGFloat)contentWidth { return MIN(self.view.bounds.size.width - 40, 560); }
 - (void)buildContent {
@@ -16352,6 +16825,72 @@ static UILabel *HSSectionTitle(NSString *title) {
     cy += 52 + 8;
     card2.frame = CGRectMake(0, y, w, cy);
     y += cy + 22;
+
+    // --- 性能与温控 (performance / balanced / saver + smart
+    // thermal control; per-profile override follows global) ---
+    UILabel *titlePerf = HSSectionTitle(
+        NSLocalizedString(@"性能与温控", nil));
+    titlePerf.frame = CGRectMake(4, y, w - 8, 18);
+    [content addSubview:titlePerf];
+    y += 24;
+    UIView *cardPerf = HSCardView();
+    [content addSubview:cardPerf];
+    cy = 6;
+    UIView *perfGlobalRow = HSRow(
+        NSLocalizedString(@"全局模式", nil),
+        NSLocalizedString(@"发热或低电量时自动降档，恢复后自动升回", nil),
+        nil);
+    perfGlobalRow.frame = CGRectMake(0, cy, w, 52);
+    [cardPerf addSubview:perfGlobalRow];
+    cy += 52;
+    self.perfGlobalSeg = HSSegmented(@[
+        NSLocalizedString(@"性能", nil),
+        NSLocalizedString(@"均衡", nil),
+        NSLocalizedString(@"节能", nil)]);
+    self.perfGlobalSeg.frame = CGRectMake(14, cy, w - 28, 40);
+    self.perfGlobalSeg.accessibilityLabel =
+        NSLocalizedString(@"全局模式", nil);
+    self.perfGlobalSeg.selectedSegmentIndex = HSPerfGlobalMode();
+    [self.perfGlobalSeg addTarget:self
+                           action:@selector(perfGlobalChanged:)
+                 forControlEvents:UIControlEventValueChanged];
+    [cardPerf addSubview:self.perfGlobalSeg];
+    cy += 40 + 8;
+    NSString *profileName = self.shell.currentProfile[@"name"] ?: @"";
+    UIView *perfProfileRow = HSRow(
+        NSLocalizedString(@"当前配置", nil),
+        [NSString stringWithFormat:
+            NSLocalizedString(@"只对「%@」生效，切换配置自动应用", nil),
+            profileName],
+        nil);
+    perfProfileRow.frame = CGRectMake(0, cy, w, 52);
+    [cardPerf addSubview:perfProfileRow];
+    cy += 52;
+    self.perfProfileSeg = HSSegmented(@[
+        NSLocalizedString(@"跟随全局", nil),
+        NSLocalizedString(@"性能", nil),
+        NSLocalizedString(@"均衡", nil),
+        NSLocalizedString(@"节能", nil)]);
+    self.perfProfileSeg.frame = CGRectMake(14, cy, w - 28, 40);
+    self.perfProfileSeg.accessibilityLabel =
+        NSLocalizedString(@"当前配置", nil);
+    NSInteger override = [self.shell perfModeOverrideForCurrentProfile];
+    self.perfProfileSeg.selectedSegmentIndex =
+        override < 0 ? 0 : override + 1;
+    [self.perfProfileSeg addTarget:self
+                            action:@selector(perfProfileChanged:)
+                  forControlEvents:UIControlEventValueChanged];
+    [cardPerf addSubview:self.perfProfileSeg];
+    cy += 40 + 8;
+    self.perfStatusLabel = HSLabel(@"", 13, UIFontWeightRegular,
+                                   HSTextSecondary());
+    self.perfStatusLabel.numberOfLines = 3;
+    self.perfStatusLabel.frame = CGRectMake(16, cy, w - 32, 54);
+    [cardPerf addSubview:self.perfStatusLabel];
+    cy += 54 + 10;
+    cardPerf.frame = CGRectMake(0, y, w, cy);
+    y += cy + 22;
+    [self refreshPerfStatus];
 
     // --- 显示适配 (v3.5, spec §2-§4) ---
     self.screenEditingLandscape =
@@ -17153,6 +17692,61 @@ static UILabel *HSSectionTitle(NSString *title) {
     [NSNotificationCenter.defaultCenter
         postNotificationName:HSGlassQualityChangedNotification object:nil];
     [self.shell showToast:NSLocalizedString(@"玻璃效果已更新", nil) success:YES];
+}
+- (void)perfGlobalChanged:(UISegmentedControl *)seg {
+    HSFeedbackSelection();
+    [NSUserDefaults.standardUserDefaults
+        setInteger:seg.selectedSegmentIndex forKey:kPerfMode];
+    // Explicit switch applies immediately (thermal floor aside).
+    HSPerfSelectionDidChange(@"user");
+    [self refreshPerfStatus];
+    [self.shell showToast:[NSString stringWithFormat:
+        NSLocalizedString(@"已切换到%@", nil),
+        HSPerfModeName(seg.selectedSegmentIndex)] success:YES];
+}
+- (void)perfProfileChanged:(UISegmentedControl *)seg {
+    HSFeedbackSelection();
+    NSInteger mode = seg.selectedSegmentIndex == 0
+        ? -1 : seg.selectedSegmentIndex - 1;
+    [self.shell setPerfModeOverrideForCurrentProfile:mode];
+    [self refreshPerfStatus];
+    [self.shell showToast:mode < 0
+        ? NSLocalizedString(@"当前配置跟随全局模式", nil)
+        : [NSString stringWithFormat:
+              NSLocalizedString(@"当前配置已切换到%@", nil),
+              HSPerfModeName(mode)] success:YES];
+}
+- (void)refreshPerfStatus {
+    if (!self.perfStatusLabel) return;
+    if (self.perfGlobalSeg)
+        self.perfGlobalSeg.selectedSegmentIndex = HSPerfGlobalMode();
+    if (self.perfProfileSeg) {
+        NSInteger override =
+            [self.shell perfModeOverrideForCurrentProfile];
+        self.perfProfileSeg.selectedSegmentIndex =
+            override < 0 ? 0 : override + 1;
+    }
+    NSInteger selected = HSPerfSelectedMode();
+    NSInteger effective = HSPerfEffectiveMode();
+    NSString *text;
+    if (effective == selected) {
+        text = [NSString stringWithFormat:
+            NSLocalizedString(@"当前生效：%@ · 设备温度%@", nil),
+            HSPerfModeName(effective), HSPerfThermalName()];
+    } else if (NSProcessInfo.processInfo.isLowPowerModeEnabled &&
+               HSPerfThermalLevel() < HSThermalSerious) {
+        text = [NSString stringWithFormat:
+            NSLocalizedString(@"当前生效：%@（所选%@，低电量模式限制中，关闭后自动恢复）· 设备温度%@", nil),
+            HSPerfModeName(effective), HSPerfModeName(selected),
+            HSPerfThermalName()];
+    } else {
+        text = [NSString stringWithFormat:
+            NSLocalizedString(@"当前生效：%@（所选%@，智能温控降档中，降温后自动恢复）· 设备温度%@", nil),
+            HSPerfModeName(effective), HSPerfModeName(selected),
+            HSPerfThermalName()];
+    }
+    self.perfStatusLabel.text = text;
+    self.perfStatusLabel.accessibilityLabel = text;
 }
 - (void)gestureSwitchChanged:(UISwitch *)sw {
     NSArray<NSString *> *keys = @[kDockEdgeTap, kDockTwoFinger, kDockLongPress];

@@ -2,7 +2,7 @@
 
 [简体中文](dev-to-phone.md) · [English](dev-to-phone.en.md)
 
-> ⚠️ **试验性功能**：自 iOS 3.7 / Android 1.6 / 电脑版 1.1.0（Release v3.8.0）起提供，当前版本仍可用（当前版本：iOS 3.17.2 / Android 1.15.2 / 电脑版 1.9.2（Release `v3.17.2`））。注意 DevPush 推送信道与局域网联机是两条通道：联机已是 LAN v2 加密分级，DevPush 仍为明文（见下）。
+> ⚠️ **试验性功能**：自 iOS 3.7 / Android 1.6 / 电脑版 1.1.0（Release v3.8.0）起提供，当前版本仍可用（当前版本：iOS 3.18.0 / Android 1.16.0 / 电脑版 1.10.0（Release `v3.18.0`））。注意 DevPush 推送信道与局域网联机是两条通道：联机已是 LAN v2 加密分级，DevPush 仍为明文（见下）。
 > 局域网内**明文传输**，请只在可信的家庭 / 办公 Wi-Fi 使用，不要在公共 Wi-Fi
 > 推送含敏感内容的文件。
 

@@ -28,6 +28,11 @@ input[type=text]{width:100%;padding:12px;border-radius:14px;border:1px solid rgb
 #closeBtn{position:fixed;right:14px;bottom:calc(14px + env(safe-area-inset-bottom));z-index:11;border:0;border-radius:999px;padding:12px 20px;font-weight:700;
 background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-shadow:0 10px 26px rgba(0,0,0,.35);display:none}
 .note{font-size:13px;color:var(--muted);line-height:1.6}a{color:var(--mint)}
+select{width:100%;padding:12px;border-radius:14px;border:1px solid rgba(255,255,255,.3);background:rgba(0,0,0,.3);color:var(--ink);margin-bottom:8px}
+html[data-perf="balanced"] .card{backdrop-filter:blur(9px) saturate(150%);-webkit-backdrop-filter:blur(9px) saturate(150%)}
+html[data-perf="energy"] .card{backdrop-filter:none;-webkit-backdrop-filter:none}
+html[data-perf="energy"] *,html[data-perf="energy"] *::before,html[data-perf="energy"] *::after{transition:none!important;animation:none!important}
+.item{content-visibility:auto;contain-intrinsic-size:auto 52px}
 </style>
 </head>
 <body><div class="wrap">
@@ -50,6 +55,14 @@ background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-sh
 <button class="btn ghost" id="permClose" type="button">关闭权限面板</button></div>
 <div class="card"><h3 style="margin:4px 0">已保存</h3><div id="list"></div>
 <p class="note" id="empty">还没有保存的页面。</p></div>
+<div class="card"><h3 style="margin:4px 0">性能模式</h3>
+<select id="perfMode" aria-label="性能模式">
+<option value="performance">性能（预加载、列表多渲染）</option>
+<option value="balanced">均衡（推荐）</option>
+<option value="energy">节能（关模糊动画、按需加载）</option>
+</select>
+<label class="note"><input type="checkbox" id="perfThermal"> 智能温控降频（电量低/持续卡顿时自动降档，恢复后逐步回升；浏览器无温度接口，用电量与长任务作代理）</label>
+<p class="note" id="perfStatus" role="status"></p></div>
 <div class="card"><h3 style="margin:4px 0">完整备份</h3>
 <p class="note">把全部已存页面、localStorage、IndexedDB 与可见 Cookie 打成可移植备份包（格式见仓库 docs/full-backup.md），可恢复到星坞三端/PWA。包内含登录数据，妥善保管。PWA 读不到 HttpOnly Cookie，如实标注。</p>
 <button class="btn" id="backupExportBtn" type="button">导出完整备份</button>
@@ -59,25 +72,74 @@ background:linear-gradient(135deg,var(--cream),var(--mint));color:#0b2a4a;box-sh
 </div>
 <div id="viewer"><iframe id="frame" sandbox="allow-scripts allow-modals allow-forms"></iframe></div>
 <button id="closeBtn" type="button">关闭</button>
-<script src="../stardock-play.js"></script>
 <script src="permission-core.js"></script>
 <script src="identity-core.js"></script>
-<script src="stardock-api.js"></script>
-<script src="backup-core.js"></script>
+<script src="perf-core.js"></script>
 <script>
 var KEY='stardock-pwa-pages';
-var PC=window.StarDockPermissionCore,ID=window.StarDockIdentityCore;
-function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){return[]}}
-function save(p){localStorage.setItem(KEY,JSON.stringify(p))}
+var PC=window.StarDockPermissionCore,ID=window.StarDockIdentityCore,PF=window.StarDockPerfCore;
+/* 性能模式：三档持久化（localStorage），智能温控只能往下压档。
+ * 浏览器没有温度接口：电量低（Battery API，Chrome 系）映射为
+ * serious/critical，持续长任务（PerformanceObserver longtask）
+ * 映射为 CPU 代理，喂同一调速器；无此二 API 时温控不误降。 */
+var PERF_KEY='stardock-pwa-perf';
+var perfSettings={mode:'balanced',autoThermal:true};
+try{var _ps=JSON.parse(localStorage.getItem(PERF_KEY)||'{}');
+perfSettings.mode=PF.normalizeMode(_ps.mode);
+perfSettings.autoThermal=_ps.autoThermal!==false;}catch(e){}
+var perfGovernor=PF.governorInit(),perfLevel=0;
+function perfEffective(){return PF.effectiveMode(perfSettings.mode,perfLevel);}
+function perfPolicy(){return PF.policyFor(perfEffective());}
+function applyPerf(){
+document.documentElement.dataset.perf=perfEffective();
+var sel=document.getElementById('perfMode'),chk=document.getElementById('perfThermal');
+if(sel)sel.value=perfSettings.mode;
+if(chk)chk.checked=perfSettings.autoThermal;
+var st=document.getElementById('perfStatus');
+if(st)st.textContent='当前生效：'+({performance:'性能',balanced:'均衡',energy:'节能'})[perfEffective()]
++(perfLevel>0?'（智能温控已降频保凉）':'')
++'。节能档外壳关模糊/动画、脚本按需加载、列表分批渲染；内容页在沙箱里不注入降级代码，后台由浏览器自身节流。';
+}
+function savePerf(){try{localStorage.setItem(PERF_KEY,JSON.stringify(perfSettings));}catch(e){}applyPerf();listShown=0;render();if(typeof restartPerfTimer==='function')restartPerfTimer();}
+document.getElementById('perfMode').onchange=function(){perfSettings.mode=PF.normalizeMode(this.value);savePerf();};
+document.getElementById('perfThermal').onchange=function(){perfSettings.autoThermal=this.checked;
+if(!this.checked){perfGovernor=PF.governorStep(perfGovernor,{autoThermal:false},Date.now());perfLevel=0;}
+savePerf();};
+/* 脚本懒加载：play/api/backup 合计约 63KB，冷启动不解析，
+ * 首次打开/导入/备份才载；性能档空闲预加载（见文末）。 */
+var scriptLoads={};
+function loadScriptOnce(src){
+if(!scriptLoads[src])scriptLoads[src]=new Promise(function(res,rej){
+var el=document.createElement('script');el.src=src;
+el.onload=function(){res();};el.onerror=function(){delete scriptLoads[src];rej(new Error('加载失败 '+src));};
+document.head.appendChild(el);});
+return scriptLoads[src];}
+function ensurePlay(){return window.StarDockPlay?Promise.resolve():loadScriptOnce('../stardock-play.js');}
+function ensureApi(){return window.StarDockAPI?Promise.resolve():loadScriptOnce('stardock-api.js');}
+function ensureBackup(){return window.StarDockBackup?Promise.resolve():loadScriptOnce('backup-core.js');}
+/* 已保存页面缓存：load() 原先每次 render 都整表 JSON.parse
+ * （含全部页面 HTML），页面多时是启动/渲染主成本；缓存解析
+ * 结果，save() 同步更新缓存。列表按档位分批渲染（增量窗口），
+ * 不再一次性建全部 DOM。 */
+var pagesCache=null,listShown=0;
+function load(){if(pagesCache)return pagesCache;
+try{pagesCache=JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){pagesCache=[]}
+return pagesCache;}
+function save(p){pagesCache=p;localStorage.setItem(KEY,JSON.stringify(p))}
 function render(){var pages=load(),list=document.getElementById('list');list.innerHTML='';
 document.getElementById('empty').style.display=pages.length?'none':'block';
-pages.forEach(function(p,i){var d=document.createElement('div');d.className='item';
+var win=PF.listWindow(pages.length,listShown,perfPolicy().listPageSize);
+listShown=win.renderCount;
+pages.slice(0,win.renderCount).forEach(function(p,i){var d=document.createElement('div');d.className='item';
 var s=document.createElement('span');s.textContent=p.title;d.appendChild(s);
 var o=document.createElement('button');o.textContent='打开';o.onclick=function(){open(p.html,p.title,null)};d.appendChild(o);
 var pb=document.createElement('button');pb.className='del';pb.textContent='权限';
 pb.onclick=async function(){showPermPanel(await appKeyFor(p.html,null),p.title)};d.appendChild(pb);
 var x=document.createElement('button');x.className='del';x.textContent='删除';
-x.onclick=function(){var a=load();a.splice(i,1);save(a);render()};d.appendChild(x);list.appendChild(d);});}
+x.onclick=function(){var a=load();a.splice(i,1);save(a);render()};d.appendChild(x);list.appendChild(d);});
+if(win.hasMore){var more=document.createElement('button');more.className='btn ghost';
+more.textContent='显示更多（已显示 '+win.renderCount+' / '+pages.length+'）';
+more.onclick=function(){listShown=win.nextShown;render();};list.appendChild(more);}}
 var currentPrepared=null,currentAppKey=null,currentLabel=null,currentToken=null,apiSource=null;
 /* 身份 = 内容哈希（html + 声明权限集），manifest.id/标题只是
  * 标签：冒用别人的 id 继承不到权限，改内容/加权限即新身份。 */
@@ -125,6 +187,7 @@ async function injectAPI(html,appKey,manifest,token){
   return boot+html;
 }
 async function open(html,title,manifest){
+  await ensureApi();
   currentAppKey=await appKeyFor(html,manifest);
   currentLabel=title||(manifest&&manifest.name)||'未命名页面';
   currentToken=newBridgeToken();
@@ -140,7 +203,7 @@ if(window.StarDockPlay)StarDockPlay.revoke(currentPrepared);currentPrepared=null
 document.getElementById('importBtn').onclick=function(){document.getElementById('file').click()};
 document.getElementById('file').onchange=async function(){var f=this.files[0];this.value='';if(!f)return;
 if(f.size>20*1024*1024){alert('文件超过 20MB，PWA 试玩上限；请装星坞导入。');return}
-try{var prep=await StarDockPlay.prepareBuffer(await f.arrayBuffer());
+try{await ensurePlay();var prep=await StarDockPlay.prepareBuffer(await f.arrayBuffer());
 if(/\.(zip|stardock)$/i.test(f.name)){openPrepared(prep);setStatus('已打开 '+f.name+'（试玩不保存进度，装星坞可保存）');}
 else add(document.getElementById('title').value||f.name.replace(/\.html?$/i,''),prep.html);
 }catch(e){alert('没打开这个文件：'+(e&&e.message||'格式不支持')+'。加密包请装星坞打开。');}};
@@ -414,7 +477,8 @@ if('serviceWorker' in navigator){
   });
 }
 /* 外壳自身也暴露 StarDock（Web 标准 + 上面的宿主通道）。 */
-if(window.StarDockAPI){
+function exposeShellApi(){
+  if(!window.StarDockAPI||window.StarDock)return;
   sdWidgetSupported().then(function(widgetOk){
     window.StarDock=StarDockAPI.createStarDock({platform:'pwa',
       appVersion:'pwa',env:window,permissions:null,
@@ -455,6 +519,7 @@ function sdZipStore(entries){
 document.getElementById('backupExportBtn').onclick=async function(){
   if(!confirm('导出完整备份？包内含全部已存页面、localStorage、IndexedDB 与可见 Cookie（含登录数据），请妥善保管。'))return;
   try{
+    await ensureBackup();
     var storage=await StarDockBackup.dumpStorage({localStorage:localStorage,indexedDB:indexedDB,document:document,origin:location.origin});
     var pages=load(),entries=[];
     var indexLinks=pages.map(function(pg,i){
@@ -484,6 +549,7 @@ document.getElementById('backupImportBtn').onclick=function(){document.getElemen
 document.getElementById('backupFile').onchange=async function(){
   var f=this.files[0];this.value='';if(!f)return;
   try{
+    await ensurePlay();await ensureBackup();
     var files=await StarDockPlay.unzip(await f.arrayBuffer());
     var dec=new TextDecoder();
     if(!files.has('backup.json'))throw new Error('不是星坞完整备份包');
@@ -511,7 +577,47 @@ document.getElementById('backupFile').onchange=async function(){
   }catch(e){alert('备份恢复失败：'+(e&&e.message||e));}
 };
 
+applyPerf();
 render();
+/* 温控采样：间隔按生效档（节能 30s）；长任务忙碌比与电量作代理。
+ * 页面隐藏时浏览器已节流定时器，采样自然稀疏，不额外耗电。 */
+var longTaskMs=0,longTaskWindowStart=Date.now();
+try{
+  new PerformanceObserver(function(list){
+    list.getEntries().forEach(function(e){longTaskMs+=e.duration;});
+  }).observe({entryTypes:['longtask']});
+}catch(e){}
+var batteryState=null;
+if(navigator.getBattery)navigator.getBattery().then(function(b){
+  batteryState=b;
+  ['levelchange','chargingchange'].forEach(function(ev){
+    b.addEventListener(ev,function(){samplePerf();});});
+}).catch(function(){});
+function samplePerf(){
+  var now=Date.now(),windowMs=Math.max(1000,now-longTaskWindowStart);
+  var busyRatio=longTaskMs/windowMs;
+  longTaskMs=0;longTaskWindowStart=now;
+  var thermal='unknown',onBattery=false;
+  if(batteryState&&!batteryState.charging){
+    onBattery=true;
+    if(batteryState.level<=0.10)thermal='critical';
+    else if(batteryState.level<=0.20)thermal='serious';
+  }
+  /* 长任务占主线程 ≥35% 约当持续高负载（代理口径，非真 CPU%） */
+  var cpuProxy=busyRatio>=0.35?200:busyRatio>=0.2?150:50;
+  var prev=perfLevel;
+  perfGovernor=PF.governorStep(perfGovernor,{
+    autoThermal:perfSettings.autoThermal,thermal:thermal,
+    cpuPercent:cpuProxy,onBattery:onBattery},now);
+  perfLevel=perfGovernor.level;
+  if(perfLevel!==prev){applyPerf();render();}
+}
+var perfTimer=null;
+function restartPerfTimer(){
+  if(perfTimer)clearInterval(perfTimer);
+  perfTimer=setInterval(samplePerf,perfPolicy().sampleMs);
+}
+restartPerfTimer();
 if(new URLSearchParams(location.search).get('action')==='import'){
   setStatus('点「导入 HTML / .stardock / .zip 文件」选择要导入的文件，或在下方粘贴代码。');
 }
@@ -527,6 +633,7 @@ function addDeepLink(downloadUrl,name){
 }
 (async function(){
   var qs=new URLSearchParams(location.search), id=qs.get('id'), url=qs.get('url');
+  if(id||url){try{await ensurePlay();}catch(e){}}
   var t0=performance.now();
   try{
     if(id){
@@ -565,6 +672,20 @@ function addDeepLink(downloadUrl,name){
     }
   }catch(e){setStatus('加载失败，可检查网络后刷新，或手动导入文件。');}
 })();
-if('serviceWorker'  in navigator){navigator.serviceWorker.register('sw.js').catch(function(){});}
+/* 性能档空闲预载脚本 + 立即注册 SW；均衡/节能 SW 延到空闲注册，
+ * 脚本按需加载，冷启动只解析外壳必需代码。 */
+function idleRun(cb){
+  if(window.requestIdleCallback)requestIdleCallback(cb,{timeout:3000});
+  else setTimeout(cb,1200);
+}
+if(perfEffective()==='performance'){
+  idleRun(function(){ensurePlay();ensureApi().then(exposeShellApi);ensureBackup();});
+}else{
+  idleRun(function(){ensureApi().then(exposeShellApi);});
+}
+if('serviceWorker' in navigator){
+  var registerSw=function(){navigator.serviceWorker.register('sw.js').catch(function(){});};
+  if(perfEffective()==='performance')registerSw();else idleRun(registerSw);
+}
 </script>
 </body></html>

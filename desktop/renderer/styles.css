@@ -283,3 +283,27 @@ html[data-theme="light"] ::-webkit-scrollbar-thumb { background: rgba(27,36,71,.
   background: rgba(10, 15, 36, 0.92); color: #e8ecff; }
 .pane-error-msg { font-size: 14px; line-height: 1.6; max-width: 320px; }
 .pane-error-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+
+/* 性能模式外壳降级（data-perf 由主进程生效档驱动；只降外壳，
+ * 不注入内容页）：均衡档模糊半径收窄（backdrop-filter 成本随
+ * 半径与面积涨）；节能档关模糊/动画/过渡、光晕减弱，玻璃靠
+ * 填充+描边+光泽保持观感。性能档保持原样全特效。 */
+html[data-perf="balanced"] .glass-strong { backdrop-filter: blur(10px) saturate(150%) brightness(1.05); }
+html[data-perf="balanced"] .glass-soft { backdrop-filter: blur(9px) saturate(145%) brightness(1.04); }
+html[data-perf="balanced"] #toast { backdrop-filter: blur(10px) saturate(150%); }
+html[data-perf="energy"] .glass-strong,
+html[data-perf="energy"] .glass-soft,
+html[data-perf="energy"] #toast,
+html[data-perf="energy"] .modal-backdrop {
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+html[data-perf="energy"] .glow { opacity: .22; }
+html[data-perf="energy"] .empty-star { animation: none; }
+html[data-perf="energy"] *,
+html[data-perf="energy"] *::before,
+html[data-perf="energy"] *::after {
+  transition: none !important; animation: none !important;
+}
+html[data-perf="energy"] .btn:active,
+html[data-perf="energy"] .icon-btn:active,
+html[data-perf="energy"] .profile-card:hover { transform: none; }

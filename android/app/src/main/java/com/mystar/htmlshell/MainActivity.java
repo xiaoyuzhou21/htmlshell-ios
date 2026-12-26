@@ -13,8 +13,10 @@ import android.content.Context;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
+import android.content.BroadcastReceiver;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
@@ -242,6 +244,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // ---- 1.3 performance / suspended previews / bridge state ----
     private int perfTier = 1;
     private boolean powerSave = false;
+    // Perf modes (performance / balanced / eco): userMode is the
+    // persisted choice; effectiveLevel is userMode capped by
+    // thermal status, system power-save and device tier (see
+    // PerfPolicy). Every budget keys off effectiveLevel.
+    private static final String KEY_PERF_MODE = "perf_mode";
+    private int perfUserMode = PerfPolicy.MODE_BALANCED;
+    private int perfEffective = PerfPolicy.MODE_BALANCED;
+    private int thermalStatus = PerfPolicy.THERMAL_UNKNOWN;
+    private PowerManager.OnThermalStatusChangedListener thermalListener;
+    private BroadcastReceiver powerSaveReceiver;
+    private Runnable perfUpgradeRunnable;
+    private long lastGlassCaptureAt = 0;
+    private boolean timersPausedByPerf = false;
+    private long lastPerfToastAt = 0;
     private boolean destroyed = false;
     private SuspendedStore suspendedStore;
     private LinearLayout guideSuspendedSection;
@@ -263,8 +279,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /** 1.8.2: bounded LRU (was unbounded). Access-ordered so the
      *  visible cards' thumbnails survive churn; evicted bitmaps are
      *  not recycled (one may still be on screen). */
+    private final int[] thumbCacheCap =
+            {PerfPolicy.thumbCacheMaxEntries(1)};
     private final Map<String, Bitmap> thumbCache =
-            lruBitmapCache(PerfPolicy.thumbCacheMaxEntries(1));
+            lruBitmapCache(thumbCacheCap);
     private final ExecutorService bgExecutor =
             Executors.newSingleThreadExecutor(r -> {
                 Thread t = new Thread(r, "stardock-bg");
@@ -428,24 +446,39 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      *  1.8.2: bounded instead of growing forever). Keys are
      *  profile ids (never null) and values are only put when
      *  non-null. */
+    private final int[] profileIconCacheCap =
+            {PerfPolicy.profileIconCacheMaxEntries(1)};
     private final Map<String, Bitmap> profileIconCache =
-            lruBitmapCache(
-                    PerfPolicy.profileIconCacheMaxEntries(1));
+            lruBitmapCache(profileIconCacheCap);
 
     /** Synchronized access-order LRU map capped at maxEntries.
      *  Synchronized (not concurrent) because LinkedHashMap access
      *  order mutates on get; contention is negligible (icon loads
      *  on one loader thread, reads on UI). */
+    /** Cap is a holder so a perf-mode change can shrink/grow the
+     *  live cache (trimLruToCap enforces a shrink immediately;
+     *  growth just raises the ceiling for future puts). */
     private static Map<String, Bitmap> lruBitmapCache(
-            final int maxEntries) {
+            final int[] capHolder) {
         return Collections.synchronizedMap(
                 new LinkedHashMap<String, Bitmap>(16, 0.75f, true) {
                     @Override
                     protected boolean removeEldestEntry(
                             Map.Entry<String, Bitmap> eldest) {
-                        return size() > maxEntries;
+                        return size() > capHolder[0];
                     }
                 });
+    }
+
+    private static void trimLruToCap(Map<String, Bitmap> cache,
+                                     int cap) {
+        synchronized (cache) {
+            java.util.Iterator<String> it = cache.keySet().iterator();
+            while (cache.size() > cap && it.hasNext()) {
+                it.next();
+                it.remove();
+            }
+        }
     }
     private volatile java.net.HttpURLConnection activeImportConn;
     private long lastClipboardReadAt = 0;
@@ -786,8 +819,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // home scrolling at a fixed 1.6s mark. Pre-warm still
         // skipped on constrained devices / no site to open.
         final boolean prewarm = web == null
-                && current.entry != null && perfTier > 0
-                && !profileSwitch;
+                && current.entry != null && !profileSwitch
+                && PerfPolicy.shouldPrewarm(perfTier, perfEffective,
+                        thermalStatus, powerSave);
         Looper.myQueue().addIdleHandler(() -> {
             if (destroyed) return false;
             checkWebViewKernel();
@@ -813,10 +847,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // already-latest all stay silent; only a genuinely newer
         // Android version prompts, and only if the user has not
         // ignored that version. Manual check lives in About.
-        if (!profileSwitch) {
+        long updateDelay = PerfPolicy.updateCheckDelayMs(perfEffective);
+        if (!profileSwitch && updateDelay >= 0) {
             handler.postDelayed(() -> {
                 if (!destroyed) checkForUpdate(false);
-            }, 4000);
+            }, updateDelay);
         }
     }
 
@@ -972,9 +1007,19 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // only the pixel copy gates the transition, with a timeout.
         final Runnable showHome = () -> {
             homeShown = true;
+            // Eco / severe heat: a page left running behind the
+            // home page is pure background burn. Pause it (state
+            // kept); openSite resumes. Other modes keep the legacy
+            // instant-resume behaviour.
+            if (web != null && PerfPolicy.backgroundPauseTimers(
+                    perfEffective, thermalStatus)) {
+                web.onPause();
+                pausePageTimers();
+            }
             refreshGuide();
         };
-        if (entry != null && web != null && !isHomeVisible()) {
+        if (entry != null && web != null && !isHomeVisible()
+                && PerfPolicy.snapshotAllowed(thermalStatus)) {
             captureSuspendedSnapshot(entry, showHome);
         } else {
             showHome.run();
@@ -1060,6 +1105,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         refreshGuide();
         if (web != null) {
             web.onResume();
+            resumePageTimersIfPaused();
         }
         if (web != null && !livePage) {
             String last = wasClosed ? null
@@ -1214,8 +1260,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             pendingIncomingIntent = null;
             handleIncoming(pending);
         }
-        if (web != null && !isHomeVisible()) web.onResume();
-        refreshPowerSave();
+        if (web != null && !isHomeVisible()) {
+            web.onResume();
+            resumePageTimersIfPaused();
+        }
+        refreshPerfSignals(false);
         // 1.6 DevPush: foreground receiver. start() re-registers
         // NSD on every resume — several OEM ROMs silently drop
         // the registration while backgrounded, and re-registering
@@ -1236,7 +1285,17 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // onResume/openSite resumes it. Flush first: evaluateJavascript
         // would not run on a paused WebView.
         flushWebData("pause");
-        if (web != null) web.onPause();
+        if (web != null) {
+            web.onPause();
+            if (PerfPolicy.backgroundPauseTimers(
+                    perfEffective, thermalStatus)) {
+                pausePageTimers();
+            }
+        }
+        // A pending thermal-recovery upgrade is re-evaluated on
+        // the next resume instead of firing (and toasting) while
+        // backgrounded.
+        cancelPerfUpgrade();
         super.onPause();
     }
 
@@ -1274,6 +1333,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     @Override
     protected void onDestroy() {
         destroyed = true;
+        unregisterPerfListeners();
         setKeepAwakeFlag(false);
         // Flush only — destroying the view must not clear any data.
         flushWebData("destroy");
@@ -1353,6 +1413,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     ViewGroup.LayoutParams.MATCH_PARENT));
             web = created;
             applyScreenFitLayout();
+            // pauseTimers is process-global: a WebView rebuilt
+            // after a render crash must not inherit a perf pause
+            // while its page is on screen.
+            if (!isHomeVisible()) resumePageTimersIfPaused();
             return true;
         } catch (Throwable e) {
             web = null;
@@ -1388,7 +1452,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // No content:// reads from page JS: file inputs still
         // deliver user-picked files through the chooser callback.
         s.setAllowContentAccess(false);
-        s.setMediaPlaybackRequiresUserGesture(false);
+        s.setMediaPlaybackRequiresUserGesture(
+                !PerfPolicy.mediaAutoplayAllowed(perfEffective));
         s.setLoadsImagesAutomatically(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setBuiltInZoomControls(true);
@@ -1400,7 +1465,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // local site; remote pages get no automatic windows.
         s.setJavaScriptCanOpenWindowsAutomatically(false);
         s.setSupportMultipleWindows(false);
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setCacheMode(PerfPolicy.webCacheMode(perfEffective));
         // 1.3 WebView tuning: hardware acceleration is the platform
         // default for WebView; make it explicit on the view, keep
         // images/text defaults sane, and only spend memory on
@@ -1409,7 +1474,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         s.setTextZoom(100);
         s.setBlockNetworkImage(false);
         s.setBlockNetworkLoads(false);
-        s.setOffscreenPreRaster(PerfPolicy.offscreenPreRaster(perfTier));
+        s.setOffscreenPreRaster(PerfPolicy.offscreenPreRaster(
+                perfTier, perfEffective));
         // Safe Browsing (API 27+ setting, minSdk 28): leave the
         // platform default on for remote pages.
         try {
@@ -2988,8 +3054,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         if (show && !wasVisible) {
             // Page transition: fade in + rise (respecting system
-            // animation settings).
-            if (animationsEnabled()) {
+            // animation settings and the perf budget).
+            if (decorAnimationsEnabled()) {
                 guide.setAlpha(0f);
                 guide.setTranslationY(dp(8));
                 guide.animate().alpha(1f).translationY(0f)
@@ -3009,7 +3075,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** Gentle star breathing (scale + glow alpha), guide page only. */
     private void startStarBreathing() {
-        if (guideStar == null || starBreathing || !animationsEnabled()) return;
+        if (guideStar == null || starBreathing
+                || !decorAnimationsEnabled()) return;
         starBreathing = true;
         breatheStar(true);
     }
@@ -3382,9 +3449,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      */
     private void captureDockBackdrop(boolean animating) {
         if (dockBackdrop == null || dockPanel == null) return;
-        refreshPowerSave();
+        // Thermal/power-save state is listener-maintained; no
+        // PowerManager IPC on this hot path.
         if (!PerfPolicy.useBackdropBlur(Build.VERSION.SDK_INT, perfTier,
-                powerSave)) {
+                perfEffective, thermalStatus)) {
             releaseDockBackdrop();
             if (dockGlassOverlay != null) {
                 dockGlassOverlay.setBackground(
@@ -3397,7 +3465,19 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     (FrameLayout.LayoutParams) dockPanel.getLayoutParams();
             int panelW = dp(DOCK_PANEL_W);
             int panelH = dockPanelClampedHeight();
-            float scale = PerfPolicy.backdropCaptureScale(perfTier);
+            long minGap = PerfPolicy.glassCaptureMinIntervalMs(
+                    perfEffective, thermalStatus);
+            long nowMs = System.currentTimeMillis();
+            if (backdropBitmap != null && minGap > 0
+                    && nowMs - lastGlassCaptureAt < minGap) {
+                // Throttled: reuse the previous blurred snapshot
+                // (blur hides the small offset) at the right radius.
+                applyBackdropBlur(animating);
+                return;
+            }
+            lastGlassCaptureAt = nowMs;
+            float scale = PerfPolicy.backdropCaptureScale(
+                    perfTier, perfEffective, thermalStatus);
             Bitmap crop = Bitmap.createBitmap(
                     Math.max(1, (int) (panelW * scale)),
                     Math.max(1, (int) (panelH * scale)),
@@ -3483,7 +3563,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     0, 0, bright, 0, 0,
                     0, 0, 0, 1, 0});
             sat.postConcat(lift);
-            int radius = dp(PerfPolicy.backdropBlurDp(perfTier, animating));
+            int radius = dp(PerfPolicy.backdropBlurDp(
+                    perfTier, animating, perfEffective));
             dockBackdrop.setRenderEffect(RenderEffect.createChainEffect(
                     RenderEffect.createColorFilterEffect(
                             new ColorMatrixColorFilter(sat)),
@@ -3750,7 +3831,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         "translationY", dp(14), 0f);
                 dockAnimator = ObjectAnimator.ofPropertyValuesHolder(
                         dockPanel, sx, sy, al, ty);
-                long duration = PerfPolicy.dockExpandMs(perfTier);
+                long duration = PerfPolicy.dockExpandMs(
+                        perfTier, perfEffective);
                 dockAnimator.setDuration(duration);
                 dockAnimator.setInterpolator(new DecelerateInterpolator());
                 dockAnimator.addListener(
@@ -3764,7 +3846,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             }
                         });
                 dockAnimator.start();
-                long stagger = PerfPolicy.dockStaggerMs(perfTier);
+                long stagger = PerfPolicy.dockStaggerMs(
+                        perfTier, perfEffective);
                 for (int i = 0; i < dockContent.getChildCount(); i++) {
                     View row = dockContent.getChildAt(i);
                     row.animate().cancel();
@@ -3784,7 +3867,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 .start();
                     }
                 }
-                if (dockGlassOverlay != null && perfTier > 0) {
+                if (dockGlassOverlay != null && perfTier > 0
+                        && decorAnimationsEnabled()) {
                     final android.graphics.drawable.Drawable overlay =
                             dockGlassOverlay.getBackground();
                     sweepAnimator = ValueAnimator.ofFloat(-1f, 1f, 0f);
@@ -4521,6 +4605,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 });
             }
         }, "stardock-import-stage");
+        importThread.setPriority(perfEffective <= PerfPolicy.MODE_ECO
+                ? Thread.MIN_PRIORITY + 2 : Thread.NORM_PRIORITY);
         importThread.start();
     }
 
@@ -4680,13 +4766,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * rows; a no-op when the system animator scale is off.
      */
     private void staggerIn(List<View> views) {
-        if (!animationsEnabled()) return;
+        if (!decorAnimationsEnabled()) return;
         int index = 0;
         for (View view : views) {
             // 1.8.2: cap animated rows; a long profile list used
             // to spawn an animator per row. Rows past the cap are
             // simply settled (they are below the fold anyway).
-            if (index >= PerfPolicy.sheetStaggerMaxRows()) break;
+            if (index >= PerfPolicy.sheetStaggerMaxRows(
+                    perfEffective)) break;
             view.setAlpha(0.35f); // visible while tappable, no blind taps
             view.setTranslationY(dp(14));
             view.animate().alpha(1f).translationY(0f)
@@ -5539,6 +5626,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     invalidateBridgeSession();
                     sdSessionApproved.clear();
                     site = new LocalSite(profiles.wwwDir(current.id), current.entry);
+                    site.setPathCacheMax(PerfPolicy
+                            .localSitePathCacheMax(perfEffective));
                     refreshGuide();
                     if (ensureWebView()) {
                         applyPackageStorageSettings();
@@ -5577,6 +5666,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 });
             }
         }, "stardock-import");
+        importThread.setPriority(perfEffective <= PerfPolicy.MODE_ECO
+                ? Thread.MIN_PRIORITY + 2 : Thread.NORM_PRIORITY);
         importThread.start();
     }
 
@@ -5585,7 +5676,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private Importer.Progress importProgress() {
         return (name, count) -> {
             long now = System.currentTimeMillis();
-            if (now - lastImportProgressAt < 120 && count % 50 != 0) return;
+            if (now - lastImportProgressAt
+                    < PerfPolicy.importProgressIntervalMs(perfEffective)
+                    && count % 50 != 0) return;
             lastImportProgressAt = now;
             runOnUiThread(() -> {
                 if (importProgressLabel != null && !destroyed) {
@@ -7248,6 +7341,61 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     // ------------------------------------------------------------- settings
 
+    /** Settings subtitle: live effective level + downgrade reason,
+     *  so an automatic thermal/power-save step-down is visible
+     *  state, not a silent behaviour change. */
+    private String perfSettingsSubtitle() {
+        String reason = perfReasonText();
+        if (reason != null) {
+            return getString(R.string.perf_effective_now,
+                    perfModeName(perfEffective)) + " · " + reason;
+        }
+        return getString(R.string.settings_perf_desc);
+    }
+
+    private void showPerfModeSettings() {
+        // Refresh signals so the reason line is current.
+        refreshPerfSignals(false);
+        String reason = perfReasonText();
+        String subtitle = getString(R.string.perf_effective_now,
+                perfModeName(perfEffective))
+                + (reason != null ? " · " + reason : "");
+        showSheet(getString(R.string.settings_perf_mode,
+                        perfModeName(perfUserMode)), subtitle,
+                perfModeItem(PerfPolicy.MODE_PERFORMANCE, "⚡",
+                        R.string.perf_desc_performance),
+                perfModeItem(PerfPolicy.MODE_BALANCED, "◐",
+                        R.string.perf_desc_balanced),
+                perfModeItem(PerfPolicy.MODE_ECO, "🍃",
+                        R.string.perf_desc_eco));
+    }
+
+    private SheetItem perfModeItem(final int mode, String glyph,
+                                   int descRes) {
+        String title = perfModeName(mode)
+                + (mode == perfUserMode ? " ✓" : "");
+        return new SheetItem(glyph, title, getString(descRes),
+                false, () -> {
+                    perfUserMode = PerfPolicy.clampMode(mode);
+                    prefs.edit().putInt(KEY_PERF_MODE,
+                            perfUserMode).apply();
+                    // Manual choice applies now (still capped by
+                    // heat / power-save / device tier).
+                    refreshPerfSignals(true);
+                    log("perf mode set=" + perfUserMode
+                            + " effective=" + perfEffective);
+                    Toast.makeText(this, getString(
+                            R.string.perf_mode_changed,
+                            perfModeName(perfUserMode)),
+                            Toast.LENGTH_SHORT).show();
+                    String reason = perfReasonText();
+                    if (reason != null) {
+                        Toast.makeText(this, reason,
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+    }
+
     private void showSettings() {
         String modeName = getString(dockMode() == 1 ? R.string.dock_mode_always
                 : dockMode() == 2 ? R.string.dock_mode_hidden : R.string.dock_mode_auto);
@@ -7278,6 +7426,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     R.string.dock_mode_changed, name),
                                     Toast.LENGTH_SHORT).show();
                         }),
+                new SheetItem("⚡",
+                        getString(R.string.settings_perf_mode,
+                                perfModeName(perfUserMode)),
+                        perfSettingsSubtitle(), false,
+                        this::showPerfModeSettings),
                 new SheetItem("▣",
                         getString(R.string.settings_screen_fit,
                                 getString(screenModeNameRes(screenFit.mode))),
@@ -8882,17 +9035,282 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         } catch (Throwable e) {
             perfTier = 1;
         }
-        refreshPowerSave();
+        perfUserMode = PerfPolicy.clampMode(
+                prefInt(KEY_PERF_MODE, PerfPolicy.MODE_BALANCED));
+        readPerfSignals();
+        perfEffective = PerfPolicy.effectiveLevel(
+                perfUserMode, thermalStatus, powerSave, perfTier);
+        applyPerfBudgets();
+        registerPerfListeners();
+        log("perf tier=" + perfTier + " mode=" + perfUserMode
+                + " effective=" + perfEffective
+                + " thermal=" + thermalStatus
+                + " powerSave=" + powerSave);
     }
 
-    private void refreshPowerSave() {
+    /** Read power-save + thermal status. Thermal needs API 29+;
+     *  on API 28 (and if the service is unavailable) the status
+     *  stays UNKNOWN, which never caps the mode — power-save
+     *  listening still applies there. */
+    private void readPerfSignals() {
         try {
             PowerManager pm = (PowerManager)
                     getSystemService(POWER_SERVICE);
             powerSave = pm != null && pm.isPowerSaveMode();
+            if (pm != null && Build.VERSION.SDK_INT >= 29) {
+                thermalStatus = PerfPolicy.clampThermal(
+                        pm.getCurrentThermalStatus());
+            } else {
+                thermalStatus = PerfPolicy.THERMAL_UNKNOWN;
+            }
         } catch (Throwable e) {
             powerSave = false;
+            thermalStatus = PerfPolicy.THERMAL_UNKNOWN;
         }
+    }
+
+    private void refreshPowerSave() {
+        refreshPerfSignals(false);
+    }
+
+    private void registerPerfListeners() {
+        try {
+            PowerManager pm = (PowerManager)
+                    getSystemService(POWER_SERVICE);
+            if (pm != null && Build.VERSION.SDK_INT >= 29
+                    && thermalListener == null) {
+                thermalListener = status -> {
+                    thermalStatus = PerfPolicy.clampThermal(status);
+                    refreshPerfSignals(false);
+                };
+                pm.addThermalStatusListener(
+                        getMainExecutor(), thermalListener);
+            }
+        } catch (Throwable ignored) {
+            thermalListener = null;
+        }
+        try {
+            if (powerSaveReceiver == null) {
+                powerSaveReceiver = new BroadcastReceiver() {
+                    @Override
+                    public void onReceive(Context context,
+                                          Intent intent) {
+                        refreshPerfSignals(false);
+                    }
+                };
+                registerReceiver(powerSaveReceiver, new IntentFilter(
+                        PowerManager.ACTION_POWER_SAVE_MODE_CHANGED));
+            }
+        } catch (Throwable ignored) {
+            powerSaveReceiver = null;
+        }
+    }
+
+    private void unregisterPerfListeners() {
+        cancelPerfUpgrade();
+        try {
+            PowerManager pm = (PowerManager)
+                    getSystemService(POWER_SERVICE);
+            if (pm != null && thermalListener != null
+                    && Build.VERSION.SDK_INT >= 29) {
+                pm.removeThermalStatusListener(thermalListener);
+            }
+        } catch (Throwable ignored) {
+        }
+        thermalListener = null;
+        try {
+            if (powerSaveReceiver != null) {
+                unregisterReceiver(powerSaveReceiver);
+            }
+        } catch (Throwable ignored) {
+        }
+        powerSaveReceiver = null;
+    }
+
+    private void cancelPerfUpgrade() {
+        if (perfUpgradeRunnable != null) {
+            handler.removeCallbacks(perfUpgradeRunnable);
+            perfUpgradeRunnable = null;
+        }
+    }
+
+    /**
+     * Recompute the effective level from live signals. Downgrades
+     * (heat / power-save) apply immediately; upgrades wait out
+     * PerfPolicy.UPGRADE_HOLD_MS and are re-checked then, so a
+     * thermal status flapping around MODERATE/SEVERE cannot make
+     * blur/animation/WebView settings oscillate. A manual mode
+     * change (immediate=true) applies at once — still capped by
+     * heat/power-save, which is the point of the cap.
+     */
+    private void refreshPerfSignals(boolean immediate) {
+        if (destroyed) return;
+        readPerfSignals();
+        int target = PerfPolicy.effectiveLevel(
+                perfUserMode, thermalStatus, powerSave, perfTier);
+        if (target == perfEffective) {
+            cancelPerfUpgrade();
+            return;
+        }
+        if (target < perfEffective || immediate) {
+            cancelPerfUpgrade();
+            int before = perfEffective;
+            perfEffective = target;
+            applyPerfBudgets();
+            log("perf effective " + before + " -> " + target
+                    + " thermal=" + thermalStatus
+                    + " powerSave=" + powerSave);
+            if (!immediate) {
+                perfToast(target < before
+                        ? R.string.perf_auto_downgraded
+                        : R.string.perf_auto_restored);
+            }
+            return;
+        }
+        // Upgrade: hold, then re-verify the signals still allow it.
+        if (perfUpgradeRunnable != null) return;
+        perfUpgradeRunnable = () -> {
+            perfUpgradeRunnable = null;
+            if (destroyed || !activityResumed) return;
+            readPerfSignals();
+            int now = PerfPolicy.effectiveLevel(
+                    perfUserMode, thermalStatus, powerSave, perfTier);
+            if (now > perfEffective) {
+                int before = perfEffective;
+                perfEffective = now;
+                applyPerfBudgets();
+                log("perf effective " + before + " -> " + now
+                        + " (thermal recovery)");
+                perfToast(R.string.perf_auto_restored);
+            }
+        };
+        handler.postDelayed(perfUpgradeRunnable,
+                PerfPolicy.UPGRADE_HOLD_MS);
+    }
+
+    /** Toast for automatic step-down/restore, throttled so repeated
+     *  thermal events cannot spam; the settings row always shows
+     *  the live state regardless. */
+    private void perfToast(int resId) {
+        long now = System.currentTimeMillis();
+        if (!activityResumed || now - lastPerfToastAt < 60_000L) return;
+        lastPerfToastAt = now;
+        Toast.makeText(this, getString(resId,
+                perfModeName(perfEffective)), Toast.LENGTH_LONG).show();
+        announce(getString(resId, perfModeName(perfEffective)));
+    }
+
+    private String perfModeName(int mode) {
+        switch (PerfPolicy.clampMode(mode)) {
+            case PerfPolicy.MODE_PERFORMANCE:
+                return getString(R.string.perf_mode_performance);
+            case PerfPolicy.MODE_ECO:
+                return getString(R.string.perf_mode_eco);
+            default:
+                return getString(R.string.perf_mode_balanced);
+        }
+    }
+
+    private String perfReasonText() {
+        switch (PerfPolicy.downgradeReason(perfUserMode,
+                thermalStatus, powerSave, perfTier)) {
+            case PerfPolicy.REASON_POWER_SAVE:
+                return getString(R.string.perf_reason_power_save);
+            case PerfPolicy.REASON_THERMAL_SEVERE:
+                return getString(R.string.perf_reason_thermal_severe);
+            case PerfPolicy.REASON_THERMAL_MODERATE:
+                return getString(
+                        R.string.perf_reason_thermal_moderate);
+            case PerfPolicy.REASON_DEVICE_TIER:
+                return getString(R.string.perf_reason_device_tier);
+            default:
+                return null;
+        }
+    }
+
+    /** Push the current effective level into every budget holder:
+     *  memory LRU caps, LocalSite path cache, live WebView settings
+     *  and the dock glass. Safe before the WebView/dock exist. */
+    private void applyPerfBudgets() {
+        thumbCacheCap[0] = PerfPolicy.thumbCacheMaxEntries(
+                perfTier, perfEffective);
+        trimLruToCap(thumbCache, thumbCacheCap[0]);
+        profileIconCacheCap[0] =
+                PerfPolicy.profileIconCacheMaxEntries(
+                        perfTier, perfEffective);
+        trimLruToCap(profileIconCache, profileIconCacheCap[0]);
+        if (site != null) {
+            site.setPathCacheMax(
+                    PerfPolicy.localSitePathCacheMax(perfEffective));
+        }
+        if (web != null) applyWebViewPerfSettings(web);
+        if (!PerfPolicy.decorAnimations(perfEffective,
+                thermalStatus)) {
+            starBreathing = false;
+            if (guideStar != null) guideStar.animate().cancel();
+            if (sweepAnimator != null) sweepAnimator.cancel();
+        } else if (isHomeVisible()) {
+            startStarBreathing();
+        }
+        // Glass follows the level at once: eco/severe releases the
+        // backdrop bitmap; an expanded dock re-captures (throttled)
+        // at the new scale/blur.
+        if (!PerfPolicy.useBackdropBlur(Build.VERSION.SDK_INT,
+                perfTier, perfEffective, thermalStatus)) {
+            releaseDockBackdrop();
+            if (dockGlassOverlay != null) {
+                dockGlassOverlay.setBackground(
+                        Glass.surface(dockOverlaySpec(0.5f)));
+            }
+        } else if (dockExpanded) {
+            lastGlassCaptureAt = 0;
+            captureDockBackdrop(false);
+        }
+    }
+
+    /** WebView settings per effective level. Hardware acceleration
+     *  stays on in every mode (software raster is slower and
+     *  hotter for WebView); what changes is pre-raster memory,
+     *  HTTP-cache preference and autoplay. Security settings
+     *  (file/content access, safe browsing, storage gates) are
+     *  deliberately not touched here. */
+    private void applyWebViewPerfSettings(WebView w) {
+        try {
+            WebSettings s = w.getSettings();
+            w.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+            s.setOffscreenPreRaster(PerfPolicy.offscreenPreRaster(
+                    perfTier, perfEffective));
+            s.setCacheMode(PerfPolicy.webCacheMode(perfEffective));
+            s.setMediaPlaybackRequiresUserGesture(
+                    !PerfPolicy.mediaAutoplayAllowed(perfEffective));
+            s.setLoadsImagesAutomatically(true);
+            s.setBlockNetworkImage(false);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void pausePageTimers() {
+        if (web == null || timersPausedByPerf) return;
+        try {
+            web.pauseTimers();
+            timersPausedByPerf = true;
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void resumePageTimersIfPaused() {
+        if (web == null || !timersPausedByPerf) return;
+        try {
+            web.resumeTimers();
+        } catch (Throwable ignored) {
+        }
+        timersPausedByPerf = false;
+    }
+
+    /** Decorative animation gate: system setting AND perf budget. */
+    private boolean decorAnimationsEnabled() {
+        return animationsEnabled() && PerfPolicy.decorAnimations(
+                perfEffective, thermalStatus);
     }
 
     /**
@@ -8935,7 +9353,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
 
     /** Page reveal transition for suspend-resume / open / import. */
     private void animatePageReveal() {
-        if (web == null || !animationsEnabled()) return;
+        if (web == null || !decorAnimationsEnabled()) return;
         web.animate().cancel();
         web.setAlpha(0.35f);
         web.setScaleX(0.985f);
@@ -9557,7 +9975,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             if (onDone != null) onDone.run();
             return;
         }
-        int targetW = PerfPolicy.snapshotWidthPx(perfTier, viewW);
+        int targetW = PerfPolicy.snapshotWidthPx(
+                perfTier, viewW, perfEffective);
         int targetH = Math.max(1,
                 (int) ((long) viewH * targetW / viewW));
         // Cap height too (very tall foldables): crop, don't stretch.
@@ -12540,6 +12959,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         invalidateBridgeSession();
         sdSessionApproved.clear();
         site = new LocalSite(profiles.wwwDir(current.id), current.entry);
+        site.setPathCacheMax(
+                PerfPolicy.localSitePathCacheMax(perfEffective));
         refreshGuide();
         if (silent) {
             // Hot-sync: refresh the current page in place when the
@@ -12807,6 +13228,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 });
             }
         }, "devpush-scan");
+        importThread.setPriority(perfEffective <= PerfPolicy.MODE_ECO
+                ? Thread.MIN_PRIORITY + 2 : Thread.NORM_PRIORITY);
         importThread.start();
     }
 

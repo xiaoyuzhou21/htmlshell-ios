@@ -130,7 +130,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>3.17.2</string>
+	<string>3.18.0</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
@@ -145,7 +145,7 @@
 		</dict>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>3172</string>
+	<string>3180</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -226,6 +226,8 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
+	<true/>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>UTExportedTypeDeclarations</key>
 	<array>

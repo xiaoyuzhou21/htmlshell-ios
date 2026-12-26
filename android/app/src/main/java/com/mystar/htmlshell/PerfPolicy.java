@@ -165,4 +165,249 @@ final class PerfPolicy {
             return -1;
         }
     }
+
+    // -------------------------------------------------- user modes + thermal
+    //
+    // Three user-selectable modes (persisted by MainActivity) layered
+    // over the device tier above. The *effective* level is what every
+    // budget below keys off: it is the user mode capped by system
+    // power-save, by the PowerManager thermal status (API 29+; older
+    // devices report THERMAL_UNKNOWN and are never capped by it) and
+    // by a constrained device tier, so "performance" can release the
+    // full budget on a cool flagship yet can never pin a hot or
+    // low-RAM phone at maximum decoration/render cost. Downgrades
+    // apply immediately; upgrades are held (UPGRADE_HOLD_MS) so a
+    // status flapping around a threshold cannot oscillate the UI.
+
+    static final int MODE_ECO = 0;
+    static final int MODE_BALANCED = 1;
+    static final int MODE_PERFORMANCE = 2;
+
+    /** Mirrors PowerManager.THERMAL_STATUS_* (API 29+). */
+    static final int THERMAL_UNKNOWN = -1;
+    static final int THERMAL_NONE = 0;
+    static final int THERMAL_LIGHT = 1;
+    static final int THERMAL_MODERATE = 2;
+    static final int THERMAL_SEVERE = 3;
+    static final int THERMAL_CRITICAL = 4;
+    static final int THERMAL_EMERGENCY = 5;
+    static final int THERMAL_SHUTDOWN = 6;
+
+    /** Why the effective level sits below the user mode. */
+    static final int REASON_NONE = 0;
+    static final int REASON_POWER_SAVE = 1;
+    static final int REASON_THERMAL_SEVERE = 2;
+    static final int REASON_THERMAL_MODERATE = 3;
+    static final int REASON_DEVICE_TIER = 4;
+
+    /** A recovered (higher) level must stay valid this long before
+     *  it is applied; downgrades never wait. */
+    static final long UPGRADE_HOLD_MS = 15_000L;
+
+    static int clampMode(int mode) {
+        return mode < MODE_ECO ? MODE_BALANCED
+                : Math.min(mode, MODE_PERFORMANCE);
+    }
+
+    static int clampThermal(int thermal) {
+        if (thermal < THERMAL_NONE) return THERMAL_UNKNOWN;
+        return Math.min(thermal, THERMAL_SHUTDOWN);
+    }
+
+    /** Highest effective level a thermal status permits. LIGHT is
+     *  mild throttling with no UX impact, so it only shrinks the
+     *  glass capture (below); MODERATE already impacts UX, so the
+     *  performance budget is withdrawn; SEVERE and above drop to
+     *  the eco budget until the device cools. */
+    static int thermalCap(int thermal) {
+        int t = clampThermal(thermal);
+        if (t >= THERMAL_SEVERE) return MODE_ECO;
+        if (t == THERMAL_MODERATE) return MODE_BALANCED;
+        return MODE_PERFORMANCE;
+    }
+
+    static int effectiveLevel(int userMode, int thermal,
+                              boolean powerSave, int tier) {
+        int level = clampMode(userMode);
+        level = Math.min(level, thermalCap(thermal));
+        if (powerSave) level = MODE_ECO;
+        // A constrained device never gets the performance budget:
+        // pre-raster + backdrop blur on <3GB / low-RAM hardware is
+        // exactly the memory pressure tier 0 exists to avoid.
+        if (tier <= 0) level = Math.min(level, MODE_BALANCED);
+        return level;
+    }
+
+    static int downgradeReason(int userMode, int thermal,
+                               boolean powerSave, int tier) {
+        int user = clampMode(userMode);
+        if (effectiveLevel(user, thermal, powerSave, tier) >= user) {
+            return REASON_NONE;
+        }
+        if (powerSave) return REASON_POWER_SAVE;
+        int t = clampThermal(thermal);
+        if (t >= THERMAL_SEVERE) return REASON_THERMAL_SEVERE;
+        if (t == THERMAL_MODERATE) return REASON_THERMAL_MODERATE;
+        return REASON_DEVICE_TIER;
+    }
+
+    // ---- budgets keyed by effective level (balanced == legacy) ----
+
+    static boolean useBackdropBlur(int sdkInt, int tier,
+                                   int effective, int thermal) {
+        return sdkInt >= 31 && tier > 0 && effective > MODE_ECO
+                && clampThermal(thermal) < THERMAL_SEVERE;
+    }
+
+    static float backdropCaptureScale(int tier, int effective,
+                                      int thermal) {
+        if (effective <= MODE_ECO) return 0f;
+        float scale;
+        if (effective >= MODE_PERFORMANCE) {
+            scale = tier >= 2 ? 0.28f : tier == 1 ? 0.22f : 0.16f;
+        } else {
+            scale = backdropCaptureScale(tier);
+        }
+        int t = clampThermal(thermal);
+        if (t == THERMAL_LIGHT) scale *= 0.75f;
+        else if (t == THERMAL_MODERATE) scale *= 0.6f;
+        return scale;
+    }
+
+    /** Minimum gap between backdrop re-captures; -1 = never capture
+     *  (eco / severe heat: the translucent overlay carries the dock
+     *  at zero raster cost). Within the gap the previous blurred
+     *  snapshot is reused — blur hides the small offset. */
+    static long glassCaptureMinIntervalMs(int effective, int thermal) {
+        int t = clampThermal(thermal);
+        if (effective <= MODE_ECO || t >= THERMAL_SEVERE) return -1L;
+        if (t == THERMAL_MODERATE) return 600L;
+        return effective >= MODE_PERFORMANCE ? 120L : 250L;
+    }
+
+    static int backdropBlurDp(int tier, boolean animating,
+                              int effective) {
+        if (effective <= MODE_ECO) return 0;
+        if (effective >= MODE_PERFORMANCE) {
+            if (animating) return tier >= 2 ? 12 : 10;
+            return tier >= 2 ? 24 : 20;
+        }
+        return backdropBlurDp(tier, animating);
+    }
+
+    static long dockStaggerMs(int tier, int effective) {
+        if (effective <= MODE_ECO || tier <= 0) return 0L;
+        if (effective >= MODE_PERFORMANCE) return tier >= 2 ? 20L : 16L;
+        return dockStaggerMs(tier);
+    }
+
+    static long dockExpandMs(int tier, int effective) {
+        if (effective <= MODE_ECO) return 180L;
+        if (effective >= MODE_PERFORMANCE) return tier <= 0 ? 240L : 360L;
+        return dockExpandMs(tier);
+    }
+
+    static int sheetStaggerMaxRows(int effective) {
+        if (effective <= MODE_ECO) return 0;
+        return effective >= MODE_PERFORMANCE ? 24 : 16;
+    }
+
+    /** Decorative/looping animation (breathing star, gloss sweep,
+     *  row stagger, page reveal). Functional transitions keep a
+     *  short form in eco; decoration is the first thing shed. */
+    static boolean decorAnimations(int effective, int thermal) {
+        return effective > MODE_ECO
+                && clampThermal(thermal) < THERMAL_SEVERE;
+    }
+
+    static boolean offscreenPreRaster(int tier, int effective) {
+        return tier > 0 && effective > MODE_ECO;
+    }
+
+    static int snapshotWidthPx(int tier, int viewWidthPx,
+                               int effective) {
+        int cap;
+        if (effective <= MODE_ECO) cap = 320;
+        else if (effective >= MODE_PERFORMANCE) {
+            cap = tier >= 2 ? 560 : tier == 1 ? 480 : 360;
+        } else {
+            return snapshotWidthPx(tier, viewWidthPx);
+        }
+        return Math.max(1, Math.min(cap, viewWidthPx));
+    }
+
+    /** Suspended-thumbnail capture is skipped only at CRITICAL+
+     *  heat, where PixelCopy + JPEG is pure added load; the entry
+     *  still records without a preview. */
+    static boolean snapshotAllowed(int thermal) {
+        return clampThermal(thermal) < THERMAL_CRITICAL;
+    }
+
+    static int thumbCacheMaxEntries(int tier, int effective) {
+        if (effective <= MODE_ECO) return tier <= 0 ? 4 : 6;
+        if (effective >= MODE_PERFORMANCE) {
+            return tier >= 2 ? 24 : tier == 1 ? 20 : 12;
+        }
+        return thumbCacheMaxEntries(tier);
+    }
+
+    static int profileIconCacheMaxEntries(int tier, int effective) {
+        if (effective <= MODE_ECO) return tier <= 0 ? 12 : 16;
+        if (effective >= MODE_PERFORMANCE) {
+            return tier >= 2 ? 48 : tier == 1 ? 40 : 24;
+        }
+        return profileIconCacheMaxEntries(tier);
+    }
+
+    static int localSitePathCacheMax(int effective) {
+        if (effective <= MODE_ECO) return 256;
+        return effective >= MODE_PERFORMANCE ? 1024 : 512;
+    }
+
+    /** WebSettings cache-mode constants, mirrored so this class
+     *  stays Android-free: LOAD_DEFAULT = -1,
+     *  LOAD_CACHE_ELSE_NETWORK = 1. Eco prefers the HTTP cache for
+     *  remote pages (local sites bypass it via interception);
+     *  balanced/performance keep platform freshness semantics. */
+    static int webCacheMode(int effective) {
+        return effective <= MODE_ECO ? 1 : -1;
+    }
+
+    /** Autoplay media is a top background heat source; eco requires
+     *  a user gesture, other modes keep the legacy behaviour. */
+    static boolean mediaAutoplayAllowed(int effective) {
+        return effective > MODE_ECO;
+    }
+
+    /** Idle WebView pre-warm only when it cannot add heat/pressure:
+     *  never in eco, power-save, or once throttling is moderate. */
+    static boolean shouldPrewarm(int tier, int effective,
+                                 int thermal, boolean powerSave) {
+        int t = clampThermal(thermal);
+        return tier > 0 && effective > MODE_ECO && !powerSave
+                && (t == THERMAL_UNKNOWN || t < THERMAL_MODERATE);
+    }
+
+    /** Import-progress UI update throttle: eco updates the label
+     *  less often (the import itself is unchanged), performance a
+     *  little more often for a livelier readout. */
+    static long importProgressIntervalMs(int effective) {
+        if (effective <= MODE_ECO) return 300L;
+        return effective >= MODE_PERFORMANCE ? 80L : 120L;
+    }
+
+    /** Silent startup update check delay; -1 = skip in eco (the
+     *  manual check in About always works). */
+    static long updateCheckDelayMs(int effective) {
+        if (effective <= MODE_ECO) return -1L;
+        return effective >= MODE_PERFORMANCE ? 2_000L : 4_000L;
+    }
+
+    /** Backgrounded page timers: eco / severe heat pause them in
+     *  addition to WebView.onPause, so a suspended page cannot keep
+     *  waking the CPU from behind the home page. */
+    static boolean backgroundPauseTimers(int effective, int thermal) {
+        return effective <= MODE_ECO
+                || clampThermal(thermal) >= THERMAL_SEVERE;
+    }
 }

@@ -3,7 +3,7 @@
 [简体中文](dev-to-phone.md) · [English](dev-to-phone.en.md)
 
 > ⚠️ **Experimental**: available since iOS 3.7 / Android 1.6 / Desktop 1.1.0
-> (Release v3.8.0) and still in the current release (Current version: iOS 3.17.2 / Android 1.15.2 / Desktop 1.9.2 (Release `v3.17.2`)).
+> (Release v3.8.0) and still in the current release (Current version: iOS 3.18.0 / Android 1.16.0 / Desktop 1.10.0 (Release `v3.18.0`)).
 > Note DevPush is a separate channel from LAN multiplayer: multiplayer
 > is LAN v2 tiered encryption, while DevPush transfer is still
 > **plaintext on the local network** — use it
