@@ -5,7 +5,9 @@
 > English version: [lan-protocol.en.md](lan-protocol.en.md)（两文件参数表必须一致，改一处改两处）
 >
 > 本文件是 LAN 协议的**唯一规范**。`docs/lan/` 下的调研/研讨/设计稿为**非规范**探索稿，与本文件冲突时以本文件为准。
-> 机器可读测试向量：[lan-test-vectors.json](lan-test-vectors.json)。
+> 机器可读测试向量：[lan-test-vectors.json](lan-test-vectors.json)（v2.1.0，107 条）；互通一致性检查：`node tools/lan-conformance.js`（§13）。
+>
+> **定版状态**：wire `v=1` + caps 增补为现行定版（`stardock-lan/1`）。新能力一律走新 cap 只增不改义；破坏性变更升 `v` 并回 `bad_version`。本文件与英文版参数表、错误码表、§13 必须同步。
 
 ## 0. 规范性语言与版本化
 
@@ -13,7 +15,7 @@
 - **SHOULD（应）**：默认照做，偏离须记录理由。**MAY（可）**：可选。
 - 三个版本号各管一件事：
   - 协议大版本 `v`（整数，TXT `v` + `hello.v` + `welcome.v`）：破坏性变更才升；不兼容时回 `bad_version`，不静默错乱。
-  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+ `enc`、`replay-log`、`chunk`（v2，§12）+ `approve`、`roles`（社交增补，§12.8）+ `device-proof`（设备身份证明，§12.9）。
+  - 能力集 `caps`（v1.1 新增，`hello.caps[]` / `welcome.caps[]`）：可选功能，只增不改，双方取交集，未知 cap 忽略。现行 cap 全集（10 个）：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+ `enc`、`replay-log`、`chunk`（v2，§12）+ `approve`、`roles`（社交增补，§12.8）+ `device-proof`（设备身份证明，§12.9）。其中 `clock` 为**可选宣告**：宣告表示支持以 `ping/pong ts` 做时钟估算；未宣告不豁免 §5.3 的 `ts` 回显义务，也不影响互通（现行 Android/iOS 未宣告、桌面宣告，属已登记差异，§13.3）。其余 9 个 cap 现行三端均宣告。
   - 应用版本 `app`（v1.1 新增，`hello.app{platform,version}`）：仅排障，不参与协商判定。
 - 字段只增不删不改义；删字段/改义 = 升 `v`。功能增补走 caps，永不靠偷偷改字段。
 - 未知 `t`、未知字段：忽略，不回错误、不断线（向前兼容）。
@@ -49,6 +51,10 @@
 | 自动重连 | 退避 1/2/4/8/15s（末值重复），总窗口 120s |
 | 重连 send 排队 | ≤100 条，溢出 `send_queue_full` error 事件 |
 | 单次加入尝试时限 | 5s |
+| approve 申请限流 | 同来源 5 次/分钟、全房 60 次/分钟（先计数后判定，未开启/拉黑/熟设备同样占额）；同时待批 ≤8；批准等待 30s（§12.8） |
+| device-proof 证明时限 | enc-hello 后 10s 内收到合法 enc-ack+deviceProof，否则断开（§12.9） |
+| 观战/大屏名额 | 独立 +32（不占 16 人玩家席位，§12.8） |
+| 拉黑 IP 临时封禁 | MAY：拉黑时同 IP 临时封禁，推荐 10 分钟（防换 id/换钥匙绕过；现行桌面实现） |
 
 ## 3. 服务发现与手动加入
 
@@ -138,6 +144,8 @@
 - 新加入者意外断线：房主保留席位 90s，`peers` 标注 `away:true`，定向给 away 成员的消息丢弃；90s 内带有效 `resumeToken` 的 hello 免码恢复（`resumed:true`），过期席位释放并广播 `peers`。
 - 加入端自动重连：退避与总窗口见参数总表；期间 JS 状态 `reconnecting`（§6），`send` 有界排队；明确拒绝（`bad_code/bad_version/room_full/bad_hello/not_lan`）停止重试，`rate_limited` 与网络错误继续退避；收到房主 `bye` 不重连。
 - resumeToken 是房间内恢复凭据：只存内存、不进 TXT/日志/广播，关房即失效。
+  每次 `welcome` 轮换新 token，旧 token 立即失效；仅 away 保留席位可凭
+  token 免码恢复，在线成员不得被 token 顶替（须走正常认证）。
 
 ## 5. 消息
 
@@ -245,7 +253,7 @@ window.addEventListener('stardock-lan', (e) => {
 
 ## 8. 错误码表
 
-`reject.reason`、`bye.reason`、JS `error` 事件共用；新增只增不改义。
+`reject.reason`、`bye.reason`、JS `error` 事件共用；新增只增不改义。分两类：**线缆码**（`reject`/`bye`/`pending`/`error` 帧在连接上传输，三端 MUST 一致、不得自创）与**本地码**（仅本机 JS `error` 事件/UI，如 `enc_replay`、`host_timeout`，各端 MAY 增补本地码，但不得冒充线缆码发给对端）。未知线缆码：加入端按加入失败处理并提示升级/重试，不断言具体语义。
 
 | 错误码 | 场景 | 用户文案方向 | 下一步 |
 |---|---|---|---|
@@ -267,7 +275,15 @@ window.addEventListener('stardock-lan', (e) => {
 | `kicked` | 被房主移除（预留） | 你已被房主移出房间 | 回列表 |
 | `enc_required` | 房主仅加密、加入端无 enc（§12.3） | 该房间仅允许加密加入，请升级星坞 | 升级 |
 | `bad_enc` | enc 握手字段畸形（§12.2） | 加密握手失败，请重试 | 重连 |
-| `enc_replay` | enc 重放帧被丢弃（§12.2） | —（内部事件） | 无需处理 |
+| `enc_replay` | enc 重放帧被丢弃（§12.2，本地码） | —（内部事件） | 无需处理 |
+| `approve_disabled` | 房主未开启附近申请（§12.8） | 房主未开启附近加入，请输配对码 | 输码/扫码 |
+| `awaiting_approval` | `pending` 帧：等待房主批准（§12.8） | 已发送申请，等待房主批准 | 等待 |
+| `approval_denied` | 房主拒绝申请（§12.8） | 房主拒绝了加入申请 | 输码/扫码 |
+| `approval_timeout` | 30s 未决（§12.8） | 房主未及时批准 | 重试/输码 |
+| `approval_pending` | 同 id 已有待批申请（§12.8） | 申请已发送，请勿重复 | 等待 |
+| `id_in_use` | approve 的 id 已是在线成员（§12.8） | 该设备已在房间中 | 检查其他窗口 |
+| `blocked` | 设备已被房主拉黑（§12.8/§12.9，全路径生效） | 你已被房主拉黑 | 联系房主 |
+| `role_readonly` | spectator/display 发 msg 被拒（§12.8，`error` 帧） | 观战/大屏为只读 | 申请改角色 |
 
 ## 9. 安全设计
 
@@ -302,6 +318,7 @@ window.addEventListener('stardock-lan', (e) => {
 | 2026-12-25 | v1 定版：mDNS 发现 + TCP NDJSON 星型中继 + 4 位配对码 + JS API | — |
 | 2026-12-25 | v1 收敛：参数总表 MUST 化；`welcome` 补 `v/id/host`、`peers[]` 补 `host/away`、`msg` 补 `fromName`；`hello.id` 校验；定向给自己本地回送；心跳统一 10s/30s 且 `ping ts/pong` 回显；配对码冷却回 `rate_limited`；应用消息限流统一 300/s 令牌桶突发 600；手动加入私网校验 `not_lan`；发现不兼容版本标注需升级 | 不升版，旧端忽略新字段 |
 | 2026-12-25 | v2 能力增补（§12）：caps `enc/replay-log/chunk`；ECDH P-256 + HKDF-SHA256 + AES-256-GCM enc 帧（counter 防重放）；扫码秘密已验证 / 手动码未验证 / 明文三级 + 房主仅加密 `enc_required`；房主 seq 环形日志补发与 `need_snapshot`；传输层 chunk 分片（≤8MB）；DevPush 分片位图/offset 断点续传 + HTTP Range；固定测试向量入 `lan-test-vectors.json` v2 组 | 向后兼容 v1（wire `v=1`，caps 交集） |
+| 2026-12-26 | 协议定版：cap 全集与 `clock` 可选宣告口径、approve/device-proof/roles 参数入总表、线缆码/本地码分界与新错误码（approve_*/approval_*/id_in_use/blocked/role_readonly）、enc counter 边界语义、chunk 并发重组 ≤4/连接（修正旧 ≤8 表述，与三端实现一致）、§13 互通一致性与认证 + `tools/lan-conformance.js`、向量 v2.1.0（107 条，新增 device-proof/approve-roles/resume-replay 组） | 不升版，wire 与语义不变，仅规范收敛 |
 | 2026-12-25 | v1.1 增补：`caps/app` 协商、resumeToken + 90s away 席位、加入端自动重连（退避 1/2/4/8/15s、窗口 120s、send 排队 ≤100）、`state:'reconnecting'`、sync 钩子事件、`bye reason`、错误码表、状态同步四模式、测试向量入仓 | 向后兼容 v1（caps 交集） |
 
 ## 12. v2 能力增补（enc / replay-log / chunk，caps 协商）
@@ -312,8 +329,9 @@ window.addEventListener('stardock-lan', (e) => {
 
 ### 12.1 caps 与参数（MUST）
 
-现行 cap 全集：`resume`、`clock`、`sync-hook`、`bye-reason`（v1.1）+
-`enc`、`replay-log`、`chunk`（v2）。TXT `caps` 同步宣告全集（仍绝不放秘密）。
+现行 cap 全集见 §0（10 个，含 §12.8 `approve`/`roles` 与 §12.9
+`device-proof`；`clock` 可选宣告）。TXT `caps` 同步宣告本端支持集
+（仍绝不放秘密）。
 
 | 参数 | 标准值 |
 |---|---|
@@ -326,7 +344,7 @@ window.addEventListener('stardock-lan', (e) => {
 | 扫码秘密 psk | 128-bit（16B），二维码 `stardock://join?…&s=<base64url 16B>`；仅 `auth:"qr"` 时入 ikm，其余为空 |
 | enc 解密失败 | 连续 3 次断开；重放帧（counter 未递增）只丢弃不断开 |
 | replay 日志 | 房主环形日志 ≤500 条且 ≤2MB（按帧 JSON 计），至少保留最新一条 |
-| chunk 分片 | 每片内层 ≤96KB（base64 后约 128KB，加密后仍 <256KB 行限）；重组后 ≤8MB；单帧 ≤128 片；并发重组 ≤8；未完成 30s 清理 |
+| chunk 分片 | 每片内层 ≤96KB（base64 后约 128KB，加密后仍 <256KB 行限）；重组后 ≤8MB；单帧 ≤128 片；并发重组 ≤4/连接；全连接共享重组字节预算 32MB；未完成 30s 清理 |
 | DevPush 续传分片 | 默认 64KB（`chunkSize` 协商） |
 
 ### 12.2 enc 握手与 enc 帧
@@ -346,7 +364,11 @@ window.addEventListener('stardock-lan', (e) => {
   不认识 `enc-ack` 的端按未知 `t` 忽略（§5.5）。
 - enc 帧：`{"t":"enc","n":<counter>,"d":"<base64(nonce12‖ciphertext‖tag16)>"}`，
   明文为内层帧 JSON 的 UTF-8 字节。接收端以 counter 严格递增防重放，
-  nonce 取自 `d` 前 12B。
+  nonce 取自 `d` 前 12B 且 MUST 等于 `encNonce(n)`（改号重放解密前拒绝）。
+  counter 自 1 起；`n=0`/非安全整数丢弃；允许跳号（丢帧不锁死），
+  `n ≤ 已收最大` 按重放丢弃；recvCounter 只在 AEAD 校验成功后推进
+  （伪造高 counter 不得锁死会话）。已协商 enc 的连接上收到明文帧一律
+  丢弃（降级注入防护），不投递、不回错误。
 - `hello` 本身仍为明文（配对码/resumeToken 暴露面与 v1 相同）；加密保护的是
   握手之后的内容。`enc` 字段畸形（eph 非 65B/首字节非 `0x04`、nonce 非 16B、
   auth 非法）房主回 `reject bad_enc`，加入端加入失败——**绝不静默降明文**。
@@ -392,7 +414,9 @@ window.addEventListener('stardock-lan', (e) => {
 ```
 
 - `data` 为内层帧 JSON UTF-8 字节切片的 base64；接收端集齐后重组并按内层帧
-  处理。重复 `idx` 忽略；`total` 不一致、总量超 8MB、单片异常大直接丢弃该重组。
+  处理。重复 `idx` 忽略；发送方 MUST NOT 产生同 `idx` 内容不同的冲突重复片，
+  接收方对冲突重复片忽略该片或丢弃整个重组均合规（不得拼出混合内容）；
+  `total` 不一致、总量超 8MB、单片异常大直接丢弃该重组。
 - 仅对协商到 `chunk` 的连接分片；对端无 chunk 能力时超限帧按 v1 规则处理
   （发送失败派发 `message_too_large`，不静默截断）。chunk 帧本身在 enc
   连接上同样被密封（先分片、后加密）。
@@ -437,7 +461,12 @@ cap 与未知字段，行为不变；加密分级不因新 cap 降级）。
 未开启回 `approve_disabled`，拉黑设备回 `blocked`。批准并信任只对
 device-proof 已证明设备登记（TOFU 熟设备，`trust:"trusted"`，下次免批准；
 仅存房主本地、可撤销/拉黑），旧端批准入房但不登记信任。申请限流：
-同来源 5 次/分钟、同时待批 ≤8。TXT 可带非秘密 `approve=1` 与
+同来源 5 次/分钟、全房 60 次/分钟（先计数后判定：未开启/被拉黑/熟设备
+的申请同样占额，防轮换来源刷提示）、同时待批 ≤8；同 id 已有待批回
+`approval_pending`（不顶掉先到者），id 已是在线成员回 `id_in_use`。
+带错误配对码的 hello 即使带 `approve:true` 也按 `bad_code` 计失败拒绝
+（不转批准，防猜码 oracle）；配对码冷却期内 approve/trusted 不豁免
+（回 `rate_limited`）。TXT 可带非秘密 `approve=1` 与
 `tpl=<模板id>` 供附近列表展示。
 
 **roles（玩家/观战/大屏/手柄）**：`hello.role` ∈
@@ -447,7 +476,8 @@ device-proof 已证明设备登记（TOFU 熟设备，`trust:"trusted"`，下次
 spectator/display 只读在原生层强制：其 `msg` 被房主拒绝并回
 `{"t":"error","reason":"role_readonly"}`，本机 `send` 同样返回失败。
 房主可中途改角色：下发 `{"t":"role","role":...}` 并广播 peers。
-观战延迟由房主/模板声明（你画我猜 10s、桌游 15s 量级），应用消息延后
+观战延迟由房主/模板声明（你画我猜 10s、桌游 15s 量级；模板声明值
+SHOULD ≤30s 以保证三端可移植，各端本地硬上限 MAY 更严），应用消息延后
 投递给 spectator（peers/welcome 不延迟）；脱敏责任在页面。
 手机手柄高频输入建议 ≤40ms 批量打包（`{kind:"input-batch",inputs:[...]}`）。
 
@@ -494,3 +524,46 @@ spectator/display 只读在原生层强制：其 `msg` 被房主拒绝并回
   按未验证处理：可走配对码/QR/房主手动批准入房，永不自动信任、
   信任不登记；其 welcome 时序保持旧方言（先 welcome 后首个密封
   帧入席）。新端连旧房主同理降级批准/手动，不冒充已验证。
+
+## 13. 互通一致性与认证（定版）
+
+### 13.1 一致性等级
+
+| 等级 | 含义 | 证据 |
+|---|---|---|
+| L1 向量一致 | 固定 crypto 向量复算一致（派生/密封/指纹/验签） | `tools/lan-conformance.js` 第 2 层 |
+| L2 语义一致 | caps/线缆错误码/transcript/关键常量与规范对表 | 同工具第 3–4 层（桌面实跑 + 三端静态核对） |
+| L3 互通实测 | 两端真机/模拟器建房→加入→互发→断开重连走通 | 发版说明逐格记录（§10 矩阵） |
+
+宣称「三端互通」MUST 有 L3 证据逐格支撑；只有 L1/L2 时只能宣称
+「向量/语义一致，跨端实测待齐」。静态核对通过不等于真机互通。
+
+### 13.2 版本协商判定（互通要求汇总）
+
+1. 发现：TXT `v` 不兼容显示「需升级」不静默过滤（§3）；TXT 不带秘密。
+2. 握手：`hello.v` 不兼容回 `bad_version`；caps 取交集、未知 cap/字段
+   忽略；`suites` 不含 `P256-AES256GCM` 按无 enc 处理，enc 字段畸形
+   回 `bad_enc` 绝不静默降明文；encOnly 房主对明文加入回 `enc_required`。
+3. 身份：proofBound（cap+devicePub）必须 enc 且 welcome 扣留至
+   device-proof 验过（§12.9）；QR proof 前不接纳为已验证成员；
+   approve 限流与拉黑全路径生效，任何新 cap 不得绕过。
+4. 旧端：无新 cap 的旧端按 §12.7/§12.9 降级互通，永不自动信任、
+   信任不登记；新端不得把降级连接标注为已验证。
+
+### 13.3 已知差异登记（WARN，不阻断；修掉即移除登记）
+
+| 差异 | 影响 | 口径 |
+|---|---|---|
+| Android/iOS 未宣告 `clock` cap | 无（可选宣告） | §0；`ping ts` 回显义务不变 |
+| Android 未见 `id_in_use` 线缆码 | approve 撞在线 id 时 Android 回码待对齐 | 规范码已定版（§8）；对齐前工具报 WARN |
+| chunk 冲突重复片：桌面忽略、Android 丢弃重组 | 发送方合规时不触发 | 两者均合规（§12.5） |
+| 拉黑 IP 临时封禁仅桌面 | 防绕过强度差异 | MAY（§2），推荐 10 分钟 |
+| 观战延迟本地硬上限各端不同 | 模板声明 >30s 时可能被截断 | 模板 SHOULD ≤30s（§12.8） |
+
+### 13.4 认证流程（发版门）
+
+1. `node tools/lan-conformance.js` 全 PASS（WARN 仅限 §13.3 登记项）。
+2. 桌面向量/社交/v2 测试全过（`desktop/test/lan-*.js`）。
+3. 改协议语义 MUST 同步：本文件 + 英文版参数/错误码/§13 + 向量
+   （新语义加新向量 id，只追加不改旧 id）+ 工具规范镜像。
+4. L3 跨端冒烟逐格记录进 §10 矩阵与发版说明；未测格明示待齐。

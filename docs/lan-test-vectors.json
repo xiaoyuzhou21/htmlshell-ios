@@ -1,5 +1,252 @@
 {
   "groups": {
+    "approve-roles": [
+      {
+        "clause": "§12.8",
+        "expect": {
+          "reply": {
+            "reason": "approve_disabled",
+            "t": "reject"
+          }
+        },
+        "id": "approve.disabled-by-default",
+        "inputDesc": "房主未开启「允许附近申请」，hello 带 approve:true 且无正确配对码",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": {
+          "reply": {
+            "reason": "awaiting_approval",
+            "t": "pending"
+          },
+          "then": "批准前不入席、不收成员表；批准后 welcome 带 trust:approve"
+        },
+        "id": "approve.pending-awaiting",
+        "inputDesc": "房主已开启批准，approve 申请通过限流与拉黑检查",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": "分别回 reject approval_denied / approval_timeout 并关闭连接",
+        "id": "approve.denied-and-timeout",
+        "inputDesc": "房主拒绝申请 / 30s 未决",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": {
+          "reply": {
+            "reason": "approval_pending",
+            "t": "reject"
+          },
+          "then": "不顶掉先到者"
+        },
+        "id": "approve.same-id-pending",
+        "inputDesc": "同 id 已有待批申请时第二份 approve 申请到达",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8/§8",
+        "expect": {
+          "reply": {
+            "reason": "id_in_use",
+            "t": "reject"
+          },
+          "then": "不顶替在线成员"
+        },
+        "id": "approve.id-in-use",
+        "inputDesc": "approve 申请的 id 已是在线成员（非 away 席位）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": {
+          "reply": {
+            "reason": "rate_limited",
+            "t": "reject"
+          },
+          "then": "限流先计数后判定：未开启/被拉黑/熟设备的申请同样占额"
+        },
+        "id": "approve.rate-limit",
+        "inputDesc": "同来源 1 分钟内第 6 次 approve 申请（全房第 61 次同理）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8/§4.2",
+        "expect": {
+          "reply": {
+            "reason": "bad_code",
+            "t": "reject"
+          },
+          "then": "计配对码失败，不转批准流程（防猜码 oracle）"
+        },
+        "id": "approve.wrong-code-not-oracle",
+        "inputDesc": "hello 同时带错误配对码与 approve:true",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8/§4.2",
+        "expect": {
+          "reply": {
+            "reason": "rate_limited",
+            "t": "reject"
+          }
+        },
+        "id": "approve.cooldown-no-exempt",
+        "inputDesc": "配对码冷却期内以 approve/trusted 路径加入",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": {
+          "reply": {
+            "reason": "role_readonly",
+            "t": "error"
+          },
+          "then": "房主原生层拒绝不中继；本机 send 同样失败"
+        },
+        "id": "roles.readonly-enforced",
+        "inputDesc": "spectator/display 成员发送 msg",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": "前者可入（独立 +32 名额）；后者回 reject room_full",
+        "id": "roles.quota-separate",
+        "inputDesc": "player+controller 已满 16，spectator 加入；spectator+display 已满 32 再加入",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": "按 player 处理；welcome.role 回告实际角色，peers[] 带 role/trust",
+        "id": "roles.unknown-normalized",
+        "inputDesc": "hello.role 为未知值或无 roles cap 时带 role",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.8",
+        "expect": "向该成员下发 {t:role,role:...} 并向全房广播全量 peers",
+        "id": "roles.host-change-broadcast",
+        "inputDesc": "房主中途更改成员角色",
+        "kind": "scenario"
+      }
+    ],
+    "device-proof": [
+      {
+        "clause": "§12.9",
+        "expect": {
+          "fingerprint": "d02c9e7062d4d70c142007e115a13cf4",
+          "rule": "SHA-256(65B 未压缩公钥) 前 32 hex"
+        },
+        "id": "device-proof.fingerprint",
+        "input": {
+          "devicePrivHex": "0303030303030303030303030303030303030303030303030303030303030303",
+          "devicePubB64": "BFkat3HrvP1tnLkJTRBlKK3Rpp1EwsH2J/CJ7Fi5xhrfn05qvw0EXAxpOjxorXyXynK+ZN70om/s0mPdmKkngPA="
+        },
+        "kind": "crypto"
+      },
+      {
+        "clause": "§12.9",
+        "expect": {
+          "alg": "ECDSA-P256-SHA256，DER 签名，transcript 为 UTF-8 文本",
+          "verify": true
+        },
+        "id": "device-proof.transcript-verify",
+        "input": {
+          "clientNonceB64": "AAECAwQFBgcICQoLDA0ODw==",
+          "deviceProofB64": "MEUCIQDGzeDETcHArW5w+Lo4yfA1Z4+Wr76tLWsiXXfT0tRdugIgZzuoJA/GxUwIeXqmQy51y78b+yRJlJ30/9Dioq6+MJU=",
+          "devicePubB64": "BFkat3HrvP1tnLkJTRBlKK3Rpp1EwsH2J/CJ7Fi5xhrfn05qvw0EXAxpOjxorXyXynK+ZN70om/s0mPdmKkngPA=",
+          "hostNonceB64": "8OHSw7Sllod4aVpLPC0eDw==",
+          "peerId": "peer-vector-1",
+          "transcript": "stardock-lan-device-proof/v1|peer-vector-1|AAECAwQFBgcICQoLDA0ODw==|8OHSw7Sllod4aVpLPC0eDw=="
+        },
+        "kind": "crypto"
+      },
+      {
+        "clause": "§12.9",
+        "expect": {
+          "then": "房主断开，不入席、不下发 welcome",
+          "verify": false
+        },
+        "id": "device-proof.verify-tampered-peer",
+        "inputDesc": "同 device-proof.transcript-verify，但验签 peerId 改为 peer-vector-2（或任一 nonce 换值）",
+        "kind": "crypto"
+      },
+      {
+        "clause": "§12.9",
+        "expect": {
+          "reply": {
+            "reason": "bad_hello",
+            "t": "reject"
+          }
+        },
+        "id": "device-proof.malformed-pub",
+        "inputDesc": "hello.devicePub 非 65B/首字节非 0x04/点不在 P-256 曲线上",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.9",
+        "expect": {
+          "reply": {
+            "reason": "enc_required",
+            "t": "reject"
+          },
+          "then": "证明必须走密封信道，不降级明文入席"
+        },
+        "id": "device-proof.proofbound-requires-enc",
+        "inputDesc": "caps 含 device-proof 且带合法 devicePub，但无 enc 字段",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.9",
+        "expect": "房主只回明文 enc-hello；welcome/成员表/resumeToken/replay 全部扣留至密封 enc-ack 内 deviceProof 验过；验过前该连接不进成员表、不收广播",
+        "id": "device-proof.welcome-withheld-until-proof",
+        "inputDesc": "proofBound hello 通过配对码/QR/批准任一路径",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.9",
+        "expect": "房主断开连接，不入席；不按自报指纹放行",
+        "id": "device-proof.proof-timeout",
+        "inputDesc": "enc-hello 后 10s 内未收到合法 enc-ack+deviceProof",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.9/§12.8",
+        "expect": "不免批准入席；批准并信任的登记只在证明验过后落盘",
+        "id": "device-proof.trusted-requires-proof",
+        "inputDesc": "已登记熟设备指纹命中，但本次 deviceProof 验不过或未证明",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.9/§4.4",
+        "expect": "resumeToken 单独不够，不免码恢复；同设备证明验过才 resumed:true",
+        "id": "device-proof.resume-seat-bound",
+        "inputDesc": "away 席位绑已证明指纹，hello 带有效 resumeToken 但无 device-proof 或指纹不同",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.9",
+        "expect": "按未验证处理：可房主手动批准入房，永不自动信任、信任不登记",
+        "id": "device-proof.legacy-never-trusted",
+        "inputDesc": "无 device-proof cap 的旧端带 devicePub/自报指纹申请 approve",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.9/§12.8",
+        "expect": {
+          "reply": {
+            "reason": "blocked",
+            "t": "reject"
+          },
+          "then": "全部路径生效，无一豁免"
+        },
+        "id": "device-proof.blocked-by-pub-fingerprint",
+        "inputDesc": "拉黑名单含该公钥指纹，分别以 code/qr/resume/approve/trusted 路径加入（换 id 亦然）",
+        "kind": "scenario"
+      }
+    ],
     "framing": [
       {
         "clause": "§3",
@@ -418,6 +665,81 @@
         "inputDesc": "resume 成员意外断开"
       }
     ],
+    "resume-replay": [
+      {
+        "clause": "§4.4",
+        "expect": "每次 welcome 轮换新 token；旧 token 立即失效，不免码恢复",
+        "id": "resume.token-rotates",
+        "inputDesc": "成员 resume 恢复成功后，再用旧 resumeToken 尝试恢复",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§4.4",
+        "expect": "不凭 token 顶替在线成员；须走配对码/批准等正常认证",
+        "id": "resume.online-seat-not-hijackable",
+        "inputDesc": "成员在线（非 away）时另一连接带其 resumeToken hello",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§4.4",
+        "expect": "席位已释放并广播 peers；token 不免码恢复",
+        "id": "resume.seat-expires-90s",
+        "inputDesc": "away 席位超过 90s（模板可声明更长）后带原 resumeToken hello",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.4",
+        "expect": "无补发、无 need_snapshot；welcome.seq 对齐基线",
+        "id": "replay.lastseq-equal-noop",
+        "inputDesc": "重连 hello.lastSeq 等于房主当前最大 seq",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.4",
+        "expect": {
+          "reply": {
+            "t": "need_snapshot"
+          },
+          "then": "触发 sync 钩子 kind=need-snapshot"
+        },
+        "id": "replay.lastseq-greater-need-snapshot",
+        "inputDesc": "hello.lastSeq 大于房主当前 seq（如房主重启）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.4",
+        "expect": {
+          "reply": {
+            "t": "need_snapshot"
+          },
+          "then": "不部分补发冒充完整；房主定向发全量 snapshot"
+        },
+        "id": "replay.gap-evicted-need-snapshot",
+        "inputDesc": "缺口最旧条目已被环形日志淘汰（>500 条或 >2MB）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.4",
+        "expect": "只补发受众含该成员的条目（seq 升序、replay:true）；定向他人内容不泄露",
+        "id": "replay.audience-filtered",
+        "inputDesc": "缺口内含定向给其他成员的消息",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.4",
+        "expect": "其历史受众资格已抹除，不补看被移除前的定向/广播历史",
+        "id": "replay.removed-member-forgotten",
+        "inputDesc": "成员被移除/拉黑后同 id 重新加入并带旧 lastSeq",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.4",
+        "expect": "丢弃去重；JS message 事件带 seq 与 replay 标记",
+        "id": "replay.seq-dedup",
+        "inputDesc": "加入端收到 seq 小于等于已收最大 seq 的帧",
+        "kind": "scenario"
+      }
+    ],
     "v2": [
       {
         "clause": "§12.1/§12.2",
@@ -537,11 +859,94 @@
         "clause": "§12.7",
         "expect": "wire v 仍为 1；v2 房主×v1 加入者明文互通（encOnly 时 enc_required）；v1 房主忽略 enc/lastSeq 明文互通；未知 cap/字段忽略",
         "id": "v2.compat.wire-v1-caps"
+      },
+      {
+        "clause": "§12.2",
+        "expect": {
+          "d": "AAAAAAAAAAAAAAAC9VWgufJyxjljoHeIjcXXiqPxOShybDyvSgGbmqQzSVsYiDPKfVA+nEfFlwKDijY=",
+          "n": 2,
+          "t": "enc"
+        },
+        "id": "v2.enc.frame-seal-counter-2",
+        "input": {
+          "aad": "stardock-lan-v2",
+          "counter": 2,
+          "keyHex": "8f191bd418f01352564cf3cd843fc5055fadf6726ff858627307b3d26a14fd3c",
+          "nonce": "00000000||counter 大端 8 字节",
+          "plaintext": "{\"t\":\"ping\",\"ts\":1730000000000}"
+        },
+        "kind": "crypto"
+      },
+      {
+        "clause": "§12.2",
+        "expect": "丢弃该帧，不断线；recvCounter 不推进",
+        "id": "v2.enc.counter-zero-rejected",
+        "inputDesc": "enc 帧 n=0 或 n 非安全整数（>2^53-1/小数/字符串）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.2",
+        "expect": "接受并推进 recvCounter=5；此后 counter<=5 的帧一律按重放丢弃",
+        "id": "v2.enc.counter-gap-allowed",
+        "inputDesc": "已收 counter=1，下一合法帧 counter=5（中间帧丢失）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.2",
+        "expect": "伪造帧计解密失败但不推进 recvCounter；合法 counter=2 帧仍被接受（防伪造高 counter 锁死会话）",
+        "id": "v2.enc.counter-advances-only-after-aead",
+        "inputDesc": "伪造高 counter（如 999999）但 AEAD 校验失败的 enc 帧，随后到达合法 counter=2 帧",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.2/§9",
+        "expect": "丢弃（降级注入防护），不投递、不回错误；enc 帧通道不受影响",
+        "id": "v2.enc.plaintext-frame-on-enc-session-dropped",
+        "inputDesc": "已协商 enc 的连接上收到明文 msg/peers 帧",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.2",
+        "expect": "解密前拒绝并计解密失败；连续 3 次断开",
+        "id": "v2.enc.nonce-must-match-counter",
+        "inputDesc": "enc 帧 d 前 12B nonce 与 encNonce(n) 不一致（改号重放）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.5",
+        "expect": "发送方 MUST NOT 产生冲突重复片；接收方忽略该片或丢弃整个重组均合规，不得拼出混合内容",
+        "id": "v2.chunk.conflicting-duplicate",
+        "inputDesc": "同 id 同 idx 收到内容不同的第二片",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§12.5",
+        "expect": "新重组被拒/丢弃，已有重组不受影响；全连接共享字节预算 32MB 同样封顶",
+        "id": "v2.chunk.concurrent-assemblies-cap",
+        "inputDesc": "单连接同时开启第 5 个未完成重组（上限 4/连接）",
+        "kind": "scenario"
+      },
+      {
+        "clause": "§0/§12.7",
+        "expect": "正常 welcome；welcome.caps 为交集且不含 future-cap-x；未知 cap 不导致拒绝",
+        "id": "v2.compat.unknown-cap-ignored",
+        "input": {
+          "caps": [
+            "resume",
+            "future-cap-x"
+          ],
+          "code": "1234",
+          "id": "u1",
+          "t": "hello",
+          "v": 1
+        },
+        "kind": "scenario",
+        "precondition": "房主配对码为 1234"
       }
     ]
   },
   "name": "stardock-lan-test-vectors",
-  "note": "期望输出只断言规范字段，允许附加字段。id 稳定不变，新增只追加。对应条款见 docs/lan-protocol.md 参数总表与各节（含 §12 v2）。桌面认证：desktop/test/lan-vectors-test.js + desktop/test/lan-v2-test.js（v2 固定向量源头）。",
+  "note": "期望输出只断言规范字段，允许附加字段。id 稳定不变，新增只追加。kind=crypto 为固定输入/期望的机读向量（tools/lan-conformance.js 独立复算）；kind=scenario 为时序/状态语义向量（桌面认证 desktop/test/lan-*.js，移动端以同 id 对照）。对应条款见 docs/lan-protocol.md（含 §12.8/§12.9 与 §13 互通认证）。",
   "protocol": "stardock-lan/1",
-  "version": "2.0.0"
+  "version": "2.1.0"
 }

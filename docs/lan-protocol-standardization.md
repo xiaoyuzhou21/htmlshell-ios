@@ -1,6 +1,11 @@
 # 星坞 StarDock LAN 协议标准文档化建议
 
-> 配套：`lan-reliability-audit.md`（现状审计）、`test-vectors.json`（机器可读测试向量）。
+> **状态（2026-12-26）**：本建议已落地定版——规范见 `lan-protocol.md`
+> （含 §13 互通一致性与认证）、向量见 `lan-test-vectors.json` v2.1.0、
+> 检查工具 `tools/lan-conformance.js`。本文件保留为历史建议稿，非规范；
+> 与 `lan-protocol.md` 冲突时以后者为准。
+>
+> 配套：`lan-reliability-audit.md`（现状审计）、`lan-test-vectors.json`（机器可读测试向量）。
 > 目标：把 LAN 从「三端各写一份实现」升级为「一份规范 + 三端实现 + 一组向量认证」。重点在**规范一致性 + 可靠性 + 全平台互通的可验证性**。
 
 ## 1. 版本化方案

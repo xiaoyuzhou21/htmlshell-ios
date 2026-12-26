@@ -5,7 +5,9 @@
 > 中文版：[lan-protocol.md](lan-protocol.md) (the parameter tables in both files MUST stay identical; edit both together)
 >
 > This file is the **single normative specification** for the LAN protocol. The research/design drafts under `docs/lan/` are **non-normative**; on conflict this file wins.
-> Machine-readable test vectors: [lan-test-vectors.json](lan-test-vectors.json).
+> Machine-readable test vectors: [lan-test-vectors.json](lan-test-vectors.json) (v2.1.0, 107 vectors); interop conformance check: `node tools/lan-conformance.js` (§13).
+>
+> **Finalized**: wire `v=1` + caps additions are the current standard (`stardock-lan/1`). New features ship as new append-only caps; breaking changes bump `v` and reply `bad_version`. Parameter table, error-code table and §13 must stay in sync with the Chinese edition.
 
 ## 0. Normative language and versioning
 
@@ -13,7 +15,7 @@
 - **SHOULD**: follow by default; record reasons for deviations. **MAY**: optional.
 - Three version numbers, three jobs:
   - Protocol major `v` (integer; TXT `v` + `hello.v` + `welcome.v`): bump only for breaking changes; reply `bad_version` on mismatch, never silently corrupt.
-  - Capability set `caps` (new in v1.1; `hello.caps[]` / `welcome.caps[]`): optional features, append-only, intersected by both sides, unknown caps ignored. Current caps: `resume`, `clock`, `sync-hook`, `bye-reason` (v1.1) + `enc`, `replay-log`, `chunk` (v2, §12) + `approve`, `roles` (social, §12.8) + `device-proof` (device identity proof, §12.9).
+  - Capability set `caps` (new in v1.1; `hello.caps[]` / `welcome.caps[]`): optional features, append-only, intersected by both sides, unknown caps ignored. Current cap set (10): `resume`, `clock`, `sync-hook`, `bye-reason` (v1.1) + `enc`, `replay-log`, `chunk` (v2, §12) + `approve`, `roles` (social, §12.8) + `device-proof` (device identity proof, §12.9). `clock` is **optional to advertise**: it signals clock estimation via `ping/pong ts`; not advertising it does not waive the §5.3 `ts` echo duty and does not affect interop (currently unadvertised on Android/iOS, advertised on desktop — registered difference, §13.3). The other 9 caps are advertised by all three platforms.
   - App version `app` (new in v1.1; `hello.app{platform,version}`): diagnostics only, never part of negotiation.
 - Fields are only added, never removed or redefined; removing/redefining a field means bumping `v`. Features ship via caps, never via quietly changed fields.
 - Unknown `t` values and unknown fields are ignored: no error reply, no disconnect (forward compatibility).
@@ -49,6 +51,10 @@ All platform constants MUST match this table; vector certification is judged aga
 | Auto-reconnect | backoff 1/2/4/8/15s (last value repeats), 120s total window |
 | Reconnect send queue | ≤100 messages, overflow raises `send_queue_full` error event |
 | Single join-attempt timeout | 5s |
+| Approve rate limit | 5/min per source, 60/min room-wide (counted before judging; disabled/blocked/trusted attempts also count); ≤8 pending; 30s approval wait (§12.8) |
+| device-proof deadline | valid sealed enc-ack+deviceProof within 10s of enc-hello, else disconnect (§12.9) |
+| Spectator/display quota | separate +32 (outside the 16 player seats, §12.8) |
+| Block IP ban | MAY: temporary same-IP ban on block, 10 min recommended (currently desktop) |
 
 ## 3. Discovery and manual join
 
@@ -245,7 +251,7 @@ The native protocol only guarantees host relay; game-state consistency uses thes
 
 ## 8. Error-code table
 
-Shared by `reject.reason`, `bye.reason` and JS `error` events; new codes are append-only.
+Shared by `reject.reason`, `bye.reason` and JS `error` events; new codes are append-only. Two classes: **wire codes** (sent on the connection in `reject`/`bye`/`pending`/`error` frames; all platforms MUST agree, never invent new ones) and **local codes** (this device's JS `error` events/UI only, e.g. `enc_replay`, `host_timeout`; platforms MAY add local codes but must not send them to peers as wire codes). Unknown wire codes: treat as join failure with an upgrade/retry prompt, without asserting specific semantics.
 
 | Code | Scenario | User-facing direction | Next step |
 |---|---|---|---|
@@ -267,7 +273,15 @@ Shared by `reject.reason`, `bye.reason` and JS `error` events; new codes are app
 | `kicked` | Removed by host (reserved) | You were removed by the host | Back to list |
 | `enc_required` | Encryption-only host, joiner has no enc (§12.3) | This room only allows encrypted joins; please update StarDock | Update |
 | `bad_enc` | Malformed enc handshake field (§12.2) | Encryption handshake failed; please retry | Reconnect |
-| `enc_replay` | Replayed enc frame dropped (§12.2) | — (internal event) | No action |
+| `enc_replay` | Replayed enc frame dropped (§12.2, local code) | — (internal event) | No action |
+| `approve_disabled` | Host has nearby-approve off (§12.8) | Nearby join is off; enter the pairing code | Type code / scan QR |
+| `awaiting_approval` | `pending` frame: waiting for host approval (§12.8) | Request sent, waiting for the host | Wait |
+| `approval_denied` | Host denied the request (§12.8) | The host denied your request | Type code / scan QR |
+| `approval_timeout` | No decision in 30s (§12.8) | The host did not approve in time | Retry / type code |
+| `approval_pending` | Same id already pending (§12.8) | Request already sent | Wait |
+| `id_in_use` | Approve id is already an online member (§12.8) | This device is already in the room | Check other windows |
+| `blocked` | Device blocked by host (§12.8/§12.9, all paths) | You have been blocked by the host | Contact the host |
+| `role_readonly` | spectator/display sent msg (§12.8, `error` frame) | Spectator/display is read-only | Ask for a role change |
 
 ## 9. Security design
 
@@ -314,9 +328,9 @@ Protocol-version axis: any v1/v1.1/v2 combination MUST interoperate (wire `v=1` 
 
 ### 12.1 Caps and parameters (MUST)
 
-Full cap set: `resume`, `clock`, `sync-hook`, `bye-reason` (v1.1) +
-`enc`, `replay-log`, `chunk` (v2). The TXT `caps` record advertises the full
-set (still never any secret).
+Full cap set: see §0 (10 caps, including §12.8 `approve`/`roles` and
+§12.9 `device-proof`; `clock` optional to advertise). The TXT `caps`
+record advertises the platform's supported set (still never any secret).
 
 | Parameter | Standard value |
 |---|---|
@@ -329,7 +343,7 @@ set (still never any secret).
 | QR secret (psk) | 128-bit (16B) in the QR code `stardock://join?…&s=<base64url 16B>`; mixed into ikm only for `auth:"qr"`, empty otherwise |
 | enc decryption failures | disconnect after 3 consecutive; replayed frames (counter not increasing) are dropped without disconnecting |
 | Replay log | host ring log ≤500 entries and ≤2MB (by frame JSON), always keeping at least the newest |
-| Chunking | ≤96KB inner bytes per fragment (~128KB base64, still under the 256KB line cap after encryption); ≤8MB reassembled; ≤128 fragments per frame; ≤8 concurrent reassemblies; incomplete ones dropped after 30s |
+| Chunking | ≤96KB inner bytes per fragment (~128KB base64, still under the 256KB line cap after encryption); ≤8MB reassembled; ≤128 fragments per frame; ≤4 concurrent reassemblies per connection; 32MB shared reassembly byte budget across connections; incomplete ones dropped after 30s |
 | DevPush resume chunk | 64KB default (negotiated via `chunkSize`) |
 
 ### 12.2 enc handshake and enc frames
@@ -506,3 +520,51 @@ interoperate via the downgrade below).
   unverified: pairing code / QR / manual host approval only, never
   auto-trusted, trust never registered, legacy welcome ordering kept.
   New joiners against old hosts downgrade the same way.
+
+## 13. Interop conformance and certification (finalized)
+
+### 13.1 Conformance levels
+
+| Level | Meaning | Evidence |
+|---|---|---|
+| L1 vector conformance | fixed crypto vectors recompute identically (derivation/seal/fingerprint/verify) | `tools/lan-conformance.js` layer 2 |
+| L2 semantic conformance | caps / wire error codes / transcript / key constants match this spec | same tool, layers 3–4 (desktop run + three-platform static check) |
+| L3 interop tested | two platforms complete host→join→exchange→reconnect on real/simulated devices | recorded per cell in release notes (§10 matrix) |
+
+Claiming "three-platform interop" MUST be backed by per-cell L3 evidence;
+with only L1/L2 the claim is "vector/semantic conformance, cross-device
+testing pending". Passing the static check is not device interop.
+
+### 13.2 Negotiation requirements (summary)
+
+1. Discovery: incompatible TXT `v` shows "needs upgrade", never silently
+   filtered (§3); TXT never carries secrets.
+2. Handshake: incompatible `hello.v` → `bad_version`; caps intersected,
+   unknown caps/fields ignored; `suites` without `P256-AES256GCM` counts
+   as no-enc, malformed enc fields → `bad_enc` with no silent plaintext
+   downgrade; encOnly hosts reject plaintext joins with `enc_required`.
+3. Identity: proofBound joins (cap+devicePub) require enc and the welcome
+   is withheld until device-proof verifies (§12.9); no admission as
+   verified before QR proof; approve rate limits and blocks apply on
+   every path and no new cap may bypass them.
+4. Legacy peers downgrade per §12.7/§12.9: never auto-trusted, trust
+   never registered; downgraded connections must not be labelled verified.
+
+### 13.3 Registered known differences (WARN, non-blocking)
+
+| Difference | Impact | Ruling |
+|---|---|---|
+| Android/iOS do not advertise `clock` | none (optional) | §0; `ping ts` echo duty unchanged |
+| Android has no `id_in_use` wire code yet | approve colliding with an online id returns a to-be-aligned code on Android | code finalized in §8; tool warns until aligned |
+| Conflicting chunk duplicates: desktop ignores, Android drops the assembly | never triggered by a conforming sender | both conform (§12.5) |
+| Block IP ban only on desktop | bypass-resistance difference | MAY (§2), 10 min recommended |
+| Spectator-delay local caps differ per platform | template delays >30s may be clamped | templates SHOULD declare ≤30s (§12.8) |
+
+### 13.4 Certification gate (per release)
+
+1. `node tools/lan-conformance.js` all PASS (WARN only from §13.3).
+2. Desktop LAN vector/social/v2 tests pass (`desktop/test/lan-*.js`).
+3. Any semantic change MUST sync: this file + Chinese edition
+   (parameters/error codes/§13) + vectors (append new ids only) + the
+   tool's spec mirror.
+4. L3 cross-device smoke recorded per §10 cell; untested cells stated.
