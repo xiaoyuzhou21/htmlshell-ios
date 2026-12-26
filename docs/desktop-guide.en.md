@@ -16,7 +16,7 @@
      (.app / .exe), minimum OS versions, and the phone-preview device
      list / entry point, then remove this comment. -->
 
-> Current release anchor: `v3.20.0` (desktop 1.12.0); `version.json`
+> Current release anchor: `v3.21.0` (desktop 1.13.0); `version.json`
 > at the repo root is the version source of truth. StarDock is
 > source-available (not OSI open source) under a noncommercial
 > license: personal use free, commercial use needs the author's
@@ -154,6 +154,16 @@ after you import it inside the app.
   install instruction for an AI assistant, or import a
   `.stardock-skill` file to view (never installs silently, never runs
   package code). MCP setup: [mcp.md](mcp.md).
+- **Command palette**: Cmd+K / Ctrl+K searches profiles or runs an
+  action (import / send / package / handoff…); arrow keys + Enter,
+  Esc closes; unavailable actions are greyed out with a reason.
+- **Recent project re-push**: the Recent project strip re-pushes to
+  your phone, reopens, or packages & shares in one click.
+- **Unified handoff**: copy an agent handoff instruction, export a
+  state handoff package (JSON), or import one from phone / PWA /
+  CLI / MCP / another agent to continue; handoff packages carry
+  name-level state only — no file paths, network addresses, stored
+  data or credentials. Dragging a `.stardock-handoff` file works too.
 - **Bilingual UI**: Simplified Chinese by default + English, following
   the system language, falling back to Chinese for other languages.
 
@@ -252,7 +262,7 @@ kept). Full backup is cross-device migration including web storage.
   for Skill-capable assistants; chat AIs use the universal prompt
   pack (see [ai-compat.md](ai-compat.md)).
 - **MCP**: MCP-capable desktop AI clients can connect to the local
-  `tools/stardock-mcp` (17 tools: check/pack/QR preview/share, …).
+  `tools/stardock-mcp` (20 tools: scaffold/one-shot dev/handoff/check/pack/QR preview/share, …).
   Setup, the path allowlist and troubleshooting: [mcp.md](mcp.md).
   StarDock ships no built-in AI, and phone import confirmation is
   always tapped by you.

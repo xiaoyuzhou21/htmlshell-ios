@@ -390,9 +390,11 @@ class McpTest(unittest.TestCase):
             self.assertEqual(replies[0]["result"]["serverInfo"]["name"],
                              "stardock-mcp")
             tool_names = {t["name"] for t in replies[1]["result"]["tools"]}
-            self.assertEqual(len(tool_names), 17)
+            self.assertEqual(len(tool_names), 20)
             self.assertTrue({"stardock_inspect", "stardock_diff",
-                             "stardock_verify", "stardock_preview_stop"}
+                             "stardock_verify", "stardock_preview_stop",
+                             "stardock_scaffold", "stardock_dev",
+                             "stardock_handoff"}
                             <= tool_names)
             self.assertFalse(replies[2]["result"]["isError"])
             self.assertIn("score", replies[2]["result"]["structuredContent"])
@@ -516,6 +518,324 @@ class McpPreviewRegistryTest(unittest.TestCase):
                 self.assertEqual(stopped["active"], 0)
             finally:
                 mcp.call_tool("stardock_preview_stop", {"all": True})
+
+
+class ScaffoldTest(unittest.TestCase):
+    def test_all_templates_check_clean_zero_external(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for template in ("blank", "game", "tool", "lan"):
+                dest = os.path.join(tmp, template)
+                result = cli.scaffold_project(
+                    dest, template=template, name="模板" + template,
+                    author="测试者")
+                self.assertEqual(result["externalResources"], 0)
+                for rel in ("index.html", "manifest.json", "icon.svg",
+                            "README.md"):
+                    self.assertTrue(os.path.isfile(os.path.join(dest, rel)))
+                with open(os.path.join(dest, "index.html"),
+                          encoding="utf-8") as f:
+                    html = f.read()
+                self.assertNotIn("http://", html)
+                self.assertNotIn("https://", html)
+                report = cli.check_project(cli.load_project(dest))
+                self.assertTrue(report["ok"], (template, report["findings"]))
+                self.assertEqual(report["counts"]["error"], 0)
+                self.assertEqual(report["counts"]["warn"], 0)
+                self.assertEqual(report["externalHosts"], [])
+                self.assertEqual(
+                    sorted(report["declaredPermissions"]),
+                    sorted(result["permissions"]))
+                handoff = result["handoff"]
+                self.assertEqual(handoff["schema"], "stardock.handoff/1")
+                self.assertEqual(handoff["state"], "scaffolded")
+                dev_action = handoff["nextActions"][0]
+                self.assertEqual(dev_action["mcp"]["tool"], "stardock_dev")
+                self.assertIn("stardock-cli dev", dev_action["cli"])
+
+    def test_nonempty_refused_force_keeps_other_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            cli.scaffold_project(dest, template="blank")
+            keep = os.path.join(dest, "mine.txt")
+            with open(keep, "w", encoding="utf-8") as f:
+                f.write("keep")
+            with self.assertRaises(ValueError):
+                cli.scaffold_project(dest, template="tool")
+            cli.scaffold_project(dest, template="tool", force=True)
+            with open(keep, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "keep")
+            with open(os.path.join(dest, "manifest.json"),
+                      encoding="utf-8") as f:
+                self.assertEqual(json.load(f)["permissions"], ["storage"])
+
+    def test_symlink_and_unknown_template_and_name_escaping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = os.path.join(tmp, "real")
+            os.makedirs(real)
+            link = os.path.join(tmp, "link")
+            os.symlink(real, link)
+            with self.assertRaises(ValueError):
+                cli.scaffold_project(link)
+            with self.assertRaises(ValueError):
+                cli.scaffold_project(os.path.join(tmp, "x"),
+                                     template="nope")
+            dest = os.path.join(tmp, "esc")
+            cli.scaffold_project(dest, name="<script>alert(1)</script>")
+            with open(os.path.join(dest, "index.html"),
+                      encoding="utf-8") as f:
+                html = f.read()
+            self.assertNotIn("<title><script>", html)
+            self.assertIn("&lt;script&gt;", html)
+
+
+class DevTest(unittest.TestCase):
+    def test_dev_one_command_steps_timing_handoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            cli.scaffold_project(dest, template="game", name="接星星",
+                                 author="测试者")
+            out = os.path.join(tmp, "app.stardock")
+            with redirect_stdout(io.StringIO()):
+                result = cli.run_dev(dest, out=out)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual([s["step"] for s in result["steps"]],
+                             ["check", "pack", "share"])
+            self.assertEqual(result["stepCount"], 3)
+            self.assertEqual(result["commands"], 1)
+            self.assertEqual(result["manualCommandsEquivalent"], 3)
+            self.assertGreater(result["totalMs"], 0)
+            for step in result["steps"]:
+                self.assertGreaterEqual(step["ms"], 0)
+                self.assertTrue(step["ok"])
+            self.assertTrue(os.path.isfile(out))
+            self.assertIn("shareUrl", result["share"])
+            handoff = result["handoff"]
+            self.assertEqual(handoff["state"], "shared")
+            self.assertEqual(handoff["package"]["path"], out)
+            self.assertTrue(handoff["package"]["packageSha256"])
+            preview_action = handoff["nextActions"][0]
+            self.assertEqual(preview_action["id"], "preview")
+            self.assertTrue(preview_action["requiresConfirmation"])
+            self.assertEqual(preview_action["mcp"]["tool"],
+                             "stardock_preview")
+            self.assertTrue(
+                preview_action["mcp"]["arguments"]["confirmLanExposure"])
+            # 交接不带一次性预览 token
+            self.assertNotIn("stardock://import?url=http",
+                             json.dumps(handoff))
+
+    def test_dev_stops_at_check_and_no_share(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = make_project(tmp, "<html></html>")
+            with redirect_stdout(io.StringIO()):
+                result = cli.run_dev(bad, out=os.path.join(tmp, "x.stardock"))
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["stage"], "check")
+            self.assertEqual(result["stepCount"], 1)
+            self.assertEqual(result["handoff"]["state"], "failed-check")
+            self.assertTrue(result["handoff"]["errors"])
+            dest = os.path.join(tmp, "ok-app")
+            cli.scaffold_project(dest, template="blank", author="测试者")
+            with redirect_stdout(io.StringIO()):
+                result = cli.run_dev(dest, out=os.path.join(tmp, "ok.stardock"),
+                                     do_share=False)
+            self.assertTrue(result["ok"])
+            self.assertEqual([s["step"] for s in result["steps"]],
+                             ["check", "pack"])
+            self.assertEqual(result["handoff"]["state"], "packed")
+
+    def test_cli_dev_json_is_pure_and_scaffold_dev_chain(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "stardock-cli"),
+                 "scaffold", dest, "--template", "tool", "--name", "清单",
+                 "--dev", "--json",
+                 "--handoff-file", os.path.join(tmp, "handoff.json")],
+                capture_output=True, text=True, cwd=tmp, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result = json.loads(proc.stdout)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["dev"]["stepCount"], 3)
+            with open(os.path.join(tmp, "handoff.json"),
+                      encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["schema"], "stardock.handoff/1")
+            self.assertEqual(saved["state"], "shared")
+
+
+class WatchTest(unittest.TestCase):
+    def test_watch_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            cli.scaffold_project(dest, template="blank", author="测试者")
+            out = os.path.join(tmp, "app.stardock")
+            with redirect_stdout(io.StringIO()):
+                summary = cli.run_watch(dest, out=out, once=True)
+            self.assertEqual(summary["totalRuns"], 1)
+            self.assertTrue(summary["ok"])
+            self.assertTrue(os.path.isfile(out))
+            self.assertEqual(summary["handoff"]["state"], "packed")
+
+    def test_watch_change_triggers_repack_with_debounce(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            cli.scaffold_project(dest, template="blank", author="测试者")
+            out = os.path.join(dest, "app.stardock")  # 包在源内不自触发
+
+            def edit():
+                import time as _t
+                _t.sleep(0.4)
+                for i in range(3):  # 连存三次，防抖后只应多跑一轮
+                    with open(os.path.join(dest, "index.html"), "a",
+                              encoding="utf-8") as f:
+                        f.write(f"<!-- edit {i} -->\n")
+                    _t.sleep(0.03)
+
+            threading.Thread(target=edit, daemon=True).start()
+            with redirect_stdout(io.StringIO()):
+                summary = cli.run_watch(dest, out=out, interval=0.05,
+                                        debounce=0.15, max_runs=2)
+            self.assertEqual(summary["totalRuns"], 2)
+            self.assertTrue(summary["ok"])
+            self.assertEqual(summary["runs"][1]["trigger"], "change")
+            self.assertIn("index.html",
+                          summary["runs"][1]["changedFiles"])
+
+    def test_watch_snapshot_excludes_output_and_validates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            cli.scaffold_project(dest, template="blank")
+            out = os.path.join(dest, "app.stardock")
+            with open(out, "wb") as f:
+                f.write(b"pkg")
+            snap = cli._watch_snapshot(dest, exclude_abs=out)
+            self.assertNotIn("app.stardock", snap)
+            self.assertIn("index.html", snap)
+            with self.assertRaises(ValueError):
+                cli.run_watch(dest, interval=0)
+            with self.assertRaises(ValueError):
+                cli.run_watch(dest, max_runs=0)
+
+
+class HandoffTest(unittest.TestCase):
+    def test_capability_map_mutual_discovery(self):
+        caps = cli.capability_map()
+        self.assertEqual(caps["mcp"]["tools"], cli.MCP_TOOL_NAMES)
+        by_id = {c["id"]: c for c in caps["capabilities"]}
+        self.assertEqual(by_id["dev"]["mcp"]["tool"], "stardock_dev")
+        self.assertIn("stardock-cli dev", by_id["dev"]["cli"])
+        self.assertIsNone(by_id["watch"]["mcp"])  # 长驻仅 CLI，如实标注
+        for cap in caps["capabilities"]:
+            if cap["mcp"]:
+                self.assertIn(cap["mcp"]["tool"], cli.MCP_TOOL_NAMES)
+
+    def test_handoff_file_roundtrip_and_guards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            result = cli.scaffold_project(dest, template="lan",
+                                          author="测试者")
+            path = os.path.join(tmp, "state.json")
+            cli.write_handoff_file(path, result["handoff"])
+            loaded = cli.read_handoff_file(path)
+            self.assertEqual(loaded["state"], "scaffolded")
+            self.assertEqual(loaded["template"], "lan")
+            bad = os.path.join(tmp, "bad.json")
+            with open(bad, "w", encoding="utf-8") as f:
+                json.dump({"schema": "other/1"}, f)
+            with self.assertRaises(ValueError):
+                cli.read_handoff_file(bad)
+            link = os.path.join(tmp, "link.json")
+            os.symlink(path, link)
+            with self.assertRaises(ValueError):
+                cli.write_handoff_file(link, result["handoff"])
+            with self.assertRaises(ValueError):
+                cli.write_handoff_file(os.path.join(tmp, "x.txt"),
+                                       result["handoff"])
+
+    def test_handoff_from_package_and_cli_discover(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "app")
+            cli.scaffold_project(dest, template="tool", name="清单",
+                                 author="测试者")
+            out = os.path.join(tmp, "app.stardock")
+            with redirect_stdout(io.StringIO()):
+                cli.run_dev(dest, out=out)
+            handoff = cli.handoff_from_source(out)
+            self.assertEqual(handoff["state"], "packed")
+            self.assertEqual(handoff["package"]["path"], out)
+            self.assertTrue(handoff["share"]["shareUrl"])
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "stardock-cli"),
+                 "handoff", "--discover", "--json"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            caps = json.loads(proc.stdout)
+            self.assertIn("stardock_dev", caps["mcp"]["tools"])
+
+
+class McpNewToolsTest(unittest.TestCase):
+    def rpc(self, messages, cwd, env=None):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "stardock-mcp")],
+            input="\n".join(json.dumps(m) for m in messages) + "\n",
+            capture_output=True, text=True, cwd=cwd, timeout=60,
+            env={**os.environ, **(env or {})})
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines() if line]
+
+    def test_scaffold_dev_handoff_and_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "my-game")
+            replies = self.rpc([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                 "params": {"name": "stardock_scaffold",
+                            "arguments": {"path": dest, "template": "game",
+                                          "name": "接星星", "dev": True,
+                                          "handoffFile": os.path.join(
+                                              tmp, "handoff.json")}}},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "stardock_handoff",
+                            "arguments": {"discover": True}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "stardock_handoff",
+                            "arguments": {"path": os.path.join(
+                                tmp, "handoff.json")}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "stardock_dev",
+                            "arguments": {"path": dest, "preview": True}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": {"name": "stardock_scaffold",
+                            "arguments": {"path": "/etc/evil-app"}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                 "params": {"name": "stardock_scaffold",
+                            "arguments": {"path": os.path.join(tmp, "x"),
+                                          "template": "nope"}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                 "params": {"name": "stardock_dev",
+                            "arguments": {"path": dest, "bogus": 1}}},
+            ], cwd=tmp)
+            first = replies[0]["result"]["structuredContent"]
+            self.assertFalse(replies[0]["result"]["isError"], first)
+            self.assertTrue(first["ok"])
+            self.assertEqual(first["dev"]["stepCount"], 3)
+            self.assertEqual(first["handoff"]["producer"]["kind"], "mcp")
+            self.assertTrue(os.path.isfile(
+                first["dev"]["package"]))
+            caps = replies[1]["result"]["structuredContent"]
+            self.assertIn("stardock_scaffold", caps["mcp"]["tools"])
+            loaded = replies[2]["result"]["structuredContent"]
+            self.assertEqual(loaded["state"], "shared")
+            # preview 未确认局域网暴露：拒绝（边界不回退）
+            self.assertTrue(replies[3]["result"]["isError"])
+            self.assertIn("confirmLanExposure",
+                          replies[3]["result"]["content"][0]["text"])
+            # 白名单外路径拒绝
+            self.assertTrue(replies[4]["result"]["isError"])
+            # 枚举/未知参数走 schema 校验 -32602
+            self.assertEqual(replies[5]["error"]["code"], -32602)
+            self.assertEqual(replies[6]["error"]["code"], -32602)
 
 
 class AiLoopClosureTest(unittest.TestCase):

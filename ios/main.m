@@ -124,6 +124,7 @@
 #import "HSDevPush.h"
 #import "HSSkillCenter.h"
 #import "HSPackageCrypto.h"
+#import "HSDevConvenienceCore.h"
 #import "zip_min.h"
 #import "HSPerformanceCore.h"
 #import "HSPermissionCore.h"
@@ -570,6 +571,258 @@ static void HSLog(NSString *format, ...) {
         [h writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
         [h closeFile];
     });
+}
+
+// ------------------------------------------------ developer convenience
+// Clipboard one-tap hint, recent imports, and the standardised
+// dev-log / handoff report (handoff v1, same format as Android
+// DevConvenience) so any agent/tool can parse the block and
+// continue. Nothing here imports or grants a permission: hints
+// only open the normal confirmed import flow.
+
+static NSString * const kHSRecentImports = @"shell.recentImports";
+static NSString * const kHSClipPromptedChangeCount =
+    @"shell.clipHintPromptedChangeCount";
+
+static NSString *HSDevSanitizeSource(NSString *source) {
+    NSString *token = [[source componentsSeparatedByCharactersInSet:
+        NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        firstObject].lowercaseString ?: @"";
+    NSMutableString *clean = [NSMutableString string];
+    for (NSUInteger i = 0; i < token.length && clean.length < 24; i++) {
+        unichar c = [token characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '-') {
+            [clean appendFormat:@"%C", c];
+        }
+    }
+    return clean;
+}
+
+static NSString *HSDevSourceLabel(NSString *source) {
+    NSString *s = HSDevSanitizeSource(source);
+    if ([s isEqualToString:@"clipboard"])
+        return NSLocalizedString(@"剪贴板", nil);
+    if ([s isEqualToString:@"paste"])
+        return NSLocalizedString(@"粘贴", nil);
+    if ([s isEqualToString:@"url"] || [s isEqualToString:@"deeplink-url"])
+        return NSLocalizedString(@"链接", nil);
+    if ([s isEqualToString:@"folder"])
+        return NSLocalizedString(@"文件夹", nil);
+    if ([s isEqualToString:@"file"] || [s isEqualToString:@"single"]
+        || [s isEqualToString:@"external"])
+        return NSLocalizedString(@"文件", nil);
+    return NSLocalizedString(@"导入", nil);
+}
+
+/** Stored recent imports, newest first: {id,name,source,at}. */
+static NSArray<NSDictionary *> *HSRecentImports(void) {
+    id raw = [NSUserDefaults.standardUserDefaults
+        arrayForKey:kHSRecentImports];
+    if (![raw isKindOfClass:NSArray.class]) return @[];
+    NSMutableArray *out = [NSMutableArray array];
+    for (id item in raw) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        if (![item[@"id"] isKindOfClass:NSString.class]
+            || ![item[@"id"] length]) continue;
+        [out addObject:item];
+        if (out.count >= HS_RECENT_MAX) break;
+    }
+    return out;
+}
+
+static void HSRecordRecentImport(NSString *profileID, NSString *name,
+                                 NSString *source) {
+    if (!profileID.length) return;
+    @try {
+        NSArray<NSDictionary *> *existing = HSRecentImports();
+        const char **cids = malloc(sizeof(char *) *
+                                   MAX(existing.count, 1));
+        for (NSUInteger i = 0; i < existing.count; i++)
+            cids[i] = [existing[i][@"id"] UTF8String] ?: "";
+        int order[HS_RECENT_MAX];
+        int count = hs_recent_push_order(
+            cids, (int)existing.count, profileID.UTF8String,
+            order, HS_RECENT_MAX);
+        free(cids);
+        NSDictionary *fresh = @{
+            @"id": profileID,
+            @"name": name.length > 60
+                ? [name substringToIndex:60] : (name ?: @""),
+            @"source": HSDevSanitizeSource(source),
+            @"at": @(NSDate.date.timeIntervalSince1970),
+        };
+        NSMutableArray *out = [NSMutableArray array];
+        for (int i = 0; i < count; i++) {
+            [out addObject:order[i] < 0 ? fresh
+                                        : existing[order[i]]];
+        }
+        [NSUserDefaults.standardUserDefaults setObject:out
+                                                forKey:kHSRecentImports];
+    } @catch (NSException *ignored) {
+        // Convenience only: never fail an import over this.
+    }
+}
+
+static NSString *HSHTMLEscape(NSString *s) {
+    NSString *out = s ?: @"";
+    out = [out stringByReplacingOccurrencesOfString:@"&"
+                                         withString:@"&amp;"];
+    out = [out stringByReplacingOccurrencesOfString:@"<"
+                                         withString:@"&lt;"];
+    out = [out stringByReplacingOccurrencesOfString:@">"
+                                         withString:@"&gt;"];
+    out = [out stringByReplacingOccurrencesOfString:@"\""
+                                         withString:@"&quot;"];
+    out = [out stringByReplacingOccurrencesOfString:@"'"
+                                         withString:@"&#39;"];
+    return out;
+}
+
+/** Guide-page recent-import rows (empty string hides the section). */
+static NSString *HSRecentImportsGuideHTML(void) {
+    NSArray<NSDictionary *> *recent = HSRecentImports();
+    if (!recent.count) return @"";
+    NSMutableString *html = [NSMutableString string];
+    NSUInteger shown = 0;
+    for (NSDictionary *item in recent) {
+        NSString *pid = item[@"id"];
+        // Profile ids are app-generated; still whitelist the
+        // charset before embedding in an onclick attribute.
+        if ([pid rangeOfCharacterFromSet:
+                [NSCharacterSet characterSetWithCharactersInString:
+                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-"]
+                    .invertedSet].location != NSNotFound) {
+            continue;
+        }
+        NSString *name = [item[@"name"] isKindOfClass:NSString.class]
+            && [item[@"name"] length] ? item[@"name"]
+            : NSLocalizedString(@"导入", nil);
+        NSString *label = [NSString stringWithFormat:
+            NSLocalizedString(@"↺ %@ · %@", nil),
+            HSHTMLEscape(name),
+            HSHTMLEscape(HSDevSourceLabel(item[@"source"]))];
+        [html appendFormat:
+            @"<button class=\"ghost recent\" "
+            @"onclick=\"shell('openRecent','%@')\">%@</button>",
+            pid, label];
+        if (++shown >= 3) break;
+    }
+    return html;
+}
+
+static NSString *HSJSONEscape(NSString *s) {
+    if (!s) return @"";
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        switch (c) {
+            case '"': [out appendString:@"\\\""]; break;
+            case '\\': [out appendString:@"\\\\"]; break;
+            case '\n': [out appendString:@"\\n"]; break;
+            case '\r': [out appendString:@"\\r"]; break;
+            case '\t': [out appendString:@"\\t"]; break;
+            default:
+                if (c < 0x20) [out appendFormat:@"\\u%04x", c];
+                else [out appendFormat:@"%C", c];
+        }
+    }
+    return out;
+}
+
+/** Machine-readable handoff block (fenced ```stardock-handoff):
+ *  one JSON object an agent on any tool can parse to continue.
+ *  No log body, no URLs, no device ids. */
+static NSString *HSHandoffBlock(NSString *kind, NSString *profileName,
+                                NSString *entry) {
+    NSString *version = NSBundle.mainBundle
+        .infoDictionary[@"CFBundleShortVersionString"] ?: @"";
+    NSMutableString *recent = [NSMutableString string];
+    NSUInteger shown = 0;
+    for (NSDictionary *item in HSRecentImports()) {
+        if (shown) [recent appendString:@","];
+        [recent appendFormat:
+            @"{\"name\":\"%@\",\"source\":\"%@\",\"at\":%lld}",
+            HSJSONEscape(item[@"name"]),
+            HSJSONEscape(HSDevSanitizeSource(item[@"source"])),
+            (long long)([item[@"at"] doubleValue] * 1000)];
+        if (++shown >= 3) break;
+    }
+    return [NSString stringWithFormat:
+        @"```stardock-handoff\n"
+        @"{\"format\":\"stardock-handoff\",\"version\":1,"
+        @"\"kind\":\"%@\",\"platform\":\"iOS\","
+        @"\"appVersion\":\"%@\",\"profile\":\"%@\","
+        @"\"entry\":\"%@\",\"recentImports\":[%@],"
+        @"\"nextAction\":\"fix-and-redeliver\","
+        @"\"deliver\":\"stardock-package\"}\n```",
+        HSJSONEscape(kind), HSJSONEscape(version),
+        HSJSONEscape(profileName), HSJSONEscape(entry), recent];
+}
+
+static NSString *HSRecentImportsSummary(void) {
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSDictionary *item in HSRecentImports()) {
+        NSString *name = [item[@"name"] length]
+            ? item[@"name"] : NSLocalizedString(@"导入", nil);
+        [parts addObject:[NSString stringWithFormat:@"%@（%@）",
+            name, HSDevSourceLabel(item[@"source"])]];
+        if (parts.count >= 3) break;
+    }
+    return [parts componentsJoinedByString:@"；"];
+}
+
+/** Standardised dev-log report: handoff block + framing + tail. */
+static NSString *HSDevReportText(NSString *profileName,
+                                 NSString *entry) {
+    NSString *version = NSBundle.mainBundle
+        .infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
+    NSString *log = HSRecentLogText();
+    NSArray<NSString *> *lines =
+        [log componentsSeparatedByString:@"\n"];
+    if (lines.count > 120) {
+        log = [[lines subarrayWithRange:
+            NSMakeRange(lines.count - 120, 120)]
+            componentsJoinedByString:@"\n"];
+    }
+    NSMutableString *report = [NSMutableString string];
+    [report appendString:NSLocalizedString(@"【星坞 StarDock 开发日志回传 · handoff v1】", nil)];
+    [report appendFormat:@"\n%@\n",
+        HSHandoffBlock(@"dev-log", profileName, entry)];
+    [report appendString:NSLocalizedString(@"请根据下面的日志定位问题，直接给出修复后的完整新版（.stardock 包或单文件 HTML），并说明改了什么；不要让我改代码或配环境。", nil)];
+    [report appendFormat:@"\n%@\n",
+        [NSString stringWithFormat:NSLocalizedString(@"平台：iOS · 星坞版本：%@\n当前配置：%@ · 入口：%@", nil),
+            version,
+            profileName.length ? profileName
+                : NSLocalizedString(@"(未知)", nil),
+            entry.length ? entry
+                : NSLocalizedString(@"(未知)", nil)]];
+    NSString *summary = HSRecentImportsSummary();
+    if (summary.length) {
+        [report appendFormat:@"%@\n",
+            [NSString stringWithFormat:
+                NSLocalizedString(@"最近导入：%@", nil), summary]];
+    }
+    [report appendString:NSLocalizedString(@"我遇到的问题：（在这里补一句现象，例如点了没反应/白屏）", nil)];
+    [report appendFormat:@"\n%@\n%@",
+        NSLocalizedString(@"---- 日志（最近在最下面）----", nil), log];
+    if (report.length > 24000) {
+        report = [[report substringToIndex:1200]
+            stringByAppendingFormat:@"\n…\n%@",
+            [report substringFromIndex:report.length - 22800]]
+            .mutableCopy;
+    }
+    return report;
+}
+
+/** One-tap copyable instruction handing context to the next tool. */
+static NSString *HSHandoffInstructionText(NSString *profileName,
+                                          NSString *entry) {
+    return [NSString stringWithFormat:@"%@\n%@\n%@\n%@",
+        NSLocalizedString(@"【星坞 StarDock 交接指令 · handoff v1】", nil),
+        HSHandoffBlock(@"handoff", profileName, entry),
+        NSLocalizedString(@"请接续上面的星坞应用继续开发：先按交接块确认平台/版本/配置/入口与最近导入，不要让我重复交代环境。我要做的事：（在这里补一句需求）", nil),
+        NSLocalizedString(@"交付要求：默认给 .stardock 包（单文件 HTML 也打包，我明确要 HTML 时给 HTML）；版本号递增；只声明真用到的权限，导入确认不绕过；改完说明改了什么，并附新的交接块方便下个工具接续。", nil)];
 }
 
 // v3.2 global crash/exception capture. Uncaught ObjC exceptions and
@@ -2207,6 +2460,10 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
                                                     withString:self.guideHasSite ? @"1" : @"0"];
             html = [html stringByReplacingOccurrencesOfString:@"{{SUSPENDED}}"
                                                     withString:self.guideSuspended ? @"1" : @"0"];
+            // Developer convenience: recent imports one-tap reopen
+            // rows (native-built, escaped; empty hides the section).
+            html = [html stringByReplacingOccurrencesOfString:@"{{RECENT_IMPORTS}}"
+                                                    withString:HSRecentImportsGuideHTML()];
             [self respond:task url:url status:200 headers:@{
                 @"Content-Type": @"text/html; charset=utf-8",
                 @"Cache-Control": @"no-store",
@@ -2789,6 +3046,7 @@ static int HSUnzipProgress(void *ctx, int doneFiles, int totalFiles,
 @property (nonatomic, weak) ShellViewController *shell;
 @end
 @interface LogViewController : UIViewController
+@property (nonatomic, weak) ShellViewController *shell;
 @end
 @interface PasteImportViewController : UIViewController
 @property (nonatomic, copy) void (^onImport)(NSString *html);
@@ -2835,6 +3093,11 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 @property (nonatomic, copy) NSString *guideToken;
 @property (nonatomic, assign) BOOL guideShowing;
 @property (nonatomic, assign) BOOL importInProgress;
+// Clipboard hint: pasteboard changeCount when we last resigned
+// active (-1 = not yet), so "copied in another app, came back to
+// StarDock Home" can offer one-tap import without ever reading
+// the clipboard content to decide.
+@property (nonatomic, assign) NSInteger clipChangeCountAtResign;
 // Dock
 @property (nonatomic, strong) DockHandleView *dockHandle;
 @property (nonatomic, strong) UIView *dockCapsule;
@@ -2920,6 +3183,7 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (BOOL)profileHasBackup:(NSString *)pid;
 - (void)restoreBackupForProfile:(NSDictionary *)profile;
 - (void)presentImportSheet;
+- (void)presentImportSheetWithInitialAction:(NSString *)action;
 - (void)presentImportSheetWithExternalURL:(NSURL *)url;
 // v3.8 stardock:// deep links (import / join / open). Returns YES
 // when the link was recognised (including a shown error); NO else.
@@ -5520,6 +5784,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // HTML page. Data stays; Home offers continue-last-page.
     // Hot resume never re-runs viewDidLoad, so it keeps the page.
     _coldStartHomePending = YES;
+    self.clipChangeCountAtResign = -1;
     [self rebuildWebViewAndLoad];
     [self applyDockSettings];
     [self applyScreenSettings];
@@ -5595,6 +5860,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     [_dockTimer invalidate];
 }
 - (void)appWillResignActive {
+    self.clipChangeCountAtResign =
+        UIPasteboard.generalPasteboard.changeCount;
     // v3.2 data safety: flush page data (save hook + localStorage
     // verify + form snapshot) whenever we might lose the foreground.
     // No blur here: resign-active also fires for Control Center etc.
@@ -5849,6 +6116,80 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     [NSUserDefaults.standardUserDefaults synchronize];
     HSLog(NSLocalizedString(@"应用即将终止：已保存当前配置与页面", nil));
 }
+/**
+ * Clipboard one-tap import hint. Privacy rule: deciding to hint
+ * never reads clipboard content — only changeCount (copied while
+ * we were away), hasStrings, and the system pattern detector for
+ * a probable web URL. Content is read only after the user taps
+ * 一键导入, inside the existing clipboard import flow with its
+ * overwrite + permission confirmations. Each changeCount prompts
+ * at most once (忽略 sticks).
+ */
+- (void)maybeShowClipboardHint {
+    if (!self.guideShowing || self.importInProgress
+        || self.presentedViewController || !self.view.window) {
+        return;
+    }
+    UIPasteboard *pasteboard = UIPasteboard.generalPasteboard;
+    NSInteger changeCount = pasteboard.changeCount;
+    NSInteger prompted = [NSUserDefaults.standardUserDefaults
+        integerForKey:kHSClipPromptedChangeCount];
+    if (changeCount == prompted || !pasteboard.hasStrings) return;
+    BOOL copiedWhileAway = self.clipChangeCountAtResign >= 0
+        && changeCount != self.clipChangeCountAtResign;
+    __weak typeof(self) weakSelf = self;
+    void (^present)(BOOL isLink) = ^(BOOL isLink) {
+        __strong typeof(weakSelf) self2 = weakSelf;
+        if (!self2 || !self2.guideShowing
+            || self2.presentedViewController
+            || self2.importInProgress) {
+            return;
+        }
+        [NSUserDefaults.standardUserDefaults
+            setInteger:changeCount
+                forKey:kHSClipPromptedChangeCount];
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:isLink
+                ? NSLocalizedString(@"剪贴板里好像有一个链接", nil)
+                : NSLocalizedString(@"剪贴板有新内容", nil)
+            message:isLink
+                ? NSLocalizedString(@"如果它是 .zip / .stardock / .html 的导入链接，可以一键导入到当前配置。导入前仍会确认，不会静默覆盖。", nil)
+                : NSLocalizedString(@"你刚复制的内容如果是 HTML 代码或导入链接，可以一键导入到当前配置。点「一键导入」后星坞才会读取剪贴板，导入前仍会确认，不会静默覆盖。", nil)
+            preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"忽略", nil)
+                      style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"一键导入", nil)
+                      style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+            HSLog(NSLocalizedString(@"剪贴板提示一键导入", nil));
+            [self2 presentImportSheetWithInitialAction:
+                @"importClipboard"];
+        }]];
+        [self2 presentViewController:alert animated:YES
+                          completion:nil];
+    };
+    if (copiedWhileAway) {
+        // Strong intent signal: copied elsewhere, returned Home.
+        present(NO);
+        return;
+    }
+    // Cold start / copied inside StarDock: only hint for a
+    // probable import link, detected without reading content.
+    [pasteboard detectPatternsForPatterns:
+        [NSSet setWithObject:
+            UIPasteboardDetectionPatternProbableWebURL]
+        completionHandler:^(
+            NSSet<UIPasteboardDetectionPattern> *detected,
+            NSError *error) {
+            if (detected.count) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    present(YES);
+                });
+            }
+        }];
+}
 - (void)appDidBecomeActive {
     [NSUserDefaults.standardUserDefaults setBool:YES
                                           forKey:@"shell.sessionRunning"];
@@ -5869,6 +6210,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     // have changed while backgrounded) before anything can early-out.
     [HSDevPushManager.sharedManager refreshBroadcast];
     [self dockWakeBright];
+    [self maybeShowClipboardHint];
     if (self.importInProgress) return;
     // Snapshot profile state on the main thread; the utility queue
     // must not read profiles/currentProfileID while main mutates it.
@@ -12337,6 +12679,35 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             [self presentImportSheetWithInitialAction:action];
         } else if ([action isEqualToString:@"resume"]) {
             [self resumeCurrentSite];
+        } else if ([action isEqualToString:@"openRecent"]) {
+            // Recent-import one-tap reopen: arg is a profile id,
+            // re-validated against the live profile list.
+            NSString *pid = HSStringValue(body[@"arg"], 128);
+            NSDictionary *target = pid.length
+                ? [self profileWithID:pid] : nil;
+            if (target && [self profileHasSite:pid]) {
+                HSLog(NSLocalizedString(@"最近导入一键重开", nil));
+                if ([pid isEqualToString:self.currentProfileID]) {
+                    [self resumeCurrentSite];
+                } else {
+                    [self switchToProfileID:pid];
+                }
+            }
+        } else if ([action isEqualToString:@"copyDevLog"]
+                   || [action isEqualToString:@"copyHandoff"]) {
+            NSDictionary *profile = self.currentProfile;
+            NSString *entry = profile[@"pkgEntry"]
+                ?: profile[@"entry"] ?: @"index.html";
+            BOOL isLog = [action isEqualToString:@"copyDevLog"];
+            UIPasteboard.generalPasteboard.string = isLog
+                ? HSDevReportText(profile[@"name"], entry)
+                : HSHandoffInstructionText(profile[@"name"], entry);
+            HSLog(isLog ? NSLocalizedString(@"开发日志已一键复制回传", nil)
+                        : NSLocalizedString(@"交接指令已一键复制", nil));
+            [self showToast:isLog
+                ? NSLocalizedString(@"开发日志已复制，粘贴给 AI 就能接续定位。", nil)
+                : NSLocalizedString(@"交接指令已复制，粘贴到任意 AI/CLI 就能接续。", nil)
+                    success:YES];
         } else if ([action isEqualToString:@"profiles"]) {
             [self presentProfileManager];
         } else if ([action isEqualToString:@"catalog"]) {
@@ -16670,6 +17041,12 @@ static UILabel *HSSectionTitle(NSString *title) {
         // Remember target for 打开站点.
         objc_setAssociatedObject(self, "importedProfileID", report[@"profileID"],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // Recent imports: one-tap reopen from Home.
+        HSRecordRecentImport(report[@"profileID"],
+            [report[@"pkgName"] length] ? report[@"pkgName"]
+                : ([report[@"siteTitle"] length]
+                    ? report[@"siteTitle"] : report[@"profileName"]),
+            self.pendingKind ?: @"file");
         [self showState:self.resultView];
         [self.shell showToast:[NSString stringWithFormat:NSLocalizedString(@"已导入「%@」· %lld 个文件", nil),
                                report[@"profileName"], [report[@"fileCount"] longLongValue]]
@@ -18011,6 +18388,7 @@ static UILabel *HSSectionTitle(NSString *title) {
 - (void)operationLogTapped {
     HSLog(NSLocalizedString(@"打开操作日志页", nil));
     LogViewController *log = [[LogViewController alloc] init];
+    log.shell = self.shell;
     [self.navigationController pushViewController:log animated:YES];
 }
 - (void)diagnosticsTapped {
@@ -18102,9 +18480,18 @@ static UILabel *HSSectionTitle(NSString *title) {
     self.view.backgroundColor = HSBgBase();
     HSInstallGradientBackground(self.view); // v3.3 design gradient
     self.title = NSLocalizedString(@"操作日志", nil);
-    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
-        initWithTitle:NSLocalizedString(@"一键复制", nil) style:UIBarButtonItemStyleDone
-               target:self action:@selector(copyTapped)];
+    // One-tap copy/share back to an AI: standardised handoff
+    // report (machine-readable block + log tail), not raw text.
+    self.navigationItem.rightBarButtonItems = @[
+        [[UIBarButtonItem alloc]
+            initWithTitle:NSLocalizedString(@"复制回传AI", nil)
+                    style:UIBarButtonItemStyleDone
+                   target:self action:@selector(copyTapped)],
+        [[UIBarButtonItem alloc]
+            initWithTitle:NSLocalizedString(@"分享日志", nil)
+                    style:UIBarButtonItemStylePlain
+                   target:self action:@selector(shareTapped)],
+    ];
     UIView *logGlass = [[UIView alloc] initWithFrame:self.view.bounds];
     logGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                 UIViewAutoresizingFlexibleHeight;
@@ -18134,17 +18521,34 @@ static UILabel *HSSectionTitle(NSString *title) {
         version ?: @"?", HSRecentLogText()];
     [_textView scrollRangeToVisible:NSMakeRange(_textView.text.length, 0)];
 }
+- (NSString *)devReportText {
+    NSDictionary *profile = self.shell.currentProfile;
+    NSString *entry = profile[@"pkgEntry"] ?: profile[@"entry"]
+        ?: @"index.html";
+    return HSDevReportText(profile[@"name"], entry);
+}
 - (void)copyTapped {
-    UIPasteboard.generalPasteboard.string = _textView.text ?: @"";
+    UIPasteboard.generalPasteboard.string = [self devReportText];
     HSLog(NSLocalizedString(@"操作日志已一键复制", nil));
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:NSLocalizedString(@"已复制", nil)
-                         message:NSLocalizedString(@"操作日志已复制到剪贴板，可直接粘贴发送。", nil)
+                         message:NSLocalizedString(@"开发日志已复制，粘贴给 AI 就能接续定位。", nil)
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"好", nil)
                                               style:UIAlertActionStyleDefault
                                             handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
+}
+- (void)shareTapped {
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[[self devReportText]]
+        applicationActivities:nil];
+    share.popoverPresentationController.sourceView = self.view;
+    share.popoverPresentationController.sourceRect =
+        CGRectMake(self.view.bounds.size.width / 2,
+                   self.view.bounds.size.height / 2, 1, 1);
+    HSLog(NSLocalizedString(@"开发日志已分享回传", nil));
+    [self presentViewController:share animated:YES completion:nil];
 }
 @end
 

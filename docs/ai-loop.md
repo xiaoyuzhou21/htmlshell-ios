@@ -145,16 +145,36 @@ https 且以 `.html/.htm/.zip/.stardock` 结尾，参数限长，落地页防 XS
   截图（含推断）+`PROMPT-FOR-AI.md` 打成 zip，发回 AI 整份修复。
 - **一条龙** `stardock-cli loop <路径> [--preview]`：
   check→pack→share 链接，error 停在 check 并给修复清单。
+- **模板起项目** `stardock-cli scaffold <目录> --template
+  blank|game|tool|lan [--dev]`：零外部资源模板（index.html +
+  manifest + 图标），`--dev` 建完立即一键全链；MCP 对应
+  `stardock_scaffold`。
+- **一键开发** `stardock-cli dev <路径> [--preview] [--json]`：
+  check→pack→share 一条命令，输出步数/每步耗时统计与交接状态；
+  MCP 对应 `stardock_dev`。本地实测（game 模板）：scaffold 约
+  0.19s，dev 3 步约 92ms（check 2.5ms / pack 87ms / share 2ms），
+  agent 手工命令数 3→1。
+- **热重打包** `stardock-cli watch <路径>`：轮询文件变化、防抖后
+  自动 check+pack（`--once`/`--max-runs` 供 CI）；只重打包不推送，
+  推手机仍走 DevPush/扫码预览。
+- **统一交接** `stardock-cli handoff [--discover] [<交接.json>|<包>]`：
+  能力互发现地图（`stardock.capabilities/1`，CLI 22 子命令 ↔ MCP
+  20 工具对照）与交接状态（`stardock.handoff/1`）；scaffold/dev/
+  watch 均可 `--handoff-file` 落盘，手机/桌面/PWA 的日志回传与
+  交接指令用同形 `stardock-handoff` JSON 块，换工具/agent 不用
+  重复交代环境。交接内容只含名称级状态，不含路径/地址/凭据。
 
 ## 现状与路线
 
-已落地：三条生成入口、CLI 全套（infer/manifest/check/pack/preview/
-share/qr/screenshot/compat-api/import/fork/lineage/feedback/loop）
-+ 自测、MCP server（17 工具）、电脑版 DevPush 扫码/热同步、
-分享落地页。未做（按价值排序）：
+已落地：三条生成入口、CLI 全套 22 子命令（infer/manifest/check/
+pack/preview/share/qr/screenshot/compat-api/import/fork/lineage/
+feedback/loop/inspect/diff/verify/doctor/scaffold/dev/watch/handoff）
++ 自测、MCP server（20 工具）、电脑版 DevPush 扫码/热同步与命令
+面板/最近重推/统一交接、手机剪贴板一键导入提示/最近导入/日志
+回传、分享落地页。未做（按价值排序）：
 
 1. 电脑版内嵌「检查报告」面板与一键修复提示（复用 CLI 规则）；
-2. CLI `watch` 热同步（文件变化自动重打包推送，协议复用 DevPush）；
+2. `watch` 自动推送到手机（现只重打包，推送走 DevPush/扫码）；
 3. 精选发布仅走官方渠道（公开上传与投稿审核通道已关闭展示）；
 4. 检查规则扩充：无障碍（点按目标/对比度）、性能预算（首屏资源）、
    LAN 协议用法校验（房间/消息形状）。

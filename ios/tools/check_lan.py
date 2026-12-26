@@ -44,8 +44,8 @@ header = (ROOT / 'HSLAN.h').read_text(encoding='utf-8')
 main = (ROOT / 'main.m').read_text(encoding='utf-8')
 info = plistlib.load(open(ROOT / 'Info.plist', 'rb'))
 
-check(info['CFBundleShortVersionString'] == '3.20.0'
-      and info['CFBundleVersion'] == '3200', 'version 3.20.0 (3200)')
+check(info['CFBundleShortVersionString'] == '3.21.0'
+      and info['CFBundleVersion'] == '3210', 'version 3.21.0 (3210)')
 check(info['CFBundleIdentifier'] == 'com.mystar.htmlshell',
       'Bundle ID unchanged (in-place upgrade keeps data)')
 check('_stardock._tcp' in info.get('NSBonjourServices', []),

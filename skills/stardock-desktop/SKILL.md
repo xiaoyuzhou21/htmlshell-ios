@@ -1,6 +1,6 @@
 ---
 name: stardock-desktop
-description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windows EXE, desktop 1.12.0 in release v3.20.0) and develop for it — one-click import/run of HTML/ZIP/folders (unrestricted; .stardock is the official default delivery/sharing format and required for official curated listing), phone-interface simulation preview, the v3.19 modular five pipelines (render/storage/network/permission/toolchain), performance modes 性能/均衡/节能 with smart thermal throttling, full backup/restore (.sdbackup.zip), StarDock API v2 (window.StarDock), LAN multiplayer via window.StarDockLAN (LAN v2 tiered encryption), the experimental dev-to-phone pipeline, the AI creation loop via tools/stardock-cli and the MCP server tools/stardock-mcp (17 tools), update checks, and troubleshooting Gatekeeper/SmartScreen/firewall/AP-isolation/perf-throttling/backup/MCP. Use when the user mentions 星坞, StarDock, running local HTML as an app, .stardock packages, LAN联机, 性能模式/温控, 完整备份, MCP接入, or pushing a page from computer to phone with StarDock. Chinese by default; English on request.
+description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windows EXE, desktop 1.13.0 in release v3.21.0) and develop for it — one-click import/run of HTML/ZIP/folders (unrestricted; .stardock is the official default delivery/sharing format and required for official curated listing), phone-interface simulation preview, the v3.19 modular five pipelines (render/storage/network/permission/toolchain), performance modes 性能/均衡/节能 with smart thermal throttling, full backup/restore (.sdbackup.zip), StarDock API v2 (window.StarDock), LAN multiplayer via window.StarDockLAN (LAN v2 tiered encryption), the experimental dev-to-phone pipeline, the AI creation loop via tools/stardock-cli and the MCP server tools/stardock-mcp (20 tools), update checks, and troubleshooting Gatekeeper/SmartScreen/firewall/AP-isolation/perf-throttling/backup/MCP. Use when the user mentions 星坞, StarDock, running local HTML as an app, .stardock packages, LAN联机, 性能模式/温控, 完整备份, MCP接入, or pushing a page from computer to phone with StarDock. Chinese by default; English on request.
 ---
 > 聊天 AI（豆包/Kimi/通义/DeepSeek 等）不适配 Skill 时，用万能指令包 `skills/universal-prompt.md` 粘贴替代，见 `docs/ai-compat.md`。
 
@@ -12,8 +12,8 @@ description: Help users install and use 星坞 StarDock desktop (Mac DMG / Windo
 源码开放（source-available，非 OSI 开源）非商业许可：个人自用免费，
 商业使用须联系作者书面授权。公开上传/投稿审核已关闭，精选仅官方渠道
 发布；普通包导入与分享不受限（见 §3）。
-当前版本锚点：Release `v3.20.0`（iOS 3.20.0 / Android 1.18.0 /
-桌面 1.12.0）；版本真相源是仓库根 `version.json`，回答版本问题先核对它，
+当前版本锚点：Release `v3.21.0`（iOS 3.21.0 / Android 1.19.0 /
+桌面 1.13.0）；版本真相源是仓库根 `version.json`，回答版本问题先核对它，
 不要凭本文写死的数字断言「最新版」。
 
 - 官网/安装页：https://xiaoyuzhou21.github.io/htmlshell-ios/
@@ -332,12 +332,17 @@ JSON-RPC 2.0），复用 `tools/stardock-cli` 全部逻辑，CLI 与 MCP
    先让 AI 对一个示例项目跑 `stardock_check`（只读）确认通路，
    再跑打包类写操作。看不到工具先查 §12 MCP 排障。
 
-### 9.2 工具清单（17 个）与推荐工作流
+### 9.2 工具清单（20 个）与推荐工作流
 
 只读：`stardock_infer_permissions`（推断权限+证据）、
 `stardock_check`（评分/问题/权限差集/外部域名）、
 `stardock_share_link`、`stardock_screenshot_infer`、
 `stardock_compat_api`、`stardock_lineage`。
+v3.21 新增：`stardock_scaffold`（模板起项目 blank/game/tool/lan，
+可选建完一键全链）、`stardock_dev`（check→pack→share 一条命令，
+回步数/耗时）、`stardock_handoff`（能力互发现/读交接/生成交接，
+只读）；另有 v3.20 的 `stardock_inspect`/`stardock_diff`/
+`stardock_verify`（只读）与 `stardock_preview_stop`。
 写操作：`stardock_generate_manifest`（`write=true` 才落盘）、
 `stardock_pack`（检查门禁后打包含 provenance）、
 `stardock_preview`（一次性扫码预览）、`stardock_import`
@@ -434,8 +439,26 @@ python3 tools/full-backup.py unpack app.sdbackup.zip -o out/  # 解包查看（�
   版本号是否递增，verify 复算溯源哈希。
 
 已知未做（如实说未做并给替代）：桌面 App 内嵌 MCP server（现手动
-配置 `tools/stardock-mcp`）、远程 MCP 传输（暂不做）、CLI `watch`
-热同步（用 DevPush 热同步替代）。
+配置 `tools/stardock-mcp`）、远程 MCP 传输（暂不做）。
+
+### 11.1 v3.21 便捷与交接（桌面 1.13.0 起）
+
+- **命令面板**：⌘K/Ctrl+K 搜配置 + 一键动作（导入/发送/打包/
+  交接），键盘导航，禁用动作置灰给原因。
+- **最近项目条**：一键重推到手机 / 重新打开 / 打包分享。
+- **统一交接**：复制 agent 交接指令、导出/导入状态交接包
+  （`.stardock-handoff` JSON，拖放可导入）；只含名称级状态，
+  无路径/地址/存储/凭据。手机日志回传、CLI/MCP 交接同形，
+  收到先解析 `stardock-handoff` 块，不要重复问环境。
+- **CLI 22 子命令**：新增 `scaffold`（模板起项目，`--dev` 建完
+  一键全链）、`dev`（check→pack→share + 步数/耗时统计）、
+  `watch`（热重打包，只打包不推送）、`handoff`（`--discover`
+  能力互发现地图）；均支持 `--json`/`--handoff-file`。
+- **MCP 20 工具**：新增 `stardock_scaffold`/`stardock_dev`/
+  `stardock_handoff`。
+- **手机端**（iOS 3.21.0 / Android 1.19.0）：剪贴板一键导入提示
+  （导入前仍确认，不静默覆盖）、最近导入一键重开、开发日志一键
+  回传 AI、复制交接指令。
 
 ## 12. 常见问题排查（按顺序）
 
@@ -533,7 +556,7 @@ throttling (steps down only, never above the user's mode; kernel
 switches apply on restart). Full backup (`.sdbackup.zip`,
 stardock-full-backup v1) moves site files + localStorage/IndexedDB +
 cookies across platforms — it contains login data, treat it like a
-credential. MCP: `tools/stardock-mcp` (stdio JSON-RPC, 17 tools,
+credential. MCP: `tools/stardock-mcp` (stdio JSON-RPC, 20 tools,
 path allowlist via `STARDOCK_MCP_ROOTS`, preview needs explicit
 `confirmLanExposure=true`); recommended loop check → pack → preview
 (user confirms on phone) → share, or one-shot `stardock_loop`.

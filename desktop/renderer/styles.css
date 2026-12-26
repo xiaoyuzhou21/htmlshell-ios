@@ -330,3 +330,42 @@ html[data-perf="energy"] .profile-card:hover { transform: none; }
 .dev-body kbd { font-family: ui-monospace, Menlo, Consolas, monospace; background: rgba(255,255,255,.12); border-radius: 6px; padding: 1px 6px; white-space: nowrap; }
 html[data-theme="light"] .dev-body kbd { background: rgba(10,15,36,.10); }
 .dev-body .muted { color: var(--text-2); }
+
+/* 命令面板 / 最近项目 / 拖放强化 */
+.search-row { display: flex; gap: 8px; }
+.search-row .input { flex: 1; min-width: 0; }
+#btn-palette { flex: none; white-space: nowrap; }
+#btn-palette kbd, .palette-foot kbd { font-family: ui-monospace, Menlo, Consolas, monospace;
+  background: rgba(255,255,255,.12); border-radius: 6px; padding: 1px 6px; font-size: 11px; }
+html[data-theme="light"] #btn-palette kbd,
+html[data-theme="light"] .palette-foot kbd { background: rgba(10,15,36,.10); }
+.recent-strip { border-radius: 16px; padding: 10px 12px; margin-bottom: 10px; }
+.recent-strip-head { display: flex; gap: 8px; align-items: baseline; font-size: 13px;
+  font-weight: 650; margin-bottom: 8px; min-width: 0; }
+.recent-strip-name { color: var(--text-2); font-weight: 500; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.recent-strip .p-actions { margin-top: 0; }
+.palette-backdrop { align-items: flex-start; padding-top: 9vh; z-index: 70; }
+.palette { width: 620px; padding: 14px; border-radius: 24px; }
+.palette-sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap; }
+.palette-input { width: 100%; box-sizing: border-box; font-size: 16px; padding: 12px 14px; }
+.palette-list { margin-top: 10px; max-height: 52vh; overflow-y: auto; }
+.palette-group { font-size: 11.5px; font-weight: 700; letter-spacing: .06em;
+  color: var(--text-2); padding: 10px 10px 4px; text-transform: uppercase; }
+.palette-item { display: flex; gap: 10px; align-items: baseline; padding: 9px 10px;
+  border-radius: 12px; cursor: pointer; }
+.palette-item .pi-label { font-weight: 600; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.palette-item .pi-hint { margin-left: auto; color: var(--text-2); font-size: 12px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+.palette-item.active { background: rgba(127,231,196,.18);
+  outline: 1.5px solid rgba(127,231,196,.65); }
+.palette-item.disabled { opacity: .45; cursor: not-allowed; }
+.palette-foot { display: flex; gap: 16px; margin-top: 10px; padding: 0 4px;
+  color: var(--text-2); font-size: 12px; }
+.drop-card { text-align: center; padding: 28px 36px; border-radius: 24px;
+  background: rgba(6,9,24,.45); }
+#drop-title { font-size: 24px; font-weight: 750; margin-bottom: 8px; }
+#drop-detail { font-size: 14px; font-weight: 550; opacity: .9; }
+#drop-overlay.drop-unknown { border-color: var(--cream); background: rgba(77,64,14,.35); }

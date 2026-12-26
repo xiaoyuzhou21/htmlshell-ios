@@ -25,6 +25,16 @@ MCP 客户端）完成，本工具负责推断、检查、打包、预览与分�
   stardock-cli lineage  <包.stardock>       # 查看来源链
   stardock-cli feedback <路径> [--log 日志] [--screenshot 截图] [--note 现象]
   stardock-cli loop     <路径> [--preview]  # check→pack→share 一条龙
+  stardock-cli scaffold <目录> [--template blank|game|tool|lan] [--name 名称]
+                        # 模板快速起项目（零外部资源，--list 看模板）
+  stardock-cli dev      <路径> [--preview] [--no-share] [--json]
+                        # 一键 check→pack→share，输出步数/耗时统计
+  stardock-cli watch    <路径> [--once] [--interval 秒] [--max-runs N]
+                        # 轮询文件变化，防抖后自动 check+pack 热重打包
+  stardock-cli handoff  --discover | <交接.json|项目|包> [--write 状态.json]
+                        # 统一交接 stardock.handoff/1 + CLI↔MCP 能力互发现
+                        # scaffold/dev/watch 输出内嵌 handoff.nextActions，
+                        # --handoff-file 可落盘供其他 agent/工具接手
   stardock-cli inspect  <路径> [--json]     # 项目/包摘要（不做全量检查）
   stardock-cli diff     <旧> <新> [--json]  # 两版文件/manifest/权限差异
   stardock-cli verify   <包.stardock> [--json]  # 溯源哈希与结构完整性
@@ -43,6 +53,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import stat
@@ -2353,6 +2364,644 @@ def make_feedback_bundle(source, out=None, logs=(), screenshots=(),
             "attachmentsBytes": total}
 
 
+# ------------------------------------------------------------ 统一交接格式
+# Skill/MCP/CLI/桌面/手机/PWA 与各 agent 之间无缝交接的单一事实源：
+# scaffold/dev/watch 的输出都内嵌 handoff（schema stardock.handoff/1），
+# 也可 --handoff-file 落盘成状态文件，下一个 agent/工具读它就知道
+# 当前状态、产物在哪、下一步动作（CLI 命令与 MCP 工具+参数双写，
+# 任一端都能直接执行）。preview 深链含一次性 token，交接里只留
+# 状态不留 token（需要时重新 preview 生成，防状态文件外泄被扫码）。
+
+HANDOFF_SCHEMA = "stardock.handoff/1"
+# MCP 工具名清单与 stardock-mcp 的 TOOLS 必须一致（测试守漂移）：
+# CLI 侧据此生成能力地图，MCP 侧 stardock_handoff 直接复用同一地图。
+MCP_TOOL_NAMES = [
+    "stardock_scaffold", "stardock_dev", "stardock_handoff",
+    "stardock_infer_permissions", "stardock_check",
+    "stardock_generate_manifest", "stardock_pack", "stardock_share_link",
+    "stardock_preview", "stardock_preview_stop",
+    "stardock_screenshot_infer", "stardock_compat_api", "stardock_import",
+    "stardock_fork", "stardock_lineage", "stardock_feedback",
+    "stardock_loop", "stardock_inspect", "stardock_diff", "stardock_verify",
+]
+
+
+def capability_map():
+    """CLI↔MCP 能力互发现地图：同一能力在两端的调用方式对照。
+    mcp=None 表示该能力只走 CLI（如 watch 长驻监听不适合 MCP 请求模型）。"""
+    caps = [
+        ("scaffold", "模板起项目", "stardock-cli scaffold <目录> --template game",
+         "stardock_scaffold"),
+        ("dev", "一键全链 check→pack→share", "stardock-cli dev <路径> --json",
+         "stardock_dev"),
+        ("watch", "改文件自动重打包", "stardock-cli watch <路径>", None),
+        ("check", "自动检查", "stardock-cli check <路径> --json",
+         "stardock_check"),
+        ("pack", "打包 .stardock", "stardock-cli pack <路径>",
+         "stardock_pack"),
+        ("share", "分享链接", "stardock-cli share <包>", "stardock_share_link"),
+        ("preview", "局域网扫码预览", "stardock-cli preview <包>",
+         "stardock_preview"),
+        ("inspect", "项目/包摘要", "stardock-cli inspect <路径> --json",
+         "stardock_inspect"),
+        ("diff", "两版差异", "stardock-cli diff <旧> <新> --json",
+         "stardock_diff"),
+        ("verify", "包完整性验证", "stardock-cli verify <包> --json",
+         "stardock_verify"),
+        ("feedback", "反馈包回传 AI", "stardock-cli feedback <路径>",
+         "stardock_feedback"),
+        ("loop", "一条龙（旧）", "stardock-cli loop <路径>", "stardock_loop"),
+        ("handoff", "交接状态/能力发现",
+         "stardock-cli handoff --discover --json", "stardock_handoff"),
+        ("infer", "推断权限", "stardock-cli infer <路径> --json",
+         "stardock_infer_permissions"),
+        ("manifest", "生成 manifest", "stardock-cli manifest <路径>",
+         "stardock_generate_manifest"),
+        ("import", "导入静态/Vite 目录", "stardock-cli import <目录>",
+         "stardock_import"),
+        ("fork", "Fork/Remix 来源链", "stardock-cli fork <包> <目录>",
+         "stardock_fork"),
+        ("lineage", "查看来源链", "stardock-cli lineage <包>",
+         "stardock_lineage"),
+        ("compat-api", "不兼容 API 检测", "stardock-cli compat-api <路径>",
+         "stardock_compat_api"),
+        ("screenshot", "截图推断", "stardock-cli screenshot <图>",
+         "stardock_screenshot_infer"),
+        ("doctor", "工具链自检", "stardock-cli doctor --json", None),
+    ]
+    return {
+        "schema": "stardock.capabilities/1",
+        "cli": {"name": "stardock-cli", "version": CLI_VERSION,
+                "discover": "stardock-cli handoff --discover --json"},
+        "mcp": {"name": "stardock-mcp", "tools": list(MCP_TOOL_NAMES),
+                "discover": "stardock_handoff {discover: true}",
+                "rootsEnv": "STARDOCK_MCP_ROOTS"},
+        "handoffSchema": HANDOFF_SCHEMA,
+        "capabilities": [
+            {"id": cid, "label": label, "cli": cli_cmd,
+             "mcp": ({"tool": tool} if tool else None),
+             **({} if tool else {"note": "仅 CLI（长驻/本地自检）"})}
+            for cid, label, cli_cmd, tool in caps],
+    }
+
+
+def _next_actions(state, source, package):
+    """结构化下一步：每项双写 CLI 命令与 MCP 工具+参数，agent 任选一端
+    直接执行；开局域网端口的 preview 标 requiresConfirmation。"""
+    src = shlex.quote(str(source)) if source else "<路径>"
+    pkg = shlex.quote(str(package)) if package else "<包.stardock>"
+    actions = []
+
+    def add(aid, label, cli_cmd, tool=None, arguments=None, confirm=False):
+        actions.append({
+            "id": aid, "label": label, "cli": cli_cmd,
+            "mcp": ({"tool": tool, "arguments": arguments or {}}
+                    if tool else None),
+            "requiresConfirmation": confirm})
+
+    if state == "scaffolded":
+        add("dev", "一键检查+打包+分享链接", f"stardock-cli dev {src} --json",
+            "stardock_dev", {"path": source})
+        add("watch", "改文件自动重打包（长驻）", f"stardock-cli watch {src}")
+        add("check", "只跑检查看报告", f"stardock-cli check {src} --json",
+            "stardock_check", {"path": source})
+    elif state.startswith("failed"):
+        add("fix-and-dev", "按 errors 修复后重跑一键全链",
+            f"stardock-cli dev {src} --json", "stardock_dev",
+            {"path": source})
+        add("feedback", "打反馈包回传 AI 整份修复",
+            f"stardock-cli feedback {src}", "stardock_feedback",
+            {"path": source})
+        add("check", "只跑检查看完整报告",
+            f"stardock-cli check {src} --json", "stardock_check",
+            {"path": source})
+    elif state in ("packed", "shared", "previewing", "previewed"):
+        add("preview", "手机扫码真机验收（开局域网端口，须确认）",
+            f"stardock-cli preview {pkg}", "stardock_preview",
+            {"path": package, "confirmLanExposure": True}, confirm=True)
+        add("share", "生成/刷新分享链接", f"stardock-cli share {pkg}",
+            "stardock_share_link", {"path": package})
+        add("verify", "验包完整性与溯源哈希",
+            f"stardock-cli verify {pkg} --json", "stardock_verify",
+            {"path": package})
+        if source:
+            add("watch", "继续改代码自动重打包",
+                f"stardock-cli watch {src}")
+            add("dev", "改完一键重跑全链", f"stardock-cli dev {src} --json",
+                "stardock_dev", {"path": source})
+    else:  # inspected 等
+        add("dev", "一键检查+打包+分享链接", f"stardock-cli dev {src} --json",
+            "stardock_dev", {"path": source})
+        add("check", "只跑检查看报告", f"stardock-cli check {src} --json",
+            "stardock_check", {"path": source})
+        add("inspect", "项目/包摘要", f"stardock-cli inspect {src} --json",
+            "stardock_inspect", {"path": source})
+    return actions
+
+
+def build_handoff(state, ok, source=None, producer="cli", package=None,
+                  package_sha256=None, share=None, preview=None, score=None,
+                  grade=None, counts=None, errors=None, steps=None,
+                  total_ms=None, template=None, extra=None):
+    """组装统一交接对象。package 可为路径或 {path,bytes,...}；
+    preview 只保留状态字段，深链/token 永不进交接。"""
+    pkg_info = None
+    package_path = None
+    if package:
+        if isinstance(package, dict):
+            pkg_info = dict(package)
+            package_path = pkg_info.get("path")
+        else:
+            package_path = str(package)
+            pkg_info = {"path": package_path}
+            if os.path.isfile(package_path):
+                pkg_info["bytes"] = os.path.getsize(package_path)
+        if package_sha256:
+            pkg_info["packageSha256"] = package_sha256
+    preview_info = None
+    if preview:
+        preview_info = {k: preview[k] for k in
+                        ("previewId", "expiresInSec", "downloaded",
+                         "expired", "cancelled") if k in preview}
+        preview_info["note"] = ("深链含一次性 token 不进交接；"
+                                "需要扫码时重新 preview 生成")
+    handoff = {
+        "schema": HANDOFF_SCHEMA,
+        "generatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "producer": {"kind": producer,
+                     "name": "stardock-mcp" if producer == "mcp"
+                     else "stardock-cli",
+                     "version": CLI_VERSION},
+        "state": state, "ok": bool(ok),
+        "source": {"path": source} if source else None,
+        "package": pkg_info,
+        "share": ({"shareUrl": share.get("shareUrl"),
+                   "deepLink": share.get("deepLink")} if share else None),
+        "preview": preview_info,
+        "score": score, "grade": grade, "counts": counts,
+        "errors": [{k: e.get(k) for k in ("code", "message", "file", "line")
+                    if e.get(k) is not None} for e in (errors or [])][:50],
+        "steps": steps, "totalMs": total_ms,
+        "template": template,
+        "nextActions": _next_actions(state, source, package_path),
+        "discover": {"cli": "stardock-cli handoff --discover --json",
+                     "mcp": "stardock_handoff {discover: true}"},
+    }
+    if extra:
+        handoff.update(extra)
+    return handoff
+
+
+def write_handoff_file(path, handoff):
+    """交接状态落盘：原子写、不跟随符号链接、须 .json 后缀。"""
+    out = _validate_output_path(path, suffixes=(".json",))
+    write_bytes_no_follow(
+        out, (json.dumps(handoff, ensure_ascii=False, indent=2) + "\n")
+        .encode("utf-8"))
+    return out
+
+
+def read_handoff_file(path):
+    """读交接状态文件并校验 schema（上限 1MB，不跟随符号链接）。"""
+    raw = _read_regular_capped(path, MAX_MANIFEST_BYTES, "交接文件")
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise ValueError(f"交接文件不是合法 JSON: {path}（{e}）")
+    if not isinstance(data, dict) \
+            or not str(data.get("schema", "")).startswith("stardock.handoff/"):
+        raise ValueError(
+            f"交接文件 schema 非法（须 {HANDOFF_SCHEMA}）: {path}")
+    return data
+
+
+def handoff_from_source(source, producer="cli"):
+    """从已有项目/包生成交接（不重打包）：桌面/手机/PWA 产出的包，
+    agent 读它即可接手 preview/share/verify。"""
+    info = inspect_project(source)
+    manifest = info.get("manifest") or {}
+    share = None
+    state = "inspected"
+    package = None
+    if info["kind"] in ("stardock", "zip") and manifest.get("name"):
+        state = "packed"
+        package = os.path.abspath(source)
+        try:
+            share = build_share_link(manifest.get("name"),
+                                     manifest.get("author"))
+        except ValueError:
+            share = None
+    lineage = info.get("lineage") or {}
+    return build_handoff(
+        state, True, source=os.path.abspath(source), producer=producer,
+        package=package, package_sha256=lineage.get("packageSha256"),
+        share=share,
+        extra={"inspect": {"kind": info["kind"], "files": info["files"],
+                           "totalBytes": info["totalBytes"],
+                           "manifest": info["manifest"],
+                           "declaredPermissions":
+                               info["declaredPermissions"],
+                           "inferredPermissions":
+                               info["inferredPermissions"]}})
+
+
+# ------------------------------------------------------------ scaffold 模板
+# 模板快速起项目：blank/game/tool/lan 四种，全部零外部资源（无 CDN/外链
+# 字体/图片），开箱即可 check 通过并 dev 打包。权限声明与代码用法严格
+# 对齐（最小权限）：blank 无权限，game/tool 仅 storage，lan 为 lan+storage。
+
+_SCAFFOLD_HEAD = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="__DESC__">
+<meta name="theme-color" content="__THEME__">
+<title>__NAME__</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body { margin: 0; min-height: 100dvh; font-family: system-ui, -apple-system,
+         "PingFang SC", "Microsoft YaHei", sans-serif;
+         padding: calc(env(safe-area-inset-top) + 20px) 20px
+                  calc(env(safe-area-inset-bottom) + 20px);
+         background: Canvas; color: CanvasText; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  .sub { opacity: .65; margin: 0 0 20px; font-size: 14px; line-height: 1.6; }
+  button { font: inherit; border: 0; border-radius: 14px; padding: 12px 20px;
+           background: __THEME__; color: #fff; cursor: pointer; }
+  button:active { opacity: .75; transform: scale(.98); }
+  input { font: inherit; padding: 12px 14px; border-radius: 14px;
+          border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+          background: Canvas; color: CanvasText; }
+</style>
+</head>
+<body>
+"""
+
+_SCAFFOLD_BLANK = _SCAFFOLD_HEAD + """<h1>__NAME__</h1>
+<p class="sub">星坞空白模板：改 index.html 就能开始。打包前运行
+stardock-cli dev . 一键检查+打包+分享链接。</p>
+<button id="btn" type="button">点我计数</button>
+<p id="out" aria-live="polite">已点 0 次</p>
+<script>
+"use strict";
+let n = 0;
+document.getElementById("btn").addEventListener("click", () => {
+  n += 1;
+  document.getElementById("out").textContent = "已点 " + n + " 次";
+});
+</script>
+</body>
+</html>
+"""
+
+_SCAFFOLD_GAME = _SCAFFOLD_HEAD + """<h1>__NAME__</h1>
+<p class="sub">接星星：左右滑动（或移动鼠标）移动篮子接住落下的星星，
+漏接清零连击。最高分保存在本机。</p>
+<canvas id="cv" style="width:100%;height:52dvh;border-radius:18px;
+  background:linear-gradient(#0b2a4a,#123f6e);touch-action:none"></canvas>
+<p>得分 <strong id="score">0</strong> · 连击 <strong id="streak">0</strong>
+   · 最高 <strong id="best">0</strong></p>
+<button id="start" type="button">开始 / 重开</button>
+<script>
+"use strict";
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const scoreEl = document.getElementById("score");
+const streakEl = document.getElementById("streak");
+const bestEl = document.getElementById("best");
+let W = 0, H = 0, basketX = 0.5, star = null, score = 0, streak = 0;
+let best = Number(localStorage.getItem("best") || 0) || 0;
+let playing = false, lastTs = 0;
+bestEl.textContent = String(best);
+function resize() {
+  const r = cv.getBoundingClientRect(), dpr = Math.min(devicePixelRatio || 1, 2);
+  W = r.width; H = r.height;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+addEventListener("resize", resize); resize();
+function spawn() {
+  star = { x: 0.08 + Math.random() * 0.84, y: -0.05,
+           v: 0.25 + Math.random() * 0.25 + score * 0.004 };
+}
+function frame(ts) {
+  if (!playing) return;
+  const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0); lastTs = ts;
+  ctx.clearRect(0, 0, W, H);
+  ctx.font = "30px system-ui"; ctx.textAlign = "center";
+  if (star) {
+    star.y += star.v * dt;
+    ctx.fillText("⭐", star.x * W, star.y * H);
+    if (star.y > 0.9) {
+      if (Math.abs(star.x - basketX) < 0.11) {
+        score += 1; streak += 1;
+        if (score > best) { best = score;
+          localStorage.setItem("best", String(best)); }
+      } else { streak = 0; }
+      scoreEl.textContent = String(score);
+      streakEl.textContent = String(streak);
+      bestEl.textContent = String(best);
+      spawn();
+    }
+  }
+  ctx.fillText("🧺", basketX * W, H - 14);
+  requestAnimationFrame(frame);
+}
+function move(e) {
+  const r = cv.getBoundingClientRect();
+  basketX = Math.max(0.05, Math.min(0.95, (e.clientX - r.left) / r.width));
+}
+cv.addEventListener("pointermove", move);
+cv.addEventListener("pointerdown", move);
+document.getElementById("start").addEventListener("click", () => {
+  score = 0; streak = 0;
+  scoreEl.textContent = "0"; streakEl.textContent = "0";
+  spawn(); playing = true; lastTs = performance.now();
+  requestAnimationFrame(frame);
+});
+ctx.font = "30px system-ui"; ctx.textAlign = "center";
+ctx.fillText("🧺", basketX * W, H - 14);
+</script>
+</body>
+</html>
+"""
+
+_SCAFFOLD_TOOL = _SCAFFOLD_HEAD + """<h1>__NAME__</h1>
+<p class="sub">本地清单工具模板：数据只存本机（localStorage），离线可用。
+在此基础上改成你的记账/备忘/计时工具。</p>
+<form id="add" style="display:flex;gap:10px">
+  <input id="text" style="flex:1" placeholder="输入一条，回车添加"
+         autocomplete="off" maxlength="120">
+  <button type="submit">添加</button>
+</form>
+<ul id="list" style="list-style:none;padding:0;margin:18px 0"></ul>
+<p class="sub" id="stat"></p>
+<script>
+"use strict";
+const KEY = "items-v1";
+let items = [];
+try { items = JSON.parse(localStorage.getItem(KEY) || "[]"); } catch (e) {}
+if (!Array.isArray(items)) items = [];
+const list = document.getElementById("list");
+const stat = document.getElementById("stat");
+function save() { localStorage.setItem(KEY, JSON.stringify(items)); }
+function render() {
+  list.textContent = "";
+  items.forEach((item, i) => {
+    const li = document.createElement("li");
+    li.style.cssText = "display:flex;gap:10px;align-items:center;" +
+      "padding:12px 4px;border-bottom:1px solid " +
+      "color-mix(in srgb, CanvasText 15%, transparent)";
+    const box = document.createElement("input");
+    box.type = "checkbox"; box.checked = !!item.done;
+    box.addEventListener("change", () => {
+      item.done = box.checked; save(); render();
+    });
+    const span = document.createElement("span");
+    span.textContent = String(item.text || "");
+    span.style.flex = "1";
+    if (item.done) span.style.textDecoration = "line-through";
+    const del = document.createElement("button");
+    del.type = "button"; del.textContent = "删除";
+    del.addEventListener("click", () => {
+      items.splice(i, 1); save(); render();
+    });
+    li.append(box, span, del);
+    list.appendChild(li);
+  });
+  const done = items.filter((x) => x.done).length;
+  stat.textContent = items.length
+    ? "共 " + items.length + " 条，已完成 " + done + " 条"
+    : "还没有条目，先添加一条吧。";
+}
+document.getElementById("add").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = document.getElementById("text");
+  const text = input.value.trim();
+  if (!text) return;
+  items.unshift({ text: text, done: false });
+  input.value = ""; save(); render();
+});
+render();
+</script>
+</body>
+</html>
+"""
+
+_SCAFFOLD_LAN = _SCAFFOLD_HEAD + """<h1>__NAME__</h1>
+<p class="sub">局域网联机模板：在星坞 App 内建房/加入房间后，同一 Wi-Fi
+的设备可互发消息。普通浏览器打开会明确提示并进入单机演示。</p>
+<p id="state" aria-live="polite">检测联机环境中…</p>
+<form id="send" style="display:flex;gap:10px">
+  <input id="text" style="flex:1" placeholder="发一句话给房间里的人"
+         autocomplete="off" maxlength="200">
+  <button type="submit">发送</button>
+</form>
+<ul id="log" style="list-style:none;padding:0;margin:18px 0"></ul>
+<script>
+"use strict";
+// 存在性检测：普通浏览器没有 StarDockLAN，必须降级提示而不是报错。
+const LAN = (window.StarDockLAN && window.StarDockLAN.available)
+  ? window.StarDockLAN : null;
+const stateEl = document.getElementById("state");
+const logEl = document.getElementById("log");
+const nick = localStorage.getItem("nick") ||
+  ("星友" + Math.floor(1000 + Math.random() * 9000));
+localStorage.setItem("nick", nick);
+function show(text) {
+  const li = document.createElement("li");
+  li.textContent = text;  // 对方数据不可信：一律 textContent，勿拼 HTML
+  li.style.cssText = "padding:10px 4px;border-bottom:1px solid " +
+    "color-mix(in srgb, CanvasText 15%, transparent)";
+  logEl.prepend(li);
+  while (logEl.children.length > 50) logEl.lastChild.remove();
+}
+function refreshState() {
+  if (!LAN) {
+    stateEl.textContent = "未检测到星坞联机环境：请在星坞 App 内打开" +
+      "并建房/加入房间（当前为单机演示，消息只显示在本机）。";
+    return;
+  }
+  let connected = false;
+  try {
+    const s = LAN.state() || {};
+    connected = s.connected === true || s.state === "hosting" ||
+      s.state === "connected";
+  } catch (e) {}
+  stateEl.textContent = connected
+    ? "已连接房间，我是 " + nick + "，可以发消息了。"
+    : "已在星坞内，但还没进房间：先建房或加入房间，我是 " + nick + "。";
+}
+if (LAN && typeof LAN.onMessage === "function") {
+  LAN.onMessage((m) => {
+    const data = m && m.data;
+    if (!data || typeof data !== "object" || data.kind !== "hello") return;
+    show(String(data.nick || "对方").slice(0, 32) + "：" +
+         String(data.text || "").slice(0, 200));
+  });
+}
+document.getElementById("send").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const input = document.getElementById("text");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  show(nick + "（我）：" + text);
+  if (LAN) {
+    try { LAN.broadcast({ kind: "hello", nick: nick, text: text }); }
+    catch (err) { show("发送失败：还没进房间或消息过大。"); }
+  }
+  refreshState();
+});
+refreshState();
+</script>
+</body>
+</html>
+"""
+
+_SCAFFOLD_ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">
+<rect width="100" height="100" rx="22" fill="__THEME__"/>
+<path d="M50 14 L61 40 L89 41 L67 59 L75 86 L50 70 L25 86 L33 59 L11 41 L39 40 Z"
+      fill="#FFF3C4"/>
+</svg>
+"""
+
+SCAFFOLD_TEMPLATES = {
+    "blank": {"label": "空白页", "themeColor": "#0B2A4A", "permissions": [],
+              "description": "星坞空白模板应用",
+              "summary": "最小可运行页：计数按钮，无任何权限"},
+    "game": {"label": "小游戏", "themeColor": "#123F6E",
+             "permissions": ["storage"],
+             "description": "接星星小游戏，最高分存本机",
+             "summary": "Canvas 接星星游戏，最高分存 localStorage"},
+    "tool": {"label": "本地工具", "themeColor": "#0E5A4D",
+             "permissions": ["storage"],
+             "description": "本地清单工具，数据只存本机",
+             "summary": "清单增删改工具，数据存 localStorage，离线可用"},
+    "lan": {"label": "局域网联机", "themeColor": "#5B2A86",
+            "permissions": ["lan", "storage"],
+            "description": "局域网房间互发消息（StarDockLAN）",
+            "summary": "StarDockLAN 广播消息，浏览器打开自动降级提示"},
+}
+_SCAFFOLD_HTML = {"blank": _SCAFFOLD_BLANK, "game": _SCAFFOLD_GAME,
+                  "tool": _SCAFFOLD_TOOL, "lan": _SCAFFOLD_LAN}
+
+
+def scaffold_templates():
+    """模板清单（scaffold --list / MCP 描述共用）。"""
+    return [{"template": key, "label": spec["label"],
+             "summary": spec["summary"],
+             "permissions": list(spec["permissions"])}
+            for key, spec in SCAFFOLD_TEMPLATES.items()]
+
+
+def scaffold_project(path, template="blank", name=None, author=None,
+                     force=False, producer="cli"):
+    """模板快速起项目：写 index.html/manifest.json/icon.svg/README.md。
+
+    零外部资源；目录非空默认拒绝，--force 只覆盖模板同名文件、不删其他
+    文件；目标/同名文件是符号链接一律拒绝跟随写入（同全工具安全边界）。
+    写入中途失败时回滚本次新建/覆盖的文件，不留半成品。"""
+    if template not in SCAFFOLD_TEMPLATES:
+        raise ValueError(
+            f"未知模板: {template!r}（可选: "
+            f"{'/'.join(SCAFFOLD_TEMPLATES)}，scaffold --list 看说明）")
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ValueError("目标目录必须是非空字符串路径")
+    _validate_text_field("name", name, 60)
+    _validate_text_field("author", author, 80)
+    if os.path.islink(path):
+        raise ValueError(f"目标目录是符号链接，已拒绝跟随写入: {path}")
+    if os.path.lexists(path) and not os.path.isdir(path):
+        raise ValueError(f"目标路径已存在且不是目录: {path}")
+    spec = SCAFFOLD_TEMPLATES[template]
+    app_name = (name or os.path.basename(os.path.abspath(path))
+                or "未命名应用").strip()[:60]
+    html_text = (_SCAFFOLD_HTML[template]
+                 .replace("__NAME__", html_mod.escape(app_name))
+                 .replace("__DESC__", html_mod.escape(spec["description"],
+                                                       quote=True))
+                 .replace("__THEME__", spec["themeColor"]))
+    manifest = {"formatVersion": 1, "name": app_name, "version": "1.0.0",
+                "description": spec["description"], "icon": "icon.svg",
+                "entry": "index.html",
+                "permissions": list(spec["permissions"]),
+                "themeColor": spec["themeColor"]}
+    if author:
+        manifest["author"] = author
+    if template == "lan":
+        manifest["lan"] = {"supported": True, "protocol": 1,
+                           "required": False}
+    readme = (
+        f"# {app_name}\n\n星坞 {spec['label']}模板（{template}）："
+        f"{spec['summary']}。零外部资源，离线可用。\n\n"
+        "## 开发\n\n"
+        "- 改 `index.html`（入口页，已含 viewport-fit=cover 与安全区兜底）\n"
+        "- 一键检查+打包+分享链接：`stardock-cli dev .`\n"
+        "- 改文件自动重打包：`stardock-cli watch .`\n"
+        "- 手机扫码预览：`stardock-cli dev . --preview`\n\n"
+        "权限声明在 `manifest.json`，与代码用法保持最小一致；"
+        "新增敏感 API 前先跑 `stardock-cli check .` 看推断证据。\n")
+    files = {
+        "index.html": html_text,
+        "manifest.json": json.dumps(manifest, ensure_ascii=False, indent=2)
+        + "\n",
+        "icon.svg": _SCAFFOLD_ICON.replace("__THEME__", spec["themeColor"]),
+        "README.md": readme,
+    }
+    existed = os.path.isdir(path)
+    if existed and os.listdir(path) and not force:
+        raise ValueError(
+            f"目标目录非空，已拒绝覆盖: {path}"
+            "（换空目录，或 --force 只覆盖模板同名文件、不删其他文件）")
+    # 写前全量预检 + 备份将被覆盖的文件，失败可回滚
+    backups = {}
+    for rel in files:
+        target = os.path.join(path, rel)
+        if os.path.islink(target):
+            raise ValueError(f"模板文件是符号链接，已拒绝跟随写入: {target}")
+        if os.path.lexists(target):
+            if not stat.S_ISREG(os.lstat(target).st_mode):
+                raise ValueError(f"模板文件已存在且不是普通文件: {target}")
+            backups[rel] = _read_regular_capped(target, MAX_SCAN_FILE,
+                                                rel)
+    os.makedirs(path, exist_ok=True)
+    written = []
+    try:
+        for rel, text in files.items():
+            write_bytes_no_follow(os.path.join(path, rel),
+                                  text.encode("utf-8"))
+            written.append(rel)
+    except BaseException:
+        for rel in written:
+            target = os.path.join(path, rel)
+            try:
+                if rel in backups:
+                    write_bytes_no_follow(target, backups[rel])
+                else:
+                    os.unlink(target)
+            except OSError:
+                pass
+        if not existed:
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+        raise
+    result = {"path": os.path.abspath(path), "template": template,
+            "label": spec["label"], "name": app_name,
+            "files": sorted(files),
+            "permissions": list(spec["permissions"]),
+            "externalResources": 0,
+            "next": f"stardock-cli dev {path}（一键检查+打包+分享）；"
+                    f"或 watch {path} 改文件自动重打包"}
+    result["handoff"] = build_handoff(
+        "scaffolded", True, source=result["path"], producer=producer,
+        template=template)
+    return result
+
+
 # ------------------------------------------------------------ loop 一条龙
 
 def run_loop(source, out=None, name=None, author=None, share_url=None,
@@ -2409,6 +3058,313 @@ def run_loop(source, out=None, name=None, author=None, share_url=None,
             result["preview"]["cancelled"] = True
         server.shutdown()
     return result
+
+
+# ------------------------------------------------------------ dev 一键
+# loop 的开发版：同为 check→pack→share（可选 preview），但每步计时并
+# 输出步数/耗时统计，AI/脚本可据此判断慢在哪一步；任一步失败结构化
+# 返回（stage 指出停在哪），不抛栈。旧流程要手动敲 check/pack/share
+# 三条命令（三次进程启动+两次重复扫描），dev 一条命令完成。
+
+def run_dev(source, out=None, name=None, author=None, share_url=None,
+            do_share=True, do_preview=False, preview_ttl=600, fork_of=None,
+            preview_wait=True, on_preview_started=None, producer="cli"):
+    """一键开发：check→pack→share（do_share=False 跳过）→可选 preview。
+
+    preview_wait=True（CLI）：打印二维码并等手机下载/过期；
+    preview_wait=False（MCP）：起服务后交 on_preview_started(server, 名称)
+    登记并返回其 dict，服务所有权归调用方（可 preview_stop 取消）。"""
+    if do_preview and not preview_wait and on_preview_started is None:
+        raise ValueError("preview_wait=False 时必须给 on_preview_started "
+                         "接管预览服务，否则端口无人回收")
+    steps = []
+    t0 = time.perf_counter()
+    result = {"source": source, "ok": False, "stage": "check",
+              "commands": 1}
+
+    def record(step, started, ok, **detail):
+        entry = {"step": step, "ok": bool(ok),
+                 "ms": round((time.perf_counter() - started) * 1000, 1)}
+        entry.update(detail)
+        steps.append(entry)
+        return entry
+
+    def finish(ok, stage, next_hint):
+        total_ms = round((time.perf_counter() - t0) * 1000, 1)
+        result.update({"ok": ok, "stage": stage, "steps": steps,
+                       "stepCount": len(steps),
+                       "manualCommandsEquivalent": len(steps),
+                       "totalMs": total_ms,
+                       "next": next_hint})
+        if not ok:
+            state = f"failed-{stage}"
+        elif result.get("preview", {}).get("downloaded"):
+            state = "previewed"
+        elif result.get("preview"):
+            state = "previewing"
+        elif result.get("share"):
+            state = "shared"
+        else:
+            state = "packed"
+        result["handoff"] = build_handoff(
+            state, ok, source=os.path.abspath(source), producer=producer,
+            package=result.get("package"),
+            package_sha256=(result.get("lineage") or {}).get(
+                "packageSha256"),
+            share=result.get("share"), preview=result.get("preview"),
+            score=result.get("score"), grade=result.get("grade"),
+            counts=result.get("counts"), errors=result.get("errors"),
+            steps=steps, total_ms=total_ms)
+        return result
+
+    # --- check（按将生成的 manifest 预检，同 loop/pack 口径）---
+    started = time.perf_counter()
+    proj = load_project(source)
+    try:
+        effective, _notes = build_manifest(proj, name, author)
+    except ValueError:
+        effective = None
+    report = check_project(proj, effective_manifest=effective)
+    result.update({"score": report["score"], "grade": report["grade"],
+                   "counts": report["counts"],
+                   "errors": [f for f in report["findings"]
+                              if f["level"] == "error"],
+                   "warnings": [f for f in report["findings"]
+                                if f["level"] == "warn"]})
+    record("check", started, report["ok"], score=report["score"],
+           errors=report["counts"]["error"],
+           warnings=report["counts"]["warn"])
+    if not report["ok"]:
+        return finish(False, "check",
+                      "按 errors 逐条修复后重跑 dev（findings 含 "
+                      "code/file/line）；或 feedback 打反馈包回传 AI")
+
+    # --- pack ---
+    started = time.perf_counter()
+    try:
+        out_path, _pack_report = pack_project(
+            source, out=out, name=name, author=author, fork_of=fork_of)
+    except (OSError, ValueError) as e:
+        record("pack", started, False, error=str(e))
+        result["error"] = str(e)
+        return finish(False, "pack", "修复打包错误后重跑 dev")
+    result["package"] = out_path
+    result["packageBytes"] = os.path.getsize(out_path)
+    record("pack", started, True, package=out_path,
+           packageBytes=result["packageBytes"])
+
+    # --- share（本地生成链接，不联网）---
+    if do_share:
+        started = time.perf_counter()
+        try:
+            manifest = load_project(out_path).manifest or {}
+            result["share"] = build_share_link(
+                manifest.get("name"), manifest.get("author"),
+                manifest.get("description"), url=share_url)
+            result["lineage"] = package_lineage(out_path)
+        except (OSError, ValueError) as e:
+            record("share", started, False, error=str(e))
+            result["error"] = str(e)
+            return finish(False, "share",
+                          "包已生成；修正分享参数（--url 须 https 直链）"
+                          "后单独跑 share 即可")
+        record("share", started, True,
+               shareUrl=result["share"]["shareUrl"])
+
+    # --- preview（可选，唯一开局域网端口的一步）---
+    if do_preview:
+        started = time.perf_counter()
+        try:
+            data, pkg_name = load_package_bytes(out_path)
+            server = PreviewServer(data, pkg_name, ttl=preview_ttl).start()
+        except (OSError, ValueError) as e:
+            record("preview", started, False, error=str(e))
+            result["error"] = str(e)
+            return finish(False, "preview",
+                          "包与分享链接已就绪；preview 失败可单独重试")
+        if preview_wait:
+            print(qr_terminal(server.qr_text), flush=True)
+            print(f"深链: {server.qr_text}（{preview_ttl} 秒内扫码，"
+                  "下载一次失效；局域网明文，仅可信 Wi-Fi）", flush=True)
+            preview = {"deepLink": server.qr_text,
+                       "expiresInSec": preview_ttl}
+            try:
+                while not server.downloaded.wait(timeout=1):
+                    if time.time() > server.expires_at:
+                        preview["expired"] = True
+                        break
+                else:
+                    preview["downloaded"] = True
+            except KeyboardInterrupt:
+                preview["cancelled"] = True
+            server.shutdown()
+            result["preview"] = preview
+            record("preview", started, bool(preview.get("downloaded")),
+                   note="含等待扫码时间", **{
+                       k: preview[k] for k in
+                       ("downloaded", "expired", "cancelled")
+                       if k in preview})
+        else:
+            result["preview"] = on_preview_started(server, pkg_name)
+            record("preview", started, True,
+                   previewId=result["preview"].get("previewId"))
+    return finish(True, "done",
+                  "preview 扫码真机验收（首屏/点按/安全区），"
+                  "通过后 share 发布；改代码用 watch 自动重打包")
+
+
+# ------------------------------------------------------------ watch 热重打包
+# 轮询快照（size+mtime_ns）而非 inotify：零依赖、跨平台、行为可测。
+# 变化后先防抖（快照稳定 debounce 秒才触发，编辑器连续保存只打包一次），
+# 再自动 check+pack。输出包若落在源目录内会被排除在快照外，不自触发。
+
+def _watch_snapshot(source, exclude_abs=None):
+    """{相对路径: (size, mtime_ns) | ('link', target)}。隐藏文件不打包
+    故不监听（.stardock-fork.json 除外，它影响 provenance）；符号链接
+    只记录目标不跟随；文件在扫描间隙消失则跳过（下轮快照自然反映）。"""
+    snap = {}
+    exclude_abs = os.path.abspath(exclude_abs) if exclude_abs else None
+
+    def excluded(full):
+        return exclude_abs and os.path.abspath(full) == exclude_abs
+
+    if not os.path.isdir(source) or os.path.islink(source):
+        try:
+            st = os.lstat(source)
+            snap[os.path.basename(source)] = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            pass
+        return snap
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        kept = []
+        for d in dirnames:
+            full = os.path.join(dirpath, d)
+            rel = os.path.relpath(full, source).replace(os.sep, "/")
+            if os.path.islink(full):
+                try:
+                    snap[rel] = ("link", os.readlink(full))
+                except OSError:
+                    pass
+            elif not d.startswith("."):
+                kept.append(d)
+        dirnames[:] = kept
+        for fn in filenames:
+            if fn.startswith(".") and fn != ".stardock-fork.json":
+                continue
+            if fn.startswith(".stardock-tmp-"):
+                continue
+            full = os.path.join(dirpath, fn)
+            if excluded(full):
+                continue
+            rel = os.path.relpath(full, source).replace(os.sep, "/")
+            try:
+                if os.path.islink(full):
+                    snap[rel] = ("link", os.readlink(full))
+                else:
+                    st = os.lstat(full)
+                    if stat.S_ISREG(st.st_mode):
+                        snap[rel] = (st.st_size, st.st_mtime_ns)
+                    else:
+                        snap[rel] = ("special", st.st_mode)
+            except OSError:
+                continue
+    return snap
+
+
+def _snapshot_diff(old, new):
+    changed = sorted(p for p in set(old) & set(new) if old[p] != new[p])
+    return {"added": sorted(set(new) - set(old)),
+            "removed": sorted(set(old) - set(new)),
+            "changed": changed}
+
+
+def run_watch(source, out=None, name=None, author=None, interval=0.5,
+              debounce=0.3, once=False, max_runs=None, emit=None,
+              producer="cli"):
+    """监听源路径，变化防抖后自动 check+pack。首次立即跑一轮。
+
+    once=True 只跑一轮即返回（CI/测试）；max_runs 达上限后返回
+    （含首轮）；两者都不给则一直监听到 Ctrl-C。emit(record) 每轮回调
+    一次（CLI 打印用）。返回汇总 dict，runs 只保留最近 50 轮。"""
+    for label, value, lo, hi in (("interval", interval, 0.02, 60),
+                                 ("debounce", debounce, 0, 30)):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not lo <= value <= hi:
+            raise ValueError(f"{label} 须在 {lo}–{hi} 秒之间（实际 {value!r}）")
+    if once:
+        max_runs = 1
+    if max_runs is not None and (isinstance(max_runs, bool)
+                                 or not isinstance(max_runs, int)
+                                 or max_runs < 1):
+        raise ValueError(f"max_runs 须为正整数（实际 {max_runs!r}）")
+    proj = load_project(source)  # 入参先校验，给人话错误而非监听中途崩
+    if proj.kind == "stardock":
+        raise ValueError("watch 输入不能是 .stardock 包（监听源码文件夹/"
+                         "单文件 HTML/ZIP，改完自动重打包）")
+    runs, total, interrupted = [], 0, False
+    out_path = out
+
+    def one_run(trigger, diff):
+        nonlocal total, out_path
+        total += 1
+        result = run_dev(source, out=out_path, name=name, author=author,
+                         do_share=False, producer=producer)
+        if result.get("package"):
+            # 固定输出路径：改名后不换包名，也便于快照排除自触发
+            out_path = result["package"]
+        record = {"run": total, "trigger": trigger,
+                  "changedFiles": (diff["added"] + diff["removed"]
+                                   + diff["changed"])[:50] if diff else [],
+                  "ok": result["ok"], "stage": result["stage"],
+                  "score": result.get("score"),
+                  "errors": len(result.get("errors") or []),
+                  "package": result.get("package"),
+                  "ms": result["totalMs"],
+                  "handoff": result.get("handoff"),
+                  "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if result.get("error"):
+            record["error"] = result["error"]
+        runs.append(record)
+        del runs[:-50]
+        if emit:
+            emit(record)
+        return record
+
+    last = one_run("initial", None)
+    baseline = _watch_snapshot(source, exclude_abs=out_path)
+    try:
+        while max_runs is None or total < max_runs:
+            time.sleep(interval)
+            snap = _watch_snapshot(source, exclude_abs=out_path)
+            if snap == baseline:
+                continue
+            # 防抖：快照持续变化（编辑器连存/批量拷贝）就一直等稳定
+            pending, stable_since = snap, time.monotonic()
+            while time.monotonic() - stable_since < debounce:
+                time.sleep(min(interval, max(debounce, 0.02)))
+                snap = _watch_snapshot(source, exclude_abs=out_path)
+                if snap != pending:
+                    pending, stable_since = snap, time.monotonic()
+            diff = _snapshot_diff(baseline, pending)
+            baseline = pending
+            if not (diff["added"] or diff["removed"] or diff["changed"]):
+                continue
+            last = one_run("change", diff)
+            # 打包期间的改动不在 baseline 里，下一轮轮询会再触发，不丢
+    except KeyboardInterrupt:
+        interrupted = True
+    summary = {"source": source, "totalRuns": total, "runs": runs,
+            "ok": bool(last and last["ok"]), "interrupted": interrupted,
+            "package": out_path if out_path and os.path.isfile(out_path)
+            else None,
+            "next": "watch 已停止" if interrupted else
+                    "继续改代码，或 dev --preview 扫码验收"}
+    summary["handoff"] = build_handoff(
+        "packed" if summary["ok"] else "failed-watch", summary["ok"],
+        source=os.path.abspath(source), producer=producer,
+        package=summary["package"], score=last.get("score") if last else None,
+        extra={"watch": {"totalRuns": total, "interrupted": interrupted}})
+    return summary
 
 
 # ------------------------------------------- inspect / diff / verify / doctor
@@ -2638,6 +3594,41 @@ def _int_range(lo, hi, label):
     return parse
 
 
+def _float_range(lo, hi, label):
+    def parse(v):
+        try:
+            n = float(v)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{label} 必须是数字: {v!r}")
+        if not lo <= n <= hi:
+            raise argparse.ArgumentTypeError(
+                f"{label} 须在 {lo}–{hi} 之间（实际 {n}）")
+        return n
+    return parse
+
+
+def _print_dev_result(result):
+    icons = {"check": "检查", "pack": "打包", "share": "分享",
+             "preview": "预览"}
+    for step in result["steps"]:
+        print(f"{'✓' if step['ok'] else '✗'} {icons.get(step['step'], step['step'])}"
+              f" {step['ms']}ms")
+    print(f"{'✓ 一键完成' if result['ok'] else '✗ 停在 ' + result['stage']}"
+          f"：{result['stepCount']} 步 / 1 条命令"
+          f"（旧流程 {result['manualCommandsEquivalent']} 条），"
+          f"总耗时 {result['totalMs']}ms，评分 {result['score']} {result['grade']}")
+    for f in result.get("errors") or []:
+        print(f"✗ [{f['code']}] {clean(f['message'])}")
+    if result.get("error"):
+        print(f"✗ {clean(result['error'])}")
+    if result.get("package"):
+        print(f"包: {clean(result['package'])}"
+              f"（{human_size(result['packageBytes'])}）")
+    if result.get("share"):
+        print(f"分享链接: {result['share']['shareUrl']}")
+    print(f"下一步: {result['next']}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="stardock-cli",
@@ -2754,6 +3745,69 @@ def main(argv=None):
     p.add_argument("path"); _add_common(p)
 
     p = sub.add_parser("doctor", help="本地工具链自检（不联网）")
+    _add_common(p)
+
+    p = sub.add_parser("scaffold",
+                       help="模板快速起项目（blank/game/tool/lan，零外部资源）")
+    p.add_argument("path", nargs="?", help="目标目录（不存在或为空）")
+    p.add_argument("--template", default="blank",
+                   choices=sorted(SCAFFOLD_TEMPLATES),
+                   help="模板类型（默认 blank）")
+    p.add_argument("--name"); p.add_argument("--author")
+    p.add_argument("--force", action="store_true",
+                   help="目录非空也写（只覆盖模板同名文件，不删其他）")
+    p.add_argument("--list", action="store_true", dest="list_templates",
+                   help="列出全部模板后退出")
+    p.add_argument("--dev", action="store_true",
+                   help="建完立即一键全链 check→pack→share（agent 一条命令）")
+    p.add_argument("--handoff-file", dest="handoff_file",
+                   help="交接状态 JSON 落盘路径（.json，供其他 agent/工具接手）")
+    _add_common(p)
+
+    p = sub.add_parser("dev",
+                       help="一键开发：check→pack→share（可选 preview），"
+                            "输出步数/耗时统计")
+    p.add_argument("path")
+    p.add_argument("-o", "--out"); p.add_argument("--name")
+    p.add_argument("--author"); p.add_argument("--url",
+                   help="托管直链（生成可导入分享链接）")
+    p.add_argument("--share", action="store_true", default=None,
+                   help="生成分享链接（默认开）")
+    p.add_argument("--no-share", action="store_false", dest="share",
+                   help="跳过分享链接，只 check+pack")
+    p.add_argument("--preview", action="store_true",
+                   help="打包后起扫码预览并等手机下载（开局域网端口）")
+    p.add_argument("--ttl", type=_int_range(10, 86400, "ttl"), default=600)
+    p.add_argument("--fork-of", dest="fork_of")
+    p.add_argument("--handoff-file", dest="handoff_file",
+                   help="交接状态 JSON 落盘路径（.json）")
+    _add_common(p)
+
+    p = sub.add_parser("watch",
+                       help="热重打包：轮询文件变化，防抖后自动 check+pack")
+    p.add_argument("path")
+    p.add_argument("-o", "--out"); p.add_argument("--name")
+    p.add_argument("--author")
+    p.add_argument("--interval", type=_float_range(0.02, 60, "interval"),
+                   default=0.5, help="轮询间隔秒（默认 0.5）")
+    p.add_argument("--debounce", type=_float_range(0, 30, "debounce"),
+                   default=0.3, help="防抖秒：快照稳定这么久才打包（默认 0.3）")
+    p.add_argument("--once", action="store_true",
+                   help="只跑一轮 check+pack 即退出（CI/测试）")
+    p.add_argument("--max-runs", type=_int_range(1, 100000, "max-runs"),
+                   dest="max_runs", help="最多跑 N 轮（含首轮）后退出")
+    p.add_argument("--handoff-file", dest="handoff_file",
+                   help="结束时交接状态 JSON 落盘路径（.json）")
+    _add_common(p)
+
+    p = sub.add_parser("handoff",
+                       help="统一交接：能力互发现 / 读交接文件 / 从包生成交接")
+    p.add_argument("path", nargs="?",
+                   help="交接 .json 文件，或已有项目/.stardock 包")
+    p.add_argument("--discover", action="store_true",
+                   help="输出 CLI↔MCP 能力互发现地图")
+    p.add_argument("--write", dest="write_to",
+                   help="把生成的交接写到该 .json 状态文件")
     _add_common(p)
 
     args = parser.parse_args(argv)
@@ -3058,6 +4112,176 @@ def main(argv=None):
                     icon = "✓" if c["ok"] else "ℹ" if c.get("optional") else "✗"
                     print(f"{icon} {c['name']}: {clean(c['detail'])}")
             return 0 if result["ok"] else 1
+
+        if args.cmd == "scaffold":
+            if args.list_templates:
+                templates = scaffold_templates()
+                if args.json:
+                    print(json.dumps({"templates": templates},
+                                     ensure_ascii=False, indent=2))
+                else:
+                    for t in templates:
+                        print(f"{t['template']:<6} {t['label']}：{t['summary']}"
+                              f"（权限 {t['permissions'] or '无'}）")
+                return 0
+            if not args.path:
+                raise ValueError("scaffold 需要目标目录（或 --list 看模板）")
+            result = scaffold_project(args.path, template=args.template,
+                                      name=args.name, author=args.author,
+                                      force=args.force)
+            dev_result = None
+            if args.dev:
+                if args.json:
+                    import contextlib
+                    with contextlib.redirect_stdout(sys.stderr):
+                        dev_result = run_dev(result["path"],
+                                             name=args.name,
+                                             author=args.author)
+                else:
+                    dev_result = run_dev(result["path"], name=args.name,
+                                         author=args.author)
+                result = {"scaffold": result, "dev": dev_result,
+                          "ok": dev_result["ok"],
+                          "handoff": dev_result["handoff"]}
+            if args.handoff_file:
+                result["handoffFile"] = write_handoff_file(
+                    args.handoff_file, result["handoff"])
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif dev_result is not None:
+                print(f"✓ 模板 {args.template} 已建: "
+                      f"{clean(dev_result['source'])}")
+                _print_dev_result(dev_result)
+            else:
+                print(f"✓ 模板 {result['template']}（{result['label']}）"
+                      f"已建: {clean(result['path'])}")
+                print(f"文件: {', '.join(result['files'])}"
+                      f"（零外部资源，权限 {result['permissions'] or '无'}）")
+                print(f"下一步: {result['next']}")
+            return 0 if dev_result is None or dev_result["ok"] else 1
+
+        if args.cmd == "dev":
+            if args.json:
+                import contextlib
+                with contextlib.redirect_stdout(sys.stderr):
+                    result = run_dev(
+                        args.path, out=args.out, name=args.name,
+                        author=args.author, share_url=args.url,
+                        do_share=args.share is not False,
+                        do_preview=args.preview, preview_ttl=args.ttl,
+                        fork_of=args.fork_of)
+            else:
+                result = run_dev(
+                    args.path, out=args.out, name=args.name,
+                    author=args.author, share_url=args.url,
+                    do_share=args.share is not False,
+                    do_preview=args.preview, preview_ttl=args.ttl,
+                    fork_of=args.fork_of)
+            if args.handoff_file:
+                result["handoffFile"] = write_handoff_file(
+                    args.handoff_file, result["handoff"])
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                _print_dev_result(result)
+            return 0 if result["ok"] else 1
+
+        if args.cmd == "watch":
+            real_stdout = sys.stdout
+
+            def emit(record):
+                if args.json:
+                    print(json.dumps({"event": "run", **record},
+                                     ensure_ascii=False),
+                          file=real_stdout, flush=True)
+                else:
+                    icon = "✓" if record["ok"] else "✗"
+                    changed = (f" 变更 {', '.join(record['changedFiles'][:5])}"
+                               if record["changedFiles"] else "")
+                    print(f"{icon} 第 {record['run']} 轮（{record['trigger']}）"
+                          f"评分 {record['score']} 耗时 {record['ms']}ms"
+                          f"{changed}", flush=True)
+                    if not record["ok"]:
+                        print(f"  停在 {record['stage']}，"
+                              f"{record['errors']} 个 error，改好自动重跑",
+                              flush=True)
+                    elif record["package"]:
+                        print(f"  包: {clean(record['package'])}", flush=True)
+
+            if not args.json and not args.once:
+                print(f"👀 监听 {clean(args.path)}（间隔 {args.interval}s，"
+                      f"防抖 {args.debounce}s，Ctrl-C 停止）", flush=True)
+            if args.json:
+                import contextlib
+                with contextlib.redirect_stdout(sys.stderr):
+                    summary = run_watch(
+                        args.path, out=args.out, name=args.name,
+                        author=args.author, interval=args.interval,
+                        debounce=args.debounce, once=args.once,
+                        max_runs=args.max_runs, emit=emit)
+            else:
+                summary = run_watch(
+                    args.path, out=args.out, name=args.name,
+                    author=args.author, interval=args.interval,
+                    debounce=args.debounce, once=args.once,
+                    max_runs=args.max_runs, emit=emit)
+            if args.handoff_file:
+                summary["handoffFile"] = write_handoff_file(
+                    args.handoff_file, summary["handoff"])
+            if args.json:
+                print(json.dumps({"event": "summary", **summary},
+                                 ensure_ascii=False))
+            else:
+                print(f"watch 结束：共 {summary['totalRuns']} 轮，"
+                      f"{'最后一轮通过 ✓' if summary['ok'] else '最后一轮未通过 ✗'}")
+            if summary["interrupted"]:
+                return 130
+            return 0 if summary["ok"] else 1
+
+        if args.cmd == "handoff":
+            if args.discover:
+                result = capability_map()
+            elif not args.path:
+                raise ValueError("handoff 需要交接 .json / 项目 / 包路径，"
+                                 "或 --discover 看能力地图")
+            elif args.path.lower().endswith(".json"):
+                result = read_handoff_file(args.path)
+            else:
+                result = handoff_from_source(args.path)
+            if args.write_to and not args.discover:
+                result["handoffFile"] = write_handoff_file(
+                    args.write_to, result)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            elif args.discover:
+                print(f"CLI {result['cli']['name']} v{result['cli']['version']}"
+                      f" ↔ MCP {result['mcp']['name']}"
+                      f"（{len(result['mcp']['tools'])} 工具），"
+                      f"交接格式 {result['handoffSchema']}")
+                for cap in result["capabilities"]:
+                    mcp = cap["mcp"]["tool"] if cap["mcp"] else "（仅 CLI）"
+                    print(f"  {cap['id']:<12} {cap['label']}  "
+                          f"CLI: {cap['cli']}  MCP: {mcp}")
+            else:
+                print(f"交接状态: {result['state']}"
+                      f"（{'✓' if result['ok'] else '✗'}，"
+                      f"来自 {result['producer']['name']}，"
+                      f"{result['generatedAt']}）")
+                if result.get("package"):
+                    print(f"包: {clean(result['package']['path'])}")
+                if result.get("share"):
+                    print(f"分享链接: {result['share']['shareUrl']}")
+                for f in result.get("errors") or []:
+                    print(f"✗ [{f['code']}] {clean(f['message'])}")
+                print("下一步（任选一端执行）:")
+                for action in result.get("nextActions") or []:
+                    mcp = (action["mcp"]["tool"] if action["mcp"]
+                           else "仅 CLI")
+                    confirm = "（须确认）" if action["requiresConfirmation"] \
+                        else ""
+                    print(f"  {action['label']}{confirm}\n"
+                          f"    CLI: {action['cli']}\n    MCP: {mcp}")
+            return 0
 
         if args.cmd == "qr":
             print(qr_terminal(args.text))

@@ -54,7 +54,7 @@ AI 经 MCP 只能读写它下面的路径（见安全模型）。
 
 ### 第 2 步：重启客户端并验证
 
-改完配置重启/刷新 AI 客户端，应出现 17 个 `stardock_*` 工具（含 v3.20 新增 inspect/diff/verify/preview_stop，另有 Resources 与 Prompts）。
+改完配置重启/刷新 AI 客户端，应出现 20 个 `stardock_*` 工具（含 v3.21 新增 scaffold/dev/handoff 与 v3.20 的 inspect/diff/verify/preview_stop，另有 Resources 与 Prompts）。
 先做只读冒烟：让 AI 对允许根内的一个示例项目调用
 `stardock_check`，能返回评分/问题清单即通路正常；再跑
 `stardock_pack` 等写操作。也可以在终端手动冒烟 server 本身
@@ -112,6 +112,20 @@ printf '%s\n%s\n' \
 | `stardock_lineage` | 查看 provenance 来源链 | ✅ | `path` |
 | `stardock_feedback` | 日志+截图+报告反馈包 zip | — | `path`、`logs`、`screenshots`、`note` |
 | `stardock_loop` | check→pack→share 一条龙 | — | `path`、`out`、`url`、`forkOf` |
+| `stardock_inspect` | 项目/包摘要（结构/manifest/权限/体积） | ✅ | `path` |
+| `stardock_diff` | 两版差异（文件哈希/manifest/权限增减） | ✅ | `path`、`other` |
+| `stardock_verify` | 包完整性验证（溯源哈希复算） | ✅ | `path` |
+| `stardock_preview_stop` | 停止一次性扫码预览服务 | — | — |
+| `stardock_scaffold` | 模板起项目（blank/game/tool/lan，零外部资源；可选建完一键全链） | — | `path`、`template`、`name`/`author`、`dev` |
+| `stardock_dev` | 一键开发：check→pack→share（可选 preview），回步数/耗时统计 | — | `path`、`out`、`url`、`preview` |
+| `stardock_handoff` | 统一交接：能力互发现 / 读交接文件 / 从包生成交接 | ✅ | `discover` 或 `path` |
+
+新项目最短路径（v3.21）：`stardock_scaffold`（模板起项目）→ 改代码 →
+`stardock_dev` 一条命令 check→pack→share 并回步数/耗时；换工具/agent
+接续时用 `stardock_handoff`（`discover: true` 输出 CLI↔MCP 能力互发现
+地图 `stardock.capabilities/1`，或传交接文件/包生成 `stardock.handoff/1`
+交接状态）。CLI 对应子命令 `scaffold`/`dev`/`watch`（热重打包，MCP 无
+长驻 watch）/`handoff`，均支持 `--json` 与 `--handoff-file` 落盘交接。
 
 推荐 AI 工作流（已写入 `initialize` 的 `instructions`）：生成代码 →
 `stardock_check` 修复全部 error → `stardock_pack` → `stardock_preview`
@@ -160,7 +174,7 @@ CLI），万能指令包给没有 Skill/MCP 的聊天 AI「一段粘贴文本」
   网络面，与当前安全模型冲突；如需远程，先做鉴权与沙箱再议。
 
 English summary: `tools/stardock-mcp` is a zero-dependency MCP server
-(stdio, newline-delimited JSON-RPC 2.0) exposing 17 tools — infer
+(stdio, newline-delimited JSON-RPC 2.0) exposing 20 tools — scaffold, one-shot dev, handoff, infer
 permissions, check, generate manifest, pack, share link, one-time QR
 preview, screenshot inference, compat-API check, import, fork,
 lineage, feedback bundle, and the one-shot loop — reusing

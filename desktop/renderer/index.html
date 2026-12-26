@@ -29,13 +29,27 @@
       <button id="btn-paste" class="btn btn-glass" data-i18n="pasteCode">粘贴代码</button>
     </div>
     <p class="hint" data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</p>
+    <div id="recent-strip" class="recent-strip glass-soft" hidden>
+      <div class="recent-strip-head">
+        <span id="recent-strip-title">最近项目</span>
+        <span id="recent-strip-name" class="recent-strip-name"></span>
+      </div>
+      <div class="p-actions">
+        <button id="btn-recent-repush" class="btn btn-primary btn-sm">一键重推到手机</button>
+        <button id="btn-recent-reopen" class="btn btn-glass btn-sm">重新打开</button>
+        <button id="btn-recent-package" class="btn btn-glass btn-sm">打包分享</button>
+      </div>
+    </div>
 
     <div class="section-head">
       <span data-i18n="profiles">多开配置</span>
       <span id="profile-count" class="count-pill">0</span>
     </div>
     <div class="library-tools">
-      <input id="profile-search" class="input" type="search" autocomplete="off" spellcheck="false">
+      <div class="search-row">
+        <input id="profile-search" class="input" type="search" autocomplete="off" spellcheck="false">
+        <button id="btn-palette" class="btn btn-glass btn-sm" type="button"><span id="btn-palette-label">命令</span> <kbd id="btn-palette-kbd">Ctrl+K</kbd></button>
+      </div>
       <div class="library-row">
         <select id="profile-sort" class="select">
           <option value="recent" data-i18n="sortRecent">最近更新</option>
@@ -358,13 +372,55 @@
     </div>
   </div>
 </div>
+<!-- 命令面板（Ctrl/Cmd+K）：搜索配置 + 一键动作，键盘导航 -->
+<div id="palette-modal" class="modal-backdrop palette-backdrop" hidden>
+  <div class="modal glass-strong palette" role="dialog" aria-modal="true" aria-labelledby="palette-title" tabindex="-1">
+    <h2 id="palette-title" class="palette-sr-only">命令面板</h2>
+    <input id="palette-input" class="input palette-input" type="search" autocomplete="off" spellcheck="false"
+      role="combobox" aria-expanded="true" aria-controls="palette-list" aria-autocomplete="list">
+    <div id="palette-list" class="palette-list" role="listbox" aria-label="commands"></div>
+    <p id="palette-empty" class="hint" hidden></p>
+    <div class="palette-foot">
+      <span><kbd>↑</kbd><kbd>↓</kbd> <span id="palette-foot-nav">选择</span></span>
+      <span><kbd>Enter</kbd> <span id="palette-foot-run">执行</span></span>
+      <span><kbd>Esc</kbd> <span id="palette-foot-close">关闭</span></span>
+    </div>
+  </div>
+</div>
+<!-- 统一交接：导入交接包 / 复制 agent 指令 / 导出状态 -->
+<div id="handoff-modal" class="modal-backdrop" hidden>
+  <div class="modal glass-strong modal-wide" role="dialog" aria-modal="true" aria-labelledby="handoff-title" tabindex="-1">
+    <div class="eyebrow">HANDOFF</div>
+    <h2 id="handoff-title">工具交接</h2>
+    <p class="hint" id="handoff-hint">把当前状态交接给 Skill / MCP / CLI / 手机 / PWA / 另一个 agent，或导入它们给的交接包接续。交接包不含文件路径、网络地址、存储数据或凭据。</p>
+    <div class="lan-manual-row" style="margin:12px 0">
+      <button id="btn-handoff-copy" class="btn btn-primary">复制 agent 交接指令</button>
+      <button id="btn-handoff-export" class="btn btn-glass">导出状态交接包（复制 JSON）</button>
+      <button id="btn-handoff-file" class="btn btn-glass">选择交接包文件…</button>
+      <input id="handoff-file" type="file" accept=".stardock-handoff,.handoff.json,.json,application/json" hidden>
+    </div>
+    <label class="field"><span id="handoff-paste-label">或粘贴交接包 JSON</span>
+      <textarea id="handoff-paste" class="textarea" rows="6" spellcheck="false"></textarea>
+    </label>
+    <div id="handoff-summary"></div>
+    <div class="modal-actions">
+      <button id="btn-handoff-import" class="btn btn-primary">导入并查看</button>
+      <button id="btn-handoff-close" class="btn btn-glass">关闭</button>
+    </div>
+  </div>
+</div>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <div id="update-banner" class="glass-strong" hidden>
   <span id="update-banner-text"></span>
   <button class="btn btn-primary" id="btn-update-download" data-i18n="goDownload">去下载</button>
   <button class="btn" id="btn-update-dismiss" data-i18n="dismissUpdate">忽略此版</button>
 </div>
-<div id="drop-overlay" hidden><span data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</span></div>
+<div id="drop-overlay" hidden>
+  <div class="drop-card">
+    <div id="drop-title">松手导入</div>
+    <div id="drop-detail">HTML / ZIP / .stardock / 文件夹均可，窗口任意位置松手</div>
+  </div>
+</div>
 
 <script src="../shared.js"></script>
 <script src="../perf-core.js"></script>

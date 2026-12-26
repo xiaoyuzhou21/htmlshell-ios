@@ -48,6 +48,7 @@
     $('paste-code').placeholder = t('pastePlaceholder');
     $('profile-search').placeholder = t('searchProfiles');
     renderBatchBar();
+    renderConvenienceI18n();
     $('btn-dock-toggle').textContent = state.dockCollapsed ? t('expand') : t('collapse');
     renderProfiles(); renderSuspended(); renderLan(); updateToolbar(); renderPerfStatus();
   }
@@ -118,7 +119,7 @@
   setInterval(() => { freezeIdleBackground().catch(() => {}); }, 30000);
 
   /* 弹窗统一开关：焦点进弹窗、关闭还原、Esc 关闭、Tab 不逃逸 */
-  const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal', 'permission-modal'];
+  const MODAL_IDS = ['settings-modal', 'paste-modal', 'lan-modal', 'devpush-modal', 'permission-modal', 'palette-modal', 'handoff-modal'];
   let modalReturnFocus = null;
   function openModal(id) {
     modalReturnFocus = document.activeElement || null;
@@ -1172,7 +1173,10 @@
     const platform = state.info ? state.info.platform : '';
     const rows = W.SHORTCUTS.map((s) =>
       '<tr><td><kbd>' + esc(W.shortcutLabel(s, platform)) + '</kbd></td><td>' +
-      t(s.labelKey) + '</td></tr>').join('');
+      esc(s.action === 'search'
+        ? (state.lang === 'en' ? 'Command palette / search profiles'
+          : '命令面板 / 搜索配置')
+        : t(s.labelKey)) + '</td></tr>').join('');
     const devKey = platform === 'darwin' ? '⌘⌥I' : 'F12';
     $('dev-body').innerHTML = '<table>' + rows +
       '<tr><td><kbd>' + devKey + '</kbd></td><td>' + t('devtools') + '</td></tr>' +
@@ -1193,6 +1197,9 @@
     const now = Date.now();
     if (action === lastAction && now - lastActionAt < 300) return;
     lastAction = action; lastActionAt = now;
+    if (action === 'search' && !$('palette-modal').hidden) {
+      closeModal('palette-modal'); return;
+    }
     const modalOpen = MODAL_IDS.some((id) => !$(id).hidden) ||
       !$('skill-modal').hidden || !$('catalog-modal').hidden;
     if (modalOpen && action !== 'settings' && action !== 'shortcuts') return;
@@ -1202,7 +1209,7 @@
       return;
     }
     switch (action) {
-      case 'search': $('profile-search').focus(); $('profile-search').select(); break;
+      case 'search': openPalette(); break;
       case 'import-html': importViaDialog('html'); break;
       case 'paste-code': openModal('paste-modal'); break;
       case 'settings': $('btn-settings').click(); break;
@@ -1235,6 +1242,363 @@
       runAction(action);
     });
     if (api.on) api.on('evt:menu', (action) => runAction(String(action || '')));
+  }
+
+  /* ---------------- 桌面便捷：命令面板 / 最近项目 / 统一交接 ----------------
+   * Ctrl/Cmd+K 打开命令面板（原搜索快捷键扩展：面板内可搜配置
+   * 并一键执行导入/粘贴导入/发送到手机/打包分享/开发者面板/
+   * 设置/交接等动作）。执行全部复用既有按钮与 IPC，不新增通道；
+   * 交接包只含名称级状态（见 workspace-core 交接节），导入先
+   * 净化展示、用户确认才打开匹配到的配置。 */
+  const L = (zh, en) => (state.lang === 'en' ? en : zh);
+  let devpushCache = { projectPath: '', lastPhone: null, hot: false };
+  let repushInFlight = false;
+  const palette = { items: [], visible: [], index: -1 };
+  let loadedHandoff = null;
+
+  function renderConvenienceI18n() {
+    const mac = state.info && state.info.platform === 'darwin';
+    $('btn-palette-label').textContent = L('命令', 'Commands');
+    $('btn-palette-kbd').textContent = mac ? '⌘K' : 'Ctrl+K';
+    $('btn-palette').title = L('命令面板 / 搜索配置', 'Command palette / search');
+    $('palette-title').textContent = L('命令面板', 'Command palette');
+    $('palette-input').placeholder = L(
+      '搜索配置，或输入动作：导入 / 发送到手机 / 打包 / 交接…',
+      'Search profiles, or type an action: import / send / package / handoff…');
+    $('palette-foot-nav').textContent = L('选择', 'select');
+    $('palette-foot-run').textContent = L('执行', 'run');
+    $('palette-foot-close').textContent = L('关闭', 'close');
+    $('palette-empty').textContent = L('没有匹配的命令或配置。',
+      'No matching command or profile.');
+    $('recent-strip-title').textContent = L('最近项目', 'Recent project');
+    $('btn-recent-repush').textContent = L('一键重推到手机', 'Re-push to phone');
+    $('btn-recent-reopen').textContent = L('重新打开', 'Reopen');
+    $('btn-recent-package').textContent = L('打包分享', 'Package & share');
+    $('handoff-title').textContent = L('工具交接', 'Handoff');
+    $('handoff-hint').textContent = L(
+      '把当前状态交接给 Skill / MCP / CLI / 手机 / PWA / 另一个 agent，或导入它们给的交接包接续。交接包不含文件路径、网络地址、存储数据或凭据。',
+      'Hand the current state to a Skill / MCP / CLI / phone / PWA / another agent, or import their handoff package to continue. Packages contain no file paths, network addresses, storage, or credentials.');
+    $('btn-handoff-copy').textContent = L('复制 agent 交接指令',
+      'Copy agent handoff instruction');
+    $('btn-handoff-export').textContent = L('导出状态交接包（复制 JSON）',
+      'Export state package (copy JSON)');
+    $('btn-handoff-file').textContent = L('选择交接包文件…',
+      'Choose handoff file…');
+    $('handoff-paste-label').textContent = L('或粘贴交接包 JSON',
+      'Or paste handoff JSON');
+    $('btn-handoff-import').textContent = L('导入并查看', 'Import & review');
+    $('btn-handoff-close').textContent = L('关闭', 'Close');
+    renderRecentStrip();
+    if (!$('palette-modal').hidden) renderPalette(false);
+  }
+
+  async function refreshDevpushState() {
+    try {
+      const st = await api.invoke('devpush:state');
+      if (st) devpushCache = st;
+    } catch (e) { /* 主进程未就绪时保留缓存 */ }
+    renderRecentStrip();
+    return devpushCache;
+  }
+  function renderRecentStrip() {
+    const strip = $('recent-strip');
+    if (!strip) return;
+    const hasProject = !!devpushCache.projectPath;
+    strip.hidden = !hasProject;
+    if (!hasProject) return;
+    const name = W.baseNameOf(devpushCache.projectPath);
+    const phone = devpushCache.lastPhone;
+    $('recent-strip-name').textContent = name +
+      (phone ? ' → ' + (phone.name || phone.host || '') : '');
+    $('recent-strip-name').title = name;
+    const repush = $('btn-recent-repush');
+    repush.disabled = !phone || repushInFlight;
+    repush.title = phone ? '' : L('还没有上次的手机，先在「发送到手机」里发一次',
+      'No previous phone yet — send once via “Send to phone” first');
+  }
+  async function repushRecent() {
+    if (repushInFlight) return;
+    repushInFlight = true; renderRecentStrip();
+    toast(t('devPushSending'));
+    try {
+      const r = await api.invoke('devpush:send', {});
+      toast(t('devPushDone') + (r && r.name ? ' · ' + r.name : ''));
+    } catch (err) {
+      toast(t('devPushFailed') + '：' + (err && err.message ? err.message : err));
+    } finally {
+      repushInFlight = false;
+      refreshDevpushState();
+    }
+  }
+  async function reopenRecentProject() {
+    if (!devpushCache.projectPath) { $('btn-devpush').click(); return; }
+    try {
+      const created = await api.invoke('profiles:import-path',
+        devpushCache.projectPath);
+      if (!created) return; // 权限/溯源确认取消
+      await refreshProfiles();
+      toast(t('imported') + '：' + created.name);
+      openProfile(created.id);
+    } catch (err) { fail(err); }
+  }
+  async function packageRecent() {
+    try {
+      const r = await api.invoke('devpush:export', { encrypt: false });
+      if (!r) return; // 用户取消保存
+      toast(t('devPushExported') + '：' + r.name);
+    } catch (err) {
+      toast(t('devPushFailed') + '：' + (err && err.message ? err.message : err));
+    }
+  }
+
+  /* ---- 统一交接 ---- */
+  function currentHandoffPackage() {
+    return W.buildHandoffPackage({
+      profiles: state.profiles, activeId: state.activeId,
+      devpush: devpushCache, source: 'desktop'
+    });
+  }
+  async function copyHandoffInstruction(pkg) {
+    await refreshDevpushState();
+    let fitted = W.fitHandoffPackage(pkg || currentHandoffPackage(), 6000);
+    let text = W.buildHandoffInstruction(fitted, state.lang);
+    while (text.length > 8000 && fitted.profiles.length > 1) {
+      fitted = W.fitHandoffPackage(fitted,
+        Math.floor(JSON.stringify(fitted).length / 2));
+      text = W.buildHandoffInstruction(fitted, state.lang);
+    }
+    await api.invoke('clipboard:write', text);
+    toast(L('交接指令已复制，粘贴给 agent / Skill / MCP / CLI 即可接续',
+      'Handoff instruction copied — paste it to an agent / Skill / MCP / CLI'));
+  }
+  async function exportHandoffState() {
+    await refreshDevpushState();
+    const pkg = W.fitHandoffPackage(currentHandoffPackage(), 8000);
+    await api.invoke('clipboard:write', JSON.stringify(pkg, null, 2));
+    toast(L('状态交接包已复制（JSON），可粘贴到手机 / PWA / CLI 接续',
+      'State handoff package copied (JSON) — paste it on phone / PWA / CLI'));
+  }
+  function renderHandoffSummary() {
+    const box = $('handoff-summary');
+    const pkg = loadedHandoff;
+    if (!pkg) { box.innerHTML = ''; return; }
+    const matched = W.matchHandoffProfiles(pkg, state.profiles);
+    const parts = [];
+    parts.push('<p class="hint">' + esc(L('来源', 'From')) + '：' +
+      esc(pkg.source || '?') +
+      (pkg.createdAt ? ' · ' + esc(new Date(pkg.createdAt).toLocaleString()) : '') +
+      (pkg.recentProject ? ' · ' + esc(L('最近项目', 'Recent project')) +
+        '：' + esc(pkg.recentProject.name) : '') + '</p>');
+    if (pkg.task.title) parts.push('<h3>' + esc(pkg.task.title) + '</h3>');
+    if (pkg.task.summary) parts.push('<p>' + esc(pkg.task.summary) + '</p>');
+    if (pkg.task.nextSteps.length) {
+      parts.push('<ol>' + pkg.task.nextSteps.map((s) =>
+        '<li>' + esc(s) + '</li>').join('') + '</ol>');
+    }
+    if (matched.length) {
+      parts.push('<div class="lan-rooms">' + matched.map((m, i) =>
+        '<div class="lan-room glass-soft"><div><div>' + esc(m.handoff.name) +
+        '</div><div class="r-meta">' + esc(m.handoff.entry || '') +
+        (m.profileId ? '' : ' · ' + esc(L('本机无同名配置', 'not on this device'))) +
+        '</div></div>' +
+        (m.profileId
+          ? '<button class="btn btn-primary btn-sm" data-handoff-open="' + i +
+            '">' + esc(L('打开', 'Open')) + '</button>'
+          : '') +
+        '</div>').join('') + '</div>');
+    }
+    if (pkg.suggestedActions.length) {
+      parts.push('<p class="hint">' + esc(L('建议动作', 'Suggested actions')) +
+        '：' + pkg.suggestedActions.map((a) =>
+          esc(a.type + (a.name ? ' · ' + a.name : ''))).join('；') + '</p>');
+    }
+    box.innerHTML = parts.join('');
+    box.querySelectorAll('[data-handoff-open]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const m = matched[Number(btn.dataset.handoffOpen)];
+        if (!m || !m.profileId) return;
+        closeModal('handoff-modal');
+        state.suspended.delete(m.profileId);
+        openProfile(m.profileId);
+        renderSuspended();
+      });
+    });
+  }
+  function importHandoffText(text) {
+    const pkg = W.sanitizeHandoffPackage(String(text || ''));
+    if (!pkg) {
+      toast(L('不是有效的星坞交接包（kind/version 不符或内容过大）',
+        'Not a valid StarDock handoff package'));
+      return false;
+    }
+    loadedHandoff = pkg;
+    renderHandoffSummary();
+    toast(L('交接包已导入，确认后再打开匹配的配置',
+      'Handoff imported — review before opening matched profiles'));
+    return true;
+  }
+  function openHandoff() {
+    renderHandoffSummary();
+    openModal('handoff-modal');
+  }
+
+  /* ---- 命令面板 ---- */
+  function paletteItemLabel(item) { return state.lang === 'en' ? item.en : item.zh; }
+  function paletteItemHint(item) {
+    if (item.disabled) return state.lang === 'en' ? item.reasonEn : item.reasonZh;
+    let hint = state.lang === 'en' ? item.hintEn : item.hintZh;
+    if (item.kind === 'profile') {
+      const st = item.isActive ? L('打开中', 'active') : t(item.status || 'docked');
+      hint = (hint ? hint + ' · ' : '') + st;
+    }
+    return hint || '';
+  }
+  function renderPalette(resetIndex) {
+    palette.items = W.buildPaletteItems({
+      profiles: state.profiles, activeId: state.activeId,
+      statusOf, devpush: devpushCache
+    });
+    palette.visible = W.filterPaletteItems(palette.items,
+      $('palette-input').value);
+    if (resetIndex !== false ||
+        palette.index >= palette.visible.length ||
+        (palette.visible[palette.index] &&
+          palette.visible[palette.index].disabled)) {
+      palette.index = W.movePaletteSelection(palette.visible, -1, 1);
+    }
+    const list = $('palette-list');
+    let html = '', lastGroup = '';
+    palette.visible.forEach((item, i) => {
+      if (item.group !== lastGroup) {
+        lastGroup = item.group;
+        const g = W.PALETTE_GROUPS[item.group] || { zh: item.group, en: item.group };
+        html += '<div class="palette-group">' +
+          esc(state.lang === 'en' ? g.en : g.zh) + '</div>';
+      }
+      html += '<div class="palette-item' + (i === palette.index ? ' active' : '') +
+        (item.disabled ? ' disabled' : '') + '" role="option" id="palette-opt-' + i +
+        '" data-palette-idx="' + i + '" aria-selected="' + (i === palette.index) +
+        '" aria-disabled="' + !!item.disabled + '">' +
+        '<span class="pi-label">' + esc(paletteItemLabel(item)) + '</span>' +
+        '<span class="pi-hint">' + esc(paletteItemHint(item)) + '</span></div>';
+    });
+    list.innerHTML = html;
+    $('palette-empty').hidden = palette.visible.length > 0;
+    $('palette-input').setAttribute('aria-activedescendant',
+      palette.index >= 0 ? 'palette-opt-' + palette.index : '');
+    const active = list.querySelector('.palette-item.active');
+    if (active) active.scrollIntoView({ block: 'nearest' });
+  }
+  function setPaletteIndex(i) {
+    palette.index = i;
+    renderPalette(false);
+  }
+  async function openPalette() {
+    $('palette-input').value = '';
+    renderPalette(true);
+    openModal('palette-modal');
+    $('palette-input').focus();
+    /* 最近项目/手机状态以主进程为准，拉到后原地刷新（不丢输入） */
+    const before = JSON.stringify(devpushCache);
+    await refreshDevpushState();
+    if (!$('palette-modal').hidden &&
+        JSON.stringify(devpushCache) !== before) renderPalette(false);
+  }
+  function executePaletteItem(item) {
+    if (!item) return;
+    if (item.disabled) { toast(paletteItemHint(item)); return; }
+    closeModal('palette-modal');
+    switch (item.action) {
+      case 'open-profile':
+        state.suspended.delete(item.profileId);
+        openProfile(item.profileId); renderSuspended(); break;
+      case 'repush-recent': repushRecent(); break;
+      case 'reopen-recent-project': reopenRecentProject(); break;
+      case 'package-share': packageRecent(); break;
+      case 'import-html': importViaDialog('html'); break;
+      case 'import-zip': importViaDialog('zip'); break;
+      case 'import-folder': importViaDialog('folder'); break;
+      case 'import-backup': $('btn-import-backup').click(); break;
+      case 'paste-code': openModal('paste-modal'); break;
+      case 'send-to-phone': $('btn-devpush').click(); break;
+      case 'qr-share':
+        $('btn-devpush').click();
+        setTimeout(() => $('btn-dp-qr').click(), 60); break;
+      case 'dev-console': showDevPanel('console'); break;
+      case 'dev-storage': showDevPanel('storage'); refreshDiagnostics(); break;
+      case 'dev-perf': showDevPanel('perf'); refreshDiagnostics(); break;
+      case 'devtools': $('btn-devtools').click(); break;
+      case 'shortcuts': showDevPanel('shortcuts'); break;
+      case 'catalog': $('btn-catalog').click(); break;
+      case 'lan': $('btn-lan').click(); break;
+      case 'skill-center': openSkillCenter('', false); break;
+      case 'settings': $('btn-settings').click(); break;
+      case 'handoff-copy-instruction':
+        copyHandoffInstruction().catch(fail); break;
+      case 'handoff-export-state': exportHandoffState().catch(fail); break;
+      case 'handoff-import': openHandoff(); break;
+      default: runAction(item.action); break;
+    }
+  }
+  function bindPalette() {
+    $('btn-palette').addEventListener('click', openPalette);
+    $('btn-recent-repush').addEventListener('click', repushRecent);
+    $('btn-recent-reopen').addEventListener('click', reopenRecentProject);
+    $('btn-recent-package').addEventListener('click', packageRecent);
+    const input = $('palette-input');
+    input.addEventListener('input', () => renderPalette(true));
+    input.addEventListener('keydown', (e) => {
+      const move = (delta) => {
+        e.preventDefault();
+        setPaletteIndex(W.movePaletteSelection(palette.visible,
+          palette.index, delta));
+      };
+      if (e.key === 'ArrowDown') move(1);
+      else if (e.key === 'ArrowUp') move(-1);
+      else if (e.key === 'PageDown') move(8);
+      else if (e.key === 'PageUp') move(-8);
+      else if (e.key === 'Home') { e.preventDefault(); setPaletteIndex(W.movePaletteSelection(palette.visible, -1, 1)); }
+      else if (e.key === 'End') { e.preventDefault(); setPaletteIndex(W.movePaletteSelection(palette.visible, -1, -1)); }
+      else if (e.key === 'Enter') {
+        e.preventDefault();
+        executePaletteItem(palette.visible[palette.index]);
+      }
+    });
+    const list = $('palette-list');
+    list.addEventListener('click', (e) => {
+      const el = e.target.closest ? e.target.closest('[data-palette-idx]') : null;
+      if (el) executePaletteItem(palette.visible[Number(el.dataset.paletteIdx)]);
+    });
+    list.addEventListener('mousemove', (e) => {
+      const el = e.target.closest ? e.target.closest('[data-palette-idx]') : null;
+      if (!el) return;
+      const i = Number(el.dataset.paletteIdx);
+      if (i !== palette.index && palette.visible[i] &&
+          !palette.visible[i].disabled) setPaletteIndex(i);
+    });
+    $('palette-modal').addEventListener('click', (e) => {
+      if (e.target === $('palette-modal')) closeModal('palette-modal');
+    });
+    /* 交接弹窗 */
+    $('btn-handoff-close').addEventListener('click',
+      () => closeModal('handoff-modal'));
+    $('btn-handoff-copy').addEventListener('click', () =>
+      copyHandoffInstruction(loadedHandoff || undefined).catch(fail));
+    $('btn-handoff-export').addEventListener('click', () =>
+      exportHandoffState().catch(fail));
+    $('btn-handoff-import').addEventListener('click', () =>
+      importHandoffText($('handoff-paste').value));
+    $('btn-handoff-file').addEventListener('click', () =>
+      $('handoff-file').click());
+    $('handoff-file').addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      e.target.value = '';
+      if (!file) return;
+      if (file.size > 262144) {
+        toast(L('交接包过大', 'Handoff package too large')); return;
+      }
+      importHandoffText(await file.text());
+    });
   }
 
   /* ---------------- LAN UI ---------------- */
@@ -1368,6 +1732,7 @@
     bindLibrary();
     bindDevPanel();
     bindShortcuts();
+    bindPalette();
     $('btn-stage-empty').addEventListener('click', () => {
       if (!state.profiles.length) { importViaDialog('html'); return; }
       const recent = state.profiles.slice()
@@ -1577,17 +1942,80 @@
       renderLan();
     });
 
-    /* 拖放导入 */
+    /* 拖放导入：窗口任意位置松手。拖动中按内容分类换提示
+     * （文件数/文本/交接包），落下后未知类型预筛汇总、不逐个
+     * 报错；文本拖入只预填粘贴弹窗，导入仍经用户确认与主进程
+     * 权限门控；交接包拖入只净化展示，不自动打开任何配置。 */
     let dragDepth = 0;
-    window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; $('drop-overlay').hidden = false; });
-    window.addEventListener('dragleave', (e) => { e.preventDefault(); if (--dragDepth <= 0) { dragDepth = 0; $('drop-overlay').hidden = true; } });
-    window.addEventListener('dragover', (e) => e.preventDefault());
+    const dropOverlay = $('drop-overlay');
+    function paintDropHint(cls) {
+      let title, detail;
+      if (cls.kind === 'text') {
+        title = L('松手粘贴导入', 'Drop to paste-import');
+        detail = L('代码会填入粘贴导入框，确认后才导入；交接包 JSON 会打开交接查看',
+          'Code fills the paste box for your confirmation; handoff JSON opens the handoff review');
+      } else if (cls.kind === 'files-handoff') {
+        title = L('松手打开交接包', 'Drop to open handoff package');
+        detail = L('只查看与匹配本机配置，不自动打开',
+          'Review and match local profiles only — nothing opens automatically');
+      } else if (cls.count > 1) {
+        title = L('松手导入 ' + cls.count + ' 个文件',
+          'Drop to import ' + cls.count + ' files');
+        detail = L('HTML / ZIP / .stardock / 文件夹 / Skill / 交接包均可，逐个确认',
+          'HTML / ZIP / .stardock / folders / Skill / handoff — confirmed one by one');
+      } else {
+        title = L('松手导入', 'Drop to import');
+        detail = L('HTML / ZIP / .stardock / 文件夹均可，窗口任意位置松手',
+          'HTML / ZIP / .stardock / folders — drop anywhere in the window');
+      }
+      $('drop-title').textContent = title;
+      $('drop-detail').textContent = detail;
+      dropOverlay.classList.toggle('drop-unknown', cls.kind === 'text');
+    }
+    function hideDrop() { dragDepth = 0; dropOverlay.hidden = true; }
+    const dragClass = (e) => W.classifyDrop({
+      items: e.dataTransfer ? Array.from(e.dataTransfer.items || [])
+        .map((i) => ({ kind: i.kind, type: i.type })) : [],
+      types: e.dataTransfer ? Array.from(e.dataTransfer.types || []) : []
+    });
+    window.addEventListener('dragenter', (e) => {
+      e.preventDefault(); dragDepth++;
+      dropOverlay.hidden = false; paintDropHint(dragClass(e));
+    });
+    window.addEventListener('dragleave', (e) => {
+      e.preventDefault();
+      if (--dragDepth <= 0) hideDrop();
+    });
+    window.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+      if (dropOverlay.hidden) { dropOverlay.hidden = false; paintDropHint(dragClass(e)); }
+    });
     window.addEventListener('drop', async (e) => {
-      e.preventDefault(); dragDepth = 0; $('drop-overlay').hidden = true;
-      let skippedNoPath = 0;
-      for (const file of e.dataTransfer.files) {
+      e.preventDefault(); hideDrop();
+      const files = Array.from(e.dataTransfer.files || []);
+      if (!files.length) {
+        const text = e.dataTransfer.getData('text/plain') || '';
+        if (!text.trim()) return;
+        if (W.sanitizeHandoffPackage(text.trim())) {
+          openHandoff(); importHandoffText(text.trim()); return;
+        }
+        $('paste-code').value = text.slice(0, 512 * 1024);
+        openModal('paste-modal');
+        return;
+      }
+      let skippedNoPath = 0, skippedUnknown = 0;
+      for (const file of files) {
+        if (W.isHandoffFileName(file.name)) {
+          if (file.size > 262144) { skippedUnknown++; continue; }
+          openHandoff();
+          importHandoffText(await file.text());
+          continue;
+        }
         const filePath = api.pathForFile(file);
         if (!filePath) { skippedNoPath++; continue; }
+        const one = W.classifyDrop({ files: [{ name: file.name }] });
+        if (one.unknown > 0) { skippedUnknown++; continue; }
         try {
           if (/\.stardock-skill$/i.test(filePath.trim())) {
             const pkg = await api.invoke('skill:import-path', filePath);
@@ -1599,9 +2027,16 @@
           await refreshProfiles(); toast(t('imported') + '：' + created.name); openProfile(created.id);
         } catch (err) { fail(err); }
       }
-      if (skippedNoPath) toast(skippedNoPath + ' 个文件无法导入（没有本地路径）');
+      const skipped = [];
+      if (skippedUnknown) skipped.push(skippedUnknown + ' ' +
+        L('个不支持的文件已跳过（只支持 HTML / ZIP / .stardock / 文件夹 / Skill / 交接包）',
+          'unsupported file(s) skipped'));
+      if (skippedNoPath) skipped.push(skippedNoPath + ' ' +
+        L('个文件无法导入（没有本地路径）', 'file(s) have no local path'));
+      if (skipped.length) toast(skipped.join('；'));
     });
-    window.addEventListener('dragend', () => { dragDepth = 0; $('drop-overlay').hidden = true; });
+    window.addEventListener('dragend', hideDrop);
+    window.addEventListener('blur', hideDrop);
 
     window.addEventListener('resize', () => frameCoalescer.schedule('layout', layoutPanes, 'critical'));
 
@@ -1690,6 +2125,7 @@
       openModal('devpush-modal');
       try {
         const st = await api.invoke('devpush:state');
+        devpushCache = st; renderRecentStrip();
         if (st.projectPath) $('dp-project').textContent = st.projectPath;
         $('dp-hot').checked = !!st.hot;
         if (st.lastPhone) status(t('sendToPhone') + ' → ' + (st.lastPhone.name || st.lastPhone.host));
@@ -1700,12 +2136,12 @@
     $('btn-dp-pick').addEventListener('click', async () => {
       try {
         const r = await api.invoke('devpush:pick');
-        if (r) { $('dp-project').textContent = r.name + ' · ' + Math.round(r.size / 1024) + ' KB'; discoverPhones(); }
+        if (r) { $('dp-project').textContent = r.name + ' · ' + Math.round(r.size / 1024) + ' KB'; refreshDevpushState(); discoverPhones(); }
       } catch (e) { status(t('devPushFailed') + ': ' + e.message); }
     });
     async function sendTo(target) {
       status(t('devPushSending'));
-      try { const r = await api.invoke('devpush:send', target || {}); status(t('devPushDone') + ' · ' + r.name); toast(t('devPushDone')); }
+      try { const r = await api.invoke('devpush:send', target || {}); status(t('devPushDone') + ' · ' + r.name); toast(t('devPushDone')); refreshDevpushState(); }
       catch (e) { status(t('devPushFailed') + ': ' + e.message); }
     }
     async function discoverPhones() {
@@ -1904,6 +2340,7 @@
     bindDevPush();
     bindSkillCenter();
     applyI18n(); // 内含 renderProfiles/renderSuspended/renderLan/updateToolbar 各一遍
+    refreshDevpushState(); // 最近项目条（重推/重开/打包）
     syncStageEmpty();
     // 工作区恢复默认关（冷启动只进主界面）；用户开启才重开上次布局
     if (state.settings.restoreWorkspace === true) {

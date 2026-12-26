@@ -1435,7 +1435,9 @@ function buildAppMenu() {
     menuView: labelOf('menuView'), menuWindow: labelOf('menuWindow'),
     menuHelp: labelOf('menuHelp'),
     'import-html': labelOf('importHtml'), 'paste-code': labelOf('pasteCode'),
-    search: labelOf('scSearch'), settings: labelOf('settings'),
+    search: lang === 'en' ? 'Command palette / Search profiles'
+      : '命令面板 / 搜索配置',
+    settings: labelOf('settings'),
     'reload-pane': labelOf('reload'), 'rotate-pane': labelOf('rotate'),
     'add-pane': labelOf('addPane'), screenshot: labelOf('screenshot'),
     suspend: labelOf('suspend'), console: labelOf('console'),

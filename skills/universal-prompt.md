@@ -63,6 +63,20 @@ ZIP 根目录放 `index.html`（入口）和 `manifest.json`，示例：
 交付时告诉用户三件事：①首屏对不对；②点按/滑动顺不顺；
 ③刘海/灵动岛/底部有没有遮挡。有问题把现象发回来，你整份重发。
 
+## 便捷流程与工具间交接（handoff v1）
+
+- 用户复制你的 HTML 代码块/导入链接后切回星坞主页，有一键导入
+  提示（导入前仍确认，不静默覆盖）；主页「最近导入」可一键重开
+  最新版验收。话术里主动引导这两步。（iOS 3.21.0 / Android 1.19.0 起，旧版用
+  导入→粘贴代码兜底。）
+- 用户可能粘贴一段以 ` ```stardock-handoff ` 开头的 JSON 交接块
+  （来自星坞日志回传/交接指令，或桌面/PWA/CLI/MCP 等其他工具）：
+  先解析它确认平台/版本/配置/入口/最近导入与 `nextAction`，
+  不要重复问环境；按它直接修/继续开发；交付时附一个新的交接块
+  （`kind:"delivery"`）方便下个工具接续。交接块后若跟日志正文，
+  用日志定位问题、整份重发。交接块里不放密码/验证码/设备标识/
+  完整链接。
+
 星坞个人自用免费，商业使用须联系作者书面授权（PolyForm Noncommercial）。
 仓库：https://github.com/xiaoyuzhou21/htmlshell-ios
 安装页：https://xiaoyuzhou21.github.io/htmlshell-ios/
@@ -86,6 +100,9 @@ localStorage；联网/相机/定位给失败与降级提示；交付前自检无
 **第 3 段**：manifest.json 示例
 `{"formatVersion":1,"name":"应用名","version":"1.0.0","entry":"index.html","permissions":["storage"],"lan":{"supported":false}}`
 权限按实际声明，未声明默认拒绝；联机用 window.StarDockLAN 并做
-存在性检测。交付时让我验收首屏、点按、遮挡三件事。现在等我提需求。
+存在性检测。交付时让我验收首屏、点按、遮挡三件事。我若粘贴
+stardock-handoff 交接块（JSON）或星坞开发日志，先解析它确认
+平台/版本/配置/最近导入，不要重复问环境，直接定位修复整份重发，
+交付附新交接块。现在等我提需求。
 
 宿主能力：`window.StarDock`（capabilities/haptics/vibrate/keepAwake/device/share/openExternal，三端同形，不支持返回 false，调用前判空）。

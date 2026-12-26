@@ -520,4 +520,23 @@
     <string name="widget_description">显示星坞内容页推送的标题与文字，点按直达对应配置</string>
     <string name="widget_default_title">星坞 StarDock</string>
     <string name="widget_default_text">打开星坞，内容页推送后这里会更新</string>
+    <string name="dev_section">开发者便捷</string>
+    <string name="dev_clip_html">剪贴板里有一段 HTML 代码%1$s，一键导入到当前配置？导入前仍会确认，不会静默覆盖。</string>
+    <string name="dev_clip_url">剪贴板里有一个导入链接（%1$s），一键导入到当前配置？导入前仍会确认。</string>
+    <string name="dev_clip_title_suffix">《%1$s》</string>
+    <string name="dev_clip_import">一键导入</string>
+    <string name="dev_clip_ignore">忽略这段</string>
+    <string name="dev_recent_title">最近导入 · 一键重开</string>
+    <string name="dev_recent_item">↺ %1$s</string>
+    <string name="dev_log_copy">复制开发日志回传 AI</string>
+    <string name="dev_log_share">分享开发日志</string>
+    <string name="dev_log_copied">开发日志已复制，粘贴给 AI 就能接续定位。</string>
+    <string name="dev_handoff_copy">复制交接指令（给下个工具/AI）</string>
+    <string name="dev_handoff_copied">交接指令已复制，粘贴到任意 AI/CLI 就能接续。</string>
+    <string name="dev_source_clipboard">剪贴板</string>
+    <string name="dev_source_paste">粘贴</string>
+    <string name="dev_source_url">链接</string>
+    <string name="dev_source_file">文件</string>
+    <string name="dev_source_folder">文件夹</string>
+    <string name="dev_source_other">导入</string>
 </resources>

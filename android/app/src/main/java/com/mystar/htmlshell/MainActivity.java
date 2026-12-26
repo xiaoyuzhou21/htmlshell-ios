@@ -261,6 +261,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private boolean destroyed = false;
     private SuspendedStore suspendedStore;
     private LinearLayout guideSuspendedSection;
+    // Developer convenience: clipboard hint + recent imports +
+    // dev-log/handoff copy on Home (DevConvenience pure logic).
+    private LinearLayout guideDevSection;
+    private String devSectionSignature = "";
+    private static final String KEY_RECENT_IMPORTS = "recent_imports";
+    private static final String KEY_CLIP_IGNORED = "clip_hint_ignored";
     private String suspendedSignature = "";
     // 1.3.1 suspended-section expand/collapse: persisted, default
     // expanded, restored on cold start. The header row stays visible
@@ -1307,6 +1313,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             resumePageTimersIfPaused();
         }
         refreshPerfSignals(false);
+        // Returning from an AI/chat app after copying HTML: refresh
+        // the Home clipboard hint + recent imports (hint only; the
+        // import itself still needs the normal confirmation).
+        if (isHomeVisible()) refreshDevSection();
         // 1.6 DevPush: foreground receiver. start() re-registers
         // NSD on every resume — several OEM ROMs silently drop
         // the registration while backgrounded, and re-registering
@@ -2377,6 +2387,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         guideSuspendedSection.setOrientation(LinearLayout.VERTICAL);
         col.addView(guideSuspendedSection, matchWrap(0, 0, 0, 0));
 
+        // Developer convenience card (clipboard hint / recent
+        // imports / dev-log + handoff copy), rebuilt by
+        // refreshDevSection() whenever Home is shown or resumed.
+        guideDevSection = new LinearLayout(this);
+        guideDevSection.setOrientation(LinearLayout.VERTICAL);
+        col.addView(guideDevSection, matchWrap(0, 0, 0, 0));
+
         TextView section = text(getString(R.string.guide_section_actions),
                 13, ink2());
         section.setTypeface(Typeface.create("sans-serif-medium",
@@ -3101,6 +3118,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         updateDockButtons();
         if (show) {
             refreshSuspendedSection();
+            refreshDevSection();
             // Home uses the shell theme bars, not the page theme-color:
             // transparent bar over the guide gradient + shell contrast.
             try {
@@ -3152,6 +3170,279 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 .setInterpolator(new DecelerateInterpolator())
                 .withEndAction(() -> breatheStar(!up))
                 .start();
+    }
+
+    // ------------------------------------- developer convenience (Home)
+
+    private java.util.List<DevConvenience.RecentImport>
+            recentImports() {
+        return DevConvenience.decodeRecent(
+                prefs.getString(KEY_RECENT_IMPORTS, ""));
+    }
+
+    private void recordRecentImport(Profiles.Profile target,
+                                    String source,
+                                    Importer.Result r) {
+        try {
+            DevConvenience.RecentImport item =
+                    new DevConvenience.RecentImport();
+            item.profileId = target.id;
+            item.name = r != null && r.manifest != null
+                    && r.manifest.name != null
+                    ? r.manifest.name : displayName(target);
+            item.source = source;
+            item.atMillis = System.currentTimeMillis();
+            prefs.edit().putString(KEY_RECENT_IMPORTS,
+                    DevConvenience.encodeRecent(
+                            DevConvenience.pushRecent(
+                                    recentImports(), item)))
+                    .apply();
+            devSectionSignature = "";
+        } catch (Throwable ignored) {
+            // Convenience only: never fail an import over this.
+        }
+    }
+
+    private String devSourceLabel(String source) {
+        switch (DevConvenience.sanitizeSource(source)) {
+            case "clipboard":
+                return getString(R.string.dev_source_clipboard);
+            case "paste":
+                return getString(R.string.dev_source_paste);
+            case "url":
+            case "deeplink":
+                return getString(R.string.dev_source_url);
+            case "folder":
+                return getString(R.string.dev_source_folder);
+            case "file":
+            case "single":
+            case "external":
+            case "share":
+                return getString(R.string.dev_source_file);
+            default:
+                return getString(R.string.dev_source_other);
+        }
+    }
+
+    private String appVersionName() {
+        try {
+            return getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Standardised dev-log report (handoff block + log tail). */
+    private String devReportText() {
+        return DevConvenience.buildDevReport("Android",
+                appVersionName(), displayName(current),
+                current.entry, recentImports(), readLog());
+    }
+
+    private void copyText(String label, String text, int toastRes) {
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            }
+            Toast.makeText(this, toastRes, Toast.LENGTH_LONG).show();
+        } catch (Throwable e) {
+            log("copy failed " + e.getClass().getSimpleName());
+        }
+    }
+
+    private void shareDevReport() {
+        // Read the log off the UI thread, share on it.
+        Thread reader = new Thread(() -> {
+            String report = devReportText();
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                try {
+                    Intent send = new Intent(Intent.ACTION_SEND);
+                    send.setType("text/plain");
+                    send.putExtra(Intent.EXTRA_SUBJECT,
+                            getString(R.string.dev_log_share));
+                    send.putExtra(Intent.EXTRA_TEXT, report);
+                    startActivity(Intent.createChooser(send,
+                            getString(R.string.dev_log_share)));
+                    log("dev report shared");
+                } catch (Throwable e) {
+                    log("dev report share failed");
+                }
+            });
+        }, "stardock-dev-report");
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    private void copyDevReport() {
+        Thread reader = new Thread(() -> {
+            String report = devReportText();
+            runOnUiThread(() -> {
+                if (!destroyed) {
+                    copyText("StarDock dev log", report,
+                            R.string.dev_log_copied);
+                    log("dev report copied");
+                }
+            });
+        }, "stardock-dev-report");
+        reader.setDaemon(true);
+        reader.start();
+    }
+
+    /**
+     * Home developer card: clipboard HTML/link hint (one-tap into
+     * the normal confirmed import flow — never a silent import),
+     * recent imports one-tap reopen, dev-log copy/share back to an
+     * AI, and a copyable handoff instruction for the next tool.
+     * Rebuilt only when its inputs change (signature check), so
+     * refreshGuide() stays cheap.
+     */
+    private void refreshDevSection() {
+        if (guideDevSection == null || prefs == null) return;
+        DevConvenience.ClipHint hint =
+                new DevConvenience.ClipHint();
+        try {
+            ClipboardManager cm = (ClipboardManager)
+                    getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null && cm.hasPrimaryClip()
+                    && cm.getPrimaryClip() != null
+                    && cm.getPrimaryClip().getItemCount() > 0) {
+                CharSequence cs = cm.getPrimaryClip().getItemAt(0)
+                        .coerceToText(this);
+                if (cs != null) {
+                    hint = DevConvenience.classifyClipboard(
+                            cs.toString());
+                }
+            }
+        } catch (Throwable ignored) {
+            // Clipboard unreadable: no hint, manual entries remain.
+        }
+        boolean hintVisible = hint.kind != DevConvenience.CLIP_NONE
+                && !hint.fingerprint.equals(
+                prefs.getString(KEY_CLIP_IGNORED, ""));
+        java.util.List<DevConvenience.RecentImport> recent =
+                recentImports();
+        StringBuilder sig = new StringBuilder();
+        sig.append(hintVisible ? hint.fingerprint : "-")
+                .append('|').append(current.id);
+        for (DevConvenience.RecentImport r : recent) {
+            sig.append('|').append(r.profileId).append(':')
+                    .append(r.atMillis);
+        }
+        if (sig.toString().equals(devSectionSignature)) return;
+        devSectionSignature = sig.toString();
+        guideDevSection.removeAllViews();
+
+        TextView section = text(getString(R.string.dev_section),
+                13, ink2());
+        section.setTypeface(Typeface.create("sans-serif-medium",
+                Typeface.NORMAL));
+        section.setLetterSpacing(0.08f);
+        guideDevSection.addView(section,
+                matchWrap(dp(4), 0, 0, dp(12)));
+
+        if (hintVisible) {
+            String message = hint.kind == DevConvenience.CLIP_URL
+                    ? getString(R.string.dev_clip_url, hint.title)
+                    : getString(R.string.dev_clip_html,
+                    hint.title.isEmpty() ? ""
+                            : getString(R.string.dev_clip_title_suffix,
+                            hint.title));
+            TextView hintText = text(message, 14, ink());
+            hintText.setLineSpacing(0, 1.2f);
+            guideDevSection.addView(hintText,
+                    matchWrap(dp(4), 0, dp(4), dp(8)));
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            Button importBtn = bigButton("⎘  "
+                    + getString(R.string.dev_clip_import), true);
+            importBtn.setContentDescription(
+                    getString(R.string.dev_clip_import));
+            final int hintKind = hint.kind;
+            importBtn.setOnClickListener(v -> {
+                log("clipboard hint accepted kind=" + hintKind);
+                importFromClipboard();
+            });
+            row.addView(importBtn, gridLp(false));
+            final String fingerprint = hint.fingerprint;
+            Button ignoreBtn = bigButton(
+                    getString(R.string.dev_clip_ignore), false);
+            ignoreBtn.setContentDescription(
+                    getString(R.string.dev_clip_ignore));
+            ignoreBtn.setOnClickListener(v -> {
+                prefs.edit().putString(KEY_CLIP_IGNORED,
+                        fingerprint).apply();
+                devSectionSignature = "";
+                refreshDevSection();
+            });
+            row.addView(ignoreBtn, gridLp(true));
+            guideDevSection.addView(row, matchWrap(0, 0, 0, dp(12)));
+        }
+
+        if (!recent.isEmpty()) {
+            TextView recentTitle = text(
+                    getString(R.string.dev_recent_title), 13, ink2());
+            guideDevSection.addView(recentTitle,
+                    matchWrap(dp(4), 0, 0, dp(8)));
+            int shown = 0;
+            for (DevConvenience.RecentImport r : recent) {
+                final Profiles.Profile target =
+                        profiles.byId(r.profileId);
+                if (target == null || target.entry == null) continue;
+                String label = getString(R.string.dev_recent_item,
+                        r.name.isEmpty() ? displayName(target)
+                                : r.name)
+                        + " · " + devSourceLabel(r.source);
+                Button reopen = bigButton(label, false);
+                reopen.setContentDescription(label);
+                reopen.setOnClickListener(v -> {
+                    log("recent import reopen "
+                            + DevConvenience.sanitizeSource(r.source));
+                    if (target.id.equals(current.id)) {
+                        openSite();
+                    } else {
+                        switchProfile(target);
+                    }
+                });
+                guideDevSection.addView(reopen,
+                        matchWrap(0, 0, 0, dp(12)));
+                if (++shown >= 3) break;
+            }
+        }
+
+        LinearLayout logRow = new LinearLayout(this);
+        logRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button copyLog = bigButton("☰  "
+                + getString(R.string.dev_log_copy), false);
+        copyLog.setContentDescription(
+                getString(R.string.dev_log_copy));
+        copyLog.setOnClickListener(v -> copyDevReport());
+        logRow.addView(copyLog, gridLp(false));
+        Button shareLog = bigButton("↗  "
+                + getString(R.string.dev_log_share), false);
+        shareLog.setContentDescription(
+                getString(R.string.dev_log_share));
+        shareLog.setOnClickListener(v -> shareDevReport());
+        logRow.addView(shareLog, gridLp(true));
+        guideDevSection.addView(logRow, matchWrap(0, 0, 0, dp(12)));
+
+        Button handoff = bigButton("⇪  "
+                + getString(R.string.dev_handoff_copy), false);
+        handoff.setContentDescription(
+                getString(R.string.dev_handoff_copy));
+        handoff.setOnClickListener(v -> {
+            copyText("StarDock handoff",
+                    DevConvenience.buildHandoffInstruction(
+                            "Android", appVersionName(),
+                            displayName(current), current.entry,
+                            recentImports()),
+                    R.string.dev_handoff_copied);
+            log("handoff instruction copied");
+        });
+        guideDevSection.addView(handoff, matchWrap(0, 0, 0, dp(20)));
     }
 
     private String displayName(Profiles.Profile p) {
@@ -4088,6 +4379,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 new SheetItem("⬇", getString(R.string.import_from_file),
                         getString(R.string.import_desc_file), false,
                         this::pickImportFile),
+                new SheetItem("⎘", getString(R.string.import_clipboard),
+                        getString(R.string.clipboard_empty), false,
+                        this::importFromClipboard),
                 new SheetItem("✎", getString(R.string.import_from_paste),
                         getString(R.string.import_desc_paste), false,
                         this::showPasteDialog),
@@ -5687,6 +5981,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     }
                     target.updatedAt = System.currentTimeMillis();
                     profiles.save();
+                    recordRecentImport(target, source, r);
                     if (intoOther) {
                         // New profile: its files are already in
                         // its own directory; switching restarts
@@ -8861,8 +9156,15 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         col.addView(tv, matchWrap(0, 0, 0, 0));
         ScrollView scroll = new ScrollView(this);
         scroll.addView(col);
+        // One-tap copy/share back to an AI: the standardised
+        // handoff report (machine-readable block + log tail),
+        // not just the raw log text on screen.
         builder().setView(scroll)
-                .setPositiveButton(R.string.ok, null)
+                .setPositiveButton(R.string.dev_log_copy,
+                        (d, i) -> copyDevReport())
+                .setNeutralButton(R.string.dev_log_share,
+                        (d, i) -> shareDevReport())
+                .setNegativeButton(R.string.ok, null)
                 .show();
     }
 

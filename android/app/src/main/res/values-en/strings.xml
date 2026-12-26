@@ -520,4 +520,23 @@
     <string name="widget_description">Shows the title and text pushed by StarDock content pages; tap to open that profile</string>
     <string name="widget_default_title">StarDock</string>
     <string name="widget_default_text">Open StarDock; this updates when a content page pushes</string>
+    <string name="dev_section">Developer shortcuts</string>
+    <string name="dev_clip_html">HTML code on the clipboard%1$s — import it into the current profile in one tap? You will still confirm first; nothing is overwritten silently.</string>
+    <string name="dev_clip_url">An import link on the clipboard (%1$s) — import it into the current profile in one tap? You will still confirm first.</string>
+    <string name="dev_clip_title_suffix"> \"%1$s\"</string>
+    <string name="dev_clip_import">Import now</string>
+    <string name="dev_clip_ignore">Ignore this</string>
+    <string name="dev_recent_title">Recent imports · reopen in one tap</string>
+    <string name="dev_recent_item">↺ %1$s</string>
+    <string name="dev_log_copy">Copy dev log for AI</string>
+    <string name="dev_log_share">Share dev log</string>
+    <string name="dev_log_copied">Dev log copied — paste it to an AI to continue debugging.</string>
+    <string name="dev_handoff_copy">Copy handoff instruction (for the next tool/AI)</string>
+    <string name="dev_handoff_copied">Handoff instruction copied — paste it into any AI/CLI to continue.</string>
+    <string name="dev_source_clipboard">clipboard</string>
+    <string name="dev_source_paste">paste</string>
+    <string name="dev_source_url">link</string>
+    <string name="dev_source_file">file</string>
+    <string name="dev_source_folder">folder</string>
+    <string name="dev_source_other">import</string>
 </resources>

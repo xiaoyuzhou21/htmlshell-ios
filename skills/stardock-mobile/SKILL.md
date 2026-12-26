@@ -63,6 +63,62 @@ description: Help users on their phone quickly write, debug and package HTML for
    （版本号递增，provenance 的 `parentSha256` 可指向上一版哈希），
    不要让用户自己改代码；重新导入会覆盖该配置，数据隔离在配置内。
 
+## 手机开发一条龙（便捷入口，AI 主动引导用户用）
+
+> 状态：下列入口自 iOS 3.21.0 / Android 1.19.0 起提供；用户若
+> 还在旧版，用「极简流程」的分享/粘贴导入兜底，并提示更新。
+
+1. **复制即导入**：AI 发完整 HTML 代码块（或导入链接）→ 用户复制 →
+   切回星坞主页。Android 主页「开发者便捷」卡自动识别剪贴板
+   HTML/链接并显示标题，一键导入（可忽略这段，忽略后同内容不再提示）；
+   iOS 在「别处复制后回到星坞主页」时弹一键导入提示（判定不读
+   剪贴板内容，点导入后才读；冷启动只对疑似导入链接提示）。
+   两端导入前都走原确认流（覆盖确认/未声明权限说明/.stardock
+   权限清单），绝不静默覆盖——AI 话术要说清这一点。
+2. **最近导入一键重开**：主页「开发者便捷」列最近导入（名称+来源），
+   点按直接重开对应配置，不用去多开列表翻。改版重导同一配置会自动
+   顶到最前。验收时让用户从这里重开最新版，避免开错旧配置。
+3. **日志一键回传**：出问题时让用户点主页「复制开发日志回传 AI」
+   或设置→操作日志「复制回传AI/分享日志」，把整段粘贴回来。
+   回传是标准格式（见下节交接协议）：机器可读交接块 + 环境 +
+   最近导入 + 日志尾。AI 收到后直接定位、整包重发，不要再问
+   机型/版本/导入方式——交接块里都有。
+4. **交接指令一键复制**：主页「复制交接指令」生成带交接块的
+   接续指令，粘贴到任意聊天 AI / CLI / MCP 客户端即可换工具
+   继续同一件事，用户只需补一句需求。
+
+## 工具间交接协议（handoff v1，CLI↔MCP↔桌面↔手机↔PWA）
+
+所有工具/agent 之间无缝衔接靠同一个交接块：一段
+` ```stardock-handoff ` 围栏里放一个 JSON 对象。手机端日志回传
+与交接指令、桌面/PWA 的日志导出、CLI/MCP 的任务输出都用它；
+任何一端收到先解析它，再动手。
+
+```stardock-handoff
+{"format":"stardock-handoff","version":1,"kind":"dev-log","platform":"Android","appVersion":"1.19.0","profile":"默认","entry":"index.html","recentImports":[{"name":"我的应用","source":"clipboard","at":1766800000000}],"nextAction":"fix-and-redeliver","deliver":"stardock-package"}
+```
+
+- 字段：`format` 固定 `stardock-handoff`；`version` 协议版本（当前 1，
+  不认识的高版本也要尽力读已知字段）；`kind` = `dev-log`（日志回传）
+  / `handoff`（交接指令）/ `delivery`（交付回执）；`platform` =
+  `iOS`/`Android`/`desktop`/`pwa`/`cli`/`mcp`；`appVersion` 星坞版本；
+  `profile` 配置显示名；`entry` 入口文件；`recentImports` 最近导入
+  （名称+来源+时间戳，最多 3 条，来源只写类别不写完整链接）；
+  `nextAction` 期望下一步（如 `fix-and-redeliver`/`continue-dev`）；
+  `deliver` 期望交付形态（`stardock-package`/`html`）。
+- **接续规则**：收到交接块的 agent 不重复问环境；按 `nextAction`
+  直接做；交付时附**新的**交接块（`kind:"delivery"`，更新
+  platform/appVersion/recentImports），下一个工具凭它继续。
+- **安全红线**：交接块里绝不放密码/验证码/签名材料/设备标识/
+  完整下载链接/用户隐私；日志正文放在交接块之后（手机端已截尾
+  并脱敏），不要塞进 JSON。
+- **各端角色**：手机（iOS/Android）产生 `dev-log`/`handoff` 并消费
+  `delivery` 验收；桌面/PWA 同形产生与消费；CLI（`tools/stardock-cli`、
+  `tools/pack-stardock`）打包校验后输出 `delivery` 交接块；MCP
+  （`tools/stardock-mcp`）把交接块作为工具结果的一部分返回，
+  上层 agent 原样透传给下一端。用户手动搬运时只需整段复制粘贴，
+  不需要理解 JSON。
+
 ## 写 HTML 的手机规范
 
 - 必带 `<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">` 与 `<meta charset="utf-8">`，中文标题写进 `<title>`。
@@ -202,8 +258,11 @@ description: Help users on their phone quickly write, debug and package HTML for
 
 - 不索要签名证书、p12、keystore、账号密码或验证码；不指导绕过
   权限确认、签名或系统保护。
-- 未落地功能（`stardock://` 深链、星坞内扫码、官方快捷指令动作、
-  iOS 手动 IP）必须标注，不得编造已支持。
+- 未落地功能（星坞内扫码、官方快捷指令动作、iOS 手动 IP）必须
+  标注，不得编造已支持。`stardock://` 深链已落地（导入/加入前
+  弹确认）。开发者便捷入口（剪贴板一键导入提示/最近导入重开/
+  日志回传/交接指令）自 iOS 3.21.0 / Android 1.19.0 起提供，
+  旧版按上文标注并给兜底流程。
 - 联机为试验性 LAN v2 加密分级：只在可信家庭 Wi-Fi 用，配对码不要发给
   不在场的人，不传敏感数据。
 - 商业使用引导联系作者书面授权（仓库 Issue 模板），不公开私人联系方式。
@@ -232,9 +291,18 @@ share/open-with, in-app import, URL, clipboard or paste-code. LAN multiplayer is
 mDNS `_stardock._tcp` discovery + 4-digit pairing code, manual
 `IP:port` fallback on Android/desktop, LAN v2 tiered encryption — trusted Wi-Fi only,
 via `window.StarDockLAN`. Not yet shipped, never promise them:
-`stardock://` deep links, in-app QR scanning, official Shortcuts actions,
-manual IP on iOS — use the share/URL/QR-to-download workarounds in
-`docs/quick-import.en.md` instead. Personal use free; commercial use
-requires the author's written authorization.
+in-app QR scanning, official Shortcuts actions, manual IP on iOS —
+use the share/URL/QR-to-download workarounds in
+`docs/quick-import.en.md` instead (`stardock://` deep links have
+shipped, always confirm-first). Developer shortcuts (clipboard
+one-tap import hint, recent-import reopen, dev-log copy/share back
+to AI, copyable handoff instruction) are implemented for the next
+release. Cross-tool handoff uses the standard `stardock-handoff`
+v1 block (one JSON object in a fenced block: kind/platform/
+appVersion/profile/entry/recentImports/nextAction/deliver) shared
+by phone, desktop, PWA, CLI and MCP — parse it first, never
+re-ask the environment, attach a fresh block on delivery, and
+never put secrets, device ids or full URLs in it. Personal use
+free; commercial use requires the author's written authorization.
 
 Host capability API: `window.StarDock` (capabilities/haptics/vibrate/keepAwake/device/share/openExternal; same shape on iOS/Android/desktop, unsupported returns false — always feature-detect).

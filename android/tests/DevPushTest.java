@@ -166,15 +166,17 @@ public class DevPushTest {
 
         // ---- NSD TXT attributes (protocol)
         String[][] txt = DevPush.txtAttributes("小明的手机");
-        check(txt.length == 5
+        check(txt.length == 6
                 && "name".equals(txt[0][0]) && "小明的手机".equals(txt[0][1])
                 && "platform".equals(txt[1][0])
                 && "android".equals(txt[1][1])
                 && "app".equals(txt[2][0]) && "StarDock".equals(txt[2][1])
                 && "v".equals(txt[3][0]) && "1".equals(txt[3][1])
                 && "resume".equals(txt[4][0])
-                && "1".equals(txt[4][1]),
-                "TXT attributes name/platform/app/v/resume");
+                && "1".equals(txt[4][1])
+                && "pairAuth".equals(txt[5][0])
+                && "2".equals(txt[5][1]),
+                "TXT attributes name/platform/app/v/resume/pairAuth");
 
         // ---- body intake + sha256
         byte[] body = "hello stardock".getBytes(StandardCharsets.UTF_8);

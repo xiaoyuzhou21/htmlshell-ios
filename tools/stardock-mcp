@@ -5,9 +5,14 @@
 """stardock-mcp — 星坞 MCP server 雏形（stdio / JSON-RPC 2.0，零依赖）。
 
 让支持 MCP 的 AI 客户端（桌面编程助手等）直接调用星坞闭环能力：
+模板起项目（scaffold，可一键直达 dev 全链）、一键开发（dev：
+check→pack→share，可选 preview，含步数/耗时统计）、统一交接
+（handoff：stardock.handoff/1 状态 + CLI↔MCP 能力互发现）、
 项目摘要、推断权限、生成 manifest、自动检查、打包、两版差异、
 完整性验证、分享链接、局域网扫码预览（含取消）、反馈包。
 另暴露只读 Resources（工作流/权限/安全规范摘要）与 Prompts 模板。
+scaffold/dev/handoff 输出内嵌 handoff.nextActions（CLI 命令与 MCP
+工具+参数双写），任一 agent/工具读交接即可无缝接手下一步。
 星坞不内置 AI：本 server 只暴露本地工具，不调用任何模型、不上传数据。
 
 安全边界（见 docs/mcp.md）:
@@ -126,6 +131,68 @@ def _prune_previews():
 
 
 TOOLS = [
+    {
+        "name": "stardock_scaffold",
+        "description": "模板快速起项目：blank 空白页 / game 小游戏 / "
+                       "tool 本地工具 / lan 局域网联机，全部零外部资源、"
+                       "开箱 check 通过。dev=true 时建完立即一键全链 "
+                       "check→pack→share（agent 一条调用从零到包）。"
+                       "目录非空默认拒绝，force=true 只覆盖模板同名文件。"
+                       "返回内嵌 handoff 交接（下一步动作双写 CLI/MCP）。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string",
+                     "description": "目标目录（允许根目录内，不存在或为空）"},
+            "template": {"type": "string",
+                         "enum": ["blank", "game", "tool", "lan"]},
+            "name": {"type": "string"}, "author": {"type": "string"},
+            "force": {"type": "boolean"},
+            "dev": {"type": "boolean",
+                    "description": "建完立即 dev 全链打包+分享链接"},
+            "out": {"type": "string",
+                    "description": "dev=true 时的 .stardock 输出路径"},
+            "share": {"type": "boolean",
+                      "description": "dev=true 时是否生成分享链接（默认 true）"},
+            "handoffFile": {"type": "string",
+                            "description": "交接状态 JSON 落盘路径（.json）"}}},
+        "annotations": {"readOnlyHint": False},
+    },
+    {
+        "name": "stardock_dev",
+        "description": "一键开发全链：check→pack→share（share=false 跳过），"
+                       "可选 preview 扫码预览。返回每步耗时/总耗时/步数统计"
+                       "与 handoff 交接（nextActions 双写 CLI/MCP）。"
+                       "有 error 停在 check 并返回修复清单。"
+                       "preview=true 会开局域网端口，须 confirmLanExposure=true，"
+                       "返回 previewId 可 stardock_preview_stop 取消。",
+        "inputSchema": {"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "out": {"type": "string"},
+            "name": {"type": "string"}, "author": {"type": "string"},
+            "url": {"type": "string"},
+            "share": {"type": "boolean"},
+            "preview": {"type": "boolean"},
+            "confirmLanExposure": {"type": "boolean"},
+            "ttlSeconds": {"type": "integer", "minimum": 30,
+                           "maximum": 1800},
+            "forkOf": {"type": "string"},
+            "handoffFile": {"type": "string",
+                            "description": "交接状态 JSON 落盘路径（.json）"}}},
+        "annotations": {"readOnlyHint": False, "openWorldHint": True},
+    },
+    {
+        "name": "stardock_handoff",
+        "description": "统一交接与能力互发现：discover=true 返回 CLI↔MCP "
+                       "能力地图（同一能力两端调用方式）；path 给交接 .json "
+                       "则读校验并返回状态+下一步；path 给项目/.stardock 包 "
+                       "则生成交接（不重打包）。writeTo 把交接落盘为状态文件，"
+                       "供其他 agent/桌面/手机/PWA 接手。",
+        "inputSchema": {"type": "object", "properties": {
+            "path": {"type": "string",
+                     "description": "交接 .json 或项目/包路径（允许根目录内）"},
+            "discover": {"type": "boolean"},
+            "writeTo": {"type": "string",
+                        "description": "交接落盘路径（.json，允许根目录内）"}}},
+        "annotations": {"readOnlyHint": False},
+    },
     {
         "name": "stardock_infer_permissions",
         "description": "扫描 HTML/文件夹/ZIP/.stardock，推断用到的星坞权限"
@@ -388,14 +455,18 @@ RESOURCES = {
         "name": "星坞 AI 创作闭环工作流",
         "description": "inspect→check→pack→preview→share 标准流程",
         "mimeType": "text/plain",
-        "text": "1) stardock_inspect 摸清项目结构与权限；"
+        "text": "0) 新项目 stardock_scaffold 模板起步（dev=true 一键全链），"
+                "已有项目先 stardock_handoff 读交接/能力地图；"
+                "1) stardock_inspect 摸清项目结构与权限；"
                 "2) stardock_check 修复全部 error（findings[].code/file/line "
                 "即修复清单）；3) stardock_pack 打包（author/id 不编造，"
                 "须用户显式给）；4) stardock_preview 扫码真机验收"
                 "（须用户确认局域网暴露）；5) 改版后 stardock_diff 确认"
                 "差异与版本号递增，stardock_verify 验完整性；"
-                "6) stardock_share_link 分享。真机反馈用 stardock_feedback "
-                "整包回传修复。星坞不内置 AI。",
+                "6) stardock_share_link 分享。日常迭代用 stardock_dev "
+                "一键 check→pack→share（步数/耗时+handoff 交接），"
+                "CLI 侧 watch 改文件自动重打包。真机反馈用 "
+                "stardock_feedback 整包回传修复。星坞不内置 AI。",
     },
     "stardock://spec/permissions": {
         "name": "星坞权限模型摘要",
@@ -467,6 +538,96 @@ def get_prompt(name, args):
 
 
 def call_tool(name, args):
+    if name == "stardock_scaffold":
+        if os.path.islink(args["path"]):
+            raise ValueError("目标目录是符号链接，已拒绝跟随写入")
+        path = guard_path(args["path"], must_exist=False)
+        if path in ROOTS:
+            raise ValueError("目标目录不能是允许根目录本身，"
+                             "请在其下新建项目目录")
+        if os.path.lexists(path) and not os.path.isdir(path):
+            raise ValueError(f"目标路径已存在且不是目录: {args['path']}")
+        result = cli.scaffold_project(
+            path, template=args.get("template") or "blank",
+            name=args.get("name"), author=args.get("author"),
+            force=bool(args.get("force")), producer="mcp")
+        if args.get("dev"):
+            out = guard_output(args["out"], (".stardock",)) \
+                if args.get("out") else default_output(path, ".stardock")
+            dev = cli.run_dev(
+                path, out=out, name=args.get("name"),
+                author=args.get("author"),
+                do_share=args.get("share") is not False, producer="mcp")
+            result = {"scaffold": result, "dev": dev, "ok": dev["ok"],
+                      "handoff": dev["handoff"]}
+        if args.get("handoffFile"):
+            result["handoffFile"] = cli.write_handoff_file(
+                guard_output(args["handoffFile"], (".json",)),
+                result["handoff"])
+        return result
+    if name == "stardock_dev":
+        path = guard_path(args["path"])
+        out = guard_output(args["out"], (".stardock",)) if args.get("out") \
+            else default_output(path, ".stardock")
+        fork_of = guard_path(args["forkOf"]) if args.get("forkOf") else None
+        do_preview = bool(args.get("preview"))
+        if do_preview:
+            # 与 stardock_preview 同边界：显式确认 + 并发封顶，先验后跑，
+            # 不让打包白跑一趟才发现端口开不了
+            if args.get("confirmLanExposure") is not True:
+                raise ValueError(
+                    "preview 会在局域网明文暴露一次性下载端口"
+                    "（可信 Wi-Fi 专用），须显式传 confirmLanExposure=true")
+            _prune_previews()
+            if len(_previews) >= MAX_PREVIEWS:
+                raise ValueError(
+                    f"并发预览已达上限 {MAX_PREVIEWS} 个，先 "
+                    "stardock_preview_stop 取消旧的，或等过期/下载完成")
+
+        def register_preview(server, pkg_name):
+            preview_id = secrets.token_hex(6)
+            _previews[preview_id] = server
+            return {"previewId": preview_id, "name": pkg_name,
+                    "deepLink": server.qr_text,
+                    "qrTerminal": cli.qr_terminal(server.qr_text,
+                                                  color=False),
+                    "expiresAt": int(server.expires_at),
+                    "expiresInSec": server.ttl,
+                    "warning": "局域网明文传输，仅可信 Wi-Fi；链接一次性，"
+                               "下载或过期即失效；手机扫码后仍须在星坞内"
+                               "确认导入"}
+
+        result = cli.run_dev(
+            path, out=out, name=args.get("name"),
+            author=args.get("author"), share_url=args.get("url"),
+            do_share=args.get("share") is not False,
+            do_preview=do_preview,
+            preview_ttl=args.get("ttlSeconds") or 600,
+            fork_of=fork_of, preview_wait=False,
+            on_preview_started=register_preview, producer="mcp")
+        if args.get("handoffFile"):
+            result["handoffFile"] = cli.write_handoff_file(
+                guard_output(args["handoffFile"], (".json",)),
+                result["handoff"])
+        return result
+    if name == "stardock_handoff":
+        if args.get("discover"):
+            if args.get("writeTo"):
+                raise ValueError("discover 能力地图不落盘；"
+                                 "writeTo 用于交接状态文件")
+            return cli.capability_map()
+        if not args.get("path"):
+            raise ValueError("传 discover=true 看能力地图，或 path 给"
+                             "交接 .json / 项目 / .stardock 包")
+        path = guard_path(args["path"])
+        if path.lower().endswith(".json"):
+            result = cli.read_handoff_file(path)
+        else:
+            result = cli.handoff_from_source(path, producer="mcp")
+        if args.get("writeTo"):
+            result["handoffFile"] = cli.write_handoff_file(
+                guard_output(args["writeTo"], (".json",)), result)
+        return result
     if name == "stardock_infer_permissions":
         proj = cli.load_project(guard_path(args["path"]))
         return {"source": args["path"], "kind": proj.kind,
@@ -636,11 +797,15 @@ def handle(msg):
                 "resources": {"subscribe": False, "listChanged": False},
                 "prompts": {"listChanged": False}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            "instructions": "星坞 AI 创作闭环：先 stardock_inspect 摸清现状，"
-                            "stardock_check 修复 error，再 stardock_pack 打包，"
+            "instructions": "星坞 AI 创作闭环：新项目 stardock_scaffold"
+                            "（dev=true 一键全链）；已有项目 stardock_handoff "
+                            "读交接或 discover 能力地图，stardock_inspect "
+                            "摸清现状，stardock_dev 一键 check→pack→share"
+                            "（或分步 check 修复 error 再 pack），"
                             "stardock_preview 扫码真机验收（可 preview_stop 取消），"
                             "改版用 stardock_diff/verify 复核，"
-                            "stardock_share_link 分享。规范摘要见 "
+                            "stardock_share_link 分享。scaffold/dev 输出内嵌 "
+                            "handoff.nextActions 可直接接力。规范摘要见 "
                             "stardock://spec/workflow。星坞不内置 AI。",
         }}
     if method == "ping":
