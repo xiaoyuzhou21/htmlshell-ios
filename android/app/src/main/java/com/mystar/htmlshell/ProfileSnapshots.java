@@ -4,6 +4,7 @@
  */
 package com.mystar.htmlshell;
 
+import java.io.BufferedOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -267,8 +268,12 @@ final class ProfileSnapshots {
           .append(manifestJson == null || manifestJson.isEmpty()
                   ? "null" : manifestJson)
           .append("\n}\n");
+        // Buffered: ZipOutputStream emits small deflate chunks;
+        // writing them straight to FileOutputStream is a syscall
+        // per chunk. 128KiB matches the iOS/desktop writers.
         try (ZipOutputStream zip = new ZipOutputStream(
-                new FileOutputStream(outFile))) {
+                new BufferedOutputStream(
+                        new FileOutputStream(outFile), 128 * 1024))) {
             zip.putNextEntry(new ZipEntry("profile.json"));
             zip.write(sb.toString().getBytes(StandardCharsets.UTF_8));
             zip.closeEntry();
@@ -288,7 +293,13 @@ final class ProfileSnapshots {
                 zipTree(zip, kid, path);
             } else if (kid.isFile()) {
                 zip.putNextEntry(new ZipEntry(path));
-                Files.copy(kid.toPath(), zip);
+                // 128KiB copy buffer (Files.copy uses 8KiB, feeding
+                // the deflater in small slices).
+                try (InputStream in = new FileInputStream(kid)) {
+                    byte[] buf = new byte[128 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) zip.write(buf, 0, n);
+                }
                 zip.closeEntry();
             }
         }
@@ -315,7 +326,8 @@ final class ProfileSnapshots {
         File www = new File(profileDir, "www");
         if (!www.isDirectory()) throw new IOException("站点目录不存在");
         try (ZipOutputStream zip = new ZipOutputStream(
-                new FileOutputStream(outFile))) {
+                new BufferedOutputStream(
+                        new FileOutputStream(outFile), 128 * 1024))) {
             putEntry(zip, "backup.json", manifestJson);
             putEntry(zip, "data/storage.json",
                     storageJson == null ? "{}" : storageJson);

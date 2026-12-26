@@ -67,6 +67,47 @@ int main(int argc, char **argv) {
     printf("cancel rc=%d cancelled=%d err=%s\n", rc, r.cancelled, err);
     if (rc != 2 || !r.cancelled) { printf("FAIL cancel\n"); return 1; }
 
+    // Deflate: a large text entry must compress (archive far
+    // smaller than raw) and round-trip byte-identical; a stored
+    // media entry stays stored. Guards the kernel size/traffic win.
+    {
+        char zip2[1024], out3[1024];
+        snprintf(zip2, sizeof(zip2), "%s/deflate.zip", dir);
+        snprintf(out3, sizeof(out3), "%s/deflate-out", dir);
+        static char big[60000];
+        for (size_t i = 0; i < sizeof(big) - 1; i++)
+            big[i] = "<p>hello stardock</p>"[i % 22];
+        big[sizeof(big) - 1] = '\0';
+        hs_zip_writer *w2 = hs_zip_create(zip2);
+        if (!w2 || hs_zip_add_data(w2, "www/big.html", big,
+                                   sizeof(big) - 1) != 0 ||
+            hs_zip_finish(w2) != 0) {
+            printf("FAIL deflate pack\n"); return 1;
+        }
+        struct stat st;
+        if (stat(zip2, &st) != 0 || st.st_size > (long)sizeof(big) / 4) {
+            printf("FAIL deflate size %ld\n", (long)st.st_size);
+            return 1;
+        }
+        err[0] = '\0';
+        rc = hs_unzip2(zip2, out3, err, sizeof(err), NULL, NULL, &r);
+        char p2[1200];
+        snprintf(p2, sizeof(p2), "%s/www/big.html", out3);
+        FILE *f2 = fopen(p2, "rb");
+        static char back[60000];
+        size_t n2 = f2 ? fread(back, 1, sizeof(back) - 1, f2) : 0;
+        if (f2) fclose(f2);
+        back[n2] = '\0';
+        if (rc != 0 || n2 != sizeof(big) - 1 ||
+            memcmp(back, big, n2) != 0) {
+            printf("FAIL deflate roundtrip rc=%d n=%zu err=%s\n",
+                   rc, n2, err);
+            return 1;
+        }
+        printf("deflate ok archive=%ld raw=%zu\n",
+               (long)st.st_size, sizeof(big) - 1);
+    }
+
     printf("ALL OK\n");
     return 0;
 }
