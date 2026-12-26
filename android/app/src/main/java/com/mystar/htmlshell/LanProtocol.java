@@ -778,6 +778,27 @@ final class LanProtocol {
         TEMPLATES.put("party", new long[]{16, 90_000, 0});
     }
 
+    /**
+     * Approve-path seat collision (lan-protocol §12.8): a
+     * nearby-approve hello whose id is already an online member
+     * (activated, or mid-admission pending its enc-ack) is
+     * refused with wire code id_in_use — it must neither prompt
+     * the host nor evict the live member. Away (resume-held)
+     * seats do not count: they are not online, and reclaiming
+     * one still needs the resume token / proven identity on
+     * the resume path, which never reaches this check.
+     * Mirrors desktop _handleHello/approveJoin and iOS HSLAN.
+     */
+    static boolean approveIdInUse(
+            java.util.Collection<String> onlineIds,
+            java.util.Collection<String> pendingAckIds,
+            String peerId) {
+        if (peerId == null || peerId.isEmpty()) return false;
+        return (onlineIds != null && onlineIds.contains(peerId))
+                || (pendingAckIds != null
+                        && pendingAckIds.contains(peerId));
+    }
+
     static String normalizeRole(String role) {
         if (role != null) {
             for (String r : ROLES) if (r.equals(role)) return r;

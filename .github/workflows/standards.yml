@@ -1,0 +1,90 @@
+# 标准生态一致性门禁：格式/API、Skill/MCP、LAN 互通、分享链路。
+# 任一漂移（规范↔代码↔向量不一致）直接失败，防标准定版后悄悄走样。
+name: Standards conformance
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/check-skill-mcp.py'
+      - 'tools/test-skill-mcp.py'
+      - 'tools/check-stardock-conformance.py'
+      - 'tools/test-stardock-conformance.py'
+      - 'tools/lan-conformance.js'
+      - 'tools/test-lan-conformance.js'
+      - 'tools/stardock-mcp'
+      - 'tools/stardock-cli'
+      - 'tools/stardock_pkg.py'
+      - 'tools/pack-stardock'
+      - 'docs/**'
+      - 'api/**'
+      - 'skills/**'
+      - 'examples/**'
+      - 'desktop/lan.js'
+      - 'ios/HSLAN.m'
+      - 'android/app/src/main/java/com/mystar/htmlshell/LanProtocol.java'
+      - 'android/app/src/main/java/com/mystar/htmlshell/LanManager.java'
+      - 'android/tests/LanProtocolTest.java'
+      - '.github/workflows/standards.yml'
+  pull_request:
+    paths:
+      - 'tools/check-skill-mcp.py'
+      - 'tools/test-skill-mcp.py'
+      - 'tools/check-stardock-conformance.py'
+      - 'tools/test-stardock-conformance.py'
+      - 'tools/lan-conformance.js'
+      - 'tools/test-lan-conformance.js'
+      - 'tools/stardock-mcp'
+      - 'tools/stardock-cli'
+      - 'tools/stardock_pkg.py'
+      - 'tools/pack-stardock'
+      - 'docs/**'
+      - 'api/**'
+      - 'skills/**'
+      - 'examples/**'
+      - 'desktop/lan.js'
+      - 'ios/HSLAN.m'
+      - 'android/app/src/main/java/com/mystar/htmlshell/LanProtocol.java'
+      - 'android/app/src/main/java/com/mystar/htmlshell/LanManager.java'
+      - 'android/tests/LanProtocolTest.java'
+      - '.github/workflows/standards.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  standards:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Skill/MCP standard consistency
+        run: |
+          python3 tools/check-skill-mcp.py
+          python3 tools/test-skill-mcp.py
+      - name: .stardock format / StarDock API conformance
+        run: |
+          python3 tools/check-stardock-conformance.py vectors
+          python3 tools/check-stardock-conformance.py api
+          python3 tools/test-stardock-conformance.py
+      - name: LAN protocol conformance
+        run: |
+          node tools/lan-conformance.js
+          node tools/test-lan-conformance.js
+      - name: Android LAN protocol unit tests (desktop JVM)
+        run: |
+          mkdir -p "$RUNNER_TEMP/lan-test"
+          javac -encoding UTF-8 -d "$RUNNER_TEMP/lan-test" \
+            android/app/src/main/java/com/mystar/htmlshell/LanProtocol.java \
+            android/tests/LanProtocolTest.java
+          java -cp "$RUNNER_TEMP/lan-test" \
+            com.mystar.htmlshell.LanProtocolTest
+      - name: Share link self-test
+        run: node docs/share/share-selftest.mjs

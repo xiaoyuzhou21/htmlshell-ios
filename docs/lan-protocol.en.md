@@ -555,7 +555,6 @@ testing pending". Passing the static check is not device interop.
 | Difference | Impact | Ruling |
 |---|---|---|
 | Android/iOS do not advertise `clock` | none (optional) | §0; `ping ts` echo duty unchanged |
-| Android has no `id_in_use` wire code yet | approve colliding with an online id returns a to-be-aligned code on Android | code finalized in §8; tool warns until aligned |
 | Conflicting chunk duplicates: desktop ignores, Android drops the assembly | never triggered by a conforming sender | both conform (§12.5) |
 | Block IP ban only on desktop | bypass-resistance difference | MAY (§2), 10 min recommended |
 | Spectator-delay local caps differ per platform | template delays >30s may be clamped | templates SHOULD declare ≤30s (§12.8) |

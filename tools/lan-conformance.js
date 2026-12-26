@@ -242,8 +242,6 @@ const KNOWN_WARNS = {
     'Android/iOS 未宣告 clock cap（可选宣告，ping ts 回显仍必须，§0）',
   'static.ios.caps.clock':
     'Android/iOS 未宣告 clock cap（可选宣告，ping ts 回显仍必须，§0）',
-  'static.android.wire.id_in_use':
-    'Android 未见 id_in_use 字面量（桌面/iOS 已实现）；规范码已定版，待 Android 对齐',
 };
 for (const p of PLATFORMS) {
   const src = sources[p.name];

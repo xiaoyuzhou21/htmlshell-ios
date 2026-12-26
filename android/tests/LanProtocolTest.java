@@ -750,6 +750,27 @@ public class LanProtocolTest {
         check("player".equals(LanProtocol.grantedJoinRole(
                 "hacker", true)), "unknown role still player");
 
+        // approve id_in_use (§12.8): online or mid-admission id
+        // refused; away seats / other ids / empty id do not trip.
+        java.util.List<String> online =
+                java.util.Arrays.asList("u1", "u2");
+        java.util.List<String> pendingAck =
+                java.util.Arrays.asList("u3");
+        check(LanProtocol.approveIdInUse(online, pendingAck, "u1"),
+                "approve id_in_use: online member id refused");
+        check(LanProtocol.approveIdInUse(online, pendingAck, "u3"),
+                "approve id_in_use: pending-ack id refused");
+        check(!LanProtocol.approveIdInUse(online, pendingAck, "u9"),
+                "approve id_in_use: fresh id admitted to prompt");
+        check(!LanProtocol.approveIdInUse(
+                java.util.Collections.<String>emptyList(),
+                java.util.Collections.<String>emptyList(), "u1"),
+                "approve id_in_use: away-only seat not online");
+        check(!LanProtocol.approveIdInUse(online, pendingAck, ""),
+                "approve id_in_use: empty id never collides");
+        check(!LanProtocol.approveIdInUse(null, null, "u1"),
+                "approve id_in_use: null rosters safe");
+
         check(LanProtocol.replayFromSeq(false, 0, 0) == -1,
                 "fresh join lastSeq=0 gets no replay");
         check(LanProtocol.replayFromSeq(false, 5, 9) == -1,

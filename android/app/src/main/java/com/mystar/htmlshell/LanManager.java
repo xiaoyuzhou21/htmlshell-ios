@@ -1206,6 +1206,15 @@ final class LanManager {
                         reject(conn, "approve_disabled");
                         return;
                     }
+                    // Online seat with the same id: refuse
+                    // id_in_use before trusted auto-admit or
+                    // prompting the host (§12.8; desktop/iOS
+                    // parity). The live member is never evicted
+                    // by an approve-path claim.
+                    if (approveIdInUse(peerId)) {
+                        reject(conn, "id_in_use");
+                        return;
+                    }
                     if (proofBound && trustedDevices.contains(
                             pubFingerprint)) {
                         // Auto-admit only a proven identity;
@@ -1268,6 +1277,13 @@ final class LanManager {
                         }
                         if (!pend.approved) {
                             reject(conn, "approval_denied");
+                            return;
+                        }
+                        // The id may have come online while
+                        // the prompt was open (desktop
+                        // approveJoin re-checks the same way).
+                        if (approveIdInUse(peerId)) {
+                            reject(conn, "id_in_use");
                             return;
                         }
                         conn.trust = "approve";
@@ -1620,6 +1636,23 @@ final class LanManager {
             // Spectator delay covers replay too: reconnecting
             // must not become a live-feed bypass.
             deliver(conn, json);
+        }
+    }
+
+    /** True when an approve-path join claims an id that is
+     *  already online (host itself, an activated member, or a
+     *  member mid-admission awaiting enc-ack): §12.8 id_in_use.
+     *  Away resume seats are not online and do not count. */
+    private boolean approveIdInUse(String peerId) {
+        java.util.List<String> pendingIds =
+                new java.util.ArrayList<>();
+        synchronized (this) {
+            for (Conn c : pendingAck) {
+                if (c.id != null) pendingIds.add(c.id);
+            }
+            return selfId.equals(peerId)
+                    || LanProtocol.approveIdInUse(
+                            clients.keySet(), pendingIds, peerId);
         }
     }
 
