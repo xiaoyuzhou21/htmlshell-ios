@@ -6,11 +6,11 @@
 
 用法:
   pack-stardock <文件夹> [-o 输出.stardock] [--provenance [字段]]
-  pack-stardock <文件夹> --encrypt [--key-out 授权.key]   # 仅官方精选/加密分发
+  pack-stardock <文件夹> --encrypt [--key-out 授权.key]   # 作者可选的加密分发
   pack-stardock --check <包.stardock> [--key 授权.key]
 
 默认不加密：普通自用/分享包不加密、不设限，裸 HTML/普通 ZIP 照常导入。
---encrypt 仅用于上架官方精选（及作者自愿的加密分发）场景：内容
+--encrypt 为作者可选的加密分发：内容
 AES-256-GCM 加密、每份分发包唯一指纹水印，授权密钥写入单独的 .key
 文件交付（切勿与包同渠道同发）。规范 docs/package-encryption.md。
 
@@ -22,7 +22,7 @@ AES-256-GCM 加密、每份分发包唯一指纹水印，授权密钥写入单�
   可写字段: author / source / createdAt / sharedBy / sharedAt / parentSha256 / officialSource
   packageSha256 由工具按规范自动计算写入，手填会被忽略并提示；
   distributionId（加密分发指纹）同理由 --encrypt 随机生成。
---encrypt 选项（仅官方精选/加密分发，见 docs/package-encryption.md）:
+--encrypt 选项（作者可选的加密分发，见 docs/package-encryption.md）:
   --key-out <授权.key>      授权密钥文件路径（默认与包同名 .key，拒绝覆盖）
   --bind-device <设备指纹>  绑定设备：换设备即使有 .key 也解不开
   --plain <包内路径>        该文件明文存放（如预览图标），可重复，有代价提示
@@ -53,6 +53,10 @@ PROVENANCE_FIELDS = {"author", "source", "createdAt", "sharedBy", "sharedAt",
                      "forkedFromName", "forkedFromAuthor", "forkedFromSha256",
                      "forkedFromAt", "forkNote"}
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
+# 密钥/凭据文件禁止打进包（与 stardock-cli check 的 sec-secret-file 同口径）：
+# 授权 .key 随包发出等于没加密，私钥随包发出即泄露。
+SECRET_FILE_SUFFIXES = (".key", ".pem", ".p12", ".pfx")
+SECRET_FILE_NAMES = {"credentials", "id_rsa", "id_ed25519"}
 
 
 def _is_iso8601(value):
@@ -586,6 +590,11 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
                 print(f"✗ 文件夹总量过大（>{MAX_TOTAL_BYTES // 1048576}MB）")
                 return 1
             rel = os.path.relpath(full, folder).replace(os.sep, "/")
+            if fn.lower() in SECRET_FILE_NAMES or \
+                    fn.lower().endswith(SECRET_FILE_SUFFIXES):
+                print(f"✗ 含密钥/凭据文件，禁止打进包: {clean(rel)}"
+                      "（请移出源文件夹；授权 .key 须与包分开交付）")
+                return 1
             names.append(rel)
             sizes[rel] = st.st_size
             if len(names) > MAX_ENTRIES:
@@ -618,11 +627,26 @@ def pack(folder, out, provenance_values=None, encrypt=False, key_out=None,
         if os.path.abspath(key_out) == out_abs:
             print("✗ --key-out 不能与输出包同路径")
             return 1
+        # 密钥写进源文件夹，下次打包就会被扫进包（上面已拒 .key，
+        # 但改名/误操作仍有风险）：源头禁止，密钥与包分离交付。
+        folder_real = os.path.realpath(folder)
+        key_real = os.path.join(
+            os.path.realpath(os.path.dirname(os.path.abspath(key_out))),
+            os.path.basename(key_out))
+        if key_real == folder_real or \
+                key_real.startswith(folder_real + os.sep):
+            print("✗ --key-out 不能写进源文件夹"
+                  "（密钥须与包分开交付，请放到源目录外）")
+            return 1
+        if not os.path.isdir(os.path.dirname(os.path.abspath(key_out))):
+            print(f"✗ --key-out 输出目录不存在: "
+                  f"{clean(os.path.dirname(os.path.abspath(key_out)))}")
+            return 1
         if os.path.exists(key_out):
             print(f"✗ 授权密钥文件已存在，拒绝覆盖（覆盖即丢失旧钥匙）: "
                   f"{clean(key_out)}，请换 --key-out 路径")
             return 1
-        print("⚠ --encrypt 仅用于上架官方精选/加密分发；普通自用/分享"
+        print("⚠ --encrypt 为作者可选的加密分发；普通自用/分享"
               "请勿加密。授权 .key 须与包分开交付，丢失无法恢复。")
 
     existing = manifest.get("provenance")

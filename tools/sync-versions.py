@@ -10,6 +10,19 @@ m = re.search(r"iOS ([\d.]+) \+ Android ([\d.]+) \+ (?:桌面|Desktop) ([\d.]+)"
 if not m:
     print("No platform versions in release title; skip."); raise SystemExit(0)
 ios, android, desktop = m.groups()
+# Never regress: an older Release published after a newer one must
+# not roll the site version lines back (seen 2026-12-26).
+def _vt(s):
+    return tuple(int(x) for x in re.findall(r"\d+", s))
+try:
+    _cur = json.loads(pathlib.Path("version.json").read_text(encoding="utf-8"))
+    if _vt(tag) < _vt(_cur.get("tag", "v0")):
+        print(f"Release {tag} older than version.json {_cur.get('tag')}; skip.")
+        raise SystemExit(0)
+except SystemExit:
+    raise
+except Exception:
+    pass
 def sub(path, pairs):
     p = pathlib.Path(path)
     if not p.exists(): return

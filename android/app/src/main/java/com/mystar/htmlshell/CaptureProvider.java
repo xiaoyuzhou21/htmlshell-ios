@@ -50,7 +50,9 @@ public class CaptureProvider extends ContentProvider {
                 && lower.endsWith(".png");
         boolean export = seg.size() == 2
                 && "export".equals(seg.get(0))
-                && lower.endsWith(".zip");
+                && (lower.endsWith(".zip")
+                        || lower.endsWith(".stardock")
+                        || lower.endsWith(".key"));
         if (seg.size() > 1 && !shareCard && !export) return null;
         File dir = new File(getContext().getCacheDir(),
                 shareCard ? "sharecard" : export ? "export" : "capture");
@@ -82,7 +84,9 @@ public class CaptureProvider extends ContentProvider {
         String lower = name.toLowerCase(java.util.Locale.ROOT);
         return lower.endsWith(".jpg") || lower.endsWith(".jpeg")
                 || lower.endsWith(".png") || lower.endsWith(".mp4")
-                || lower.endsWith(".zip");
+                || lower.endsWith(".zip")
+                || lower.endsWith(".stardock")
+                || lower.endsWith(".key");
     }
 
     @Override
@@ -110,6 +114,9 @@ public class CaptureProvider extends ContentProvider {
         if (name == null) return null;
         String lower = name.toLowerCase(java.util.Locale.ROOT);
         if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".stardock") || lower.endsWith(".key")) {
+            return "application/octet-stream";
+        }
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".mp4")) return "video/mp4";
         return "image/jpeg";

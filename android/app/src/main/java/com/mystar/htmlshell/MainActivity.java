@@ -6008,6 +6008,79 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
     }
 
+    static boolean isKeyFileName(String name) {
+        return name != null && name.toLowerCase(
+                java.util.Locale.ROOT).endsWith(".key");
+    }
+
+    /** Read a .key candidate, capped; null when unreadable or
+     *  over the key-file size limit. Blocking: call off-UI. */
+    private byte[] readKeyBytes(Uri uri) {
+        try (InputStream in = getContentResolver()
+                .openInputStream(uri)) {
+            if (in == null) return null;
+            java.io.ByteArrayOutputStream out =
+                    new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (out.size() + n
+                        > PackageCrypto.MAX_KEY_FILE_BYTES) {
+                    return null;
+                }
+                out.write(buf, 0, n);
+            }
+            return out.size() == 0 ? null : out.toByteArray();
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    /**
+     * Key-first import: parse a .key file and store its licence
+     * secret device-bound (KeyVault), so importing the matching
+     * encrypted package afterwards needs no key prompt. A bad
+     * file is a clear dialog, never a crash and never a partial
+     * store. onStored (nullable) runs on the UI thread after a
+     * successful store — used when package+key arrive together.
+     */
+    private void importKeyUri(final Uri uri,
+                              final Runnable onStored) {
+        new Thread(() -> {
+            PackageCrypto.ParsedKey parsed =
+                    PackageCrypto.parseKeyFile(readKeyBytes(uri));
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                if (parsed == null) {
+                    log("pkg key-first: invalid key file");
+                    builder().setTitle(
+                                    R.string.pkg_key_import_title)
+                            .setMessage(
+                                    R.string.pkg_key_file_invalid)
+                            .setPositiveButton(R.string.ok, null)
+                            .show();
+                    return;
+                }
+                vault().put(PackageCrypto
+                        .storageIdForDistribution(
+                                parsed.distributionId),
+                        parsed.secret);
+                PackageCrypto.wipe(parsed.secret);
+                log("pkg key-first: licence stored");
+                if (onStored != null) {
+                    onStored.run();
+                } else {
+                    builder().setTitle(
+                                    R.string.pkg_key_import_title)
+                            .setMessage(
+                                    R.string.pkg_key_imported)
+                            .setPositiveButton(R.string.ok, null)
+                            .show();
+                }
+            });
+        }, "stardock-pkg-key-first").start();
+    }
+
     /** .key file picked (or picker cancelled -> back to prompt). */
     private void onKeyFilePicked(Uri uri) {
         final String source = pendingKeySource;
@@ -6448,6 +6521,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             handleSkillFileUri(uri);
             return;
         }
+        if (isKeyFileName(name)) {
+            // Picked in the import chooser before its package:
+            // store the licence, import nothing else.
+            rollbackImportTarget();
+            importKeyUri(uri, null);
+            return;
+        }
         int kind = QuickConnect.fileKind(name, mime);
         if (kind == QuickConnect.FILE_UNKNOWN) {
             rollbackImportTarget();
@@ -6550,10 +6630,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         } else if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
             // Share sheet with several files: import is one site
             // at a time, so only the first file is offered (still
-            // confirm-first).
-            Uri first = firstStreamUriFrom(intent);
-            if (first != null) {
-                confirmIncomingFile(first);
+            // confirm-first) — except an encrypted package shared
+            // together with its .key: store the key first, then
+            // offer the package, so the pair just works.
+            java.util.ArrayList<Uri> uris = streamUrisFrom(intent);
+            if (uris.size() > 1) {
+                confirmIncomingPair(uris);
+            } else if (!uris.isEmpty()) {
+                confirmIncomingFile(uris.get(0));
             } else {
                 handled = false;
             }
@@ -6636,6 +6720,83 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         return streamUriFrom(intent);
     }
 
+    /** All EXTRA_STREAM entries of an ACTION_SEND_MULTIPLE. */
+    private java.util.ArrayList<Uri> streamUrisFrom(Intent intent) {
+        java.util.ArrayList<Uri> out = new java.util.ArrayList<>();
+        try {
+            java.util.ArrayList<Uri> list;
+            if (Build.VERSION.SDK_INT >= 33) {
+                list = intent.getParcelableArrayListExtra(
+                        Intent.EXTRA_STREAM, Uri.class);
+            } else {
+                @SuppressWarnings("deprecation")
+                java.util.ArrayList<Uri> raw =
+                        intent.getParcelableArrayListExtra(
+                                Intent.EXTRA_STREAM);
+                list = raw;
+            }
+            if (list != null) {
+                for (Uri uri : list) {
+                    if (uri != null) out.add(uri);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        if (out.isEmpty()) {
+            Uri single = streamUriFrom(intent);
+            if (single != null) out.add(single);
+        }
+        return out;
+    }
+
+    /**
+     * Several files shared at once. When exactly one is a .key
+     * and another is a package/site, confirm once, store the key,
+     * then run the normal package confirmation (which now finds
+     * the licence already on this device). Anything else keeps
+     * the first-file-only behaviour.
+     */
+    private void confirmIncomingPair(
+            final java.util.ArrayList<Uri> uris) {
+        Thread query = new Thread(() -> {
+            Uri keyUri = null;
+            Uri pkgUri = null;
+            String pkgName = null;
+            for (Uri uri : uris) {
+                String name = queryDisplayName(uri);
+                if (isKeyFileName(name)) {
+                    if (keyUri == null) keyUri = uri;
+                } else if (pkgUri == null) {
+                    pkgUri = uri;
+                    pkgName = name;
+                }
+            }
+            final Uri fKey = keyUri;
+            final Uri fPkg = pkgUri;
+            final String fName = pkgName == null ? ""
+                    : pkgName;
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                if (fKey == null || fPkg == null) {
+                    confirmIncomingFile(uris.get(0));
+                    return;
+                }
+                builder().setTitle(R.string.pkg_pair_title)
+                        .setMessage(getString(
+                                R.string.pkg_pair_body, fName))
+                        .setPositiveButton(
+                                R.string.pkg_pair_action,
+                                (d, i) -> importKeyUri(fKey,
+                                        () -> confirmIncomingFile(
+                                                fPkg)))
+                        .setNegativeButton(R.string.cancel, null)
+                        .show();
+            });
+        }, "stardock-incoming-pair");
+        query.setDaemon(true);
+        query.start();
+    }
+
     /** Confirm-then-import for a viewed/shared file. */
     private void confirmIncomingFile(final Uri uri) {
         if (uri == null) return;
@@ -6664,6 +6825,18 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         }
         if (SkillCenter.isSkillFileName(name)) {
             handleSkillFileUri(uri);
+            return;
+        }
+        if (isKeyFileName(name)) {
+            // Key-first: store the licence device-bound; the
+            // matching package import then needs no prompt.
+            builder().setTitle(R.string.pkg_key_import_title)
+                    .setMessage(getString(
+                            R.string.pkg_key_import_body, name))
+                    .setPositiveButton(R.string.pkg_key_import_action,
+                            (d, i) -> importKeyUri(uri, null))
+                    .setNegativeButton(R.string.cancel, null)
+                    .show();
             return;
         }
         confirmIncomingImport(
@@ -7285,6 +7458,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 new SheetItem("⇪", "完整备份",
                         "站点+localStorage+IndexedDB+Cookie 打包（需当前配置已打开站点）",
                         false, () -> exportProfile(p)),
+                new SheetItem("▣", getString(R.string.pack_share),
+                        getString(R.string.pack_share_desc),
+                        false, () -> showPackShareDialog(p)),
                 new SheetItem("✎", getString(R.string.profile_rename), null,
                         false, () -> renameProfile(p)),
                 new SheetItem("✕", getString(R.string.profile_delete), null,
@@ -7899,6 +8075,139 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
             });
         });
+    }
+
+    /* ---------------- 打包分享（.stardock，可选加密） ----------------
+     * Plain by default. Content protection is an explicit opt-in
+     * checkbox (default off): the package and its .key are then
+     * shared separately, never bundled into one send. */
+
+    private void showPackShareDialog(final Profiles.Profile p) {
+        if (p == null || p.entry == null) {
+            Toast.makeText(this, R.string.pack_share_empty,
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        LinearLayout col = sheetColumn();
+        TextView body = text(getString(R.string.pack_share_body,
+                displayName(p)), 14, ink2());
+        body.setLineSpacing(0, 1.3f);
+        col.addView(body, matchWrap(0, 0, 0, dp(8)));
+        final CheckBox protect = new CheckBox(this);
+        protect.setText(R.string.pack_share_protect);
+        protect.setTextColor(ink());
+        protect.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        protect.setMinHeight(dp(48));
+        protect.setChecked(false);
+        col.addView(protect, matchWrap(0, 0, 0, dp(4)));
+        TextView note = text(getString(
+                R.string.pack_share_protect_note), 13, ink2());
+        note.setLineSpacing(0, 1.3f);
+        col.addView(note, matchWrap(0, 0, 0, dp(4)));
+        builder().setTitle(R.string.pack_share)
+                .setView(col)
+                .setPositiveButton(R.string.pack_share_action,
+                        (d, i) -> packAndShare(p,
+                                protect.isChecked()))
+                .setNegativeButton(R.string.cancel, null)
+                .show();
+    }
+
+    private void packAndShare(final Profiles.Profile p,
+                              final boolean encrypt) {
+        Toast.makeText(this, R.string.pack_share_working,
+                Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            File pkgFile = null;
+            File keyFile = null;
+            String error = null;
+            try {
+                File dir = new File(getCacheDir(), "export");
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+                String safe = displayName(p).replaceAll(
+                        "[^\\p{L}\\p{N}_-]+", "-");
+                if (safe.length() > 24) {
+                    safe = safe.substring(0, 24);
+                }
+                if (safe.isEmpty()) safe = "stardock";
+                String stamp = String.valueOf(
+                        System.currentTimeMillis() % 100000000L);
+                pkgFile = new File(dir,
+                        safe + "-" + stamp + ".stardock");
+                keyFile = encrypt ? new File(dir,
+                        safe + "-" + stamp + ".key") : null;
+                PackagePacker.pack(profiles.wwwDir(p.id),
+                        p.pkg != null ? p.pkg
+                                : PackageManifest
+                                        .undeclaredDefaults(),
+                        displayName(p), p.entry, encrypt,
+                        pkgFile, keyFile);
+            } catch (Throwable e) {
+                error = e.getMessage();
+                pkgFile = null;
+                keyFile = null;
+            }
+            final File readyPkg = pkgFile;
+            final File readyKey = keyFile;
+            final String fError = error;
+            runOnUiThread(() -> {
+                if (destroyed) return;
+                if (readyPkg == null) {
+                    Toast.makeText(this, getString(
+                            R.string.pack_share_failed,
+                            String.valueOf(fError)),
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                log("pack share ready encrypt=" + encrypt);
+                if (!encrypt) {
+                    shareExportFile(readyPkg,
+                            getString(R.string.pack_share_text,
+                                    displayName(p)));
+                    return;
+                }
+                // Package and key go out separately: one dialog,
+                // two explicit sends, plain warning in between.
+                builder().setTitle(R.string.pack_share_done_title)
+                        .setMessage(R.string.pack_share_done_body)
+                        .setPositiveButton(
+                                R.string.pack_share_send_pkg,
+                                (d, i) -> shareExportFile(readyPkg,
+                                        getString(
+                                                R.string.pack_share_text,
+                                                displayName(p))))
+                        .setNeutralButton(
+                                R.string.pack_share_send_key,
+                                (d, i) -> shareExportFile(readyKey,
+                                        getString(
+                                                R.string.pack_share_key_text,
+                                                displayName(p))))
+                        .setNegativeButton(R.string.done, null)
+                        .show();
+            });
+        }, "stardock-pack-share").start();
+    }
+
+    /** Share one file from cache/export via CaptureProvider. */
+    private void shareExportFile(File file, String text) {
+        if (file == null) return;
+        Uri uri = new Uri.Builder().scheme("content")
+                .authority(CaptureProvider.AUTHORITY)
+                .appendPath("export")
+                .appendPath(file.getName()).build();
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("application/octet-stream");
+        send.putExtra(Intent.EXTRA_STREAM, uri);
+        send.putExtra(Intent.EXTRA_TEXT, text);
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(Intent.createChooser(send,
+                    getString(R.string.share_chooser)));
+        } catch (Exception e) {
+            Toast.makeText(this, R.string.pack_share_failed_plain,
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     /** 页面加载后应用待恢复存储（完整备份导入落盘的

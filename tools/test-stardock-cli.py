@@ -268,6 +268,247 @@ class PackTest(unittest.TestCase):
                           {f["code"] for f in report["findings"]})
 
 
+class EncryptPackTest(unittest.TestCase):
+    """作者可选的加密分发：CLI pack/dev 与 MCP pack/dev 暴露 --encrypt/
+    --key-out（encrypt/keyOut），自动 provenance 水印、密钥分离交付、
+    密钥禁止打进包。默认不加密行为不变。"""
+
+    MARKER = "ENCRYPT_MARKER_正文"
+
+    def make_marked(self, tmp):
+        return make_project(
+            tmp, GOOD_HTML.replace("开始", self.MARKER))
+
+    def test_cli_pack_encrypt_key_separate_and_watermark(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make_marked(tmp)
+            keys = os.path.join(tmp, "keys")
+            os.makedirs(keys)
+            out = os.path.join(tmp, "app.stardock")
+            key_out = os.path.join(keys, "app.key")
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "stardock-cli"),
+                 "pack", folder, "-o", out, "--author", "小明",
+                 "--encrypt", "--key-out", key_out, "--json"],
+                capture_output=True, text=True, cwd=tmp, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            result = json.loads(proc.stdout)
+            enc = result["encryption"]
+            self.assertTrue(enc["encrypted"])
+            self.assertEqual(enc["keyFile"], key_out)
+            self.assertIn("分开交付", enc["note"])
+            self.assertTrue(os.path.isfile(key_out))
+            if os.name == "posix":
+                self.assertEqual(
+                    os.stat(key_out).st_mode & 0o777, 0o600)
+            with open(key_out, encoding="utf-8") as f:
+                key_meta = json.load(f)
+            with zipfile.ZipFile(out) as z:
+                names = z.namelist()
+                manifest = json.loads(z.read("manifest.json"))
+            self.assertFalse(any(n.endswith(".key") for n in names), names)
+            self.assertEqual(manifest["formatVersion"], 2)
+            dist = manifest["provenance"]["distributionId"]
+            self.assertEqual(manifest["provenance"]["author"], "小明")
+            self.assertEqual(
+                manifest["encryption"]["watermark"]["distributionId"], dist)
+            self.assertEqual(key_meta["distributionId"], dist)
+            self.assertEqual(enc["distributionId"], dist)
+            with open(out, "rb") as f:
+                pkg_bytes = f.read()
+            self.assertNotIn(self.MARKER.encode(), pkg_bytes)
+            self.assertNotIn(key_meta["licenseSecret"].encode(), pkg_bytes)
+            self.assertNotIn(key_meta["licenseSecret"], proc.stdout)
+            # 官方校验带钥匙全量解密 + 解包后 HTML 带水印指纹
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "pack-stardock"),
+                 "--check", out, "--key", key_out],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            unpacked = os.path.join(tmp, "unpacked")
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "unpack-stardock"),
+                 out, "--key", key_out, "-o", unpacked],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            with open(os.path.join(unpacked, "index.html"),
+                      encoding="utf-8") as f:
+                self.assertIn(f"<!--stardock-wm:{dist}-->", f.read())
+
+    def test_default_plain_and_default_key_out_and_unique_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make_marked(tmp)
+            plain = os.path.join(tmp, "plain.stardock")
+            with redirect_stdout(io.StringIO()):
+                cli.pack_project(folder, out=plain)
+            with zipfile.ZipFile(plain) as z:
+                manifest = json.loads(z.read("manifest.json"))
+            self.assertNotIn("encryption", manifest)
+            self.assertFalse(os.path.exists(
+                os.path.join(tmp, "plain.key")))
+            dists = []
+            for stem in ("copy-a", "copy-b"):
+                out = os.path.join(tmp, stem + ".stardock")
+                with redirect_stdout(io.StringIO()):
+                    cli.pack_project(folder, out=out, encrypt=True)
+                key_out = os.path.join(tmp, stem + ".key")
+                self.assertTrue(os.path.isfile(key_out))
+                info = cli.encryption_info(out, key_out)
+                dists.append(info["distributionId"])
+            # 每份分发包独立指纹（水印可溯源到这一份）
+            self.assertNotEqual(dists[0], dists[1])
+
+    def test_dev_encrypt_result_and_handoff_no_secret(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make_marked(tmp)
+            out = os.path.join(tmp, "dev.stardock")
+            key_out = os.path.join(tmp, "dev.key")
+            with redirect_stdout(io.StringIO()):
+                result = cli.run_dev(folder, out=out, encrypt=True,
+                                     key_out=key_out)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["encryption"]["keyFile"], key_out)
+            self.assertIn("分开交付", result["next"])
+            handoff_pkg = result["handoff"]["package"]
+            self.assertEqual(handoff_pkg["path"], out)
+            self.assertEqual(
+                handoff_pkg["encryption"]["distributionId"],
+                result["encryption"]["distributionId"])
+            with open(key_out, encoding="utf-8") as f:
+                secret = json.load(f)["licenseSecret"]
+            self.assertNotIn(secret, json.dumps(result, ensure_ascii=False))
+
+    def test_encrypt_argument_refusals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make_marked(tmp)
+            out = os.path.join(tmp, "app.stardock")
+            # --key-out 无 --encrypt
+            with self.assertRaises(ValueError):
+                cli.pack_project(folder, out=out,
+                                 key_out=os.path.join(tmp, "a.key"))
+            with self.assertRaises(ValueError):
+                cli.run_dev(folder, out=out,
+                            key_out=os.path.join(tmp, "a.key"))
+            # 密钥写进源目录（下次打包会把密钥打进包）
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    cli.pack_project(
+                        folder, out=out, encrypt=True,
+                        key_out=os.path.join(folder, "app.key"))
+            self.assertFalse(os.path.exists(out))
+            # 后缀强制 .key
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    cli.pack_project(
+                        folder, out=out, encrypt=True,
+                        key_out=os.path.join(tmp, "app.txt"))
+            # 拒绝覆盖已有 .key 且内容不动
+            key_out = os.path.join(tmp, "app.key")
+            with open(key_out, "w", encoding="utf-8") as f:
+                f.write("old-key")
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    cli.pack_project(folder, out=out, encrypt=True,
+                                     key_out=key_out)
+            with open(key_out, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "old-key")
+
+    def test_secret_files_never_packed_even_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = make_project(tmp, extra={
+                "app.key": '{"format":"stardock-key"}'})
+            with self.assertRaises(ValueError):
+                cli.pack_project(folder, out=os.path.join(tmp, "x.stardock"),
+                                 force=True)
+            folder2 = make_project(os.path.join(tmp, "b"), extra={
+                "data.json": '{"licenseSecret": '
+                             '"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}'})
+            with self.assertRaises(ValueError):
+                cli.pack_project(folder2,
+                                 out=os.path.join(tmp, "y.stardock"),
+                                 force=True)
+            # pack-stardock 直用同样拒绝（最低层防护）
+            manifest = {"formatVersion": 1, "name": "直用星",
+                        "entry": "index.html", "permissions": []}
+            with open(os.path.join(folder, "manifest.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump(manifest, f)
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "pack-stardock"),
+                 folder, "-o", os.path.join(tmp, "z.stardock")],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("禁止打进包", proc.stdout + proc.stderr)
+            os.unlink(os.path.join(folder, "app.key"))
+            proc = subprocess.run(
+                [sys.executable, os.path.join(HERE, "pack-stardock"),
+                 folder, "-o", os.path.join(tmp, "z.stardock"),
+                 "--encrypt", "--key-out",
+                 os.path.join(folder, "z.key")],
+                capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("源文件夹", proc.stdout + proc.stderr)
+
+    def rpc(self, messages, cwd):
+        proc = subprocess.run(
+            [sys.executable, os.path.join(HERE, "stardock-mcp")],
+            input="\n".join(json.dumps(m) for m in messages) + "\n",
+            capture_output=True, text=True, cwd=cwd, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return [json.loads(line) for line in proc.stdout.splitlines()
+                if line]
+
+    def test_mcp_pack_dev_encrypt_and_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = self.make_marked(tmp)
+            out = os.path.join(tmp, "mcp.stardock")
+            key_out = os.path.join(tmp, "mcp.key")
+            replies = self.rpc([
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                 "params": {"name": "stardock_pack",
+                            "arguments": {"path": folder, "out": out,
+                                          "encrypt": True,
+                                          "keyOut": key_out}}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                 "params": {"name": "stardock_pack",
+                            "arguments": {"path": folder,
+                                          "keyOut": key_out}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                 "params": {"name": "stardock_pack",
+                            "arguments": {
+                                "path": folder, "encrypt": True,
+                                "keyOut": os.path.join(folder, "in.key")}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                 "params": {"name": "stardock_dev",
+                            "arguments": {
+                                "path": folder,
+                                "out": os.path.join(tmp, "dev.stardock"),
+                                "encrypt": True, "share": False}}},
+            ], cwd=tmp)
+            tools = {t["name"]: t for t in replies[0]["result"]["tools"]}
+            for tool_name in ("stardock_pack", "stardock_dev"):
+                props = tools[tool_name]["inputSchema"]["properties"]
+                self.assertIn("encrypt", props, tool_name)
+                self.assertIn("keyOut", props, tool_name)
+            packed = replies[1]["result"]
+            self.assertFalse(packed["isError"], packed)
+            enc = packed["structuredContent"]["encryption"]
+            self.assertEqual(enc["keyFile"], key_out)
+            self.assertTrue(os.path.isfile(key_out))
+            with open(key_out, encoding="utf-8") as f:
+                secret = json.load(f)["licenseSecret"]
+            self.assertNotIn(secret, json.dumps(replies))
+            # keyOut 无 encrypt / 密钥进源目录：工具错误，不产包外文件
+            self.assertTrue(replies[2]["result"]["isError"])
+            self.assertTrue(replies[3]["result"]["isError"])
+            dev = replies[4]["result"]["structuredContent"]
+            self.assertTrue(dev["ok"], dev)
+            self.assertEqual(dev["encryption"]["keyFile"],
+                             os.path.join(tmp, "dev.key"))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "dev.key")))
+
+
 class QrTest(unittest.TestCase):
     def test_matrix_shape_and_capacity(self):
         m = cli.qr_matrix("stardock://import?url=http%3A%2F%2F192.168.1.2%3A8080%2Fd%2Fabc")

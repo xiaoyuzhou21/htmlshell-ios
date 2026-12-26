@@ -3245,6 +3245,9 @@ typedef NS_ENUM(NSInteger, ScreenMode) {
 - (void)renameProfile:(NSDictionary *)profile toName:(NSString *)name;
 - (void)duplicateProfile:(NSDictionary *)profile completion:(void (^)(BOOL ok))completion;
 - (void)exportProfile:(NSDictionary *)profile fromViewController:(UIViewController *)presenter;
+// Share packaging: plain .stardock by default; encryption is an
+// explicit opt-in that also produces a separate .key file.
+- (void)packShareProfile:(NSDictionary *)profile fromViewController:(UIViewController *)presenter;
 - (void)presentLANJoinRequest:(NSDictionary *)event;
 - (void)presentSnapshotsForProfile:(NSDictionary *)profile
                 fromViewController:(UIViewController *)presenter;
@@ -11937,6 +11940,165 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     [top presentViewController:alert animated:YES completion:nil];
 }
 
+// Share packaging (.stardock): plain by default. Encryption
+// protection is an explicit second choice (never the default)
+// and produces a separate .key licence file; package and key are
+// shared in two separate sends, never bundled.
+- (void)packShareProfile:(NSDictionary *)profile
+      fromViewController:(UIViewController *)presenter {
+    NSString *pid = HSStringValue(profile[@"id"], 64);
+    if (!pid.length) return;
+    NSString *name = HSSanitizedDisplayString(profile[@"name"], 120);
+    if (!name.length) name = NSLocalizedString(@"配置", nil);
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSString *entry = HSStringValue(profile[@"pkgEntry"], 256);
+    if (!entry.length ||
+        ![NSFileManager.defaultManager fileExistsAtPath:
+            [www stringByAppendingPathComponent:entry]])
+        entry = @"index.html";
+    if (![NSFileManager.defaultManager fileExistsAtPath:
+            [www stringByAppendingPathComponent:entry]]) {
+        [self showAlertWithTitle:NSLocalizedString(@"打包分享", nil)
+            message:NSLocalizedString(@"这个配置还没有站点内容，先导入站点再打包分享。", nil)];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:[NSString stringWithFormat:
+            NSLocalizedString(@"打包分享「%@」", nil), name]
+        message:NSLocalizedString(@"把站点文件打成 .stardock 包分享。不含 localStorage/Cookie 等登录数据；对方导入时会看到包声明的权限并确认。", nil)
+        preferredStyle:UIAlertControllerStyleAlert];
+    __weak __typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"普通打包分享（默认不加密）", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            [weakSelf performPackShare:profile encrypt:NO
+                             presenter:presenter];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"加密保护打包（另生成 .key 钥匙）", nil)
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *a) {
+            [weakSelf performPackShare:profile encrypt:YES
+                             presenter:presenter];
+        }]];
+    [alert addAction:[UIAlertAction
+        actionWithTitle:NSLocalizedString(@"取消", nil)
+        style:UIAlertActionStyleCancel handler:nil]];
+    UIViewController *top = presenter ?: [self topmostViewController];
+    [top presentViewController:alert animated:YES completion:nil];
+}
+- (void)performPackShare:(NSDictionary *)profile
+                 encrypt:(BOOL)encrypt
+               presenter:(UIViewController *)presenter {
+    NSString *pid = HSStringValue(profile[@"id"], 64);
+    NSString *www = [self wwwDirectoryForProfileID:pid];
+    NSString *name = HSSanitizedDisplayString(profile[@"name"], 120);
+    if (!name.length) name = NSLocalizedString(@"配置", nil);
+    NSString *safeName = [[name componentsSeparatedByCharactersInSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"/\\:*?\"<>|"]]
+        componentsJoinedByString:@"-"];
+    if (safeName.length > 40)
+        safeName = [safeName substringToIndex:40];
+    NSString *stamp = [NSString stringWithFormat:@"%lld",
+        (long long)(NSDate.date.timeIntervalSince1970 * 1000) %
+            100000000LL];
+    NSString *pkgPath = [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:
+            @"%@-%@.stardock", safeName, stamp]];
+    NSString *keyPath = encrypt ? [NSTemporaryDirectory()
+        stringByAppendingPathComponent:[NSString stringWithFormat:
+            @"%@-%@.key", safeName, stamp]] : nil;
+    NSMutableDictionary *base = [NSMutableDictionary dictionary];
+    base[@"name"] = [profile[@"pkgName"] length]
+        ? profile[@"pkgName"] : name;
+    for (NSString *pair in @[@"pkgId:id", @"pkgVersion:version",
+                             @"pkgAuthor:author",
+                             @"pkgDescription:description",
+                             @"pkgThemeColor:themeColor"]) {
+        NSArray<NSString *> *parts =
+            [pair componentsSeparatedByString:@":"];
+        if ([profile[parts[0]] isKindOfClass:NSString.class] &&
+            [profile[parts[0]] length])
+            base[parts[1]] = profile[parts[0]];
+    }
+    base[@"entry"] = [profile[@"pkgEntry"] length]
+        ? profile[@"pkgEntry"] : @"index.html";
+    // Plain (undeclared) profiles run on network+storage; declare
+    // exactly that so the packed site keeps working for recipients.
+    base[@"permissions"] =
+        [profile[@"pkgPermissions"] isKindOfClass:NSArray.class]
+            ? profile[@"pkgPermissions"]
+            : @[@"network", @"storage"];
+    if ([profile[@"pkgLan"] isKindOfClass:NSDictionary.class])
+        base[@"lan"] = profile[@"pkgLan"];
+    if ([profile[@"pkgNetworkAllowlist"] isKindOfClass:NSArray.class])
+        base[@"networkAllowlist"] = profile[@"pkgNetworkAllowlist"];
+    if ([profile[@"pkgPermissionReasons"]
+            isKindOfClass:NSDictionary.class])
+        base[@"permissionReasons"] = profile[@"pkgPermissionReasons"];
+    [self showToast:NSLocalizedString(@"正在打包…", nil)];
+    dispatch_async(dispatch_get_global_queue(
+            QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *packError = nil;
+        BOOL ok = [HSPackageCrypto packWWWDirectory:www base:base
+            encrypt:encrypt packagePath:pkgPath keyPath:keyPath
+            error:&packError];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!ok) {
+                [self showAlertWithTitle:
+                    NSLocalizedString(@"打包分享", nil)
+                    message:packError.localizedDescription ?:
+                        NSLocalizedString(@"打包失败，原站点未受影响。", nil)];
+                return;
+            }
+            if (!encrypt) {
+                [self sharePackFileAtPath:pkgPath presenter:presenter];
+                return;
+            }
+            // Package and key go out separately: one dialog, two
+            // explicit sends, plain warning in between.
+            UIAlertController *done = [UIAlertController
+                alertControllerWithTitle:
+                    NSLocalizedString(@"加密包已生成", nil)
+                message:NSLocalizedString(@"包和钥匙请分开渠道交付，不要同发；没有钥匙打不开，钥匙丢失无法恢复。先分享包，再单独分享钥匙。", nil)
+                preferredStyle:UIAlertControllerStyleAlert];
+            [done addAction:[UIAlertAction
+                actionWithTitle:NSLocalizedString(@"分享包", nil)
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a) {
+                    [self sharePackFileAtPath:pkgPath
+                                    presenter:presenter];
+                }]];
+            [done addAction:[UIAlertAction
+                actionWithTitle:NSLocalizedString(@"分享钥匙", nil)
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a) {
+                    [self sharePackFileAtPath:keyPath
+                                    presenter:presenter];
+                }]];
+            [done addAction:[UIAlertAction
+                actionWithTitle:NSLocalizedString(@"完成", nil)
+                style:UIAlertActionStyleCancel handler:nil]];
+            UIViewController *top = presenter ?:
+                [self topmostViewController];
+            [top presentViewController:done animated:YES
+                            completion:nil];
+        });
+    });
+}
+- (void)sharePackFileAtPath:(NSString *)path
+                  presenter:(UIViewController *)presenter {
+    if (!presenter) presenter = [self topmostViewController];
+    UIActivityViewController *share = [[UIActivityViewController alloc]
+        initWithActivityItems:@[[NSURL fileURLWithPath:path]]
+        applicationActivities:nil];
+    share.popoverPresentationController.sourceView = presenter.view;
+    share.popoverPresentationController.sourceRect = CGRectMake(
+        presenter.view.bounds.size.width / 2,
+        presenter.view.bounds.size.height / 2, 1, 1);
+    [presenter presentViewController:share animated:YES completion:nil];
+}
 - (void)performFullBackupExport:(NSDictionary *)profile
                       presenter:(UIViewController *)presenter {
     NSString *pid = HSStringValue(profile[@"id"], 64);
@@ -15676,7 +15838,7 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             ? NSLocalizedString(@"授权钥匙已导入", nil)
             : NSLocalizedString(@"授权钥匙导入失败", nil)
             message:distId
-            ? NSLocalizedString(@"钥匙已存入本机钥匙串。现在导入对应的官方精选加密包即可打开；复制到其他设备无授权无法打开。", nil)
+            ? NSLocalizedString(@"钥匙已存入本机钥匙串。现在导入对应的加密包即可打开；复制到其他设备无授权无法打开。", nil)
             : (keyError.localizedDescription ?: @"")];
         return;
     }
@@ -16831,6 +16993,11 @@ static UILabel *HSSectionTitle(NSString *title) {
                 handler:^(__kindof UIAction *a) {
                     [self.shell exportProfile:p fromViewController:self];
                 }]];
+            [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"打包分享", nil)
+                image:HSSymbol(@"shippingbox", 16, nil) identifier:nil
+                handler:^(__kindof UIAction *a) {
+                    [self.shell packShareProfile:p fromViewController:self];
+                }]];
             [actions addObject:[UIAction actionWithTitle:NSLocalizedString(@"分享卡", nil)
                 image:HSSymbol(@"photo.on.rectangle.angled", 16, nil)
                 identifier:nil
@@ -16950,8 +17117,11 @@ static UILabel *HSSectionTitle(NSString *title) {
 @property (nonatomic, strong) UILabel *progressDetail;
 @property (nonatomic, strong) UILabel *resultLabel;
 @property (nonatomic, strong) ImportJob *job;
-@property (nonatomic, copy) NSString *pendingKind; // file/folder/url/clipboard/external
+@property (nonatomic, copy) NSString *pendingKind; // file/folder/url/clipboard/external/key
 @property (nonatomic, strong) NSURL *pendingURL;
+// Last package import source, kept so a missing/wrong licence
+// key can be fixed in-flow: pick the .key, then auto-retry.
+@property (nonatomic, assign) BOOL pendingIsDownload;
 @end
 @implementation ImportViewController
 - (void)viewDidLoad {
@@ -17123,10 +17293,13 @@ static UILabel *HSSectionTitle(NSString *title) {
               NSLocalizedString(@"把代码粘进来，存为当前配置 index.html 并打开", nil), @"paste"],
             @[@"shippingbox", NSLocalizedString(@"导入配置备份包", nil),
               NSLocalizedString(@"之前导出的 .htmlshell 备份（新建配置）", nil), @"backup"],
+            @[@"key", NSLocalizedString(@"导入授权钥匙", nil),
+              NSLocalizedString(@"加密包的 .key 钥匙文件，先存钥匙再导入包也可以", nil), @"key"],
         ];
         NSArray<UIColor *> *iconColors = @[HSCream(), HSMint(), HSColor(@"A0D8FF"),
                                            HSColor(@"FFB7D5"), HSColor(@"FFCDA5"),
-                                           HSColor(@"C3B2FF"), HSMintDeep()];
+                                           HSColor(@"C3B2FF"), HSMintDeep(),
+                                           HSColor(@"FFD166")];
         for (NSInteger i = 0; i < (NSInteger)options.count; i++) {
             UIButton *card = [UIButton buttonWithType:UIButtonTypeSystem];
             card.frame = CGRectMake(0, y, w, 76);
@@ -17366,7 +17539,8 @@ static UILabel *HSSectionTitle(NSString *title) {
 }
 - (void)optionCardTapped:(UIButton *)sender {
     NSArray<NSString *> *kinds = @[@"file", @"folder", @"single",
-                                   @"url", @"clipboard", @"paste", @"backup"];
+                                   @"url", @"clipboard", @"paste", @"backup",
+                                   @"key"];
     [self optionTappedKind:kinds[sender.tag]];
 }
 - (NSDictionary *)importOptions {
@@ -17427,6 +17601,12 @@ static UILabel *HSSectionTitle(NSString *title) {
         [self clipboardImport];
         return;
     }
+    if ([kind isEqualToString:@"key"]) {
+        // Licence key only: nothing is overwritten.
+        self.pendingURL = nil;
+        [self presentPickerForKind:kind];
+        return;
+    }
     [self confirmOverwriteIfNeeded:^{
         [self presentPickerForKind:kind];
     }];
@@ -17463,6 +17643,40 @@ static UILabel *HSSectionTitle(NSString *title) {
     NSString *ext = url.pathExtension.lowercaseString;
     HSLog(NSLocalizedString(@"文件选择器选中 kind=%@ 文件=%@ 扩展名=.%@", nil),
           self.pendingKind ?: @"file", url.lastPathComponent, ext);
+    if ([HSPackageCrypto isKeyFileURL:url] &&
+        ![self.pendingKind isEqualToString:@"folder"]) {
+        // Key-first (or fixing a missing/wrong key mid-import):
+        // store the licence in Keychain; when a package import is
+        // waiting on it, retry that import automatically.
+        BOOL retry = [self.pendingKind isEqualToString:@"key"] &&
+                     self.pendingURL != nil;
+        NSError *keyError = nil;
+        NSString *distId = [HSPackageCrypto importKeyFileAtURL:url
+                                                          error:&keyError];
+        if (distId && retry) {
+            [self.shell showToast:NSLocalizedString(@"钥匙已导入，正在重新导入加密包…", nil)
+                          success:YES];
+            if (self.pendingIsDownload)
+                [self startDownloadImport:self.pendingURL];
+            else
+                [self startImportWithURL:self.pendingURL];
+            return;
+        }
+        UIAlertController *keyAlert = [UIAlertController
+            alertControllerWithTitle:distId
+                ? NSLocalizedString(@"授权钥匙已导入", nil)
+                : NSLocalizedString(@"授权钥匙导入失败", nil)
+            message:distId
+                ? NSLocalizedString(@"钥匙已存入本机钥匙串。现在导入对应的加密包即可打开；复制到其他设备无授权无法打开。", nil)
+                : (keyError.localizedDescription ?: @"")
+            preferredStyle:UIAlertControllerStyleAlert];
+        [keyAlert addAction:[UIAlertAction
+            actionWithTitle:NSLocalizedString(@"知道了", nil)
+            style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:keyAlert animated:YES
+                         completion:nil];
+        return;
+    }
     if ([HSSkillCenter isSkillPackageURL:url]) {
         [HSSkillCenter presentSkillPackageAtURL:url
                            fromViewController:self];
@@ -17651,6 +17865,8 @@ static UILabel *HSSectionTitle(NSString *title) {
     [self showState:self.progressView];
 }
 - (void)startImportWithURL:(NSURL *)url {
+    self.pendingURL = url;
+    self.pendingIsDownload = NO;
     HSLog(NSLocalizedString(@"开始导入文件 %@", nil), url.lastPathComponent ?: NSLocalizedString(@"(无)", nil));
     [self beginProgressWithTitle:NSLocalizedString(@"正在导入…", nil)];
     ImportJob *job = [self makeJob];
@@ -17661,6 +17877,8 @@ static UILabel *HSSectionTitle(NSString *title) {
     }];
 }
 - (void)startDownloadImport:(NSURL *)url {
+    self.pendingURL = url;
+    self.pendingIsDownload = YES;
     HSLog(NSLocalizedString(@"开始链接导入 %@", nil), url.absoluteString ?: NSLocalizedString(@"(无)", nil));
     [self beginProgressWithTitle:NSLocalizedString(@"正在下载并导入…", nil)];
     ImportJob *job = [self makeJob];
@@ -17768,6 +17986,20 @@ static UILabel *HSSectionTitle(NSString *title) {
                                  NSLocalizedString(@"%@\n\n原站点没有被改动。可到 设置 → 操作日志 查看记录。", nil),
                                  message]
                       preferredStyle:UIAlertControllerStyleAlert];
+        BOOL keyProblem =
+            [error.domain isEqualToString:@"StarDockPackageCrypto"] &&
+            (error.code == HSPackageCryptoErrorMissingKey ||
+             error.code == HSPackageCryptoErrorKeyMismatch) &&
+            self.pendingURL != nil;
+        if (keyProblem) {
+            [alert addAction:[UIAlertAction
+                actionWithTitle:NSLocalizedString(@"选择 .key 授权文件", nil)
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *a) {
+                    self.pendingKind = @"key";
+                    [self presentPickerForKind:@"key"];
+                }]];
+        }
         [alert addAction:[UIAlertAction actionWithTitle:NSLocalizedString(@"知道了", nil)
                                                   style:UIAlertActionStyleDefault
                                                 handler:nil]];

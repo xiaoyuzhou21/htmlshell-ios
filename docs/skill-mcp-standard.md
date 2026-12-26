@@ -127,12 +127,12 @@ Ctrl-C 取消）。能力地图必须覆盖 CLI 全部子命令与 MCP 全部
 | 工具 | 只读 | 必填 | 全部参数 |
 |---|---|---|---|
 | `stardock_scaffold` | — | `path` | `path`, `template`, `name`, `author`, `force`, `dev`, `out`, `share`, `handoffFile` |
-| `stardock_dev` | — | `path` | `path`, `out`, `name`, `author`, `url`, `share`, `preview`, `confirmLanExposure`, `ttlSeconds`, `forkOf`, `handoffFile` |
+| `stardock_dev` | — | `path` | `path`, `out`, `name`, `author`, `url`, `share`, `encrypt`, `keyOut`, `preview`, `confirmLanExposure`, `ttlSeconds`, `forkOf`, `handoffFile` |
 | `stardock_handoff` | — | — | `path`, `discover`, `writeTo` |
 | `stardock_infer_permissions` | ✅ | `path` | `path` |
 | `stardock_check` | ✅ | `path` | `path` |
 | `stardock_generate_manifest` | — | `path` | `path`, `name`, `author`, `description`, `version`, `id`, `exactPermissions`, `write` |
-| `stardock_pack` | — | `path` | `path`, `out`, `name`, `author`, `description`, `version`, `id`, `source`, `exactPermissions`, `force` |
+| `stardock_pack` | — | `path` | `path`, `out`, `name`, `author`, `description`, `version`, `id`, `source`, `exactPermissions`, `force`, `encrypt`, `keyOut` |
 | `stardock_share_link` | ✅ | — | `path`, `name`, `author`, `desc`, `url`, `id`, `lang` |
 | `stardock_preview` | — | `path`, `confirmLanExposure` | `path`, `confirmLanExposure`, `ttlSeconds` |
 | `stardock_screenshot_infer` | ✅ | `path` | `path` |

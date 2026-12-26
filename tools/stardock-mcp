@@ -22,6 +22,9 @@ scaffold/dev/handoff 输出内嵌 handoff.nextActions（CLI 命令与 MCP
   （os.pathsep 分隔），未设时默认为启动时工作目录。未显式给 out 时
   派生输出落在源路径旁（仍在根目录内），绝不落到 server 的 cwd。
 - 输出路径是符号链接一律拒绝跟随写入；manifest 写入原子且不跟随链接。
+- 作者可选的加密分发（pack/dev 的 encrypt/keyOut）：授权 .key 同受
+  根目录/不跟随链接约束，拒绝覆盖、禁止写进源目录、禁止打进包；
+  结果只回 keyFile/distributionId 与分离交付提示，不回显密钥内容。
 - import 的构建产物目录（dist/build/out）是符号链接一律拒绝，
   且 realpath 必须仍在允许根目录内；打包拒绝硬链接文件
   （st_nlink>1，CLI 层统一拦截，--force 不绕过）。
@@ -111,6 +114,24 @@ def guard_output(path, suffixes):
     return resolved
 
 
+def guard_key_output(args, out):
+    """加密分发的授权 .key 路径：根目录内 + .key 后缀 + 不跟随链接。
+
+    encrypt 非 true 时 keyOut 必须缺席；encrypt=true 未给 keyOut 时
+    默认与包同名 .key（包已在根目录内，密钥落其旁仍在根目录内）。
+    返回 None 表示未加密。源目录内/覆盖已有 .key 由 CLI 层再拒。"""
+    encrypt = args.get("encrypt")
+    if encrypt is not None and not isinstance(encrypt, bool):
+        raise ValueError("encrypt 必须是布尔值")
+    if args.get("keyOut") and not encrypt:
+        raise ValueError("keyOut 仅与 encrypt=true 一起用"
+                         "（默认不加密，普通分享包不设限）")
+    if not encrypt:
+        return None
+    key_out = args.get("keyOut") or cli.default_key_out(out)
+    return guard_output(key_out, (".key",))
+
+
 def default_output(source_resolved, suffix):
     """未给 out 时的派生输出：源路径旁、同名换后缀（根目录内）。
     旧实现落到 server cwd，可能逃出允许根目录。"""
@@ -166,12 +187,20 @@ TOOLS = [
                        "与 handoff 交接（nextActions 双写 CLI/MCP）。"
                        "有 error 停在 check 并返回修复清单。"
                        "preview=true 会开局域网端口，须 confirmLanExposure=true，"
-                       "返回 previewId 可 stardock_preview_stop 取消。",
+                       "返回 previewId 可 stardock_preview_stop 取消。"
+                       "encrypt=true 为作者可选的加密分发（默认不加密）："
+                       "自动生成 provenance 水印指纹，授权 .key 与包分离交付。",
         "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"}, "out": {"type": "string"},
             "name": {"type": "string"}, "author": {"type": "string"},
             "url": {"type": "string"},
             "share": {"type": "boolean"},
+            "encrypt": {"type": "boolean",
+                        "description": "作者可选的加密分发（默认 false 不加密）"},
+            "keyOut": {"type": "string",
+                       "description": "授权密钥 .key 路径（仅 encrypt=true；"
+                                      "默认与包同名 .key，拒绝覆盖、"
+                                      "禁止写进源目录，须与包分开交付）"},
             "preview": {"type": "boolean"},
             "confirmLanExposure": {"type": "boolean"},
             "ttlSeconds": {"type": "integer", "minimum": 30,
@@ -231,7 +260,10 @@ TOOLS = [
     {
         "name": "stardock_pack",
         "description": "检查通过后打包为 .stardock（含 provenance 溯源哈希）。"
-                       "检查有 error 时拒绝打包，除非 force=true。",
+                       "检查有 error 时拒绝打包，除非 force=true。"
+                       "encrypt=true 为作者可选的加密分发（默认不加密）："
+                       "自动生成 provenance 水印指纹，授权 .key 与包分离交付，"
+                       "密钥文件禁止打进包。",
         "inputSchema": {"type": "object", "required": ["path"], "properties": {
             "path": {"type": "string"}, "out": {"type": "string"},
             "name": {"type": "string"}, "author": {"type": "string"},
@@ -240,7 +272,13 @@ TOOLS = [
             "source": {"type": "string",
                        "enum": ["cli", "ai-skill", "manual", "website"]},
             "exactPermissions": {"type": "boolean"},
-            "force": {"type": "boolean"}}},
+            "force": {"type": "boolean"},
+            "encrypt": {"type": "boolean",
+                        "description": "作者可选的加密分发（默认 false 不加密）"},
+            "keyOut": {"type": "string",
+                       "description": "授权密钥 .key 路径（仅 encrypt=true；"
+                                      "默认与包同名 .key，拒绝覆盖、"
+                                      "禁止写进源目录，须与包分开交付）"}}},
         "annotations": {"readOnlyHint": False},
     },
     {
@@ -572,6 +610,7 @@ def call_tool(name, args):
         path = guard_path(args["path"])
         out = guard_output(args["out"], (".stardock",)) if args.get("out") \
             else default_output(path, ".stardock")
+        key_out = guard_key_output(args, out)
         fork_of = guard_path(args["forkOf"]) if args.get("forkOf") else None
         do_preview = bool(args.get("preview"))
         if do_preview:
@@ -607,7 +646,8 @@ def call_tool(name, args):
             do_preview=do_preview,
             preview_ttl=args.get("ttlSeconds") or 600,
             fork_of=fork_of, preview_wait=False,
-            on_preview_started=register_preview, producer="mcp")
+            on_preview_started=register_preview, producer="mcp",
+            encrypt=bool(args.get("encrypt")), key_out=key_out)
         if args.get("handoffFile"):
             result["handoffFile"] = cli.write_handoff_file(
                 guard_output(args["handoffFile"], (".json",)),
@@ -659,16 +699,24 @@ def call_tool(name, args):
         path = guard_path(args["path"])
         out = guard_output(args["out"], (".stardock",)) if args.get("out") \
             else default_output(path, ".stardock")
+        key_out = guard_key_output(args, out)
         out_path, report = cli.pack_project(
             path, out=out, name=args.get("name"), author=args.get("author"),
             description=args.get("description"), version=args.get("version"),
             app_id=args.get("id"),
             provenance_source=args.get("source", "ai-skill"),
             force=bool(args.get("force")),
-            exact_permissions=bool(args.get("exactPermissions")))
-        return {"package": out_path, "score": report["score"],
-                "grade": report["grade"], "counts": report["counts"],
-                "next": "stardock_preview 扫码手机预览，或 stardock_share_link 分享"}
+            exact_permissions=bool(args.get("exactPermissions")),
+            encrypt=bool(args.get("encrypt")), key_out=key_out)
+        result = {"package": out_path, "score": report["score"],
+                  "grade": report["grade"], "counts": report["counts"],
+                  "next": "stardock_preview 扫码手机预览，或 "
+                          "stardock_share_link 分享"}
+        if key_out:
+            result["encryption"] = cli.encryption_info(out_path, key_out)
+            result["next"] = ("授权密钥与包分开交付（勿同渠道同发）；"
+                              "stardock_preview 扫码手机预览")
+        return result
     if name == "stardock_share_link":
         name_, author, desc = args.get("name"), args.get("author"), args.get("desc")
         if args.get("path"):

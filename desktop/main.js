@@ -737,7 +737,7 @@ async function confirmPackageImport(filePath, peeked) {
         ? ' 等另 ' + manifest.unknownPermissionsOverflow + ' 项' : ''));
   }
   if (manifest.encryption) {
-    lines.push('🔒 官方精选加密包（AES-256-GCM），导入需授权密钥' +
+    lines.push('🔒 加密包（AES-256-GCM），导入需授权密钥' +
       (manifest.encryption.distributionId
         ? '（分发指纹 ' + manifest.encryption.distributionId.slice(0, 12) + '…' +
           (manifest.encryption.bindingType === 'device' ? '，绑定设备' : '') + '）'
@@ -875,7 +875,7 @@ async function obtainDecryptionKey(manifest, filePath) {
     const r = await showConfirm({
       type: 'question', buttons, defaultId: 0, cancelId,
       message: '输入授权密钥导入「' + manifest.name + '」',
-      detail: '这是官方精选加密包（AES-256-GCM' +
+      detail: '这是加密包（AES-256-GCM' +
         (enc.distributionId ? '，分发指纹 ' + enc.distributionId.slice(0, 12) + '…'
           : enc.keyId ? '，密钥指纹 ' + enc.keyId : '') + '）。' +
         '请选择作者提供的 .key 文件，或先复制密钥码（SDKEY1-…）再点「从剪贴板读取密钥码」。' +
@@ -2132,9 +2132,10 @@ const handlers = {
     }
   },
   'devpush:hot': (arg) => ({ hot: dpSetHot(asObj(arg).enabled) }),
-  /* 导出 .stardock 包文件。加密为官方精选选项、默认关：勾选时生成
-   * AES-256-GCM 加密包 + 同名 .key 密钥文件（0600），两者都选好
-   * 保存位置才写盘，取消任一不留半成品。密钥码不回传渲染层。 */
+  /* 导出 .stardock 包文件。加密分发为作者自愿选项、默认关（普通
+   * 分享不变）：勾选时生成 AES-256-GCM 加密包 + .key 密钥文件
+   * （0600，单独选保存位置并提示与包分开发送），两者都选好才
+   * 写盘，取消任一不留半成品。密钥码不回传渲染层。 */
   'devpush:export': async (arg) => {
     const encrypt = asObj(arg).encrypt === true;
     if (!dpProjectPath && settings.lastProjectPath) dpProjectPath = settings.lastProjectPath;
@@ -2146,6 +2147,7 @@ const handlers = {
     const safeName = String(pkg.name || 'stardock')
       .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 80) || 'stardock';
     const res = await dialog.showSaveDialog(mainWindow, {
+      title: encrypt ? '保存加密包' : '保存应用包',
       defaultPath: safeName + '.stardock',
       filters: [{ name: 'StarDock 应用包', extensions: ['stardock'] }]
     });
@@ -2153,10 +2155,15 @@ const handlers = {
     let keyPath = null;
     if (encrypt) {
       const keyRes = await dialog.showSaveDialog(mainWindow, {
+        title: '单独保存密钥文件 .key',
+        message: '密钥文件请单独保存、与包分开发送；同发等于没加密，丢失无法恢复。',
         defaultPath: res.filePath.replace(/\.stardock$/i, '') + '.key',
         filters: [{ name: '星坞密钥文件', extensions: ['key'] }]
       });
       if (keyRes.canceled || !keyRes.filePath) return null;
+      if (path.resolve(keyRes.filePath) === path.resolve(res.filePath)) {
+        throw new Error('密钥文件不能与包文件保存在同一路径，请另选位置单独保存 .key');
+      }
       keyPath = keyRes.filePath;
       // 先写密钥（0600）再写包：包写失败时删掉孤儿密钥，不留半成品
       const fd = fs.openSync(keyPath, 'w', 0o600);
@@ -2172,7 +2179,9 @@ const handlers = {
     }
     return {
       path: res.filePath, keyPath, encrypted: encrypt,
-      keyId: encrypt ? pkg.encryption.keyId : null, name: pkg.name
+      keyId: encrypt ? pkg.encryption.keyId : null,
+      distributionId: encrypt ? pkg.encryption.distributionId : null,
+      name: pkg.name
     };
   }
 };

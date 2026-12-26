@@ -188,7 +188,7 @@ ok('渲染层：面板/最近条/交接复用既有 IPC，preload 无新通道',
   for (const needle of ['W.buildPaletteItems', 'W.filterPaletteItems',
     'W.movePaletteSelection', 'W.classifyDrop', 'W.buildHandoffPackage',
     'W.sanitizeHandoffPackage', "api.invoke('devpush:send', {})",
-    "api.invoke('devpush:export', { encrypt: false })",
+    "api.invoke('devpush:export', { encrypt: !!(encEl && encEl.checked) })",
     "api.invoke('profiles:import-path'", "api.invoke('clipboard:write'",
     "case 'search': openPalette()"]) {
     assert.ok(app.includes(needle), 'app.js 缺 ' + needle);

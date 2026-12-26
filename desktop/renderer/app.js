@@ -1377,9 +1377,13 @@
   }
   async function packageRecent() {
     try {
-      const r = await api.invoke('devpush:export', { encrypt: false });
+      // 与导出面板共用「加密分发」开关（默认关）：勾选过则快捷打包
+      // 同样加密，不静默产出明文包；未勾选普通分享不变。
+      const encEl = $('dp-encrypt');
+      const r = await api.invoke('devpush:export', { encrypt: !!(encEl && encEl.checked) });
       if (!r) return; // 用户取消保存
-      toast(t('devPushExported') + '：' + r.name);
+      toast(t('devPushExported') + '：' + r.name +
+        (r.encrypted ? ' · 🔒 ' + r.keyPath + ' · ' + t('devPushKeySeparate') : ''));
     } catch (err) {
       toast(t('devPushFailed') + '：' + (err && err.message ? err.message : err));
     }
@@ -2209,7 +2213,8 @@
         });
         if (!r) return; // 用户取消保存
         status(t('devPushExported') + '：' + r.path +
-          (r.encrypted ? ' · 🔒 ' + r.keyId + ' · ' + r.keyPath : ''));
+          (r.encrypted ? ' · 🔒 ' + r.keyId + ' · ' + r.keyPath +
+            ' · ' + t('devPushKeySeparate') : ''));
         toast(t('devPushExported') + '：' + r.name);
       } catch (e) { status(t('devPushFailed') + ': ' + e.message); }
     });

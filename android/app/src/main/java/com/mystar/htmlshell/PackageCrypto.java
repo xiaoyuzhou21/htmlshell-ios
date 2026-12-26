@@ -20,12 +20,14 @@ import javax.crypto.spec.PBEKeySpec;
 import javax.crypto.spec.SecretKeySpec;
 
 /**
- * Encrypted official-curated {@code .stardock} packages (1.8.2).
+ * Encrypted {@code .stardock} packages (1.8.2).
  *
- * Scope, deliberately narrow: only official curated packages are
- * encrypted. Ordinary self-made / shared packages carry no
- * {@code encryption} block, import exactly as before, and are never
- * gated, re-encrypted or restricted by anything in this class.
+ * Scope, deliberately narrow: encryption is opt-in content
+ * protection (curated listings, or a creator packing a share
+ * package with protection explicitly switched on — default off).
+ * Ordinary self-made / shared packages carry no {@code encryption}
+ * block, import exactly as before, and are never gated,
+ * re-encrypted or restricted by anything in this class.
  *
  * Format (agreed cross-platform):
  * <pre>
@@ -219,19 +221,85 @@ final class PackageCrypto {
         if (!t.startsWith("{")) return t;
         for (String field : new String[]{"licenseSecret",
                 "licenseKey", "key", "keyCode", "code", "secret"}) {
-            String needle = "\"" + field + "\"";
-            int at = t.indexOf(needle);
-            if (at < 0) continue;
-            int colon = t.indexOf(':', at + needle.length());
-            if (colon < 0) continue;
-            int open = t.indexOf('"', colon);
-            if (open < 0) continue;
-            int close = t.indexOf('"', open + 1);
-            if (close < 0) continue;
-            String value = t.substring(open + 1, close).trim();
-            if (!value.isEmpty()) return value;
+            String value = jsonStringField(t, field);
+            if (value != null && !value.isEmpty()) return value;
         }
         return null;
+    }
+
+    /** First "field":"value" string in a flat JSON object, or
+     *  null. Deliberately tiny: .key files are machine-written
+     *  flat JSON (docs/package-encryption.md); anything fancier
+     *  is rejected by the caller's shape checks. */
+    static String jsonStringField(String json, String field) {
+        if (json == null || field == null) return null;
+        String needle = "\"" + field + "\"";
+        int at = json.indexOf(needle);
+        if (at < 0) return null;
+        int colon = json.indexOf(':', at + needle.length());
+        if (colon < 0) return null;
+        int open = json.indexOf('"', colon);
+        if (open < 0) return null;
+        int close = json.indexOf('"', open + 1);
+        if (close < 0) return null;
+        return json.substring(open + 1, close).trim();
+    }
+
+    /** A parsed .key licence file (key-first import: the key is
+     *  stored device-bound before its package arrives). */
+    static final class ParsedKey {
+        final String distributionId;
+        final String packageId;
+        final byte[] secret;
+
+        ParsedKey(String distributionId, String packageId,
+                  byte[] secret) {
+            this.distributionId = distributionId;
+            this.packageId = packageId;
+            this.secret = secret;
+        }
+    }
+
+    /**
+     * Strict .key file parse for key-first import: format must be
+     * "stardock-key", distributionId 32 lowercase hex, licence
+     * secret base64 of exactly 32 bytes. Returns null on any
+     * deviation (caller shows the invalid-key-file message; never
+     * throws, never partially stores).
+     */
+    static ParsedKey parseKeyFile(byte[] fileBytes) {
+        if (fileBytes == null || fileBytes.length == 0
+                || fileBytes.length > MAX_KEY_FILE_BYTES) {
+            return null;
+        }
+        String text = new String(fileBytes,
+                StandardCharsets.UTF_8).trim();
+        if (!text.startsWith("{")
+                || !"stardock-key".equals(
+                        jsonStringField(text, "format"))) {
+            return null;
+        }
+        String distId = jsonStringField(text, "distributionId");
+        if (distId == null || distId.length() != 32
+                || !isHex(distId)
+                || !distId.equals(distId.toLowerCase(Locale.ROOT))) {
+            return null;
+        }
+        byte[] secret = tryBase64(
+                jsonStringField(text, "licenseSecret"));
+        if (secret == null || secret.length != KEY_BYTES) {
+            return null;
+        }
+        return new ParsedKey(distId,
+                jsonStringField(text, "packageId"), secret);
+    }
+
+    /** Vault slot for a key imported before its package. Matches
+     *  storageId() for chunked packages, so the later package
+     *  import finds it without asking again. */
+    static String storageIdForDistribution(String distributionId) {
+        return distributionId == null ? null
+                : "dist:" + distributionId;
     }
 
     /** Hex (64) or base64/base64url (32 bytes) -> key, else null. */

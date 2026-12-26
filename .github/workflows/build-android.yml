@@ -40,9 +40,12 @@ jobs:
             -sourcepath app/src/main/java \
             -d "$RUNNER_TEMP/foundation-test" \
             tests/ProfilesCorruptTest.java \
+            tests/PackagePackerTest.java \
             tests/UpdateCheckTest.java
           java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
             com.mystar.htmlshell.ProfilesCorruptTest
+          java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
+            com.mystar.htmlshell.PackagePackerTest
           java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
             com.mystar.htmlshell.UpdateCheckTest
       - name: Decode release keystore from Secrets

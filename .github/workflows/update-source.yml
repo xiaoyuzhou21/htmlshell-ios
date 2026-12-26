@@ -39,6 +39,12 @@ jobs:
           with open("apps.json", encoding="utf-8") as f:
               src = json.load(f)
           app = src["apps"][0]
+          # Never regress apps.json to an older Release published later.
+          def _vt(s):
+              return tuple(int(x) for x in re.findall(r"\d+", s))
+          if _vt(version) < _vt(app.get("version", "0")):
+              print(f"Release {version} older than apps.json {app.get('version')}; skip.")
+              sys.exit(0)
           entry = {
               "version": version,
               "date": rel["publishedAt"],

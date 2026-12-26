@@ -343,6 +343,26 @@ async function main() {
     assert.strictEqual(r.status, 0, r.stdout + r.stderr);
   });
 
+  console.log('加密分发开关（作者自愿、默认关、文案中性）');
+  await ok('开关默认关、快捷打包共用开关、.key 单独保存提示', () => {
+    const html = fs.readFileSync(path.join(__dirname, '../renderer/index.html'), 'utf8');
+    const app = fs.readFileSync(path.join(__dirname, '../renderer/app.js'), 'utf8');
+    const main = fs.readFileSync(path.join(__dirname, '../main.js'), 'utf8');
+    assert.ok(html.includes('id="dp-encrypt">'), '加密开关存在');
+    assert.ok(!/id="dp-encrypt"[^>]*checked/.test(html), '默认不勾选');
+    assert.ok(app.includes("{ encrypt: !!(encEl && encEl.checked) }"),
+      '打包分享共用开关，不写死明文');
+    assert.ok(main.includes('单独保存密钥文件 .key') &&
+      main.includes('与包分开发送'), '.key 单独保存提示');
+    assert.ok(main.includes('密钥文件不能与包文件保存在同一路径'));
+    for (const lang of ['zh', 'en']) {
+      const s = shared.STRINGS[lang];
+      assert.ok(!/官方|official/i.test(s.devPushEncrypt + s.devPushEncryptHint +
+        s.encryptedBadge), lang + ' 文案中性');
+      assert.ok(s.devPushKeySeparate.length > 0);
+    }
+  });
+
   console.log('性能相关纯逻辑');
   await ok('virtualRange 窗口计算', () => {
     const offsets = [0];

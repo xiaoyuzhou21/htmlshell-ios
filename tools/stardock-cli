@@ -14,6 +14,9 @@ MCP 客户端）完成，本工具负责推断、检查、打包、预览与分�
   stardock-cli check    <路径> [--json] [--strict]      # --check 报告
   stardock-cli pack     <文件夹|单文件.html|包.zip> [-o 输出.stardock]
                         [--name 名称] [--author 作者] [--source ai-skill]
+                        [--encrypt [--key-out 授权.key]]
+                        # 作者可选的加密分发（默认不加密）：自动生成
+                        # provenance 水印指纹，授权 .key 与包分离交付
   stardock-cli preview  <包.stardock|文件夹|单文件.html> [--ttl 秒]
                         # 局域网一次性下载 + 终端二维码，手机扫码预览
   stardock-cli share    [包.stardock] [--url https直链] [--id 精选id] [--qr]
@@ -28,6 +31,7 @@ MCP 客户端）完成，本工具负责推断、检查、打包、预览与分�
   stardock-cli scaffold <目录> [--template blank|game|tool|lan] [--name 名称]
                         # 模板快速起项目（零外部资源，--list 看模板）
   stardock-cli dev      <路径> [--preview] [--no-share] [--json]
+                        [--encrypt [--key-out 授权.key]]
                         # 一键 check→pack→share，输出步数/耗时统计
   stardock-cli watch    <路径> [--once] [--interval 秒] [--max-runs N]
                         # 轮询文件变化，防抖后自动 check+pack 热重打包
@@ -98,6 +102,14 @@ MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
 MAX_FEEDBACK_FILES = 20
 MAX_FEEDBACK_LOG_BYTES = 2 * 1024 * 1024
 MAX_FEEDBACK_TOTAL_BYTES = 64 * 1024 * 1024
+# 密钥/凭据文件：禁止打进包（check 报错 + pack 硬拒绝，--force 不绕过）。
+SECRET_FILE_SUFFIXES = (".key", ".pem", ".p12", ".pfx")
+SECRET_FILE_NAMES = {".env", "credentials", "id_rsa", "id_ed25519"}
+# 作者可选的加密分发：授权 .key 与包分离交付的统一提示（不回显密钥内容）。
+ENCRYPT_NOTE = ("授权密钥（.key）须与包分开交付：不要与 .stardock "
+                "同渠道同发、不要提交仓库；丢失无法恢复")
+_LICENSE_SECRET_RE = re.compile(
+    r'"licenseSecret"\s*:\s*"[A-Za-z0-9+/=_-]{20,}"')
 
 
 def clean(text):
@@ -674,6 +686,8 @@ SECRET_RULES = [
     (r"\bAKIA[A-Z0-9]{16}\b", "AWS Access Key"),
     (r"(?i)\b(api[_-]?key|secret|password|passwd|access[_-]?token)\b\s*[:=]\s*[\"'][^\"'\s]{12,}[\"']",
      "硬编码密钥/口令"),
+    (r'"licenseSecret"\s*:\s*"[A-Za-z0-9+/=_-]{20,}"',
+     "星坞授权密钥（licenseSecret）"),
 ]
 SECURITY_RULES = [
     ("error", "sec-eval", r"\beval\s*\(", "eval() 执行字符串代码，XSS 与审计风险高"),
@@ -691,7 +705,8 @@ SECURITY_RULES = [
 
 # 与 SECRET_RULES / SECURITY_RULES 同序的预筛 hint（小写，配 lower 文本）
 _SECRET_HINTS = [("private key",), ("sk-",), ("ghp_", "github_pat_"),
-                 ("akia",), ("api", "secret", "password", "passwd", "token")]
+                 ("akia",), ("api", "secret", "password", "passwd", "token"),
+                 ("licensesecret",)]
 _SECURITY_HINTS = [("eval",), ("function",), ("document.write",),
                    ("innerhtml",), ("postmessage",), ("ws://",),
                    ("http://",)]
@@ -1031,8 +1046,7 @@ def check_project(proj, effective_manifest=None):
     # --- 安全 ---
     for e in proj.entries:
         base = os.path.basename(e["path"]).lower()
-        if base in (".env",) or base.endswith((".key", ".pem", ".p12", ".pfx")) \
-                or base in ("credentials", "id_rsa", "id_ed25519"):
+        if base in SECRET_FILE_NAMES or base.endswith(SECRET_FILE_SUFFIXES):
             add("error", "sec-secret-file",
                 "疑似密钥/凭据文件在包内，分享即泄露，必须移除", e["path"])
     if not encrypted:
@@ -1256,11 +1270,107 @@ def build_manifest(proj, name=None, author=None, description=None,
 
 # ---------------------------------------------------------------- 打包
 
+def _is_secret_file(path):
+    base = os.path.basename(path).lower()
+    return base in SECRET_FILE_NAMES or base.endswith(SECRET_FILE_SUFFIXES)
+
+
+def _secret_files_in(proj):
+    """会被打进包的密钥/凭据文件（隐藏文件不打包，不在此列）。"""
+    return [e["path"] for e in proj.entries
+            if not _is_hidden(e["path"]) and _is_secret_file(e["path"])]
+
+
+def _license_secret_files_in(proj):
+    """改名藏进文本文件的授权密钥内容（licenseSecret 字段形态）。"""
+    return [p for p, text in proj.texts.items()
+            if not _is_hidden(p) and _LICENSE_SECRET_RE.search(text)]
+
+
+def default_key_out(out_abs):
+    """加密分发默认授权路径：与包同名换 .key（同 pack-stardock 口径）。"""
+    if out_abs.lower().endswith(".stardock"):
+        return out_abs[:-len(".stardock")] + ".key"
+    return out_abs + ".key"
+
+
+def _validate_encrypt(encrypt, key_out, out_abs, source, kind):
+    """校验作者可选加密分发的参数，返回授权 .key 绝对路径（未加密 None）。
+
+    密钥文件与包分离：拒绝覆盖已有 .key、拒绝写进源文件夹（下次打包
+    会把密钥打进包）、拒绝与输出包同路径；后缀强制 .key 便于识别保管。"""
+    if not isinstance(encrypt, bool):
+        raise ValueError("encrypt 必须是布尔值")
+    if key_out is not None and not encrypt:
+        raise ValueError("--key-out 仅与 --encrypt 一起用"
+                         "（默认不加密，普通分享包不设限）")
+    if not encrypt:
+        return None
+    key_abs = _validate_output_path(
+        key_out or default_key_out(out_abs), suffixes=(".key",))
+    if key_abs == out_abs:
+        raise ValueError("--key-out 不能与输出包同路径")
+    if os.path.lexists(key_abs):
+        raise ValueError(f"授权密钥文件已存在，拒绝覆盖"
+                         f"（覆盖即丢失旧钥匙）: {key_abs}，"
+                         "请换 --key-out 路径")
+    if kind == "folder":
+        src_real = os.path.realpath(source)
+        key_real = os.path.join(
+            os.path.realpath(os.path.dirname(key_abs)),
+            os.path.basename(key_abs))
+        if key_real == src_real or key_real.startswith(src_real + os.sep):
+            raise ValueError(
+                "授权密钥不能写进源文件夹（下次打包会把密钥打进包）："
+                "请用 --key-out 放到源目录外，并与包分开交付")
+    return key_abs
+
+
+def encryption_info(package_path, key_path=None):
+    """加密包的结构化摘要（distributionId/绑定/密钥路径/分离交付提示）。
+
+    只读 manifest 与 .key 的元数据核对指纹一致，绝不回显 licenseSecret。"""
+    manifest = load_project(package_path).manifest or {}
+    enc = manifest.get("encryption")
+    if not isinstance(enc, dict):
+        return {"encrypted": False}
+    watermark = enc.get("watermark") if isinstance(
+        enc.get("watermark"), dict) else {}
+    distribution_id = watermark.get("distributionId")
+    prov = manifest.get("provenance") if isinstance(
+        manifest.get("provenance"), dict) else {}
+    if distribution_id and prov.get("distributionId") not in (
+            None, distribution_id):
+        raise ValueError("provenance.distributionId 与加密水印指纹不一致")
+    binding = enc.get("binding") if isinstance(
+        enc.get("binding"), dict) else {}
+    if key_path:
+        try:
+            meta = json.loads(_read_regular_capped(
+                key_path, 64 * 1024, "授权密钥").decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise ValueError(f"授权密钥文件不是合法 JSON: {key_path}（{e}）")
+        if not isinstance(meta, dict) \
+                or meta.get("format") != "stardock-key" \
+                or meta.get("distributionId") != distribution_id:
+            raise ValueError("授权密钥与这一份加密包不匹配"
+                             "（distributionId 不一致）")
+    return {"encrypted": True, "algorithm": enc.get("algorithm"),
+            "distributionId": distribution_id,
+            "binding": binding.get("type"),
+            "keyFile": key_path, "note": ENCRYPT_NOTE}
+
+
 def pack_project(source, out=None, name=None, author=None, description=None,
                  version=None, app_id=None, provenance_source="cli",
-                 force=False, exact_permissions=False, fork_of=None):
+                 force=False, exact_permissions=False, fork_of=None,
+                 encrypt=False, key_out=None):
     """检查 → 生成 manifest → 调 tools/pack-stardock 打包（含 provenance）。
-    返回 (out_path, report)。源文件夹不被修改。"""
+    返回 (out_path, report)。源文件夹不被修改。
+
+    encrypt=True 为作者可选的加密分发：pack-stardock 自动生成每份唯一
+    distributionId 并写入 provenance 与内容水印，授权 .key 写到 key_out
+    （默认与包同名 .key）与包分离交付；密钥文件禁止打进包。"""
     proj = load_project(source)
     if proj.kind == "stardock":
         raise ValueError("输入已是 .stardock 包：用 check 校验、preview 预览、share 分享")
@@ -1273,6 +1383,19 @@ def pack_project(source, out=None, name=None, author=None, description=None,
         raise ValueError("含硬链接文件（st_nlink>1），已拒绝打包"
                          "（防带出外部文件）: "
                          + ", ".join(proj.hardlinks[:5]))
+    # 密钥禁止打进包：硬拒绝且 --force 不绕过（check 的 sec-secret-file
+    # 只是报告级，强行打包也不能把授权 .key/私钥随包发出去）。
+    secret_files = _secret_files_in(proj)
+    if secret_files:
+        raise ValueError("含密钥/凭据文件，禁止打进包（--force 不绕过）: "
+                         + ", ".join(secret_files[:5])
+                         + "；请移出源目录，授权 .key 须与包分开交付")
+    license_files = _license_secret_files_in(proj)
+    if license_files:
+        raise ValueError("含授权密钥内容（licenseSecret），禁止打进包"
+                         "（--force 不绕过）: "
+                         + ", ".join(sorted(license_files)[:5])
+                         + "；请移出源目录并轮换该授权")
     manifest, notes = build_manifest(proj, name, author, description,
                                      version, app_id, exact_permissions)
     report = check_project(proj, effective_manifest=manifest)
@@ -1286,6 +1409,7 @@ def pack_project(source, out=None, name=None, author=None, description=None,
     out_abs = _validate_output_path(out)
     if os.path.abspath(source) == out_abs:
         raise ValueError("输出包不能覆盖源路径本身")
+    key_abs = _validate_encrypt(encrypt, key_out, out_abs, source, proj.kind)
     pack_tool = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                              "pack-stardock")
     if not os.path.isfile(pack_tool):
@@ -1378,6 +1502,10 @@ def pack_project(source, out=None, name=None, author=None, description=None,
                 prov["parentSha256"] = prov.get("forkedFromSha256")
         cmd = [sys.executable, pack_tool, stage, "-o", out_abs,
                "--provenance", json.dumps(prov, ensure_ascii=False)]
+        if encrypt:
+            # provenance 水印指纹（distributionId）由 pack-stardock
+            # 每份随机生成并写入 provenance + HTML 水印，调用方不可指定。
+            cmd += ["--encrypt", "--key-out", key_abs]
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
                                   timeout=900)
@@ -1389,6 +1517,14 @@ def pack_project(source, out=None, name=None, author=None, description=None,
             raise ValueError("pack-stardock 打包失败（见上）")
     if os.path.islink(out_abs) or not os.path.isfile(out_abs):
         raise ValueError(f"打包未产生普通文件: {out_abs}")
+    if encrypt:
+        # 复核加密真生效且 .key 指纹与包一致（pack-stardock 已带钥匙
+        # 全量自检，这里防 CLI 接线静默退化成明文包）。
+        info = encryption_info(out_abs, key_abs)
+        if not info["encrypted"]:
+            raise ValueError("加密打包未生效（产物无 encryption 字段），"
+                             "已拒绝当作加密包交付")
+        print(f"ℹ 密钥与包分离交付：{ENCRYPT_NOTE}")
     for note in notes:
         print(f"ℹ {clean(note)}")
     return out_abs, report
@@ -2464,12 +2600,14 @@ def capability_map():
     caps = [
         ("scaffold", "模板起项目", "stardock-cli scaffold <目录> --template game",
          "stardock_scaffold"),
-        ("dev", "一键全链 check→pack→share", "stardock-cli dev <路径> --json",
+        ("dev", "一键全链 check→pack→share（可选加密分发）",
+         "stardock-cli dev <路径> --json [--encrypt --key-out <授权.key>]",
          "stardock_dev"),
         ("watch", "改文件自动重打包", "stardock-cli watch <路径>", None),
         ("check", "自动检查", "stardock-cli check <路径> --json",
          "stardock_check"),
-        ("pack", "打包 .stardock", "stardock-cli pack <路径>",
+        ("pack", "打包 .stardock（可选加密分发）",
+         "stardock-cli pack <路径> [--encrypt --key-out <授权.key>]",
          "stardock_pack"),
         ("share", "分享链接", "stardock-cli share <包>", "stardock_share_link"),
         ("preview", "局域网扫码预览", "stardock-cli preview <包>",
@@ -3145,12 +3283,20 @@ def run_loop(source, out=None, name=None, author=None, share_url=None,
 
 def run_dev(source, out=None, name=None, author=None, share_url=None,
             do_share=True, do_preview=False, preview_ttl=600, fork_of=None,
-            preview_wait=True, on_preview_started=None, producer="cli"):
+            preview_wait=True, on_preview_started=None, producer="cli",
+            encrypt=False, key_out=None):
     """一键开发：check→pack→share（do_share=False 跳过）→可选 preview。
 
     preview_wait=True（CLI）：打印二维码并等手机下载/过期；
     preview_wait=False（MCP）：起服务后交 on_preview_started(server, 名称)
-    登记并返回其 dict，服务所有权归调用方（可 preview_stop 取消）。"""
+    登记并返回其 dict，服务所有权归调用方（可 preview_stop 取消）。
+    encrypt=True 为作者可选的加密分发：结果与 handoff 带 encryption
+    摘要（keyFile/distributionId/分离交付提示，不含密钥内容）。"""
+    if not isinstance(encrypt, bool):
+        raise ValueError("encrypt 必须是布尔值")
+    if key_out is not None and not encrypt:
+        raise ValueError("--key-out 仅与 --encrypt 一起用"
+                         "（默认不加密，普通分享包不设限）")
     if do_preview and not preview_wait and on_preview_started is None:
         raise ValueError("preview_wait=False 时必须给 on_preview_started "
                          "接管预览服务，否则端口无人回收")
@@ -3183,9 +3329,16 @@ def run_dev(source, out=None, name=None, author=None, share_url=None,
             state = "shared"
         else:
             state = "packed"
+        package_arg = result.get("package")
+        if package_arg and result.get("encryption"):
+            # 加密摘要挂 package 下（顶层交接字段集不变）：接力方能看到
+            # 密钥路径与分离交付要求，密钥内容永不进交接。
+            package_arg = {"path": package_arg,
+                           "bytes": result.get("packageBytes"),
+                           "encryption": result["encryption"]}
         result["handoff"] = build_handoff(
             state, ok, source=os.path.abspath(source), producer=producer,
-            package=result.get("package"),
+            package=package_arg,
             package_sha256=(result.get("lineage") or {}).get(
                 "packageSha256"),
             share=result.get("share"), preview=result.get("preview"),
@@ -3220,15 +3373,24 @@ def run_dev(source, out=None, name=None, author=None, share_url=None,
     started = time.perf_counter()
     try:
         out_path, _pack_report = pack_project(
-            source, out=out, name=name, author=author, fork_of=fork_of)
+            source, out=out, name=name, author=author, fork_of=fork_of,
+            encrypt=encrypt, key_out=key_out)
     except (OSError, ValueError) as e:
         record("pack", started, False, error=str(e))
         result["error"] = str(e)
         return finish(False, "pack", "修复打包错误后重跑 dev")
     result["package"] = out_path
     result["packageBytes"] = os.path.getsize(out_path)
+    pack_detail = {}
+    if encrypt:
+        key_abs = (os.path.abspath(key_out) if key_out
+                   else default_key_out(out_path))
+        result["encryption"] = encryption_info(out_path, key_abs)
+        pack_detail = {"encrypted": True, "keyFile": key_abs,
+                       "distributionId":
+                           result["encryption"]["distributionId"]}
     record("pack", started, True, package=out_path,
-           packageBytes=result["packageBytes"])
+           packageBytes=result["packageBytes"], **pack_detail)
 
     # --- share（本地生成链接，不联网）---
     if do_share:
@@ -3286,8 +3448,11 @@ def run_dev(source, out=None, name=None, author=None, share_url=None,
             record("preview", started, True,
                    previewId=result["preview"].get("previewId"))
     return finish(True, "done",
-                  "preview 扫码真机验收（首屏/点按/安全区），"
-                  "通过后 share 发布；改代码用 watch 自动重打包")
+                  ("授权密钥与包分开交付（勿同渠道同发）；"
+                   "preview 扫码真机验收（首屏/点按/安全区）"
+                   if encrypt else
+                   "preview 扫码真机验收（首屏/点按/安全区），"
+                   "通过后 share 发布；改代码用 watch 自动重打包"))
 
 
 # ------------------------------------------------------------ watch 热重打包
@@ -3659,6 +3824,16 @@ def _add_common(p):
     p.add_argument("--json", action="store_true", help="输出 JSON（供 AI/脚本消费）")
 
 
+def _add_encrypt_args(p):
+    p.add_argument("--encrypt", action="store_true",
+                   help="作者可选的加密分发：内容加密打包，自动生成 "
+                        "provenance 水印指纹，授权 .key 与包分离交付"
+                        "（默认不加密，普通分享包不设限）")
+    p.add_argument("--key-out", dest="key_out",
+                   help="授权密钥 .key 输出路径（仅与 --encrypt 一起用；"
+                        "默认与包同名 .key，拒绝覆盖、禁止写进源目录）")
+
+
 def _int_range(lo, hi, label):
     def parse(v):
         try:
@@ -3702,6 +3877,11 @@ def _print_dev_result(result):
     if result.get("package"):
         print(f"包: {clean(result['package'])}"
               f"（{human_size(result['packageBytes'])}）")
+    if result.get("encryption"):
+        enc = result["encryption"]
+        print(f"🔑 授权密钥: {clean(enc['keyFile'])}"
+              f"（distributionId={str(enc['distributionId'])[:12]}…）")
+        print(f"ℹ {ENCRYPT_NOTE}")
     if result.get("share"):
         print(f"分享链接: {result['share']['shareUrl']}")
     print(f"下一步: {result['next']}")
@@ -3749,6 +3929,7 @@ def main(argv=None):
     p.add_argument("--fork-of", dest="fork_of",
                    help="Fork 来源：父 .stardock 包或 .stardock-fork.json，"
                         "来源链写进 provenance")
+    _add_encrypt_args(p)
     _add_common(p)
 
     p = sub.add_parser("preview", help="局域网一次性二维码，手机扫码预览")
@@ -3857,6 +4038,7 @@ def main(argv=None):
                    help="打包后起扫码预览并等手机下载（开局域网端口）")
     p.add_argument("--ttl", type=_int_range(10, 86400, "ttl"), default=600)
     p.add_argument("--fork-of", dest="fork_of")
+    _add_encrypt_args(p)
     p.add_argument("--handoff-file", dest="handoff_file",
                    help="交接状态 JSON 落盘路径（.json）")
     _add_common(p)
@@ -3946,23 +4128,41 @@ def main(argv=None):
                         version=args.version, app_id=args.app_id,
                         provenance_source=args.source, force=args.force,
                         exact_permissions=args.exact_permissions,
-                        fork_of=args.fork_of)
-                print(json.dumps(
-                    {"package": out, "score": report["score"],
-                     "grade": report["grade"], "counts": report["counts"],
-                     "next": "preview 扫码手机预览，或 share 生成分享链接"},
-                    ensure_ascii=False, indent=2))
+                        fork_of=args.fork_of, encrypt=args.encrypt,
+                        key_out=args.key_out)
+                result = {"package": out, "score": report["score"],
+                          "grade": report["grade"],
+                          "counts": report["counts"],
+                          "next": "preview 扫码手机预览，或 share 生成分享链接"}
+                if args.encrypt:
+                    key_abs = (os.path.abspath(args.key_out)
+                               if args.key_out else default_key_out(out))
+                    result["encryption"] = encryption_info(out, key_abs)
+                    result["next"] = ("授权密钥与包分开交付（勿同渠道同发）；"
+                                      "preview 扫码手机预览")
+                print(json.dumps(result, ensure_ascii=False, indent=2))
                 return 0
             out, report = pack_project(
                 args.path, out=args.out, name=args.name, author=args.author,
                 description=args.description, version=args.version,
                 app_id=args.app_id, provenance_source=args.source,
                 force=args.force, exact_permissions=args.exact_permissions,
-                fork_of=args.fork_of)
+                fork_of=args.fork_of, encrypt=args.encrypt,
+                key_out=args.key_out)
             print(f"✓ 闭环打包完成: {clean(out)}"
                   f"（检查评分 {report['score']} {report['grade']}）")
-            print("下一步: stardock-cli preview <包> 扫码手机预览；"
-                  "或 share 生成分享链接")
+            if args.encrypt:
+                key_abs = (os.path.abspath(args.key_out)
+                           if args.key_out else default_key_out(out))
+                info = encryption_info(out, key_abs)
+                print(f"🔑 授权密钥: {clean(key_abs)}"
+                      f"（distributionId={str(info['distributionId'])[:12]}…）")
+                print(f"ℹ {ENCRYPT_NOTE}")
+                print("下一步: 密钥与包分开交付；"
+                      "stardock-cli preview <包> 扫码手机预览")
+            else:
+                print("下一步: stardock-cli preview <包> 扫码手机预览；"
+                      "或 share 生成分享链接")
             return 0
 
         if args.cmd == "preview":
@@ -4247,14 +4447,16 @@ def main(argv=None):
                         author=args.author, share_url=args.url,
                         do_share=args.share is not False,
                         do_preview=args.preview, preview_ttl=args.ttl,
-                        fork_of=args.fork_of)
+                        fork_of=args.fork_of, encrypt=args.encrypt,
+                        key_out=args.key_out)
             else:
                 result = run_dev(
                     args.path, out=args.out, name=args.name,
                     author=args.author, share_url=args.url,
                     do_share=args.share is not False,
                     do_preview=args.preview, preview_ttl=args.ttl,
-                    fork_of=args.fork_of)
+                    fork_of=args.fork_of, encrypt=args.encrypt,
+                    key_out=args.key_out)
             if args.handoff_file:
                 result["handoffFile"] = write_handoff_file(
                     args.handoff_file, result["handoff"])
