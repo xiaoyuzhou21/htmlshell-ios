@@ -10,6 +10,7 @@
 <link rel="icon" href="../icon.png">
 <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="preconnect" href="https://raw.githubusercontent.com" crossorigin>
+<link rel="preload" as="script" href="../stardock-play.js">
 <style>
 :root{--ink:#eaf2ff;--muted:#a9bedd;--cream:#ffe9a8;--mint:#7fe3c3}
 *{box-sizing:border-box}[hidden]{display:none!important}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);
@@ -88,7 +89,7 @@ var $ = function (id) { return document.getElementById(id); };
 var STR = {
   zh: {
     title: '星坞 StarDock 分享', sub: '朋友分享给你的 HTML 小应用，在星坞里打开。',
-    loading: '正在读取分享内容…', open: '已装星坞？在星坞打开', play: '立即玩（免安装）', playing: '正在加载，马上就能玩…', played: '已玩上，用时 ', seconds: ' 秒', playFail: '浏览器试玩没打开（可能是跨域或加密包），可装星坞后导入。', lanPlay: '联机内容可先单人试玩，装星坞后扫码联机。', closePlay: '关闭试玩', installSave: '装进星坞，保存进度', copy: '复制这个分享链接', copied: '已复制 ✓', deepLinkMiss: '没打开星坞，可能还没装：先点「立即玩」玩，或按下面装好再回来导入。',
+    loading: '正在读取分享内容…', open: '已装星坞？在星坞打开', play: '立即玩（免安装）', playing: '正在加载，马上就能玩…', played: '已玩上，用时 ', seconds: ' 秒', playFail: '浏览器试玩没打开（可能是跨域或加密包），可重试，或装星坞后导入。', retry: '重试试玩', stageDownload: '正在下载内容包…', stageVerify: '正在校验完整性…', stageOpen: '正在打开…', lanPlay: '联机内容可先单人试玩，装星坞后扫码联机。', closePlay: '关闭试玩', installSave: '装进星坞，保存进度', copy: '复制这个分享链接', copied: '已复制 ✓', deepLinkMiss: '没打开星坞，可能还没装：先点「立即玩」玩，或按下面装好再回来导入。',
     picksTitle: '星坞精选推荐', picksSub: '官方精选内容包，点开预览、一键导入。',
     installTitle: '还没有星坞？',
     installBody: '没装也能点「立即玩」先玩。装好星坞后回到这个链接，点「在星坞打开」即可导入保存进度（导入前确认来源与权限，不会静默安装）。',
@@ -110,7 +111,7 @@ var STR = {
   },
   en: {
     title: 'StarDock Share', sub: 'An HTML mini-app a friend shared with you — open it in StarDock.',
-    loading: 'Loading shared content…', open: 'Have StarDock? Open in app', play: 'Play now (no install)', playing: 'Loading…', played: 'Playing in ', seconds: 's', playFail: 'Browser play failed (CORS or encrypted package). Install StarDock to import.', lanPlay: 'Multiplayer title: solo preview here, install StarDock for LAN play.', closePlay: 'Close', installSave: 'Install StarDock to save progress', copy: 'Copy this share link', copied: 'Copied ✓', deepLinkMiss: 'StarDock did not open — it may not be installed yet. Play now in the browser, or install below and return.',
+    loading: 'Loading shared content…', open: 'Have StarDock? Open in app', play: 'Play now (no install)', playing: 'Loading…', played: 'Playing in ', seconds: 's', playFail: 'Browser play failed (CORS or encrypted package). Retry, or install StarDock to import.', retry: 'Retry play', stageDownload: 'Downloading package…', stageVerify: 'Verifying integrity…', stageOpen: 'Opening…', lanPlay: 'Multiplayer title: solo preview here, install StarDock for LAN play.', closePlay: 'Close', installSave: 'Install StarDock to save progress', copy: 'Copy this share link', copied: 'Copied ✓', deepLinkMiss: 'StarDock did not open — it may not be installed yet. Play now in the browser, or install below and return.',
     picksTitle: 'StarDock Picks', picksSub: 'Official curated packages — tap to preview, one-tap import.',
     installTitle: "Don't have StarDock yet?",
     installBody: 'No install needed: tap "Play now" first. With StarDock installed, return here and open in app to save progress (source and permissions confirmed first).',
@@ -291,28 +292,65 @@ function showItem(name, meta, desc, note) {
 }
 
 var catalogCache = null;
-/* 镜像先行、源站兜底；任一来源验签/新鲜度被拦截就换下一个来源，
-   全部被拦截则返回 blocked，绝不拿被篡改的目录播放或推荐。 */
+/* 超时中止：镜像/源站挂起不再无限阻塞首玩（60 秒标准）。
+ * 无 AbortController 的旧浏览器退化为普通 fetch，行为不变。 */
+async function fetchCatalogSource(url) {
+  try {
+    var ctl = ('AbortController' in window) ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { ctl.abort(); }, 4000) : null;
+    var data;
+    try {
+      var r = await fetch(url, { cache: 'no-store',
+        signal: ctl ? ctl.signal : undefined });
+      if (!r.ok) return { kind: 'fail' };
+      data = await r.json();
+    } finally { if (timer) clearTimeout(timer); }
+    if (!data || !Array.isArray(data.apps)) return { kind: 'fail' };
+    if (data.official !== true || data.source !== OFFICIAL_CATALOG)
+      return { kind: 'blocked', blocked: 'malformed' };
+    var sig = await officialDocStatus(data, 'official-catalog');
+    if (officialBlocked(sig)) return { kind: 'blocked', blocked: sig };
+    return { kind: 'ok', apps: data.apps, sig: sig, data: data };
+  } catch (e) { return { kind: 'fail' }; }
+}
+/* 对冲竞速：镜像先行，1.2 秒未决才并行拉源站，先通过校验者胜；
+ * 被拦截的来源永不胜出。纯网络失败（无拦截）自动重试一轮。 */
+function fetchCatalogRound(order) {
+  order = order || [MIRROR, RAW];
+  return new Promise(function (resolve) {
+    var settled = 0, started = 0, blocked = null, done = false;
+    function finish(v) { if (!done) { done = true; resolve(v); } }
+    function launch(url) {
+      started++;
+      fetchCatalogSource(url).then(function (res) {
+        settled++;
+        if (res.kind === 'ok') { finish(res); return; }
+        if (res.kind === 'blocked') blocked = blocked || res.blocked;
+        if (settled >= 2) finish({ kind: blocked ? 'blocked' : 'fail', blocked: blocked });
+        else if (started < 2) launch(order[1]);
+      });
+    }
+    launch(order[0]);
+    setTimeout(function () { if (!done && started < 2) launch(order[1]); }, 1200);
+  });
+}
 function fetchCatalog() {
   if (catalogCache) return catalogCache;
   catalogCache = (async function () {
-    var blocked = null;
-    for (var i = 0; i < 2; i++) {
-      try {
-        var r = await fetch(i === 0 ? MIRROR : RAW, { cache: 'no-store' });
-        if (!r.ok) continue;
-        var data = await r.json();
-        if (!data || !Array.isArray(data.apps)) continue;
-        if (data.official !== true || data.source !== OFFICIAL_CATALOG) {
-          blocked = blocked || 'malformed'; continue;
-        }
-        var sig = await officialDocStatus(data, 'official-catalog');
-        if (officialBlocked(sig)) { blocked = sig; continue; }
-        recordDocSerial(data, 'official-catalog', sig);
-        return { apps: data.apps, sig: sig };
-      } catch (e) { /* 镜像失败换源站 */ }
+    var t0 = performance.now();
+    var res = await fetchCatalogRound();
+    if (res.kind === 'fail') {
+      await new Promise(function (r) { setTimeout(r, 600); });
+      res = await fetchCatalogRound();
     }
-    return { apps: null, blocked: blocked };
+    window.__sdFirstPlay = window.__sdFirstPlay || {};
+    window.__sdFirstPlay.catalogMs = Math.round(performance.now() - t0);
+    if (res.kind === 'ok') {
+      recordDocSerial(res.data, 'official-catalog', res.sig);
+      return { apps: res.apps, sig: res.sig };
+    }
+    catalogCache = null; /* 失败不缓存：用户重试/切语言可重新拉取 */
+    return { apps: null, blocked: res.blocked || null };
   })();
   return catalogCache;
 }
@@ -352,6 +390,17 @@ async function render() {
       hideOpen(); return;
     }
     var app = apps.find(function (a) { return String(a.id) === id; });
+    if (!app) {
+      /* 镜像目录可能滞后于源站：未找到时换源站优先再查一轮 */
+      var alt = await fetchCatalogRound([RAW, MIRROR]);
+      if (alt.kind === 'ok') {
+        var found = alt.apps.find(function (a) { return String(a.id) === id; });
+        if (found) {
+          recordDocSerial(alt.data, 'official-catalog', alt.sig);
+          apps = alt.apps; cat = { apps: apps, sig: alt.sig }; app = found;
+        }
+      }
+    }
     if (!app) {
       showItem(t('curated'), '', '', t('notFound')); hideOpen(); renderPicks(apps); return;
     }
@@ -435,46 +484,109 @@ function setPlay(urls, kind, sha256, size) {
   playTarget = { urls: urls, kind: kind, sha256: sha256 || null, size: size || null };
   $('playBtn').hidden = false;
 }
-/* 包 sha256 校验后才播放：逐个候选地址下载、验 size+sha256，
-   验过的同一份字节交给 prepareBuffer，镜像包不对就换源站，
-   全部不对拒绝播放；无 crypto.subtle 时拒绝，不跳过校验。 */
-async function prepareVerified(urls, sha256, size) {
-  if (!crypto.subtle || !crypto.subtle.digest) throw new Error('nohash');
-  var lastErr = null;
-  for (var i = 0; i < urls.length; i++) {
-    try {
-      var buf = await StarDockPlay.fetchFirst([urls[i]]);
-      if (size && buf.byteLength !== size) throw new Error('size');
-      var h = await crypto.subtle.digest('SHA-256', buf);
-      var hex = Array.from(new Uint8Array(h)).map(function (x) {
-        return x.toString(16).padStart(2, '0'); }).join('');
-      if (hex !== sha256) throw new Error('hash');
-      return await StarDockPlay.prepareBuffer(buf);
-    } catch (e) { lastErr = e; }
-  }
-  throw lastErr || new Error('download');
+/* 包 sha256 校验后才播放：镜像先行、2.5 秒未决对冲源站，先验过
+ * size+sha256 的同一份字节胜出并交给 prepareBuffer；全部不对拒绝
+ * 播放；无 crypto.subtle 时拒绝，不跳过校验。下载带超时中止与
+ * 流式限额（已知 size 时上限即 size），挂起不再阻塞首玩。 */
+async function fetchCapped(url, cap, ms) {
+  var ctl = ('AbortController' in window) ? new AbortController() : null;
+  var timer = ctl ? setTimeout(function () { ctl.abort(); }, ms) : null;
+  try {
+    var r = await fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined });
+    if (!r.ok) throw new Error('http-' + r.status);
+    var len = Number(r.headers.get('content-length') || 0);
+    if (len > cap) throw new Error('too-large');
+    if (r.body && r.body.getReader) {
+      var reader = r.body.getReader(), chunks = [], got = 0;
+      for (;;) {
+        var part = await reader.read();
+        if (part.done) break;
+        got += part.value.byteLength;
+        if (got > cap) { try { await reader.cancel(); } catch (e) {}
+          throw new Error('too-large'); }
+        chunks.push(part.value);
+      }
+      var buf = new Uint8Array(got), off = 0;
+      chunks.forEach(function (c) { buf.set(c, off); off += c.byteLength; });
+      return buf.buffer;
+    }
+    var buf2 = await r.arrayBuffer();
+    if (buf2.byteLength > cap) throw new Error('too-large');
+    return buf2;
+  } finally { if (timer) clearTimeout(timer); }
 }
+async function verifiedCandidate(url, sha256, size) {
+  var buf = await fetchCapped(url, size || 20 * 1024 * 1024, 15000);
+  if (size && buf.byteLength !== size) throw new Error('size');
+  $('playStatus').textContent = t('stageVerify');
+  var h = await crypto.subtle.digest('SHA-256', buf);
+  var hex = Array.from(new Uint8Array(h)).map(function (x) {
+    return x.toString(16).padStart(2, '0'); }).join('');
+  if (hex !== sha256) throw new Error('hash');
+  return buf;
+}
+function prepareVerified(urls, sha256, size) {
+  if (!crypto.subtle || !crypto.subtle.digest)
+    return Promise.reject(new Error('nohash'));
+  return new Promise(function (resolve, reject) {
+    var settled = 0, started = 0, done = false, lastErr = null;
+    function launch(url) {
+      started++;
+      verifiedCandidate(url, sha256, size).then(function (buf) {
+        if (done) return; done = true;
+        StarDockPlay.prepareBuffer(buf).then(resolve, reject);
+      }, function (e) {
+        settled++; lastErr = e;
+        if (done) return;
+        if (settled >= urls.length) { done = true; reject(lastErr); }
+        else if (started < urls.length) launch(urls[started]);
+      });
+    }
+    launch(urls[0]);
+    if (urls.length > 1)
+      setTimeout(function () {
+        if (!done && started < urls.length) launch(urls[started]);
+      }, 2500);
+  });
+}
+async function prepareHosted(url, kind) {
+  var buf = await fetchCapped(url, 20 * 1024 * 1024, 15000);
+  var isZip = buf.byteLength >= 4 &&
+    new DataView(buf).getUint32(0, true) === 0x04034b50;
+  if (kind === 'package' && !isZip) throw new Error('bad-zip');
+  return StarDockPlay.prepareBuffer(buf);
+}
+var playAttempts = 0;
 $('playBtn').onclick = async function () {
   if (!playTarget) return;
+  playAttempts++;
   $('playBtn').disabled = true;
-  $('playStatus').textContent = t('playing');
+  $('playStatus').textContent = t('stageDownload');
+  var t0 = performance.now();
   try {
     await ensurePlay();
     var prepared = playTarget.sha256
       ? await prepareVerified(playTarget.urls, playTarget.sha256, playTarget.size)
-      : await StarDockPlay.preparePlay(playTarget.urls, playTarget.kind);
+      : await prepareHosted(playTarget.urls[0], playTarget.kind);
+    window.__sdFirstPlay = window.__sdFirstPlay || {};
+    window.__sdFirstPlay.downloadVerifyMs = Math.round(performance.now() - t0);
+    window.__sdFirstPlay.attempts = playAttempts;
+    $('playStatus').textContent = t('stageOpen');
     StarDockPlay.revoke(currentPrepared); currentPrepared = prepared;
     var frame = $('playFrame');
     frame.onload = function () {
       /* performance.now() 以导航起点为零点，即点开链接到玩上的全程用时 */
+      window.__sdFirstPlay.totalMs = Math.round(performance.now());
       var secs = (performance.now() / 1000).toFixed(1);
       $('playStatus').textContent = t('played') + secs + t('seconds');
     };
     frame.srcdoc = prepared.html;
     $('viewer').style.display = 'block';
     $('viewerBar').style.display = 'flex';
+    $('playBtn').textContent = t('play');
   } catch (e) {
     $('playStatus').textContent = t('playFail');
+    $('playBtn').textContent = t('retry');
   } finally { $('playBtn').disabled = false; }
 };
 $('viewerClose').onclick = function () {

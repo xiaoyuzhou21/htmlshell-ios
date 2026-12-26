@@ -733,24 +733,86 @@ function validEntry(a){
   return /^[0-9a-fA-F]{64}$/.test((a&&a.sha256)||'')&&
     Number.isSafeInteger(a&&a.size)&&a.size>0;
 }
-/* 包 sha256 校验后才播放：逐个候选地址下载、验 size+sha256，
- * 验过的同一份字节交给 prepareBuffer，镜像包不对就换源站，
- * 全部不对拒绝播放；无 crypto.subtle 时拒绝，不跳过校验。 */
-async function prepareVerified(urls,sha256,size){
-  if(!crypto.subtle||!crypto.subtle.digest)throw new Error('nohash');
-  var lastErr=null;
-  for(var i=0;i<urls.length;i++){
-    try{
-      var buf=await StarDockPlay.fetchFirst([urls[i]]);
-      if(size&&buf.byteLength!==size)throw new Error('size');
-      var h=await crypto.subtle.digest('SHA-256',buf);
-      var hex=Array.from(new Uint8Array(h)).map(function(x){
-        return x.toString(16).padStart(2,'0');}).join('');
-      if(hex!==sha256)throw new Error('hash');
-      return await StarDockPlay.prepareBuffer(buf);
-    }catch(e){lastErr=e;}
-  }
-  throw lastErr||new Error('download');
+/* 超时中止+流式限额下载：镜像/源站挂起不再无限阻塞首玩。 */
+async function fetchCapped(url,cap,ms){
+  var ctl=('AbortController' in window)?new AbortController():null;
+  var timer=ctl?setTimeout(function(){ctl.abort();},ms):null;
+  try{
+    var r=await fetch(url,{cache:'no-store',signal:ctl?ctl.signal:undefined});
+    if(!r.ok)throw new Error('http-'+r.status);
+    var len=Number(r.headers.get('content-length')||0);
+    if(len>cap)throw new Error('too-large');
+    if(r.body&&r.body.getReader){
+      var reader=r.body.getReader(),chunks=[],got=0;
+      for(;;){var part=await reader.read();if(part.done)break;
+        got+=part.value.byteLength;
+        if(got>cap){try{await reader.cancel();}catch(e){}throw new Error('too-large');}
+        chunks.push(part.value);}
+      var buf=new Uint8Array(got),off=0;
+      chunks.forEach(function(c){buf.set(c,off);off+=c.byteLength;});
+      return buf.buffer;}
+    var buf2=await r.arrayBuffer();
+    if(buf2.byteLength>cap)throw new Error('too-large');
+    return buf2;
+  }finally{if(timer)clearTimeout(timer);}
+}
+/* 包 sha256 校验后才播放：镜像先行、2.5 秒未决对冲源站，先验过
+ * size+sha256 的同一份字节胜出；全部不对拒绝，无 subtle 不跳校验。 */
+function prepareVerified(urls,sha256,size){
+  if(!crypto.subtle||!crypto.subtle.digest)return Promise.reject(new Error('nohash'));
+  return new Promise(function(resolve,reject){
+    var settled=0,started=0,done=false,lastErr=null;
+    function launch(url){started++;
+      (async function(){
+        var buf=await fetchCapped(url,size||20*1024*1024,15000);
+        if(size&&buf.byteLength!==size)throw new Error('size');
+        setStatus('正在校验完整性…');
+        var h=await crypto.subtle.digest('SHA-256',buf);
+        var hex=Array.from(new Uint8Array(h)).map(function(x){
+          return x.toString(16).padStart(2,'0');}).join('');
+        if(hex!==sha256)throw new Error('hash');
+        return buf;})().then(function(buf){
+        if(done)return;done=true;
+        StarDockPlay.prepareBuffer(buf).then(resolve,reject);
+      },function(e){settled++;lastErr=e;if(done)return;
+        if(settled>=urls.length){done=true;reject(lastErr);}
+        else if(started<urls.length)launch(urls[started]);});}
+    launch(urls[0]);
+    if(urls.length>1)setTimeout(function(){
+      if(!done&&started<urls.length)launch(urls[started]);},2500);
+  });
+}
+async function fetchCatalogSource(url){
+  try{
+    var ctl=('AbortController' in window)?new AbortController():null;
+    var timer=ctl?setTimeout(function(){ctl.abort();},4000):null;
+    var d;try{var r=await fetch(url,{cache:'no-store',
+      signal:ctl?ctl.signal:undefined});
+      if(!r.ok)return{kind:'fail'};
+      d=await r.json();}finally{if(timer)clearTimeout(timer);}
+    if(!d||!Array.isArray(d.apps))return{kind:'fail'};
+    if(d.official!==true||d.source!==OFFICIAL_CATALOG)
+      return{kind:'blocked',blocked:'malformed'};
+    var sig=await officialDocStatus(d,'official-catalog');
+    if(officialBlocked(sig))return{kind:'blocked',blocked:sig};
+    return{kind:'ok',data:d,sig:sig};
+  }catch(e){return{kind:'fail'};}
+}
+/* 目录对冲竞速：镜像先行，1.2 秒未决并行源站，先过校验者胜，
+ * 被拦截来源永不胜出；纯网络失败自动重试一轮。 */
+function fetchCatalogRound(cats){
+  return new Promise(function(resolve){
+    var settled=0,started=0,blocked=null,done=false;
+    function finish(v){if(!done){done=true;resolve(v);}}
+    function launch(url){started++;
+      fetchCatalogSource(url).then(function(res){settled++;
+        if(res.kind==='ok'){finish(res);return;}
+        if(res.kind==='blocked')blocked=blocked||res.blocked;
+        if(settled>=cats.length)finish({kind:blocked?'blocked':'fail',blocked:blocked});
+        else if(started<cats.length)launch(cats[started]);});}
+    launch(cats[0]);
+    setTimeout(function(){if(!done&&started<cats.length)launch(cats[started]);},1200);
+  });
 }
 /* 分享直达：?id=<精选id> 打开即玩；?url=<https直链> 看清来源后手动试玩。
  * 两者都给深链按钮：装了星坞导入保存进度（App 内确认，不静默安装）。
@@ -773,19 +835,23 @@ function addDeepLink(downloadUrl,name,sha256,size){
     if(id){
       setStatus('正在加载精选内容，马上就能玩…');
       var cats=['https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/catalog.json','https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/catalog.json'];
-      var blocked=null;
-      for(var i=0;i<cats.length;i++){
-        var r; try{r=await fetch(cats[i],{cache:'no-store'});}catch(e){continue}
-        if(!r.ok)continue;
-        var d; try{d=await r.json();}catch(e){continue}
-        if(!d||!Array.isArray(d.apps))continue;
-        /* 镜像验签/新鲜度被拦截就试源站，全部被拦截绝不播放 */
-        if(d.official!==true||d.source!==OFFICIAL_CATALOG){blocked=blocked||'malformed';continue}
-        var sig=await officialDocStatus(d,'official-catalog');
-        if(officialBlocked(sig)){blocked=sig;continue}
-        recordDocSerial(d,'official-catalog',sig);
-        var app=d.apps.find(function(a){return String(a.id)===id});
-        if(!app)continue;
+      var catRes=await fetchCatalogRound(cats);
+      if(catRes.kind==='fail'){
+        setStatus('目录加载慢，正在重试…');
+        await new Promise(function(r){setTimeout(r,600);});
+        catRes=await fetchCatalogRound(cats);}
+      window.__sdFirstPlay={catalogMs:Math.round(performance.now()-t0)};
+      if(catRes.kind==='ok'){
+        recordDocSerial(catRes.data,'official-catalog',catRes.sig);
+        var sig=catRes.sig;
+        var app=catRes.data.apps.find(function(a){return String(a.id)===id});
+        if(!app){ /* 镜像目录可能滞后：换源站优先再查一轮 */
+          var alt=await fetchCatalogRound([cats[1],cats[0]]);
+          if(alt.kind==='ok'){
+            var found=alt.data.apps.find(function(a){return String(a.id)===id});
+            if(found){recordDocSerial(alt.data,'official-catalog',alt.sig);
+              sig=alt.sig;app=found;}}}
+        if(app){
         var dl=null;
         try{var du=new URL(app.downloadURL);
           if(du.protocol==='https:'&&/\.(zip|stardock)$/i.test(du.pathname))dl=du.href;}catch(e){}
@@ -798,12 +864,19 @@ function addDeepLink(downloadUrl,name,sha256,size){
         addDeepLink(mirror,app.name,sha,app.size);
         var prep=await prepareVerified([mirror,dl],sha,app.size);
         openPrepared(prep);
+        window.__sdFirstPlay.totalMs=Math.round(performance.now()-t0);
         setStatus('已玩上，用时 '+((performance.now()-t0)/1000).toFixed(1)+' 秒（试玩不保存进度）'+sigNote(sig));
         return;
+        }
       }
-      setStatus(blocked
+      var blocked2=catRes.kind==='blocked';
+      setStatus(blocked2
         ?'⛔ 官方目录校验失败（签名无效/公钥不一致/版本回滚/已过期），已拦截，不播放不导入。请核对官方仓库或稍后刷新。'
         :'没找到这个精选内容（可能已下架），可手动导入或装星坞浏览精选。');
+      if(!blocked2){var rb=document.createElement('button');rb.className='btn';
+        rb.textContent='重试加载';
+        rb.onclick=function(){location.reload();};
+        document.getElementById('shareActions').appendChild(rb);}
     }else if(url){
       var parsed=new URL(url);
       var linkSha=String(qs.get('sha256')||'').toLowerCase();
