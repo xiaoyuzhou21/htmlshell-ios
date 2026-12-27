@@ -77,16 +77,16 @@ public class UpdateCheckTest {
         checkEq(UpdateCheck.VERSION_JSON_JSDMIRROR_URL,
                 "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
                 "version.json jsdmirror url");
-        // Mirror-first race order: jsDelivr nodes, Statically,
-        // JSDMirror, raw, GitHub API last (mainland-friendly).
+        // Mirror-first race order: jsDelivr, Fastly, JSDMirror,
+        // gcore, Statically, raw, GitHub API last.
         check(UpdateCheck.UPDATE_SOURCE_URLS.length == 7,
                 "seven update sources");
         checkEq(UpdateCheck.UPDATE_SOURCE_URLS[0],
                 UpdateCheck.VERSION_JSON_JSDELIVR_URL,
                 "source 1 is jsdelivr mirror");
-        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[4],
+        checkEq(UpdateCheck.UPDATE_SOURCE_URLS[2],
                 UpdateCheck.VERSION_JSON_JSDMIRROR_URL,
-                "source 5 is jsdmirror mirror");
+                "source 3 is jsdmirror mirror");
         checkEq(UpdateCheck.UPDATE_SOURCE_URLS[5],
                 UpdateCheck.VERSION_JSON_RAW_URL,
                 "source 6 is raw");
