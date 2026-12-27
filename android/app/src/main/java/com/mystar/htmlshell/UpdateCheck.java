@@ -95,12 +95,62 @@ final class UpdateCheck {
         return "other";
     }
 
+    /** Private/loopback/link-local literal host check (redirect
+     *  guard): mirrors desktop isPrivateHost. Hostnames that are
+     *  not literal IPs and not localhost-like return false. */
+    static boolean isPrivateHost(String host) {
+        if (host == null) return false;
+        String h = host.trim().toLowerCase(java.util.Locale.ROOT);
+        if (h.startsWith("[") && h.endsWith("]")) {
+            h = h.substring(1, h.length() - 1);
+        }
+        if (h.endsWith(".")) h = h.substring(0, h.length() - 1);
+        if (h.isEmpty()) return false;
+        if (h.equals("localhost") || h.endsWith(".localhost")
+                || h.endsWith(".local") || h.endsWith(".internal")
+                || h.endsWith(".home.arpa")) return true;
+        if (h.startsWith("::ffff:")) h = h.substring(7);
+        String[] parts = h.split("\\.", -1);
+        if (parts.length == 4) {
+            int[] o = new int[4];
+            for (int i = 0; i < 4; i++) {
+                try {
+                    if (parts[i].isEmpty()) return true;
+                    o[i] = Integer.parseInt(parts[i]);
+                } catch (NumberFormatException e) {
+                    return false;
+                }
+                if (o[i] < 0 || o[i] > 255) return true;
+            }
+            return o[0] == 0 || o[0] == 10 || o[0] == 127
+                    || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+                    || (o[0] == 192 && o[1] == 168)
+                    || (o[0] == 169 && o[1] == 254)
+                    || (o[0] == 100 && o[1] >= 64 && o[1] <= 127);
+        }
+        if (h.contains(":")) {
+            if (h.equals("::1") || h.equals("::")) return true;
+            String first = h.split(":", -1)[0];
+            try {
+                int v = first.isEmpty() ? 0
+                        : Integer.parseInt(first, 16);
+                return (v & 0xfe00) == 0xfc00
+                        || (v & 0xffc0) == 0xfe80;
+            } catch (NumberFormatException e) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Sources with the remembered fastest route first (when the
      *  first-launch probe result is still fresh). */
     static String[] orderedSources(String prefHost, long prefAt,
                                    long now) {
         String[] out = UPDATE_SOURCE_URLS.clone();
-        if (prefHost == null || now - prefAt > NET_PREF_TTL_MS) {
+        long prefAge = now - prefAt;
+        if (prefHost == null || prefAge < 0
+                || prefAge > NET_PREF_TTL_MS) {
             return out;
         }
         for (int i = 1; i < out.length; i++) {
@@ -122,7 +172,9 @@ final class UpdateCheck {
         if (host == null || "other".equals(host) || ms < 0) {
             return false;
         }
-        if (prefHost == null || now - prefAt > NET_PREF_TTL_MS) {
+        long prefAge = now - prefAt;
+        if (prefHost == null || prefAge < 0
+                || prefAge > NET_PREF_TTL_MS) {
             return true;
         }
         if (prefHost.equals(host)) return ms < prefMs;
@@ -220,11 +272,12 @@ final class UpdateCheck {
             Pattern.compile("\"releaseUrl\"\\s*:\\s*\"([^\"]+)\"");
 
     /**
-     * Parse "1.5.1" / "v1.5" / "1.5.1-debug" into numeric
-     * components, or null when the string is not a version at all.
-     * A non-numeric suffix on the last component ("1.5.1beta") is
-     * ignored; a component with no leading digits rejects the
-     * whole string so garbage never compares as a version.
+     * Parse "1.5.1" / "v1.5" into numeric components, or null
+     * when the string is not a version at all. Strict: the whole
+     * string must be dotted digits (2-4 components); any suffix
+     * ("1.5.1beta", "1.5.1-debug") rejects it so garbage never
+     * truncates into a comparable version. Asset-name extraction
+     * bounds its capture before calling this.
      */
     static int[] parseVersion(String version) {
         if (version == null) return null;
@@ -241,9 +294,7 @@ final class UpdateCheck {
                     && Character.isDigit(p.charAt(digits))) {
                 digits++;
             }
-            if (digits == 0) return null;
-            // Only the last component may carry a suffix.
-            if (digits != p.length() && i != parts.length - 1) return null;
+            if (digits == 0 || digits != p.length()) return null;
             try {
                 out[i] = Integer.parseInt(p.substring(0, digits));
             } catch (NumberFormatException e) {

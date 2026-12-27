@@ -362,6 +362,46 @@ int main(int argc, char **argv) {
               "rejected archive leaves no extracted files");
     }
 
+    // v3.25.1 audit: pre-planted symlink parent inside the
+    // extraction root must be refused (lstat), and the write must
+    // not escape to the symlink target.
+    {
+        entry_spec e = base;
+        e.name = (const unsigned char *)"sub/index.html";
+        e.nameLen = 14;
+        char zipPath[1200], outDir[1200], outside[1200], linkPath[1400];
+        char err[1024] = {0};
+        snprintf(zipPath, sizeof(zipPath), "%s/symlink-parent.zip", g_dir);
+        snprintf(outDir, sizeof(outDir), "%s/symlink-parent-out", g_dir);
+        snprintf(outside, sizeof(outside), "%s/symlink-parent-outside", g_dir);
+        mkdir(outDir, 0755);
+        mkdir(outside, 0755);
+        snprintf(linkPath, sizeof(linkPath), "%s/sub", outDir);
+        check(symlink(outside, linkPath) == 0,
+              "symlink-parent fixture planted");
+        check(write_zip(zipPath, &e, 1) == 0,
+              "symlink-parent fixture written");
+        hs_unzip_result r;
+        int rc = hs_unzip2(zipPath, outDir, err, sizeof(err),
+                           NULL, NULL, &r);
+        char escaped[1400];
+        snprintf(escaped, sizeof(escaped), "%s/index.html", outside);
+        check(rc != 0 && access(escaped, F_OK) != 0,
+              "pre-planted symlink parent rejected, no escape write");
+    }
+    // v3.25.1 audit: single-entry compression-ratio cap
+    // (>16MiB declared at >100:1) and empty archive rejection.
+    {
+        entry_spec e = base;
+        e.method = 8;
+        e.rawSize = 17ULL * 1024 * 1024;
+        e.data = hello; e.dataLen = 5; // declared ratio >> 100:1
+        check(try_unzip("entry-ratio", &e, 1, out, sizeof(out)) != 0,
+              "single-entry >100:1 ratio over 16MiB rejected");
+        check(try_unzip("empty-archive", &base, 0, out, sizeof(out)) != 0,
+              "empty ZIP archive rejected");
+    }
+
     printf(failures ? "REGRESSION FAILURES: %d\n" : "ALL REGRESSIONS OK\n",
            failures);
     return failures ? 1 : 0;

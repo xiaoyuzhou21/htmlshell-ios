@@ -34,6 +34,7 @@
     <string name="import_failed">导入失败：%1$s</string>
     <string name="unsupported_file">只支持 .html / .htm / .zip / .stardock 文件（收到：%1$s）</string>
     <string name="no_html_in_zip">这个 ZIP 里没有找到 HTML 文件。</string>
+    <string name="zip_empty">ZIP 是空的（没有文件），已拒绝导入。</string>
     <string name="empty_paste">还没有粘贴内容。</string>
     <string name="profiles_title">多开配置 — 每个单独存储</string>
     <string name="profile_new">+ 新建配置</string>
@@ -56,7 +57,7 @@
     <string name="settings_clear_data">清本配置全部网页数据</string>
     <string name="cleared">已清理。</string>
     <string name="about_title">关于星坞 StarDock（Android）</string>
-    <string name="about_body">星坞 StarDock — HTML 运行空壳。\n\n实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。\n\n请通过下方「反馈 Issue」在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）。\n\nPolyForm Noncommercial 许可证：个人自用免费，商业使用需联系作者 xiaoyuzhou21 授权。界面语言跟随系统语言（系统中文→中文，系统英文→英文；中英之外的语言回退中文，中文为默认语言）。</string>
+    <string name="about_body">星坞 StarDock — HTML 运行空壳。\n\n实验版 — Android 版仅经模拟器轻度验证，可能存在潜在问题，邀请社区真机测试反馈。\n\n请通过下方「反馈 Issue」在 GitHub 反馈问题（机型 / Android 版本 / 问题描述）。\n\n液态玻璃说明：Android 端为近似实现（渐变边缘光 + 镜面光带，无系统折射材质）。\n\nPolyForm Noncommercial 许可证：个人自用免费，商业使用需联系作者 xiaoyuzhou21 授权。界面语言跟随系统语言（系统中文→中文，系统英文→英文；中英之外的语言回退中文，中文为默认语言）。</string>
     <string name="log_title">自检日志（最近操作）</string>
     <string name="log_empty">还没有记录。</string>
     <string name="download_started">开始下载：%1$s</string>
@@ -276,6 +277,8 @@
     <string name="link_open_failed">无法打开链接：没有可用的浏览器。</string>
     <string name="update_checking">正在检查更新…</string>
     <string name="update_up_to_date">已是最新版（%1$s）</string>
+    <string name="update_no_update_partial">暂未发现更新（部分线路未响应，当前 %1$s）</string>
+    <string name="deeplink_http_warning">\n⚠️ 这是明文 HTTP 链接（非 HTTPS 加密传输），内容可能被途中篡改；只导入可信来源。下载重定向跳入本机/局域网或降级 HTTP 会被拒绝。</string>
     <string name="update_check_failed">暂时连不上更新服务器（已自动尝试多条镜像线路）。请检查网络后稍后再试，已导入的内容不受影响。</string>
     <string name="update_available_title">发现新版本</string>
     <string name="update_available_body">Android 版 %1$s 已发布（当前 %2$s）。前往 Release 页下载新版安装包覆盖安装，数据保留。</string>

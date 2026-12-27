@@ -107,6 +107,10 @@ extern const long long HSDevPushMaxBytes;
 // YES for private / loopback / link-local IPv4 hosts and *.local
 // names (the QR download channel must stay on the LAN too).
 + (BOOL)isLANHost:(NSString *)host;
+// Broader private-host check for download redirect policy: also
+// covers 0.0.0.0/8, CGNAT 100.64/10, *.localhost/*.internal/
+// *.home.arpa and IPv6 loopback/ULA/link-local (incl. v4-mapped).
++ (BOOL)isPrivateHost:(NSString *)host;
 @end
 
 @interface HSDevPushViewController : UIViewController

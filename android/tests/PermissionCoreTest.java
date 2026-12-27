@@ -49,9 +49,10 @@ public class PermissionCoreTest {
         check(PermissionCore.effective(declared, granted)
                         .equals(set("network", "storage", "location")),
                 "effective = declared ∩ granted");
-        check(PermissionCore.effective(null, null)
-                        .equals(set("network", "storage")),
-                "undeclared baseline");
+        check(PermissionCore.effective(null, null).isEmpty(),
+                "missing/corrupt declared = zero permissions");
+        check(!PermissionCore.allows(null, null, "network"),
+                "missing/corrupt declared denies network");
         check(PermissionCore.effective(set(), null).isEmpty(),
                 "declared empty means nothing");
 

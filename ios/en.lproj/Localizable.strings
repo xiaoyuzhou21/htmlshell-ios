@@ -19,8 +19,6 @@
 "profiles.json 损坏，已备份到 %@，按目录重建索引" = "profiles.json was corrupt; backed up to %@ and rebuilt the index from folders";
 "配置" = "Profile";
 "清理孤儿网站数据存储 %@" = "Cleaning orphaned website data store %@";
-"不能删除" = "Can't Delete";
-"至少保留一个配置。" = "Keep at least one profile.";
 "删除配置 %@" = "Delete profile %@";
 "已恢复上一版站点（再恢复一次可换回）" = "Previous site restored (restore again to swap back)";
 "恢复失败" = "Restore Failed";
@@ -290,7 +288,6 @@
 "记录最近操作：点了哪个按键、选择器选中/取消、导入成功或失败原因。出问题时打开这里截图，或一键复制发回来定位。" = "Records recent actions: which key you tapped, picker selections/cancels, and import success or failure reasons. If something goes wrong, open this, screenshot it, or copy it in one tap and send it back for diagnosis.";
 "查看操作日志" = "View Operation Log";
 "关于" = "About";
-"星坞 %@ · HTML 运行空壳\n当前配置「%@」\n星坞不预打包，导入即全解析；多开配置单独存储。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app" = "StarDock %@ · HTML runner shell\nCurrent profile “%@”\nStarDock ships empty, nothing pre-packed; imports are parsed in full, and each profile stores separately.\nOpen-source borrowing: WebSpace (MIT) container-isolation experience and the flutter_inappwebview fork (Apache-2.0) dataStore engineering details — ideas and license-compatible parts only; see the bundled README for credits.\nYou can also try WebSpace's official unsigned IPA for comparison (multi-profile isolation for online sites, but no ZIP site import): github.com/theoden8/webspace_app";
 "导出诊断日志" = "Export Diagnostics Log";
 "按键一直显示，不自动隐藏" = "Keys always shown, never auto-hide";
 "静置后淡出贴边，轻点边缘唤出" = "Fades to the edge when idle; tap the edge to wake";
@@ -605,7 +602,6 @@
 "把房主屏幕上的联机二维码放进框里" = "Put the QR code on the host screen inside the frame";
 "收到深链 stardock://%@" = "Deep link received: stardock://%@";
 "本机地址：%@:%ld" = "This device: %@:%ld";
-"来自深链：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装" = "From a deep link: %@ · downloads only after you confirm; .stardock packages show a permission dialog first, never a silent install";
 "没有摄像头权限，扫不了码。可到系统设置里允许星坞使用摄像头，或改用手动输入 IP 和配对码。" = "No camera permission, so scanning is unavailable. Allow StarDock to use the camera in system Settings, or use manual IP + code.";
 "深链不能指定本机文件" = "Deep links cannot name local files";
 "深链内容太长" = "Deep-link content too long";
@@ -974,7 +970,6 @@
 "完整备份包的入口页路径不安全，已取消导入，原内容未动。" = "The entry page path in the full-backup package is unsafe; import cancelled, original content untouched.";
 "带 sha256= 的深链只接受公网 https 下载链接，不接受局域网链接。已拒绝导入。" = "Deep links with sha256= only accept public https download links, not LAN links. Import rejected.";
 "带 sha256= 的深链必须用 url= 下载链接，不能用 text= 内嵌代码。已拒绝导入。" = "Deep links with sha256= must use a url= download link, not text= embedded code. Import rejected.";
-"来自深链：%@ · 点确认后下载并强制校验 SHA256，哈希不对拒绝导入；.stardock 包会先弹权限确认" = "From deep link: %@ · After you confirm, it downloads and strictly verifies SHA256; a hash mismatch rejects the import. .stardock packages show a permission confirmation first";
 "深链导入 SHA256 校验失败" = "Deep-link import SHA256 check failed";
 "深链导入 SHA256 校验通过" = "Deep-link import SHA256 check passed";
 "深链导入大小校验失败 期望=%@ 实际=%llu" = "Deep-link import size check failed expected=%@ actual=%llu";
@@ -1025,3 +1020,12 @@
 "配置已从列表移除，但部分数据可能残留（落盘/目录/网站数据存储删除未确认）。重启 App 后孤儿清理会再处理；如仍残留，请在系统设置中清除 App 数据。" = "The profile was removed from the list, but some data may remain (save/directory/website-data-store deletion unconfirmed). Orphan cleanup will retry after relaunch; if it persists, clear app data in system Settings.";
 "配置索引为子集（丢弃 %lu 条），跳过孤儿数据存储清理" = "Profile index is a subset (%lu dropped); skipping orphan data-store cleanup";
 "配置索引净化丢弃 %lu 条，本轮跳过孤儿数据存储清理，避免误删被丢配置的数据" = "Profile index sanitisation dropped %lu entries; skipping orphan data-store cleanup this launch to avoid deleting dropped profiles data";
+"HTTPS" = "HTTPS";
+"下载重定向跳入本机/局域网或由 HTTPS 降级为明文 HTTP，已拒绝导入。" = "The download redirected to this device or the local network, or downgraded from HTTPS to plaintext HTTP. Import refused.";
+"不能删除最后一个配置" = "Can't Delete the Last Profile";
+"明文 HTTP（非加密传输，可能被途中篡改，只导入可信来源）" = "plaintext HTTP (unencrypted; may be altered in transit—import only from a source you trust)";
+"星坞需要至少保留一个配置才能运行（桌面/安卓可删空进空状态，iOS 暂不支持删空）。想清空内容可先新建一个空配置再删这个，或在设置里清除本配置的网页数据。" = "StarDock needs at least one profile to run (Desktop/Android can delete all profiles and show an empty state; iOS does not yet support deleting the last one). To clear this content, create a new empty profile first and then delete this one, or clear this profile’s website data in Settings.";
+"暂未发现更新（部分线路未响应，当前 %@）" = "No update found yet (some routes did not respond; current %@)";
+"来自深链（%@）：%@ · 点确认后下载并强制校验 SHA256，哈希不对拒绝导入；.stardock 包会先弹权限确认；重定向跳入本机/局域网或降级 HTTP 会被拒绝" = "From a deep link (%@): %@ · After you confirm, StarDock downloads it and verifies SHA-256; a mismatch refuses the import. .stardock packages ask for permissions first. Redirects to this device/local network or downgrades to HTTP are refused.";
+"来自深链（%@）：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装；重定向跳入本机/局域网或降级 HTTP 会被拒绝" = "From a deep link (%@): %@ · It downloads and imports only after you confirm. .stardock packages ask for permissions first and never install silently. Redirects to this device/local network or downgrades to HTTP are refused.";
+"星坞 %@ · HTML 运行空壳\n当前配置「%@」\n星坞不预打包，导入即全解析；多开配置单独存储。\n液态玻璃说明：iOS 26+ 使用系统 UIGlassEffect 真折射材质；更旧系统为近似实现（模糊 + 高光），非系统真折射。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app" = "StarDock %@ · HTML runner shell\nCurrent profile “%@”\nStarDock is not pre-packaged with content; imported content is fully parsed, and multiple profiles are stored separately.\nLiquid-glass note: iOS 26+ uses the system UIGlassEffect material with real refraction; older systems use an approximation (blur + highlights), not system refraction.\nOpen-source references: container-isolation ideas from WebSpace (MIT) and dataStore engineering details from a flutter_inappwebview fork (Apache-2.0); only ideas and compatible parts are borrowed—see the bundled README for attribution.\nYou can also try WebSpace’s official unsigned IPA for comparison (online-site multi-profile isolation, but no whole-site ZIP import): github.com/theoden8/webspace_app";

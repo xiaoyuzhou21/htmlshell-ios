@@ -63,10 +63,13 @@ function sanitizeProfiles(raw) {
       userAllowlist: permCore.normalizeAllowlist(p.userAllowlist) || [],
       permissionReasons: permCore.normalizeReasons(p.permissionReasons),
       manifestId: typeof p.manifestId === 'string' ? p.manifestId.slice(0, 128) : null,
+      manifestVersion: typeof p.manifestVersion === 'string' ? p.manifestVersion.slice(0, 40) : null,
       accessLog: permCore.pruneLog(p.accessLog, Date.now()),
       syncTags: Array.isArray(p.syncTags)
         ? p.syncTags.filter((t) => typeof t === 'string').slice(0, 32) : [],
-      undeclared: p.undeclared === true || !Array.isArray(p.permissions),
+      /* 显式未声明标记才算未声明；permissions 缺失/损坏不得
+       * 自动升级为未声明基线权限（零权限回退，见 permission-core） */
+      undeclared: p.undeclared === true,
       // 官方精选加密包导入标记（密钥指纹只用于本机密钥库索引，非密钥本身）
       encrypted: p.encrypted === true,
       keyId: typeof p.keyId === 'string' && /^[0-9a-f]{16,32}$/.test(p.keyId) ? p.keyId : null,
@@ -317,7 +320,10 @@ function parseDeepLinkImport(raw) {
       throw new Error('带 sha256= 的深链只接受公网下载链接，不接受局域网链接。已拒绝导入。');
     }
     return { kind: 'url', url: target.href, ext: ext.toLowerCase(),
-      name, sha256, size, host: target.hostname };
+      name, sha256, size, host: target.hostname,
+      scheme: target.protocol.replace(':', ''),
+      isHttp: target.protocol === 'http:',
+      isPrivate: isPrivateHost(target.hostname) };
   }
   if (text) {
     if (sha256 || size) {

@@ -43,7 +43,35 @@ static uint32_t rd32(const unsigned char *p) {
            ((uint32_t)p[3] << 24);
 }
 
-// mkdir -p for a directory path.
+// mkdir -p for a directory path. Existing components that are
+// symlinks or non-directories are refused (lstat, never followed):
+// a pre-planted symlink parent inside the extraction root must not
+// redirect writes outside it. Ancestors above the caller's root
+// may legitimately be symlinks (iOS /var -> /private/var), so the
+// entry-parent variant below only verifies components at/below
+// the extraction root.
+static int make_dirs_checked(const char *path, const char *root) {
+    char tmp[4096];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp)) return -1;
+    memcpy(tmp, path, len + 1);
+    size_t rootLen = root ? strlen(root) : 0;
+    for (size_t i = 1; i <= len; i++) {
+        if (tmp[i] == '/' || tmp[i] == '\0') {
+            char save = tmp[i];
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+            if (!root || i >= rootLen) {
+                struct stat st;
+                if (lstat(tmp, &st) != 0 || S_ISLNK(st.st_mode) ||
+                    !S_ISDIR(st.st_mode))
+                    return -1;
+            }
+            tmp[i] = save;
+        }
+    }
+    return 0;
+}
 static int make_dirs(const char *path) {
     char tmp[4096];
     size_t len = strlen(path);
@@ -484,6 +512,15 @@ int hs_unzip2(const char *zipPath, const char *destDir,
     }
 
     setvbuf(f, NULL, _IOFBF, 256 * 1024);
+    {
+        struct stat dst;
+        if (lstat(destDir, &dst) == 0 &&
+            (S_ISLNK(dst.st_mode) || !S_ISDIR(dst.st_mode))) {
+            fclose(f);
+            return fail(errBuf, errLen,
+                        "ZIP 解压目标是符号链接/非目录，已拒绝");
+        }
+    }
     if (make_dirs(destDir) != 0) {
         fclose(f);
         return fail(errBuf, errLen, "无法创建解压目录");
@@ -535,9 +572,12 @@ int hs_unzip2(const char *zipPath, const char *destDir,
             free(inBuf); free(outBuf); fclose(f);
             return fail(errBuf, errLen, "ZIP 解压后太大（超过 512MB），已拒绝");
         }
-        // Extreme compression ratio at large scale = zip bomb pattern.
-        if (declaredTotal > HS_BOMB_MIN_BYTES && declaredComp > 0 &&
-            declaredTotal / declaredComp > HS_BOMB_RATIO) {
+        // Extreme compression ratio at large scale = zip bomb pattern
+        // (declared compressed size 0 with a huge output is the
+        // same pattern, not an exemption).
+        if (declaredTotal > HS_BOMB_MIN_BYTES &&
+            (declaredComp == 0 ||
+             declaredTotal / declaredComp > HS_BOMB_RATIO)) {
             free(inBuf); free(outBuf); fclose(f);
             return fail(errBuf, errLen, "ZIP 压缩比异常（疑似 zip 炸弹），已拒绝");
         }
@@ -699,7 +739,13 @@ int hs_unzip2(const char *zipPath, const char *destDir,
             // strip trailing slash for mkdir
             size_t l = strlen(outPath);
             if (l > 0 && outPath[l - 1] == '/') outPath[l - 1] = '\0';
-            make_dirs(outPath);
+            if (make_dirs_checked(outPath, destDir) != 0) {
+                rc = failf(errBuf, errLen,
+                           "ZIP 解压路径父级是符号链接/非目录，已拒绝：%s",
+                           name);
+                free(name);
+                break;
+            }
             free(name);
             continue;
         }
@@ -718,6 +764,15 @@ int hs_unzip2(const char *zipPath, const char *destDir,
         totalOut += rawSize;
         if (totalOut > HS_MAX_TOTAL_BYTES) {
             rc = fail(errBuf, errLen, "ZIP 解压后太大（超过 512MB）");
+            free(name);
+            break;
+        }
+        // Per-entry ratio cap (desktop/Android aligned): one entry
+        // over 16MB at >100:1 is a bomb pattern on its own.
+        if (rawSize > 16ULL * 1024 * 1024 &&
+            (compSize == 0 || rawSize / compSize > HS_BOMB_RATIO)) {
+            rc = fail(errBuf, errLen,
+                      "ZIP 压缩比异常（疑似 zip 炸弹），已拒绝");
             free(name);
             break;
         }
@@ -763,7 +818,16 @@ int hs_unzip2(const char *zipPath, const char *destDir,
         char parent[4096];
         snprintf(parent, sizeof(parent), "%s", outPath);
         char *lastSlash = strrchr(parent, '/');
-        if (lastSlash) { *lastSlash = '\0'; make_dirs(parent); }
+        if (lastSlash) {
+            *lastSlash = '\0';
+            if (make_dirs_checked(parent, destDir) != 0) {
+                rc = failf(errBuf, errLen,
+                           "ZIP 解压路径父级是符号链接/非目录，已拒绝：%s",
+                           name);
+                free(name);
+                break;
+            }
+        }
 
         if (progress && progress(progressCtx, extracted, result->totalEntries,
                                  totalWritten, result->totalBytes, name)) {
@@ -890,7 +954,11 @@ int hs_unzip2(const char *zipPath, const char *destDir,
                 rc = failf(errBuf, errLen, "ZIP 解压失败（deflate 数据损坏）：%s", name);
             }
         }
-        fclose(out);
+        if (fclose(out) != 0 && rc == 0) {
+            // Flush/close failure (disk full, IO error) means the
+            // bytes may not be on disk: never report success.
+            rc = failf(errBuf, errLen, "无法写入文件：%s", name);
+        }
 
         if (rc == 0 && written != rawSize) {
             rc = failf(errBuf, errLen, "ZIP 解压大小不一致：%s", name);

@@ -1,5 +1,7 @@
 # 分享卡与分享落地页
 
+> 历史快照（非当前状态）：本文数据截至 2026-12-25，当前目录件数与版本以精选库 `catalog.json` 和最新 Release 为准。
+
 把星坞内容发给朋友的链接形态。落地页：`docs/share/index.html`
 （线上 `https://xiaoyuzhou21.github.io/htmlshell-ios/share/`），
 中文默认、中英双语、液态玻璃风，与安装页同一视觉语言。

@@ -31,23 +31,34 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             "platforms;android-34" "build-tools;34.0.0" >/dev/null
-      - name: Foundation regression tests (desktop JVM)
+      - name: All desktop-JVM regression tests (21 suites)
         working-directory: android
         run: |
           JAR="$ANDROID_HOME/platforms/android-34/android.jar"
           mkdir -p "$RUNNER_TEMP/foundation-test"
+          # Every tests/*.java suite compiles against android.jar
+          # (stub APIs only) + app sources and runs on the desktop
+          # JVM; CryptoVectorsTest takes the shared vectors path.
           javac -encoding UTF-8 -cp "$JAR" \
             -sourcepath app/src/main/java \
             -d "$RUNNER_TEMP/foundation-test" \
-            tests/ProfilesCorruptTest.java \
-            tests/PackagePackerTest.java \
-            tests/UpdateCheckTest.java
+            tests/*.java
+          for t in BridgeGuardTest CrashAuditRegressionTest \
+              DevConvenienceTest DevPushTest KernelPipelineTest \
+              LanProtocolTest PackageCryptoTest PackageManifestTest \
+              PackagePackerTest PerfLogicTest PermissionCoreTest \
+              ProfileLogicTest ProfileSnapshotsTest \
+              ProfilesCorruptTest QuickConnectTest ScreenFitTest \
+              SkillCenterTest StarDockApiTest UpdateCheckTest \
+              WidgetsSyncTest; do
+            echo "== $t"
+            java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
+              "com.mystar.htmlshell.$t"
+          done
+          echo "== CryptoVectorsTest"
           java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
-            com.mystar.htmlshell.ProfilesCorruptTest
-          java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
-            com.mystar.htmlshell.PackagePackerTest
-          java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
-            com.mystar.htmlshell.UpdateCheckTest
+            com.mystar.htmlshell.CryptoVectorsTest \
+            ../docs/crypto-test-vectors.json
       - name: Decode release keystore from Secrets
         env:
           KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}

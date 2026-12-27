@@ -26,13 +26,26 @@ ok(JSON.stringify(guards.SENSITIVE_PERMISSIONS.slice().sort()) ===
   JSON.stringify(SENSITIVE.slice().sort()), 'sensitive set = non-baseline');
 
 /* ---- effectivePermissions / profileAllowsPermission ---- */
-for (const legacy of [null, undefined, {}, { permissions: null },
-    { undeclared: true, permissions: ['network', 'storage'] }]) {
-  ok(guards.profileAllowsPermission(legacy, 'network'), 'legacy/default network allowed');
-  ok(guards.profileAllowsPermission(legacy, 'storage'), 'legacy/default storage allowed');
+for (const corrupt of [null, undefined, {}, { permissions: null },
+    { permissions: 'network' }, { declared: 'network' }]) {
+  ok(!guards.profileAllowsPermission(corrupt, 'network'),
+    'missing/corrupt permission record denies network (no silent baseline)');
+  ok(!guards.profileAllowsPermission(corrupt, 'storage'),
+    'missing/corrupt permission record denies storage (no silent baseline)');
   for (const perm of SENSITIVE) {
-    ok(!guards.profileAllowsPermission(legacy, perm),
-      'legacy/default denies ' + perm);
+    ok(!guards.profileAllowsPermission(corrupt, perm),
+      'missing/corrupt permission record denies ' + perm);
+  }
+}
+for (const undeclared of [{ undeclared: true },
+    { undeclared: true, permissions: ['network', 'storage'] }]) {
+  ok(guards.profileAllowsPermission(undeclared, 'network'),
+    'explicit undeclared network allowed');
+  ok(guards.profileAllowsPermission(undeclared, 'storage'),
+    'explicit undeclared storage allowed');
+  for (const perm of SENSITIVE) {
+    ok(!guards.profileAllowsPermission(undeclared, perm),
+      'explicit undeclared denies ' + perm);
   }
 }
 const declared = { permissions: ['lan', 'clipboard'], undeclared: false };
@@ -80,8 +93,8 @@ const clean = guards.sanitizeProfiles([
     permissions: ['network', 'storage'], undeclared: true },
 ]);
 ok(clean.profiles.length === 3, 'sanitize keeps all three profiles');
-ok(clean.profiles[0].permissions === null && clean.profiles[0].undeclared === true,
-  'legacy profile sanitizes to undeclared defaults');
+ok(clean.profiles[0].permissions === null && clean.profiles[0].undeclared === false,
+  'missing permission record sanitizes to zero permissions, not undeclared');
 ok(JSON.stringify(clean.profiles[1].permissions) === JSON.stringify(['lan']),
   'declared set filtered to known permissions');
 ok(clean.profiles[1].undeclared === false, 'declared profile not marked undeclared');

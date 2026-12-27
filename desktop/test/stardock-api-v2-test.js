@@ -38,7 +38,7 @@ ok(core.decide(sess, 'clipboard', new Set()) === 'prompt',
   'session first prompts');
 ok(core.decide(sess, 'clipboard', new Set(['clipboard'])) === 'allow',
   'session approved allows');
-ok(core.effective({}).join() === 'network,storage',
+ok(core.effective({}).length === 0 && core.effective({ undeclared: true }).join() === 'network,storage',
   'undeclared baseline only');
 ok(core.effective({ declared: [] }).length === 0,
   'declared empty means nothing');

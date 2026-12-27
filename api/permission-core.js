@@ -44,13 +44,17 @@
     if (!Array.isArray(raw)) return null;
     return PERMISSIONS.filter((p) => raw.includes(p));
   }
-  /* declared：null/缺失 = 未声明内容，基线集；数组 = 声明集（可为空）。 */
+  /* declared：数组 = 声明集（可为空）；仅当导入时经未声明确认
+   * 显式标记 undeclared=true 才给基线集。权限记录缺失/损坏
+   * （declared 与 permissions 都不是数组、又无显式未声明标记）
+   * 回退零权限，绝不静默扩权到基线集；重新导入可恢复声明。 */
   function declaredOf(profile) {
     const d = profile && normalizeList(profile.declared);
     if (d) return d;
     const legacy = profile && normalizeList(profile.permissions);
     if (legacy) return legacy;
-    return BASELINE.slice();
+    if (profile && profile.undeclared === true) return BASELINE.slice();
+    return [];
   }
   /* granted：缺失（旧配置）= 迁移为 declared 全开；对象 = 逐项开关，
    * 未写明的已声明项默认开（与导入确认一致），显式 false 才关。 */

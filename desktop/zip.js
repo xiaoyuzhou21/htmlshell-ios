@@ -13,7 +13,12 @@ const path = require('path');
 const zlib = require('zlib');
 const { sanitizeEntryPath } = require('./shared.js');
 
-const LIMITS = { maxEntries: 10000, maxTotalBytes: 512 * 1024 * 1024, maxFileBytes: 256 * 1024 * 1024 };
+const LIMITS = { maxEntries: 10000, maxTotalBytes: 512 * 1024 * 1024,
+  maxFileBytes: 256 * 1024 * 1024,
+  /* zip 炸弹压缩比上限（与 iOS/Android 同口径）：总量 >128MB 且
+   * 压缩比 >100:1 拒绝；单条目 >16MB 且 >100:1 同样拒绝。 */
+  bombMinTotalBytes: 128 * 1024 * 1024, bombMinFileBytes: 16 * 1024 * 1024,
+  maxRatio: 100 };
 
 /* CRC32（IEEE） */
 const CRC_TABLE = (() => {
@@ -94,10 +99,15 @@ function listEntries(buf) {
     const commentLen = buf.readUInt16LE(p + 32);
     const externalAttrs = buf.readUInt32LE(p + 38);
     const localOffset = buf.readUInt32LE(p + 42);
+    if (nameLen === 0 || p + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize ||
+        p + 46 + nameLen + extraLen + commentLen > buf.length) {
+      throw new Error('ZIP 中央目录条目越界（nameLen/extra/comment），文件已损坏');
+    }
     const nameBuf = buf.subarray(p + 46, p + 46 + nameLen);
     const name = decodeZipName(nameBuf, flags);
     entries.push({
       name, method, flags, crc, compressedSize, size, externalAttrs, localOffset,
+      nameBuf: Buffer.from(nameBuf),
       isDir: name.endsWith('/') || name.endsWith('\\')
     });
     p += 46 + nameLen + extraLen + commentLen;
@@ -113,6 +123,23 @@ function extractEntry(buf, entry) {
   }
   const nameLen = buf.readUInt16LE(p + 26);
   const extraLen = buf.readUInt16LE(p + 28);
+  /* CD/local 头一致性：方法/标志/nameLen/名字节须与中央目录一致，
+   * 否则确认的是一个条目、解出的是另一个（差分包）。数据描述符
+   * 标志位 0x8 允许差异（流式打包）。 */
+  const localMethod = buf.readUInt16LE(p + 8);
+  const localFlags = buf.readUInt16LE(p + 6);
+  if (localMethod !== entry.method ||
+      (localFlags & ~0x8) !== (entry.flags & ~0x8) ||
+      (entry.nameBuf && nameLen !== entry.nameBuf.length)) {
+    throw new Error('ZIP 本地文件头与中央目录不一致，已拒绝：' + entry.name);
+  }
+  if (p + 30 + nameLen + extraLen > buf.length) {
+    throw new Error('ZIP 本地文件头越界（nameLen/extra），已拒绝：' + entry.name);
+  }
+  if (entry.nameBuf &&
+      !buf.subarray(p + 30, p + 30 + nameLen).equals(entry.nameBuf)) {
+    throw new Error('ZIP 本地文件头与中央目录不一致，已拒绝：' + entry.name);
+  }
   const dataStart = p + 30 + nameLen + extraLen;
   const dataEnd = dataStart + entry.compressedSize;
   if (dataEnd > buf.length) throw new Error('ZIP 数据越界：' + entry.name);
@@ -136,8 +163,12 @@ function collisionKey(rel) {
 /** 全量校验条目清单并生成落盘计划（穿越/符号链接/加密条目/限额/
  * 重复与 NFC·小写碰撞/文件-目录同名冲突）。 */
 function planExtraction(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new Error('ZIP 是空的（没有文件），已拒绝导入');
+  }
   const plan = [];
   let totalBytes = 0;
+  let totalCompressed = 0;
   const fileKeys = new Map(); // collisionKey -> rel（文件）
   const dirKeys = new Map();  // collisionKey -> rel（显式目录条目 + 隐式父级）
   const claimDirs = (rel, isSelfDir) => {
@@ -187,9 +218,21 @@ function planExtraction(entries) {
     claimDirs(rel, false);
     fileKeys.set(key, rel);
     if (e.size > LIMITS.maxFileBytes) throw new Error('ZIP 单文件过大：' + e.name);
+    if (e.size > LIMITS.bombMinFileBytes &&
+        (e.compressedSize === 0 || e.size / e.compressedSize > LIMITS.maxRatio)) {
+      throw new Error('ZIP 压缩比异常（疑似 zip 炸弹），已拒绝：' + e.name);
+    }
     totalBytes += e.size;
+    totalCompressed += e.compressedSize;
     if (totalBytes > LIMITS.maxTotalBytes) throw new Error('ZIP 解压总量过大（>' + (LIMITS.maxTotalBytes / 1048576) + 'MB）');
     plan.push({ entry: e, rel });
+  }
+  if (plan.length === 0) {
+    throw new Error('ZIP 里没有可导入的文件（只有目录/空条目），已拒绝导入');
+  }
+  if (totalBytes > LIMITS.bombMinTotalBytes &&
+      (totalCompressed === 0 || totalBytes / totalCompressed > LIMITS.maxRatio)) {
+    throw new Error('ZIP 压缩比异常（疑似 zip 炸弹），已拒绝');
   }
   return { plan, totalBytes };
 }
@@ -365,12 +408,14 @@ function listEntriesFromFile(filePath) {
       const commentLen = cd.readUInt16LE(p + 32);
       const externalAttrs = cd.readUInt32LE(p + 38);
       const localOffset = cd.readUInt32LE(p + 42);
-      if (p + 46 + nameLen > cd.length) throw new Error('ZIP 中央目录损坏（第 ' + i + ' 条）');
+      if (nameLen === 0 || p + 46 + nameLen + extraLen + commentLen > cd.length) {
+        throw new Error('ZIP 中央目录条目越界（nameLen/extra/comment，第 ' + i + ' 条）');
+      }
       const nameBuf = cd.subarray(p + 46, p + 46 + nameLen);
       const name = decodeZipName(nameBuf, flags);
       entries.push({
         name, method, flags, crc, compressedSize, size: entrySize,
-        externalAttrs, localOffset,
+        externalAttrs, localOffset, nameBuf: Buffer.from(nameBuf),
         isDir: name.endsWith('/') || name.endsWith('\\')
       });
       p += 46 + nameLen + extraLen + commentLen;
@@ -384,8 +429,21 @@ function entryDataRangeFromFile(fd, entry, fileSize) {
   if (head.readUInt32LE(0) !== 0x04034b50) {
     throw new Error('ZIP 本地文件头损坏：' + entry.name);
   }
-  const start = entry.localOffset + 30 + head.readUInt16LE(26) + head.readUInt16LE(28);
-  if (start + entry.compressedSize > fileSize) {
+  const localNameLen = head.readUInt16LE(26);
+  const localExtraLen = head.readUInt16LE(28);
+  if (head.readUInt16LE(8) !== entry.method ||
+      (head.readUInt16LE(6) & ~0x8) !== (entry.flags & ~0x8) ||
+      (entry.nameBuf && localNameLen !== entry.nameBuf.length)) {
+    throw new Error('ZIP 本地文件头与中央目录不一致，已拒绝：' + entry.name);
+  }
+  if (entry.nameBuf) {
+    const localName = readExactAt(fd, localNameLen, entry.localOffset + 30);
+    if (!localName.equals(entry.nameBuf)) {
+      throw new Error('ZIP 本地文件头与中央目录不一致，已拒绝：' + entry.name);
+    }
+  }
+  const start = entry.localOffset + 30 + localNameLen + localExtraLen;
+  if (start > fileSize || start + entry.compressedSize > fileSize) {
     throw new Error('ZIP 数据越界：' + entry.name);
   }
   return start;

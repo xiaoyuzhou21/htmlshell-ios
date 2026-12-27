@@ -110,8 +110,19 @@ public class Importer {
 
     /** Pure zip-bomb predicate (unit-tested), aligned with iOS. */
     static boolean isZipBomb(long totalOut, long totalCompressedIn) {
-        return totalOut > BOMB_MIN_BYTES && totalCompressedIn > 0
-                && totalOut / totalCompressedIn > BOMB_RATIO;
+        return totalOut > BOMB_MIN_BYTES
+                && (totalCompressedIn <= 0
+                        || totalOut / totalCompressedIn > BOMB_RATIO);
+    }
+
+    /** Per-entry ratio cap (aligned with desktop/iOS): a single
+     *  entry over 16MB at >100:1 is a bomb pattern even when the
+     *  archive total stays under the aggregate threshold. */
+    static final long BOMB_MIN_FILE_BYTES = 16L * 1024 * 1024;
+    static boolean isEntryZipBomb(long entryOut, long entryCompressed) {
+        return entryOut > BOMB_MIN_FILE_BYTES
+                && (entryCompressed <= 0
+                        || entryOut / entryCompressed > BOMB_RATIO);
     }
 
     public static class Result {
@@ -151,8 +162,18 @@ public class Importer {
      *  instead of silently overwriting on case-insensitive or
      *  normalising filesystems. */
     static String duplicateKey(String name) {
-        String n = Normalizer.normalize(
-                name.replace('\\', '/'), Normalizer.Form.NFC);
+        // Normalise "." and empty segments away first: "./a.txt",
+        // "a//b.txt" and "a/./b.txt" land on the same file as
+        // "a.txt" / "a/b.txt" and must collide here, not overwrite.
+        String raw = name.replace('\\', '/');
+        StringBuilder sb = new StringBuilder();
+        for (String seg : raw.split("/", -1)) {
+            if (seg.isEmpty() || seg.equals(".")) continue;
+            if (sb.length() > 0) sb.append('/');
+            sb.append(seg);
+        }
+        String n = Normalizer.normalize(sb.toString(),
+                Normalizer.Form.NFC);
         return n.toLowerCase(Locale.ROOT);
     }
 
@@ -201,6 +222,7 @@ public class Importer {
                     manifestEntry = e;
                 }
             }
+            if (seen == 0) throw new IOException("ZIP_EMPTY");
             if (manifestEntry == null) return peek;
             byte[] manifestBytes = readEntry(zip, manifestEntry,
                     MAX_MANIFEST_BYTES);
@@ -746,6 +768,10 @@ public class Importer {
                     throw new IOException("ZIP_TOO_LARGE");
                 }
                 long comp = entry.getCompressedSize();
+                if (declaredPlain > 0
+                        && isEntryZipBomb(declaredPlain, comp)) {
+                    throw new IOException("ZIP_BOMB");
+                }
                 if (comp > 0) compressedTotal += comp;
                 InputStream raw = zip.getInputStream(entry);
                 if (raw == null) {
@@ -865,6 +891,10 @@ public class Importer {
             throw e;
         }
 
+        if (entriesSeen == 0 || count == 0) {
+            Profiles.deleteRecursive(staging);
+            throw new IOException("ZIP_EMPTY");
+        }
         // Confirm-vs-content binding: what landed in staging must
         // be what the user confirmed.
         try {

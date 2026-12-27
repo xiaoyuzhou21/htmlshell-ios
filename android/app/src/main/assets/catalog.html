@@ -62,6 +62,10 @@ input[type=search],input[type=url]{min-height:48px}
 .btn:active{transform:scale(.97)}
 .btn.ghost{box-shadow:inset 0 1px 0 rgba(255,255,255,.4)}
 :focus-visible{outline:2px solid #7fe7c4;outline-offset:2px}
+input[type=search]:focus-visible,input[type=url]:focus-visible,.chip:focus-visible,.btn:focus-visible,a.chip:focus-visible,.src button:focus-visible{outline:3px solid #7fe7c4;outline-offset:2px}
+.sub{opacity:.9}.meta{opacity:.88}.desc{opacity:.96}
+@media(prefers-contrast:more){body{background:#06182e}.card,.toolbar{background:rgba(10,32,58,.97);border-color:#cfe8ff}.sub,.meta,.desc,.note,.hash{opacity:1}.tag{border-color:#9df0d2}}
+@media(forced-colors:active){.card,.toolbar,.chip,.btn{forced-color-adjust:none;border:1px solid CanvasText}:focus-visible{outline:3px solid Highlight}}
 .repo-links{margin-top:26px;justify-content:center;opacity:.92}
 @media(max-width:560px){.grid{grid-template-columns:1fr}h1{font-size:25px}.bar .chip{flex:1}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}.card:hover{transform:none}}
@@ -190,6 +194,10 @@ function confirmedVersion(id){
  const r=importState[id];
  return r&&r.state==='confirmed'?String(r.version||''):null;
 }
+function isConfirmed(id){
+ const r=importState[id];
+ return !!(r&&r.state==='confirmed');
+}
 function pendingThisSession(id){
  const r=importState[id];
  return !!(r&&r.state==='pending'&&r.session===IMPORT_SESSION);
@@ -201,24 +209,31 @@ function markPending(a){
  persistImportState();
 }
 /* 真实配置列表对账：宿主（桌面父窗口）回 profiles 列表时，
- * 命中->confirmed，未命中->删标记（取消/失败/删配置不残留）。
- * 匹配键：catalogId/appId 精确，或配置名=导入时名称（深链 name）。
- * 拿不到列表的端（iOS/Android 目录页无桥）永不产生 confirmed，
- * 宁可不显示已导入，不许假已导入。 */
+ * 命中->confirmed 并写入宿主回执的真实已装版本（manifestVersion，
+ * 无版本则清空、只显示「已导入」不冒充目录版本）；confirmed 未命中
+ * ->删标记（删配置不残留）。pending 未命中绝不删除：桌面导入确认
+ * 弹窗期间 900ms 定时对账时配置尚未落盘，删了会丢待确认状态；
+ * pending 只由宿主导入回执（成功/取消/失败）或 30 天过期清理。
+ * 匹配键只认包标识 manifestId/catalogId/appId 精确相等，禁止仅按
+ * 配置名匹配（同名手工配置会假报已导入）。拿不到列表的端
+ * （iOS/Android 目录页无桥）永不产生 confirmed。 */
 function reconcileProfiles(profiles){
  if(!Array.isArray(profiles))return;
- const names=new Set(),ids=new Set();
+ const byId=new Map();
  for(const p of profiles){
   if(!p||typeof p!=='object')continue;
-  if(p.name)names.add(String(p.name).trim().toLowerCase());
-  if(p.catalogId)ids.add(String(p.catalogId));
-  if(p.appId)ids.add(String(p.appId));
+  const ver=typeof p.version==='string'?p.version:
+   (typeof p.manifestVersion==='string'?p.manifestVersion:'');
+  for(const k of [p.catalogId,p.appId,p.manifestId])
+   if(k)byId.set(String(k),ver);
  }
  for(const id of Object.keys(importState)){
   const r=importState[id];
-  const hit=ids.has(id)||(r.name&&names.has(String(r.name).trim().toLowerCase()));
-  if(hit){r.state='confirmed';r.confirmedAt=Date.now();delete r.session;}
-  else delete importState[id];
+  if(byId.has(id)){
+   r.state='confirmed';r.version=byId.get(id)||'';
+   r.confirmedAt=Date.now();delete r.session;
+  }else if(r.state==='confirmed')delete importState[id];
+  /* pending 未命中保留（见上），确认前不得提前 confirmed */
  }
  persistImportState();render();
 }
@@ -230,17 +245,25 @@ function requestProfiles(){
 }
 window.addEventListener('message',e=>{
  if(window.parent===window||e.source!==window.parent)return;
+ /* origin 复核：同源父窗口才认（file:// 的 origin 为 'null'，
+    此时只接受同样为 'null'/空的来源，跨源网页伪造一律丢弃） */
+ const myOrigin=location.origin||'null';
+ if(myOrigin!=='null'&&e.origin!==myOrigin)return;
+ if(myOrigin==='null'&&e.origin&&e.origin!=='null')return;
  const d=e.data||{};
  if(d.type==='stardock-catalog-profiles')reconcileProfiles(d.profiles);
  else if(d.type==='stardock-catalog-import-result'){
   /* 宿主导入回执：成功才 confirmed，取消/失败立即回滚 pending */
   for(const id of Object.keys(importState)){
    const r=importState[id];
+   /* 只认包标识 id 或包哈希 sha256 绑定，禁止按名称匹配 */
    const hit=(d.id&&String(d.id)===id)
-    ||(d.sha256&&r.sha256&&String(d.sha256).toLowerCase()===String(r.sha256).toLowerCase())
-    ||(d.name&&r.name&&String(d.name)===r.name);
+    ||(d.sha256&&r.sha256&&String(d.sha256).toLowerCase()===String(r.sha256).toLowerCase());
    if(!hit)continue;
-   if(d.ok){r.state='confirmed';r.confirmedAt=Date.now();delete r.session;}
+   if(d.ok){r.state='confirmed';
+    /* 显示真实已装版本：宿主回执带 version 才写，无则清空不冒充 */
+    r.version=typeof d.version==='string'?d.version:'';
+    r.confirmedAt=Date.now();delete r.session;}
    else delete importState[id];
   }
   persistImportState();render();
@@ -267,13 +290,15 @@ try{netPref=JSON.parse(localStorage.getItem('sd-net-pref')||'null');}catch(e){}
 if(!netPref||!netPref.host)netPrefFirst=true;
 function orderByPref(urls){
  const list=[...new Set(urls)];
- if(!netPref||Date.now()-(netPref.at||0)>NET_PREF_TTL)return list;
+ const prefAge=Date.now()-(netPref&&netPref.at||0);
+ if(!netPref||prefAge<0||prefAge>NET_PREF_TTL)return list;
  const i=list.findIndex(u=>hostLabel(u)===netPref.label);
  return i>0?[list[i],...list.slice(0,i),...list.slice(i+1)]:list;
 }
 function recordNetPref(url,ms){
  const label=hostLabel(url);
- const stale=!netPref||Date.now()-(netPref.at||0)>NET_PREF_TTL;
+ const prefAge2=Date.now()-(netPref&&netPref.at||0);
+ const stale=!netPref||prefAge2<0||prefAge2>NET_PREF_TTL;
  if(!stale&&netPref.label===label&&ms>=(netPref.ms||Infinity))return;
  if(!stale&&netPref.label!==label&&ms>=(netPref.ms||Infinity)*0.7)return;
  netPref={host:label,label,ms:Math.round(ms),at:Date.now()};
@@ -306,6 +331,12 @@ async function fetchJSON(url,timeoutMs,signal){
    首个胜出后立即补发其余线路，graceMs 内收集并取 score 最高者
    ——镜像缓存可滞后数小时，首个胜出的旧目录会让已下架内容
    复活；score 用 serial/updatedAt，旧目录输给新目录。 */
+function scoreCmp(a,b){
+ const x=Array.isArray(a)?a:[a],y=Array.isArray(b)?b:[b];
+ for(let i=0;i<Math.max(x.length,y.length);i++){
+  const d=(x[i]||0)-(y[i]||0);if(d)return d;}
+ return 0;
+}
 function raceSources(urls,attempt,staggerMs,opts){
  const list=[...new Set(urls)];
  const score=opts&&opts.score,graceMs=(opts&&opts.graceMs)||1500;
@@ -330,8 +361,12 @@ function raceSources(urls,attempt,staggerMs,opts){
      if(!v)throw new Error('unusable');
      if(!score){finish(resolve,{url,value:v});return;}
      const s=score(v);
-     if(!best||s>best.score)best={url,value:v,score:s};
+     if(!best||scoreCmp(s,best.score)>0)best={url,value:v,score:s};
      while(next<list.length)launch();
+     /* grace 是封顶不是提前结算：封顶前等全部线路落定再取
+        最高分（inFlight 归零即提前结算），慢线路上的新目录
+        不能输给先到的旧目录（下架内容复活）；封顶到点仍有
+        线路未响应才以现有最高分结算。 */
      if(!grace)grace=setTimeout(settleBest,graceMs);
      if(inFlight===0&&next>=list.length)settleBest();})
     .catch(e=>{if(!counted){counted=true;inFlight--;}
@@ -354,12 +389,24 @@ async function raceWithRetry(urls,attempt,staggerMs,opts){
  }
  throw err;
 }
-/* 目录新鲜度分数：serial 优先，其次 updatedAt；都没有记 0。 */
+/* 目录新鲜度分数（量纲统一）：一律换算成 [epoch 毫秒, serial]
+ * 二元组字典序比较，serial 与 updatedAt 不再混排（旧实现 serial
+ * 约 2.0e9 恒大于 updatedAt 秒数约 1.8e9，带 serial 的旧目录会
+ * 胜过只有 updatedAt 的新目录）。updatedAt 可解析时以它为准；
+ * 只有 serial 时，日期形 serial（YYYYMMDDNN）换算成当日 UTC
+ * 零点 + NN 分钟，非日期形 serial 记 0 毫秒、靠第二元组排序。 */
 function docScore(v){
  const d=v&&v.doc?v.doc:v;
- if(d&&Number.isSafeInteger(d.serial))return d.serial;
+ const serial=d&&Number.isSafeInteger(d.serial)?d.serial:0;
  const t=d?Date.parse(d.updatedAt||''):NaN;
- return Number.isFinite(t)?Math.floor(t/1000):0;
+ if(Number.isFinite(t))return [t,serial];
+ if(serial>=2000010100&&serial<=2999123199){
+  const y=Math.floor(serial/1000000),mo=Math.floor(serial/10000)%100,
+   da=Math.floor(serial/100)%100,nn=serial%100;
+  if(mo>=1&&mo<=12&&da>=1&&da<=31)
+   return [Date.UTC(y,mo-1,da)+nn*60000,serial];
+ }
+ return [0,serial];
 }
 function canonical(o){
  if(o===null||typeof o!=='object')return JSON.stringify(o);
@@ -502,7 +549,7 @@ async function loadOfficial(){
   return{apps:list,label,online:true,doc:data};
  };
  try{
-  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'catalog.json')),attempt,undefined,{score:v=>docScore(v),graceMs:1500});
+  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'catalog.json')),attempt,undefined,{score:v=>docScore(v),graceMs:6000});
   return won.value;
  }catch(e){}
  /* 在线全被拦截或拉取失败：只用曾可信且复验仍过关的缓存 */
@@ -532,7 +579,7 @@ async function loadMarks(){
   return{m,sig,doc:m};
  };
  try{
-  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'marks.json')),attempt,undefined,{score:v=>docScore(v),graceMs:1500});
+  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'marks.json')),attempt,undefined,{score:v=>docScore(v),graceMs:6000});
   marks=won.value.m;marksSig=won.value.sig;
   try{localStorage.setItem('sd-marks-cache',JSON.stringify(marks));}catch(e){}
   recordDocSerial(marks,'official-marks',marksSig);return;
@@ -714,8 +761,9 @@ function render(){
  if(!rows.length)$('state').textContent=EN?'No matches':(apps.length?'没有匹配的精选内容'
   :'暂时连不上精选目录（已自动尝试多条镜像线路）。请检查网络，或稍后点「刷新」重试；已导入的内容不受影响，可离线使用。');
  $('list').innerHTML=rows.map(a=>{
-  const inst=confirmedVersion(a.id),upd=inst&&newer(a.version,inst);
-  const pend=!inst&&pendingThisSession(a.id);
+  const inst=confirmedVersion(a.id),conf=isConfirmed(a.id);
+  const upd=!!(inst&&newer(a.version,inst));
+  const pend=!conf&&pendingThisSession(a.id);
   const revoked=a._mark&&a._mark.level==='revoked';
   return `<article class="card${a._official&&a.flagship?' flag':''}${revoked?' revoked':''}">
   <div class="icon">${a.icon&&String(a.icon).startsWith('https://')?`<img src="${esc(mirrorURL(a.icon))}" onerror="this.parentNode.textContent='⭐'">`:'⭐'}</div>
@@ -723,9 +771,9 @@ function render(){
   <p class="desc">${esc(a.description)}</p>
   <div class="tags">${badges(a)}${a.lan&&a.lan.supported?'<span class="tag lan">局域网联机</span>':'<span class="tag">单机</span>'}
   ${(a.permissions||[]).map(p=>`<span class="tag${SENSITIVE.includes(p)?' warn':''}">权限 ${esc(p)}</span>`).join('')}
-  ${inst?`<span class="tag">${upd?'有更新 v'+esc(a.version):'已导入 v'+esc(inst)}</span>`
+  ${conf?`<span class="tag">${upd?'有更新 v'+esc(a.version)+'（已装 v'+esc(inst)+'）':inst?'已导入 v'+esc(inst):'已导入（已装版本未知）'}</span>`
    :pend?'<span class="tag warn">⏳ 已交给星坞确认（待确认，未确认前不算已导入）</span>':''}</div>
-  <button class="btn" onclick="detail(${apps.indexOf(a)})">${revoked?'查看风险说明':upd?'更新导入':inst?'重新导入':'一键导入'}</button>
+  <button class="btn" onclick="detail(${apps.indexOf(a)})">${revoked?'查看风险说明':upd?'更新导入':conf?'重新导入':'一键导入'}</button>
   <button class="btn ghost" onclick="shareCard(${apps.indexOf(a)})">${EN?'Share card':'生成分享卡'}</button></article>`;
  }).join('');
 }
@@ -940,4 +988,4 @@ $('q').oninput=render;$('refresh').onclick=load;$('subscribeBtn').onclick=subscr
 if(storageWarnings.length)$('storageWarn').innerHTML='<div class="src" style="margin-bottom:8px">⚠️ 本地记录损坏已隔离备份（'
  +storageWarnings.map(esc).join('、')+'，原值保留在 .corrupt-backup 键），目录已自愈可正常使用。</div>';
 load();
-</script><footer style="text-align:center;opacity:.55;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: <a href="https://github.com/xiaoyuzhou21/htmlshell-ios" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">github.com/xiaoyuzhou21/htmlshell-ios</a> · <a href="https://github.com/xiaoyuzhou21/stardock-games" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">精选仓库</a> · <a href="https://xiaoyuzhou21.github.io/htmlshell-ios/" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">安装页</a> · 公开上传与投稿审核通道已关闭 · 精选仅官方渠道发布</footer></body></html>
+</script><footer style="text-align:center;opacity:.85;font-size:11px;margin-top:28px">© 2026 xiaoyuzhou21 / 星坞 StarDock · 官方源 Official: <a href="https://github.com/xiaoyuzhou21/htmlshell-ios" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">github.com/xiaoyuzhou21/htmlshell-ios</a> · <a href="https://github.com/xiaoyuzhou21/stardock-games" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">精选仓库</a> · <a href="https://xiaoyuzhou21.github.io/htmlshell-ios/" target="_blank" rel="noopener noreferrer" style="color:#9df0d2">安装页</a> · 公开上传与投稿审核通道已关闭 · 精选仅官方渠道发布</footer></body></html>

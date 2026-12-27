@@ -1511,6 +1511,58 @@ static NSString *HSDevPushLocalIP(void) {
     if (inet_pton(AF_INET, utf8, &addr) != 1) return NO;
     return HSDevPushIsPrivateIPv4(ntohl(addr.s_addr));
 }
++ (BOOL)isPrivateHost:(NSString *)host {
+    if (![host isKindOfClass:NSString.class] || !host.length ||
+        host.length > 253)
+        return NO;
+    NSString *lower = [host.lowercaseString
+        stringByTrimmingCharactersInSet:
+            NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([lower hasPrefix:@"["] && [lower hasSuffix:@"]"] &&
+        lower.length > 2)
+        lower = [lower substringWithRange:
+            NSMakeRange(1, lower.length - 2)];
+    if ([lower hasSuffix:@"."])
+        lower = [lower substringToIndex:lower.length - 1];
+    if ([lower isEqualToString:@"localhost"] ||
+        [lower hasSuffix:@".localhost"] ||
+        [lower hasSuffix:@".local"] ||
+        [lower hasSuffix:@".internal"] ||
+        [lower hasSuffix:@".home.arpa"])
+        return YES;
+    const char *utf8 = lower.UTF8String;
+    if (!utf8) return NO;
+    struct in_addr addr4;
+    if (inet_pton(AF_INET, utf8, &addr4) == 1) {
+        uint32_t h = ntohl(addr4.s_addr);
+        uint8_t a = (h >> 24) & 0xff, b = (h >> 16) & 0xff;
+        return a == 0 || HSDevPushIsPrivateIPv4(h) ||
+            (a == 100 && b >= 64 && b <= 127); // CGNAT shared space
+    }
+    struct in6_addr addr6;
+    if (inet_pton(AF_INET6, utf8, &addr6) == 1) {
+        const uint8_t *b = addr6.s6_addr;
+        BOOL allZero = YES;
+        for (int i = 0; i < 16; i++) if (b[i]) allZero = NO;
+        if (allZero) return YES;                       // ::
+        BOOL loopback = b[15] == 1;
+        for (int i = 0; i < 15; i++) if (b[i]) loopback = NO;
+        if (loopback) return YES;                      // ::1
+        if ((b[0] & 0xfe) == 0xfc) return YES;         // fc00::/7 ULA
+        if (b[0] == 0xfe && (b[1] & 0xc0) == 0x80)
+            return YES;                                // fe80::/10
+        BOOL mapped = b[10] == 0xff && b[11] == 0xff;
+        for (int i = 0; i < 10; i++) if (b[i]) mapped = NO;
+        if (mapped) {
+            uint32_t h = ((uint32_t)b[12] << 24) |
+                ((uint32_t)b[13] << 16) | ((uint32_t)b[14] << 8) |
+                b[15];
+            return b[12] == 0 || HSDevPushIsPrivateIPv4(h) ||
+                (b[12] == 100 && b[13] >= 64 && b[13] <= 127);
+        }
+    }
+    return NO;
+}
 @end
 
 #pragma mark - Receiver panel UI (bilingual, experimental)

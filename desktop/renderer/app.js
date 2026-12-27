@@ -492,14 +492,17 @@
     input.className = 'input'; input.value = p.name; input.maxLength = 80;
     nameEl.replaceChildren(input);
     input.focus(); input.select();
+    let cancelled = false, committed = false;
     const commit = async () => {
+      if (cancelled || committed) return; // Escape 取消后 blur 不得再提交
+      committed = true;
       const name = input.value.trim();
       if (name && name !== p.name) {
         try { await api.invoke('profiles:rename', { id, name }); await refreshProfiles(); }
         catch (err) { fail(err, 'rename'); renderProfiles(); }
       } else renderProfiles();
     };
-    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') renderProfiles(); });
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') commit(); if (e.key === 'Escape') { cancelled = true; renderProfiles(); } });
     input.addEventListener('blur', commit);
   }
 
@@ -1960,6 +1963,7 @@
       $('set-autoreload').checked = !!state.settings.autoReload;
       $('set-update-check').checked = state.settings.updateCheck !== false;
       $('set-restore-workspace').checked = state.settings.restoreWorkspace === true;
+      $('glass-note').textContent = t('glassNote');
       $('about-line').textContent = t('about') + ' · ' + t('version') + ' ' + state.info.version +
         (state.info.deviceFingerprint ? ' · ' + t('deviceFingerprint') + '：' + state.info.deviceFingerprint : '');
       openModal('settings-modal');
@@ -2016,7 +2020,10 @@
             $('update-banner').hidden = false;
           }
         } else if (manual) {
-          $('update-status').textContent = t('upToDate') + '（' + r.current + '）' + staleNote;
+          /* 部分线路未响应时不得假报已最新，文案如实降级 */
+          $('update-status').textContent =
+            (r.partial ? t('upToDatePartial') : t('upToDate')) +
+            '（' + r.current + '）' + staleNote;
         }
       } catch (err) {
         if (manual) $('update-status').textContent = t('updateCheckFailed');
@@ -2067,7 +2074,8 @@
       await refreshProfiles().catch(() => {});
       catalogPost({ type: 'stardock-catalog-profiles',
         profiles: state.profiles.map((prof) => ({
-          name: prof.name, catalogId: prof.manifestId || null })) });
+          catalogId: prof.manifestId || null,
+          version: prof.manifestVersion || '' })) });
     };
     window.addEventListener('message', async (e) => {
       const d = e.data || {};
@@ -2087,14 +2095,15 @@
           { url: d.url, name: d.name, sha256: d.sha256, size: d.size });
         await refreshProfiles();
         catalogPost({ type: 'stardock-catalog-import-result',
-          ok: !!(prof && prof.id), name: d.name || (prof && prof.name) || '',
+          ok: !!(prof && prof.id),
           sha256: d.sha256 || '',
+          version: (prof && prof.manifestVersion) || '',
           id: (prof && prof.manifestId) || '' });
         await sendCatalogProfiles();
         if (prof && prof.id) openProfile(prof.id);
       } catch (err) {
         catalogPost({ type: 'stardock-catalog-import-result',
-          ok: false, name: d.name || '', sha256: d.sha256 || '', id: '' });
+          ok: false, sha256: d.sha256 || '', id: '' });
         fail(err, 'import');
       }
     });

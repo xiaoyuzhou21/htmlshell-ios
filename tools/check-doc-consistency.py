@@ -46,6 +46,9 @@ checks = [
     ("docs/roadmap.md", CUR_ZH),
     ("docs/dev-to-phone.md", CUR_ZH),
     ("docs/dev-to-phone.en.md", CUR_EN),
+    ("docs/china-guide.md", CUR_ZH),
+    ("docs/full-backup.md", CUR_ZH),
+    ("docs/perf-modes.md", CUR_ZH),
 ]
 for path, needle in checks:
     if needle not in read(path):
@@ -87,6 +90,8 @@ CURRENT = ["README.md", "README.en.md", "SECURITY.md", "CONTRIBUTING.md",
            "docs/lan-protocol.md", "docs/lan-protocol.en.md",
            "docs/architecture.md", "docs/architecture.en.md",
            "skills/stardock-mobile/SKILL.md", "skills/stardock-desktop/SKILL.md",
+           "docs/china-guide.md", "docs/full-backup.md",
+           "docs/perf-modes.md",
            "skills/universal-prompt.md", "examples/README.md",
            ".github/ISSUE_TEMPLATE/bug_report.md"]
 FORBIDDEN = [
@@ -152,7 +157,7 @@ for path, needle in REQUIRED:
         errors.append(f"{path} 缺当前口径: {needle!r}")
 
 # 4) 历史文档必须带历史横幅（保留当时口径但不得误读为当前）
-HISTORICAL = []
+HISTORICAL = ["docs/flagship-federation.md", "docs/share-card.md"]
 for path in HISTORICAL:
     if "历史快照（非当前状态）" not in read(path)[:600]:
         errors.append(f"{path} 缺「历史快照（非当前状态）」横幅（历史口径须明确标注）")

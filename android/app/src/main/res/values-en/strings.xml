@@ -34,6 +34,7 @@
     <string name="import_failed">Import failed: %1$s</string>
     <string name="unsupported_file">Only .html / .htm / .zip / .stardock files are supported (got: %1$s)</string>
     <string name="no_html_in_zip">No HTML file found in this ZIP.</string>
+    <string name="zip_empty">The ZIP is empty (no files) — import refused.</string>
     <string name="empty_paste">Nothing pasted yet.</string>
     <string name="profiles_title">Profiles — each with separate storage</string>
     <string name="profile_new">+ New profile</string>
@@ -56,7 +57,7 @@
     <string name="settings_clear_data">Clear all web data for this profile</string>
     <string name="cleared">Cleared.</string>
     <string name="about_title">About StarDock （星坞） (Android)</string>
-    <string name="about_body">StarDock （星坞） — HTML runner shell.\n\nEXPERIMENTAL BUILD — The Android version has only been lightly verified on an emulator and may contain potential issues. Community testing on real devices is welcome.\n\nPlease report issues (device model / Android version / what happened) on GitHub via \"Report an issue\" below.\n\nLicensed under PolyForm Noncommercial: free for personal use; commercial use requires written permission from the author, xiaoyuzhou21. Interface language follows your system language (Chinese system -> Chinese, English system -> English; other languages fall back to Chinese, the default language).</string>
+    <string name="about_body">StarDock （星坞） — HTML runner shell.\n\nEXPERIMENTAL BUILD — The Android version has only been lightly verified on an emulator and may contain potential issues. Community testing on real devices is welcome.\n\nPlease report issues (device model / Android version / what happened) on GitHub via \"Report an issue\" below.\n\nLiquid glass note: on Android this is an approximation (gradient rim + specular sheen, no system refraction material).\n\nLicensed under PolyForm Noncommercial: free for personal use; commercial use requires written permission from the author, xiaoyuzhou21. Interface language follows your system language (Chinese system -> Chinese, English system -> English; other languages fall back to Chinese, the default language).</string>
     <string name="log_title">Self-check log (recent actions)</string>
     <string name="log_empty">No actions recorded yet.</string>
     <string name="download_started">Download started: %1$s</string>
@@ -276,6 +277,8 @@
     <string name="link_open_failed">Could not open the link: no browser available.</string>
     <string name="update_checking">Checking for updates…</string>
     <string name="update_up_to_date">Already on the latest version (%1$s)</string>
+    <string name="update_no_update_partial">No update found yet (some routes did not respond; current %1$s)</string>
+    <string name="deeplink_http_warning">\n⚠️ This is a plaintext HTTP link (not HTTPS); content may be tampered with in transit — only import trusted sources. Redirects into local/LAN addresses or down to HTTP are refused.</string>
     <string name="update_check_failed">Could not reach the update server (mirror routes were tried automatically). Check your network and try again later; imported content is unaffected.</string>
     <string name="update_available_title">New version available</string>
     <string name="update_available_body">Android version %1$s is out (you have %2$s). Download it from the release page and install over this version — your data is kept.</string>

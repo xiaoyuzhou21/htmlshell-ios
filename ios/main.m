@@ -3697,8 +3697,10 @@ static NSArray<NSURL *> *HSMirrorCandidateURLs(NSURL *url) {
             NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
             NSString *pref = [defs stringForKey:kHSNetPrefHost];
             NSTimeInterval prefAt = [defs doubleForKey:kHSNetPrefAt];
-            if (pref.length && NSDate.date.timeIntervalSince1970 - prefAt
-                    <= 7 * 24 * 3600) {
+            NSTimeInterval prefAge =
+                NSDate.date.timeIntervalSince1970 - prefAt;
+            if (pref.length && prefAge >= 0
+                    && prefAge <= 7 * 24 * 3600) {
                 for (NSUInteger i = 1; i < out.count; i++) {
                     if ([HSRouteIDForURLString(out[i].absoluteString)
                             isEqualToString:pref]) {
@@ -3747,8 +3749,8 @@ static NSArray<NSDictionary *> *HSUpdateCheckSources(void) {
     NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
     NSString *pref = [defs stringForKey:kHSNetPrefHost];
     NSTimeInterval prefAt = [defs doubleForKey:kHSNetPrefAt];
-    if (pref.length && NSDate.date.timeIntervalSince1970 - prefAt
-            <= 7 * 24 * 3600) {
+    NSTimeInterval prefAge = NSDate.date.timeIntervalSince1970 - prefAt;
+    if (pref.length && prefAge >= 0 && prefAge <= 7 * 24 * 3600) {
         for (NSUInteger i = 1; i < sources.count; i++) {
             if ([sources[i][@"name"] isEqualToString:pref]) {
                 NSDictionary *hit = sources[i];
@@ -3799,9 +3801,13 @@ static NSArray<NSNumber *> *HSVersionComponents(NSString *version) {
             if (i >= v.length) return nil; // trailing dot
             continue;
         }
-        break; // suffix like "-beta" ends the numeric version
+        // Strict: any suffix ("-beta", "beta", ".4" handled above
+        // as a 4th component) rejects the whole string; garbage
+        // must not truncate into a comparable version.
+        if (i < v.length) return nil;
+        break;
     }
-    return parts.count ? parts : nil;
+    return (parts.count >= 2 && parts.count <= 3) ? parts : nil;
 }
 
 // Numeric-segment compare, missing segments count as 0
@@ -3965,11 +3971,20 @@ static NSArray<NSString *> *HSUndeclaredDefaultPermissions(void) {
     return @[@"network", @"storage"];
 }
 // Effective permission set for a profile: the stored declared set
-// when present, otherwise (legacy/plain) the undeclared defaults.
+// when present. A present-but-corrupt pkgPermissions record, or a
+// package identity (pkgId) whose permission record is missing,
+// falls back to ZERO permissions -- never silently re-granted the
+// undeclared baseline. Only explicit undeclared content and legacy
+// plain profiles (no package identity) get the defaults.
 static NSArray<NSString *> *HSProfileDeclaredPermissions(
         NSDictionary *profile) {
     id declared = profile[@"pkgPermissions"];
     if ([declared isKindOfClass:NSArray.class]) return declared;
+    if (declared != nil) return @[]; // corrupt record: zero
+    if ([profile[@"pkgId"] isKindOfClass:NSString.class] &&
+        [profile[@"pkgId"] length] &&
+        ![profile[@"pkgUndeclared"] boolValue])
+        return @[]; // package permissions lost: zero
     return HSUndeclaredDefaultPermissions();
 }
 // Effective = declared ∩ granted (granted missing = on, legacy
@@ -5481,7 +5496,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         return;
     }
     if (self.profiles.count <= 1) {
-        [self showAlertWithTitle:NSLocalizedString(@"不能删除", nil) message:NSLocalizedString(@"至少保留一个配置。", nil)];
+        [self showAlertWithTitle:NSLocalizedString(@"不能删除最后一个配置", nil) message:NSLocalizedString(@"星坞需要至少保留一个配置才能运行（桌面/安卓可删空进空状态，iOS 暂不支持删空）。想清空内容可先新建一个空配置再删这个，或在设置里清除本配置的网页数据。", nil)];
         if (completion) completion();
         return;
     }
@@ -9727,6 +9742,55 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     } cancel:onCancel];
     if (!queued && onCancel) onCancel(); // flood cap: never hang
 }
+// Import confirmation modals (permission / undeclared / entry /
+// backup-restore) go through the modal queue like every other
+// alert: presenting directly while another modal is up fails
+// silently in UIKit and the import thread then wedged on its
+// 180s semaphore. Queued presentation waits its turn; cancel
+// fires exactly the caller's semaphore release when the modal
+// can never be shown (no window / background / queue flood /
+// dismissed without an action), so the wait always ends.
+- (void)presentImportModalQueued:(UIViewController *)modal
+                       presenter:(UIViewController *)presenter
+                          cancel:(void (^)(void))cancel {
+    BOOL queued = [self enqueueModal:^(void (^done)(void)) {
+        UIViewController *top = presenter.view.window
+            ? presenter : [self topmostViewController];
+        if (!top.view.window ||
+            UIApplication.sharedApplication.applicationState !=
+                UIApplicationStateActive) {
+            if (cancel) cancel();
+            done();
+            return;
+        }
+        if ([modal isKindOfClass:UIAlertController.class] &&
+            ((UIAlertController *)modal).preferredStyle ==
+                UIAlertControllerStyleActionSheet) {
+            modal.popoverPresentationController.sourceView = top.view;
+            modal.popoverPresentationController.sourceRect =
+                CGRectMake(top.view.bounds.size.width / 2,
+                           top.view.bounds.size.height / 2, 1, 1);
+        }
+        [top presentViewController:modal animated:YES completion:nil];
+        __block NSInteger ticks = 0;
+        __block NSTimer *timer = [NSTimer
+            scheduledTimerWithTimeInterval:0.3 repeats:YES
+            block:^(NSTimer *tm) {
+                ticks++;
+                if ((!modal.presentingViewController &&
+                     !modal.isBeingPresented) || ticks > 600) {
+                    [tm invalidate];
+                    if (ticks > 600)
+                        [modal dismissViewControllerAnimated:YES
+                                                  completion:nil];
+                    if (cancel) cancel();
+                    done();
+                }
+            }];
+        (void)timer;
+    } cancel:cancel];
+    if (!queued && cancel) cancel();
+}
 - (void)showAlertWithTitle:(NSString *)title message:(NSString *)message {
     title = HSTruncateComposed(title ?: @"", 200);
     message = HSTruncateComposed(message ?: @"", 4000);
@@ -9803,9 +9867,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
     NSString *cached = [defs stringForKey:kHSUpdateCacheCandidate];
     NSTimeInterval at = [defs doubleForKey:kHSUpdateCacheAt];
+    NSTimeInterval cacheAge = NSDate.date.timeIntervalSince1970 - at;
     if (cached.length && HSVersionComponents(cached)
-            && NSDate.date.timeIntervalSince1970 - at
-                    <= 7 * 24 * 3600) {
+            && cacheAge >= 0 && cacheAge <= 7 * 24 * 3600) {
         _updateRaceResults = [NSMutableArray arrayWithObject:@{
             @"candidate": cached,
             @"tag": [defs stringForKey:kHSUpdateCacheTag] ?: @"",
@@ -9918,6 +9982,10 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 
 - (void)finishUpdateRaceStale:(BOOL)stale {
     if (!_updateCheckInProgress) return;
+    // Cap hit with routes still outstanding: the verdict is
+    // partial and must not claim "up to date" (a lagging mirror
+    // could be hiding the update a slow route would show).
+    BOOL partial = !stale && _updateRacePending > 0;
     _updateRaceGeneration++; // 作废在途竞速回调
     NSArray<NSDictionary *> *waiters = [_updateCheckWaiters copy];
     [_updateCheckWaiters removeAllObjects];
@@ -9956,8 +10024,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSString *candidate = best[@"candidate"];
     NSString *tag = best[@"tag"];
     NSString *releaseURL = best[@"releaseURL"];
-    if (!stale) {
-        // 成功落盘：离线缓存 + 优选线路（首启测速记忆）
+    if (!stale && !partial) {
+        // 成功落盘：离线缓存 + 优选线路（首启测速记忆）；
+        // partial 结论不落盘冒充已确认的最新版本
         NSUserDefaults *defs = NSUserDefaults.standardUserDefaults;
         NSTimeInterval now = NSDate.date.timeIntervalSince1970;
         [defs setObject:candidate forKey:kHSUpdateCacheCandidate];
@@ -9971,7 +10040,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                 && ![route isEqualToString:@"other"]) {
             NSString *pref = [defs stringForKey:kHSNetPrefHost];
             NSTimeInterval prefAt = [defs doubleForKey:kHSNetPrefAt];
-            if (!pref.length || now - prefAt > 7 * 24 * 3600
+            if (!pref.length || now - prefAt < 0
+                    || now - prefAt > 7 * 24 * 3600
                     || [pref isEqualToString:route]) {
                 [defs setObject:route forKey:kHSNetPrefHost];
                 [defs setDouble:now forKey:kHSNetPrefAt];
@@ -9990,6 +10060,8 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                 alertControllerWithTitle:NSLocalizedString(@"检查更新", nil)
                                  message:[NSString stringWithFormat:
                     stale ? NSLocalizedString(@"网络暂时不通，按上次检查结果：已是最新版本（%@）", nil)
+                          : partial
+                          ? NSLocalizedString(@"暂未发现更新（部分线路未响应，当前 %@）", nil)
                           : NSLocalizedString(@"已是最新版本（%@）", nil),
                     currentVersion]
                           preferredStyle:UIAlertControllerStyleAlert];
@@ -10479,18 +10551,9 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
                                                 handler:^(UIAlertAction *a) {
             dispatch_semaphore_signal(sem);
         }]];
-        UIViewController *top = presenter ?: [self topmostViewController];
-        if (!top.view.window ||
-            UIApplication.sharedApplication.applicationState !=
-                UIApplicationStateActive) {
-            dispatch_semaphore_signal(sem); // cannot present: cancel
-            return;
-        }
         shownAlert = alert;
-        alert.popoverPresentationController.sourceView = top.view;
-        alert.popoverPresentationController.sourceRect =
-            CGRectMake(top.view.bounds.size.width / 2, top.view.bounds.size.height / 2, 1, 1);
-        [top presentViewController:alert animated:YES completion:nil];
+        [self presentImportModalQueued:alert presenter:presenter
+            cancel:^{ dispatch_semaphore_signal(sem); }];
     });
     // Bounded wait: a presentation that never lands (dismissed
     // presenter, backgrounding) must not wedge the import thread
@@ -10535,15 +10598,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                         confirmed = YES;
                         dispatch_semaphore_signal(sem);
                     }]];
-        UIViewController *top = presenter ?: [self topmostViewController];
-        if (!top.view.window ||
-            UIApplication.sharedApplication.applicationState !=
-                UIApplicationStateActive) {
-            dispatch_semaphore_signal(sem); // cannot present: cancel
-            return;
-        }
         shownAlert = alert;
-        [top presentViewController:alert animated:YES completion:nil];
+        [self presentImportModalQueued:alert presenter:presenter
+            cancel:^{ dispatch_semaphore_signal(sem); }];
     });
     long wait = dispatch_semaphore_wait(
         sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)));
@@ -10806,15 +10863,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             [card.bottomAnchor constraintEqualToAnchor:confirm.bottomAnchor
                                               constant:20],
         ]];
-        UIViewController *top = presenter ?: [self topmostViewController];
-        if (!top.view.window ||
-            UIApplication.sharedApplication.applicationState !=
-                UIApplicationStateActive) {
-            dispatch_semaphore_signal(sem); // cannot present: cancel
-            return;
-        }
         shownDialog = dialog;
-        [top presentViewController:dialog animated:YES completion:nil];
+        [self presentImportModalQueued:dialog presenter:presenter
+            cancel:^{ dispatch_semaphore_signal(sem); }];
     });
     long wait = dispatch_semaphore_wait(
         sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)));
@@ -11954,6 +12005,37 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
             NSHTTPURLResponse *http =
                 [response isKindOfClass:NSHTTPURLResponse.class]
                     ? (NSHTTPURLResponse *)response : nil;
+            // Redirect target re-check (NSURLSession follows
+            // redirects itself): the final URL must not have
+            // bounced a public link into loopback/LAN, nor
+            // downgraded HTTPS to plaintext HTTP. Checked before
+            // anything is imported.
+            NSURL *finalURL = response.URL;
+            if (finalURL && ![finalURL isEqual:remoteURL]) {
+                BOOL initialPrivate =
+                    [HSDevPushManager isPrivateHost:remoteURL.host];
+                BOOL finalPrivate =
+                    [HSDevPushManager isPrivateHost:finalURL.host];
+                BOOL downgrade =
+                    [remoteURL.scheme.lowercaseString
+                        isEqualToString:@"https"] &&
+                    ![finalURL.scheme.lowercaseString
+                        isEqualToString:@"https"];
+                BOOL privateJump = finalPrivate &&
+                    (!initialPrivate ||
+                     ![finalURL.host.lowercaseString
+                         isEqualToString:
+                             remoteURL.host.lowercaseString]);
+                if (downgrade || privateJump) {
+                    HSLog(@"download redirect refused %@ -> %@",
+                          remoteURL.host, finalURL.host);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        completion(NO, nil, ShellError(
+                            NSLocalizedString(@"下载重定向跳入本机/局域网或由 HTTPS 降级为明文 HTTP，已拒绝导入。", nil)));
+                    });
+                    return;
+                }
+            }
             if (http && (http.statusCode < 200 || http.statusCode >= 300)) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     completion(NO, nil, ShellError([NSString stringWithFormat:
@@ -12134,15 +12216,9 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
                 confirmed = YES;
                 dispatch_semaphore_signal(sem);
             }]];
-        UIViewController *top = presenter ?: [self topmostViewController];
-        if (!top.view.window ||
-            UIApplication.sharedApplication.applicationState !=
-                UIApplicationStateActive) {
-            dispatch_semaphore_signal(sem);
-            return;
-        }
         shownAlert = alert;
-        [top presentViewController:alert animated:YES completion:nil];
+        [self presentImportModalQueued:alert presenter:presenter
+            cancel:^{ dispatch_semaphore_signal(sem); }];
     });
     long wait = dispatch_semaphore_wait(
         sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(180 * NSEC_PER_SEC)));
@@ -16253,9 +16329,18 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
 - (BOOL)handleDeepLinkURL:(NSURL *)url {
     // stardock:// (main app) or stardock<N>:// (clone builds).
     NSString *scheme = url.scheme.lowercaseString ?: @"";
-    BOOL schemeOK = [scheme isEqualToString:@"stardock"] ||
-        ([scheme hasPrefix:@"stardock"] && scheme.length > 8 &&
-         [scheme substringFromIndex:8].integerValue > 0);
+    // Strict scheme: "stardock" or clone "stardock<N>" with N a
+    // plain positive integer (no "stardock1x" / "stardock01").
+    BOOL schemeOK = [scheme isEqualToString:@"stardock"];
+    if (!schemeOK && [scheme hasPrefix:@"stardock"] &&
+        scheme.length > 8) {
+        NSString *suffix = [scheme substringFromIndex:8];
+        NSCharacterSet *digits =
+            [NSCharacterSet decimalDigitCharacterSet];
+        schemeOK = [suffix rangeOfCharacterFromSet:
+                        digits.invertedSet].location == NSNotFound &&
+            ![suffix hasPrefix:@"0"];
+    }
     if (!schemeOK) return NO;
     NSString *host = url.host.lowercaseString ?: @"";
     // Log the action only: query values may carry tokens or code.
@@ -17643,11 +17728,16 @@ static UILabel *HSSectionTitle(NSString *title) {
             sourceTitle = self.deepLinkRemoteURL.lastPathComponent.length
                 ? self.deepLinkRemoteURL.lastPathComponent
                 : self.deepLinkRemoteURL.host;
+            NSString *schemeLabel =
+                [self.deepLinkRemoteURL.scheme.lowercaseString
+                    isEqualToString:@"http"]
+                ? NSLocalizedString(@"明文 HTTP（非加密传输，可能被途中篡改，只导入可信来源）", nil)
+                : NSLocalizedString(@"HTTPS", nil);
             sourceDetail = [NSString stringWithFormat:
                 self.deepLinkSHA256
-                    ? NSLocalizedString(@"来自深链：%@ · 点确认后下载并强制校验 SHA256，哈希不对拒绝导入；.stardock 包会先弹权限确认", nil)
-                    : NSLocalizedString(@"来自深链：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装", nil),
-                self.deepLinkRemoteURL.host ?: @""];
+                    ? NSLocalizedString(@"来自深链（%@）：%@ · 点确认后下载并强制校验 SHA256，哈希不对拒绝导入；.stardock 包会先弹权限确认；重定向跳入本机/局域网或降级 HTTP 会被拒绝", nil)
+                    : NSLocalizedString(@"来自深链（%@）：%@ · 点确认后才下载导入；.stardock 包会先弹权限确认，不会静默安装；重定向跳入本机/局域网或降级 HTTP 会被拒绝", nil),
+                schemeLabel, self.deepLinkRemoteURL.host ?: @""];
         } else {
             sourceTitle = NSLocalizedString(@"深链里的 HTML 代码", nil);
             sourceDetail = [NSString stringWithFormat:
@@ -19158,7 +19248,7 @@ static UILabel *HSSectionTitle(NSString *title) {
     [content addSubview:card5];
     NSString *version = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
     UILabel *about = HSLabel([NSString stringWithFormat:
-        NSLocalizedString(@"星坞 %@ · HTML 运行空壳\n当前配置「%@」\n星坞不预打包，导入即全解析；多开配置单独存储。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app", nil),
+        NSLocalizedString(@"星坞 %@ · HTML 运行空壳\n当前配置「%@」\n星坞不预打包，导入即全解析；多开配置单独存储。\n液态玻璃说明：iOS 26+ 使用系统 UIGlassEffect 真折射材质；更旧系统为近似实现（模糊 + 高光），非系统真折射。\n开源借鉴：WebSpace（MIT）容器隔离经验、flutter_inappwebview fork（Apache-2.0）dataStore 工程细节，只借思路与兼容零件，出处见随包 README。\n也可试装 WebSpace 官方未签名 IPA 对照（在线站点多开隔离，但不能导入 ZIP 整站）：github.com/theoden8/webspace_app", nil),
         version, self.shell.currentProfile[@"name"]],
         13, UIFontWeightRegular, HSTextSecondary());
     CGSize aboutSize = [about sizeThatFits:CGSizeMake(w - 32, CGFLOAT_MAX)];

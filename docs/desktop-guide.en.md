@@ -16,7 +16,7 @@
      (.app / .exe), minimum OS versions, and the phone-preview device
      list / entry point, then remove this comment. -->
 
-> Current release anchor: `v3.25.0` (desktop 1.17.0); `version.json`
+> Current release anchor: `v3.25.1` (desktop 1.17.1); `version.json`
 > at the repo root is the version source of truth. StarDock is
 > source-available (not OSI open source) under a noncommercial
 > license: personal use free, commercial use needs the author's

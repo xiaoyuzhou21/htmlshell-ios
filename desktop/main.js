@@ -677,6 +677,7 @@ function applyManifestPermissions(profile, manifest) {
   profile.networkAllowlist = manifest ? manifest.networkAllowlist : null;
   profile.permissionReasons = manifest ? manifest.permissionReasons : null;
   profile.manifestId = manifest ? manifest.id : null;
+  profile.manifestVersion = manifest ? (manifest.version || null) : null;
   profile.undeclared = !manifest;
   logAccess(profile, { type: 'diff', detail:
     'added ' + diff.added.join(' ') + ' removed ' + diff.removed.join(' ') });
@@ -687,9 +688,10 @@ function publicProfile(p) {
     id: p.id, name: p.name, entry: p.entry, source: p.source,
     encrypted: p.encrypted === true, keyId: p.keyId || null,
     manifestId: p.manifestId || null,
+    manifestVersion: p.manifestVersion || null,
     permissions: guards.effectivePermissions(p),
     permissionDetail: permissionDetail(p),
-    undeclared: p.undeclared === true || !Array.isArray(p.permissions),
+    undeclared: p.undeclared === true,
     createdAt: p.createdAt, updatedAt: p.updatedAt,
     partition: 'persist:stardock-' + p.id,
     entryUrl: 'sdock://p-' + p.id + '/' + p.entry.split('/').map(encodeURIComponent).join('/')
@@ -1506,7 +1508,8 @@ async function exportProfileBackupTo(profile, filePath) {
       declared: profile.declared || null,
       granted: profile.granted || null,
       undeclared: profile.undeclared === true,
-      manifestId: profile.manifestId || null
+      manifestId: profile.manifestId || null,
+      manifestVersion: profile.manifestVersion || null
     },
     storage, cookies, cookiesComplete, appVersion: app.getVersion(),
     sourcePlatform: 'desktop'
@@ -1665,15 +1668,26 @@ const handlers = {
   'profiles:list': () => profiles.map(publicProfile),
   'profiles:import-dialog': async (kind) => {
     if (!['zip', 'folder', 'html'].includes(kind)) throw new Error('未知导入类型');
+    /* 首屏主入口「导入 HTML」的文件过滤器须含 ZIP/.stardock：
+     * 用户在主入口选包时不能被过滤器挡住看不见文件。选到包走
+     * 包导入管线（manifest 校验+权限确认），选 HTML 走未声明确认。 */
     const filters = kind === 'zip'
       ? [{ name: 'ZIP / StarDock 应用包', extensions: ['zip', 'stardock'] }]
-      : [{ name: 'HTML', extensions: ['html', 'htm'] }];
+      : [{ name: 'HTML / ZIP / StarDock 应用包',
+           extensions: ['html', 'htm', 'zip', 'stardock'] }];
     const opts = kind === 'folder'
       ? { properties: ['openDirectory'] }
       : { properties: ['openFile'], filters };
     const res = await dialog.showOpenDialog(mainWindow, opts);
     if (res.canceled || !res.filePaths.length) return null;
     const p = res.filePaths[0];
+    if (kind === 'html' && /\.(zip|stardock)$/i.test(p)) {
+      const manifest = await confirmPackageImport(p);
+      if (manifest === undefined) return null;
+      return withDecryptionKey(manifest, p, (decryptionKey) =>
+        createProfile(manifest ? manifest.name : guessNameFromPath(p),
+          { kind: 'zip', path: p, confirmedManifest: manifest, decryptionKey }));
+    }
     if (kind === 'zip' || kind === 'folder') {
       // 文件夹根 manifest.json 同样校验+权限确认，不因来源是目录而豁免
       const manifest = await confirmPackageImport(p,
@@ -1968,6 +1982,7 @@ const handlers = {
         profile.granted = manifest.profile.granted || null;
         profile.undeclared = manifest.profile.undeclared === true;
         profile.manifestId = manifest.profile.manifestId || null;
+        profile.manifestVersion = manifest.profile.manifestVersion || null;
       }
       saveProfiles();
       let report;
@@ -3131,8 +3146,13 @@ async function handleDeepLink(raw) {
       const r = await showConfirm({ type: 'question', buttons: ['下载并导入', '取消'],
         defaultId: 0, cancelId: 1,
         message: '从深链导入' + (plan.name ? '「' + plan.name + '」' : '') + '？',
-        detail: '来源：' + target.origin + '\n' + plan.url.slice(0, 300) +
+        detail: '来源（' + target.protocol.replace(':', '').toUpperCase() +
+          '）：' + target.origin + '\n' + plan.url.slice(0, 300) +
+          (target.protocol === 'http:'
+            ? '\n⚠️ 这是明文 HTTP 链接（非 HTTPS 加密传输），内容可能被途中篡改；只导入可信来源。'
+            : '') +
           (plan.sha256 ? '\n带 SHA256 完整性钉扎，下载后强制比对。' : '') +
+          '\n下载重定向会逐跳复核：跳入本机/局域网或由 HTTPS 降级 HTTP 一律拒绝。' +
           '\n下载后仍会确认包权限，不会静默安装。' });
       if (r.response !== 0) return;
       const buf = await guards.downloadCapped(fetch, plan.url, {
@@ -3143,9 +3163,16 @@ async function handleDeepLink(raw) {
           if (!/^https?:$/.test(nu.protocol) || nu.username || nu.password) {
             throw new Error('下载重定向到不安全地址，已拒绝导入');
           }
-          // 带钉扎的深链不许重定向进局域网（与解析期口径一致）
-          if ((plan.sha256 || plan.size) && guards.isPrivateHost(nu.hostname)) {
-            throw new Error('带 sha256= 的深链不接受局域网下载地址，已拒绝导入');
+          /* 重定向目标逐跳复核：初始为公网时禁跳入本机/局域网
+           * （初始即局域网的扫码链只许留在同一主机）；HTTPS
+           * 降级 HTTP 一律拒绝并明示，不静默跟随。 */
+          const initialPrivate = guards.isPrivateHost(target.hostname);
+          if (guards.isPrivateHost(nu.hostname) &&
+              (!initialPrivate || nu.hostname !== target.hostname)) {
+            throw new Error('下载重定向跳入本机/局域网地址，已拒绝导入');
+          }
+          if (target.protocol === 'https:' && nu.protocol === 'http:') {
+            throw new Error('下载重定向由 HTTPS 降级为明文 HTTP，已拒绝导入');
           }
           return true;
         }

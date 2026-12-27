@@ -72,6 +72,13 @@ public class Profiles {
          *  undeclared defaults. Stored as normalized manifest JSON
          *  in profiles.json ("package"). */
         public PackageManifest pkg;
+        /** Stored "package" record present but unparseable: the
+         *  permission record is corrupt, so gates fall back to
+         *  ZERO permissions (not undeclared defaults) and the raw
+         *  record is preserved verbatim on save so a later launch
+         *  cannot reclassify it as legacy and silently re-grant. */
+        public boolean pkgCorrupt;
+        public String pkgCorruptRaw;
 
         public Profile(String id, String name, String entry, long updatedAt) {
             this.id = id;
@@ -318,6 +325,9 @@ public class Profiles {
                 if (p.name != null) o.put("name", p.name);
                 if (p.entry != null) o.put("entry", p.entry);
                 if (p.pkg != null) o.put("package", p.pkg.toJson());
+                else if (p.pkgCorrupt && p.pkgCorruptRaw != null) {
+                    o.put("package", p.pkgCorruptRaw);
+                }
                 o.put("updatedAt", p.updatedAt);
                 arr.put(o);
             }
@@ -549,9 +559,11 @@ public class Profiles {
                                     ? o.optString("entry", null) : null,
                             o.optLong("updatedAt", 0));
                     // A broken stored manifest must not lose the
-                    // profile: fall back to undeclared defaults
-                    // (pkg == null is gated the same way) rather
-                    // than dropping the entry or granting more.
+                    // profile, but corrupt permission records fall
+                    // back to ZERO permissions (pkgCorrupt), never
+                    // to undeclared defaults: silently re-granting
+                    // network+storage would be a privilege gain
+                    // the user never confirmed for this package.
                     if (o.has("package") && !o.isNull("package")) {
                         try {
                             profile.pkg = PackageManifest
@@ -559,6 +571,9 @@ public class Profiles {
                                             o.optString("package", ""));
                         } catch (Exception ignored) {
                             profile.pkg = null;
+                            profile.pkgCorrupt = true;
+                            profile.pkgCorruptRaw =
+                                    o.optString("package", "");
                         }
                     }
                     out.add(profile);

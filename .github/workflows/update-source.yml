@@ -42,13 +42,27 @@ jobs:
           # Never regress apps.json to an older Release published later.
           def _vt(s):
               return tuple(int(x) for x in re.findall(r"\d+", s))
+          def _summary(body, version):
+              # Per-release description from that release's own body:
+              # first meaningful bullet/paragraph, markdown stripped.
+              # Never copy another version's description.
+              for raw in str(body or "").splitlines():
+                  line = raw.strip().lstrip("-* ").strip()
+                  if not line or line.startswith("#") or line.startswith(">"):
+                      continue
+                  line = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", line)
+                  line = line.replace("**", "").replace("`", "").strip()
+                  if len(line) < 8:
+                      continue
+                  return line[:240].rstrip() + ("…" if len(line) > 240 else "")
+              return f"历史版本 {version}，更新说明见 Release v{version}。"
           if _vt(version) < _vt(app.get("version", "0")):
               print(f"Release {version} older than apps.json {app.get('version')}; skip.")
               sys.exit(0)
           entry = {
               "version": version,
               "date": rel["publishedAt"],
-              "localizedDescription": app["versions"][0]["localizedDescription"],
+              "localizedDescription": _summary(rel.get("body"), version),
               "downloadURL": url,
               "size": ipa["size"],
               "minOSVersion": "15.0",
@@ -68,7 +82,7 @@ jobs:
                       continue
                   detail = json.loads(subprocess.check_output(
                       ["gh", "release", "view", r["tagName"],
-                       "--json", "assets"], text=True))
+                       "--json", "assets,body"], text=True))
                   ipas = [x for x in detail["assets"]
                           if x["name"].lower().endswith(".ipa")]
                   if not ipas:
@@ -76,7 +90,7 @@ jobs:
                   versions.append({
                       "version": tag,
                       "date": r["publishedAt"],
-                      "localizedDescription": entry["localizedDescription"],
+                      "localizedDescription": _summary(detail.get("body") or r.get("body"), tag),
                       "downloadURL": ipas[0]["url"],
                       "size": ipas[0]["size"],
                       "minOSVersion": "15.0",
@@ -85,6 +99,7 @@ jobs:
               print(f"backfill skipped: {e}")
           app["versions"] = sorted([entry] + versions,
               key=lambda v: _vt(v["version"]), reverse=True)
+          app["versionDescription"] = entry["localizedDescription"]
           app["version"] = version
           app["versionDate"] = rel["publishedAt"]
           app["downloadURL"] = url
@@ -105,7 +120,7 @@ jobs:
           else
             git config user.name "xiaoyuzhou21"
             git config user.email "220328176+xiaoyuzhou21@users.noreply.github.com"
-            git add apps.json version.json README.md README.en.md docs/index.html
+            git add apps.json version.json README.md README.en.md docs/index.html ios/README.md android/README.md desktop/README.md docs/faq.md docs/quickstart.md docs/roadmap.md docs/china-guide.md docs/full-backup.md docs/perf-modes.md docs/dev-to-phone.md docs/dev-to-phone.en.md docs/desktop-guide.zh-CN.md docs/desktop-guide.en.md skills/stardock-desktop/SKILL.md
             git commit -m "chore: 自动更新 AltStore 源与全站版本号"
             git push origin main
           fi

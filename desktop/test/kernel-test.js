@@ -208,7 +208,7 @@ const read = (rel) => fs.readFileSync(path.join(__dirname, rel), 'utf8');
     prof.tiers.microphone = 'always';
     assert.strictEqual(cache.decide(prof, 'microphone', new Set()), 'allow');
     // 基线集（未声明）撤销 network 同样失配
-    const base = { granted: { network: true, storage: true } };
+    const base = { undeclared: true, granted: { network: true, storage: true } };
     assert.strictEqual(cache.decide(base, 'network', new Set()), 'allow');
     base.granted.network = false;
     assert.strictEqual(cache.decide(base, 'network', new Set()), 'deny');

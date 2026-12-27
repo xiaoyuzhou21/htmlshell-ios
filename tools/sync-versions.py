@@ -44,11 +44,15 @@ CUR_ZH = f"当前版本：iOS {ios} / Android {android} / 电脑版 {desktop}（
 CUR_EN = f"Current version: iOS {ios} / Android {android} / Desktop {desktop} (Release `{tag}`)"
 for path in ["ios/README.md", "android/README.md", "desktop/README.md",
              "docs/faq.md", "docs/quickstart.md", "docs/roadmap.md",
-             "docs/china-guide.md",
+             "docs/china-guide.md", "docs/full-backup.md",
+             "docs/perf-modes.md",
              "docs/dev-to-phone.md", "docs/dev-to-phone.en.md"]:
     sub(path, [(r"当前版本：iOS [\d.]+ / Android [\d.]+ / 电脑版 [\d.]+（Release `v[\d.]+`）", CUR_ZH),
                (r"Current version: iOS [\d.]+ / Android [\d.]+ / Desktop [\d.]+ \(Release `v[\d.]+`\)", CUR_EN)])
 sub("ios/README.md", [(r"(# 星坞 StarDock v)[\d.]+( — (?:源码|Source))", rf"\g<1>{tag[1:]}\g<2>")])
+sub("docs/desktop-guide.zh-CN.md", [(r"当前版本锚点：Release `v[\d.]+`（桌面 [\d.]+）", f"当前版本锚点：Release `{tag}`（桌面 {desktop}）")])
+sub("docs/desktop-guide.en.md", [(r"Current release anchor: `v[\d.]+` \(desktop [\d.]+\)", f"Current release anchor: `{tag}` (desktop {desktop})")])
+sub("skills/stardock-desktop/SKILL.md", [(r"desktop [\d.]+ in release v[\d.]+", f"desktop {desktop} in release {tag}"), (r"当前版本锚点：Release `v[\d.]+`（iOS [\d.]+ / Android [\d.]+ /\n桌面 [\d.]+）", f"当前版本锚点：Release `{tag}`（iOS {ios} / Android {android} /\n桌面 {desktop}）")])
 # 镜像多源（国内链路，见 docs/china-access.md）：jsDelivr 三节点互为备份
 # （单节点 @main 缓存可滞后数小时），再加 JSDMirror/Statically，
 # 最后 raw 源站（JSDMirror 位于 raw 之前，既有源顺序不变）。

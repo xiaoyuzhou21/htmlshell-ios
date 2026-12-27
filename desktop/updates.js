@@ -33,7 +33,9 @@ const UPDATE_SOURCES = [
 ];
 
 function parseVersion(v) {
-  const m = String(v || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)(?:\.(\d+))?/);
+  /* 严格解析：整串须为 v?X.Y(.Z)?，尾随垃圾/四段版本一律拒绝，
+   * 不得把 "1.2.3evil" / "1.2.3.4" 截断成合法版本比较。 */
+  const m = String(v || '').trim().match(/^v?(\d+)\.(\d+)(?:\.(\d+))?$/i);
   return m ? [Number(m[1]), Number(m[2]), Number(m[3] || 0)] : null;
 }
 function compareVersions(a, b) {
@@ -128,8 +130,10 @@ function fetchLatestRelease(timeoutMs, getImpl) {
  * 内继续收集取最高版本（镜像 CDN 缓存可能滞后数小时，源站/API 的
  * 更新答案不能被漏掉——旧实现宽限 1.2s 小于交错链 4.2s，滞后镜像
  * 先答「已最新」时源站根本没机会开口）。若最高版本仍不高于当前
- * 版本（「已是最新版」结论），必须等全部源落定才下结论，上限
- * confirmMs 封顶，绝不凭单个滞后镜像报已最新。
+ * 版本（「已是最新版」结论），必须等全部源落定才下结论；
+ * confirmMs 封顶到点仍有源未落定时结果标 partial=true，
+ * 调用方文案降级为「暂未发现更新（部分线路未响应）」，
+ * 绝不凭单个滞后镜像假报已最新。
  * 源可达但无桌面版本字段 ≠ 已是最新版：绝不拿它当成功结果回
  * upToDate，只记入错误聚合，整轮无版本时抛错（上层可回 stale
  * 缓存并标注），避免「假安慰」。 */
@@ -147,6 +151,8 @@ function raceUpdateRound(currentVersion, fetch, opts) {
     const finish = () => {
       if (settled) return;
       settled = true;
+      /* 封顶/宽限到点仍有源在途或未发出 = 结论不完整，如实标注 */
+      if (best) best.partial = inFlight > 0 || next < ordered.length;
       if (graceTimer) clearTimeout(graceTimer);
       if (confirmTimer) clearTimeout(confirmTimer);
       if (staggerTimer) clearTimeout(staggerTimer);
@@ -248,8 +254,9 @@ async function checkForUpdateOnce(currentVersion, opts) {
       if (round + 1 < rounds) await sleep(netCore.retryDelayMs(round, o.rand));
     }
   }
+  const cacheAge = (o.now || Date.now()) - (cache && cache.at || 0);
   if (cache && cache.latest && parseVersion(cache.latest)
-      && (o.now || Date.now()) - (cache.at || 0) <= netCore.PREF_TTL_MS) {
+      && cacheAge >= 0 && cacheAge <= netCore.PREF_TTL_MS) {
     return {
       current: currentVersion, latest: cache.latest, tag: cache.tag || '',
       url: /^https:\/\/github\.com\/xiaoyuzhou21\/htmlshell-ios(\/|$)/.test(cache.url || '')

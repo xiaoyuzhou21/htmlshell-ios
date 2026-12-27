@@ -109,14 +109,15 @@ final class PermissionCore {
     }
 
     /** Effective set: declared ∩ granted (granted missing = on,
-     *  legacy migration; explicit false = revoked). */
+     *  legacy migration; explicit false = revoked). A null
+     *  declared set means the permission record is missing or
+     *  corrupt: zero permissions, never a silent baseline grant.
+     *  Callers for genuinely undeclared content pass the explicit
+     *  UNDECLARED_DEFAULTS set instead of null. */
     static Set<String> effective(Set<String> declared,
                                  Map<String, Boolean> granted) {
         Set<String> out = new LinkedHashSet<>();
-        if (declared == null) {
-            for (String p : BASELINE) out.add(p);
-            return out;
-        }
+        if (declared == null) return out;
         for (String p : PERMISSIONS) {
             if (!declared.contains(p)) continue;
             if (granted != null && Boolean.FALSE.equals(granted.get(p))) {
@@ -133,9 +134,7 @@ final class PermissionCore {
         // whole effective set (16 scans + a LinkedHashSet) to
         // answer one membership question was the hot-path cost.
         if (!isKnown(perm)) return false;
-        if (declared == null) {
-            return "network".equals(perm) || "storage".equals(perm);
-        }
+        if (declared == null) return false; // missing/corrupt: zero
         if (!declared.contains(perm)) return false;
         return granted == null
                 || !Boolean.FALSE.equals(granted.get(perm));

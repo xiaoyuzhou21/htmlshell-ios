@@ -4766,8 +4766,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         // 优选线路（首启测速记忆）排最前
         String prefHost = prefString(KEY_NET_PREF_HOST, null);
         long prefAt = prefs.getLong(KEY_NET_PREF_AT, 0);
-        if (prefHost != null && System.currentTimeMillis() - prefAt
-                <= UpdateCheck.NET_PREF_TTL_MS) {
+        long prefAge = System.currentTimeMillis() - prefAt;
+        if (prefHost != null && prefAge >= 0
+                && prefAge <= UpdateCheck.NET_PREF_TTL_MS) {
             for (int i = 1; i < candidates.length; i++) {
                 if (UpdateCheck.hostIdOf(candidates[i])
                         .equals(prefHost)) {
@@ -4892,6 +4893,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                 next.getProtocol())) {
                             throw new Exception(
                                     "redirect downgrade refused");
+                        }
+                        // Redirect target re-check: a public URL
+                        // must not bounce into loopback/LAN; an
+                        // initially-LAN (QR) URL may only stay on
+                        // the same host.
+                        String initialHost = new URL(url).getHost();
+                        boolean initialPrivate =
+                                UpdateCheck.isPrivateHost(initialHost);
+                        if (UpdateCheck.isPrivateHost(next.getHost())
+                                && (!initialPrivate
+                                        || !next.getHost()
+                                                .equalsIgnoreCase(
+                                                        initialHost))) {
+                            throw new Exception(
+                                    "redirect to local/LAN refused");
                         }
                         current = next.toString();
                         continue;
@@ -6260,6 +6276,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if ("NO_HTML".equals(code)) {
             return getString(R.string.no_html_in_zip);
         }
+        if ("ZIP_EMPTY".equals(code)) {
+            return getString(R.string.zip_empty);
+        }
         if ("ZIP_TOO_MANY_FILES".equals(code)) {
             return getString(R.string.import_too_many);
         }
@@ -7071,11 +7090,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
                 final String expectedSha = pinSha;
                 final long expectedSize = pinSize;
+                String schemeNote = url != null
+                        && url.toLowerCase(Locale.ROOT)
+                                .startsWith("http://")
+                        ? getString(R.string.deeplink_http_warning)
+                        : "";
                 confirmIncomingImport(
                         getString(
                                 R.string.incoming_deeplink_import_prompt,
                                 truncateForDialog(url),
-                                displayName(current)),
+                                displayName(current)) + schemeNote,
                         suggestedNameForUrl(url),
                         () -> importFromUrl(url, expectedSha,
                                 expectedSize));
@@ -9882,6 +9906,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             String error = null;
             boolean fetchedAny = false;
             boolean stale = false;
+            boolean partial = false;
             for (int round = 0; round < 2 && info == null
                     || (round < 2 && info != null
                             && info.androidVersion == null
@@ -9899,6 +9924,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                         (UpdateCheck.UpdateInfo) raced[0];
                 UpdateCheck.UpdateInfo reachable =
                         (UpdateCheck.UpdateInfo) raced[1];
+                if (raced.length > 5 && Boolean.TRUE.equals(raced[5])) {
+                    partial = true;
+                }
                 if (best != null) {
                     info = best;
                     sourceUsed = (String) raced[2];
@@ -9939,9 +9967,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 long at = prefs.getLong(KEY_UPDATE_CACHE_AT, 0);
                 String cachedLatest = prefString(
                         KEY_UPDATE_CACHE_LATEST, null);
-                if (cachedLatest != null
-                        && System.currentTimeMillis() - at
-                                <= UpdateCheck.NET_PREF_TTL_MS) {
+                long cacheAge = System.currentTimeMillis() - at;
+                if (cachedLatest != null && cacheAge >= 0
+                        && cacheAge <= UpdateCheck.NET_PREF_TTL_MS) {
                     info = new UpdateCheck.UpdateInfo(cachedLatest,
                             prefString(KEY_UPDATE_CACHE_URL,
                                     UpdateCheck.RELEASES_LATEST_URL),
@@ -9956,6 +9984,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             final String resultError = error;
             final boolean resultFetchedAny = fetchedAny;
             final boolean resultStale = stale;
+            final boolean resultPartial = partial;
             runOnUiThread(() -> {
                 updateCheckInFlight = false;
                 boolean effectiveManual = manual
@@ -9964,7 +9993,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 if (destroyed || isFinishing()) return;
                 onUpdateCheckResult(effectiveManual, current,
                         resultInfo, resultSource,
-                        resultFetchedAny, resultError, resultStale);
+                        resultFetchedAny, resultError, resultStale,
+                        resultPartial);
             });
         }, "stardock-update-check");
         thread.setDaemon(true);
@@ -9980,8 +10010,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
      * so a lagging mirror answering "up to date" used to end
      * the race before the origin was even asked). An
      * "up to date" verdict additionally waits for every route
-     * to settle, capped at 6s. Returns {best,
-     * reachableFallback, sourceUrl, bestMs, lastError}.
+     * to settle, capped at 6s; hitting the cap with routes
+     * still outstanding marks the result partial (the caller
+     * must not claim "up to date"). Returns {best,
+     * reachableFallback, sourceUrl, bestMs, lastError, partial}.
      */
     private Object[] raceUpdateSources(String current) {
         String[] sources = UpdateCheck.orderedSources(
@@ -10090,6 +10122,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                 }
             }
         }
+        boolean partial;
+        synchronized (lock) {
+            partial = finished[0] < sources.length;
+        }
         UpdateCheck.UpdateInfo best = UpdateCheck.pickBest(results);
         UpdateCheck.UpdateInfo reachable = null;
         for (UpdateCheck.UpdateInfo r : results) {
@@ -10099,7 +10135,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         long bestMs = best == null || msOf.get(best) == null
                 ? 0 : msOf.get(best);
         return new Object[]{best, reachable, sourceUsed, bestMs,
-                lastError[0]};
+                lastError[0], partial};
     }
 
     /** One update source's body, 8s timeouts, capped at 512KB
@@ -10145,7 +10181,8 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                      UpdateCheck.UpdateInfo info,
                                      String sourceUsed,
                                      boolean fetchedAny,
-                                     String error, boolean stale) {
+                                     String error, boolean stale,
+                                     boolean partial) {
         if (!fetchedAny) {
             // Every source failed (offline, blocked, HTTP
             // errors). Silent stays silent — no network is not
@@ -10186,9 +10223,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         if (UpdateCheck.shouldPrompt(current, latest, ignored, manual)) {
             showUpdateDialog(current, latest, info.releaseUrl);
         } else if (manual) {
+            // Partial race (cap hit, routes outstanding) must not
+            // claim "up to date" -- a lagging mirror could be
+            // hiding the update the slow route would have shown.
             Toast.makeText(this,
                     getString(stale
                             ? R.string.update_up_to_date_stale
+                            : partial
+                            ? R.string.update_no_update_partial
                             : R.string.update_up_to_date, current),
                     Toast.LENGTH_LONG).show();
         }
@@ -11589,6 +11631,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /** network 有效权限 + 域名白名单（声明白名单时名单外拦截并记
      *  访问日志；未声明白名单 = 任意域名，导入确认已明示）。 */
     private boolean networkHostAllowed(String host) {
+        if (current != null && current.pkgCorrupt) return false;
         if (current == null || current.pkg == null) {
             return PackageManifest.undeclaredAllows(
                     PackageManifest.PERM_NETWORK);
@@ -11624,6 +11667,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     }
 
     private boolean pkgAllows(String perm) {
+        if (current != null && current.pkgCorrupt) {
+            return false; // corrupt permission record: zero
+        }
         if (current == null) {
             return PackageManifest.undeclaredAllows(perm);
         }
@@ -12502,7 +12548,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     private void pushStarDockPermissions(WebView view) {
         if (view == null || current == null
                 || !isLocalTopPage()) return;
-        java.util.Set<String> effective = current.pkg == null
+        java.util.Set<String> effective = current.pkgCorrupt
+                ? new java.util.LinkedHashSet<>()
+                : current.pkg == null
                 ? new java.util.LinkedHashSet<>(java.util.Arrays.asList(
                         PackageManifest.UNDECLARED_DEFAULTS))
                 : PermissionCore.effective(
@@ -12556,7 +12604,9 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             org.json.JSONObject out = new org.json.JSONObject();
             out.put("appVersion", appVersionValue());
             org.json.JSONArray perms = new org.json.JSONArray();
-            java.util.Set<String> effective = pkg == null
+            java.util.Set<String> effective = current.pkgCorrupt
+                    ? new java.util.LinkedHashSet<>()
+                    : pkg == null
                     ? new java.util.LinkedHashSet<>(java.util.Arrays
                             .asList(PackageManifest.UNDECLARED_DEFAULTS))
                     : PermissionCore.effective(

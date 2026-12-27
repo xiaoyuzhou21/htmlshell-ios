@@ -63,7 +63,8 @@ function labelOf(id) {
 /* 优选线路排最前（7 天内测速结果有效）；其余保持镜像优先原序。 */
 function orderByPref(urls, pref, now) {
   const list = [...new Set(urls || [])];
-  if (!pref || !pref.host || (now || Date.now()) - (pref.at || 0) > PREF_TTL_MS) return list;
+  const age = (now || Date.now()) - (pref && pref.at || 0);
+  if (!pref || !pref.host || age < 0 || age > PREF_TTL_MS) return list;
   const i = list.findIndex((u) => hostIdOf(u) === pref.host);
   if (i <= 0) return list;
   return [list[i], ...list.slice(0, i), ...list.slice(i + 1)];
@@ -72,7 +73,8 @@ function orderByPref(urls, pref, now) {
 function shouldRecordPref(pref, host, ms, now) {
   if (!host || host === 'other' || !Number.isFinite(ms)) return false;
   if (!pref || !pref.host) return true;
-  if ((now || Date.now()) - (pref.at || 0) > PREF_TTL_MS) return true;
+  const age = (now || Date.now()) - (pref.at || 0);
+  if (age < 0 || age > PREF_TTL_MS) return true;
   if (pref.host === host) return ms < (pref.ms || Infinity);
   return ms < (pref.ms || Infinity) * 0.7;
 }

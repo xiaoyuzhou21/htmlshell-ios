@@ -230,6 +230,34 @@ public class CrashAuditRegressionTest {
                 "PKG_DUPLICATE_ENTRY"),
                 "case-colliding entries rejected at peek");
 
+        // v3.25.1: ./ and // spellings collide with plain names.
+        File dotDup = new File(dir, "dotdup.zip");
+        writeZip(dotDup, new String[][]{
+                {"./index.html", "a"}, {"index.html", "b"}});
+        check(throwsCode(() -> Importer.peekPackage(dotDup),
+                "PKG_DUPLICATE_ENTRY"),
+                "./ duplicate rejected at peek");
+        File slashDup = new File(dir, "slashdup.zip");
+        writeZip(slashDup, new String[][]{
+                {"a//b.html", "a"}, {"a/b.html", "b"}});
+        check(throwsCode(() -> Importer.peekPackage(slashDup),
+                "PKG_DUPLICATE_ENTRY"),
+                "// duplicate rejected at peek");
+        check(Importer.duplicateKey("./a//./b.txt")
+                        .equals(Importer.duplicateKey("a/b.txt")),
+                "duplicateKey normalises ./ and //");
+        // Empty ZIP: explicit ZIP_EMPTY, not a silent no-op.
+        File emptyZip = new File(dir, "empty.zip");
+        writeZip(emptyZip, new String[][]{});
+        check(throwsCode(() -> Importer.peekPackage(emptyZip),
+                "ZIP_EMPTY"), "empty ZIP rejected at peek");
+        check(Importer.isZipBomb(200L << 20, 0),
+                "zero compressed size still a bomb at scale");
+        check(Importer.isEntryZipBomb(17L << 20, 1024),
+                "single-entry ratio cap");
+        check(!Importer.isEntryZipBomb(1L << 20, 1024),
+                "small entry ratio exempt");
+
         // ---------- manifest binding ----------
         File plain = new File(dir, "plain.zip");
         writeZip(plain, new String[][]{

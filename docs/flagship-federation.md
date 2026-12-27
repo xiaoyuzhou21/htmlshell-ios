@@ -1,5 +1,7 @@
 # 内容旗舰与联邦目录 Flagship & Federation
 
+> 历史快照（非当前状态）：本文数据截至 2026-12-25，当前目录件数与版本以精选库 `catalog.json` 和最新 Release 为准。
+
 © 2026 xiaoyuzhou21 / 星坞 StarDock。个人自用免费（PolyForm Noncommercial 1.0.0），商业使用须书面授权。
 
 > 状态：**已落地（2026-12-25）**。旗舰 10 件已上架精选库并带原生增强；

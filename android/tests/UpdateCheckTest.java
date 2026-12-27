@@ -146,6 +146,22 @@ public class UpdateCheckTest {
         check(UpdateCheck.parseVersion("") == null, "parse empty null");
         check(UpdateCheck.parseVersion(null) == null, "parse null null");
         check(UpdateCheck.parseVersion("abc") == null, "parse abc null");
+        check(UpdateCheck.parseVersion("1.5.1beta") == null,
+                "parse suffix garbage rejected (strict)");
+        check(UpdateCheck.parseVersion("1.5.1-debug") == null,
+                "parse hyphen suffix rejected (strict)");
+        check(UpdateCheck.parseVersion("1.5.1.4") == null,
+                "parse four components rejected (strict)");
+        check(UpdateCheck.isPrivateHost("127.0.0.1"),
+                "loopback is private");
+        check(UpdateCheck.isPrivateHost("192.168.1.2"),
+                "LAN is private");
+        check(!UpdateCheck.isPrivateHost("example.com"),
+                "public host not private");
+        check(UpdateCheck.orderedSources("statically",
+                        now + 86400000L, now)[0]
+                        .equals(UpdateCheck.VERSION_JSON_JSDELIVR_URL),
+                "future-dated pref ignored");
         check(UpdateCheck.parseVersion("1.x.1") == null,
                 "parse 1.x.1 null");
         check(UpdateCheck.compareVersions("1.5.1", "1.5") > 0,
