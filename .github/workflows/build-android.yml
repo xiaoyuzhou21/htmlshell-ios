@@ -52,8 +52,10 @@ jobs:
               SkillCenterTest StarDockApiTest UpdateCheckTest \
               WidgetsSyncTest; do
             echo "== $t"
-            java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
-              "com.mystar.htmlshell.$t"
+            # ProfileLogicTest intentionally lives in the default
+            # package (see its header run instructions).
+            if [ "$t" = ProfileLogicTest ]; then cls="$t"; else cls="com.mystar.htmlshell.$t"; fi
+            java -cp "$RUNNER_TEMP/foundation-test:$JAR" "$cls"
           done
           echo "== CryptoVectorsTest"
           java -cp "$RUNNER_TEMP/foundation-test:$JAR" \
