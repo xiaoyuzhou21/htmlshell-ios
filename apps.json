@@ -16,19 +16,19 @@
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-example-mobile.png",
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-desktop-home.png"
       ],
-      "size": 1051466,
+      "size": 1054172,
       "subtitle": "在 iPhone 上运行本地 HTML 的源码开放空壳 App（source-available，非商业许可：自用免费，商用需授权）",
       "tintColor": "0B2A4A",
       "version": "3.25.0",
-      "versionDate": "2026-12-27T18:07:26Z",
+      "versionDate": "2026-12-27T18:20:44Z",
       "versionDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
       "versions": [
         {
           "version": "3.25.0",
-          "date": "2026-12-27T18:07:26Z",
+          "date": "2026-12-27T18:20:44Z",
           "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
           "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.25.0/StarDock-3.25.0-unsigned.ipa",
-          "size": 1051466,
+          "size": 1054172,
           "minOSVersion": "15.0"
         },
         {
@@ -69,6 +69,14 @@
           "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
           "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.24.0/StarDock-3.24.0-unsigned.ipa",
           "size": 1023892,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "3.23.0",
+          "date": "2026-12-26T08:01:18Z",
+          "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
+          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.23.0/StarDock-3.23.0-unsigned.ipa",
+          "size": 1010770,
           "minOSVersion": "15.0"
         },
         {
@@ -168,6 +176,14 @@
           "minOSVersion": "15.0"
         },
         {
+          "version": "3.14.1",
+          "date": "2026-12-25T08:55:43Z",
+          "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
+          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.14.1/StarDock-3.14.1-unsigned.ipa",
+          "size": 855285,
+          "minOSVersion": "15.0"
+        },
+        {
           "version": "3.12.0",
           "date": "2026-12-25T08:24:42Z",
           "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
@@ -181,6 +197,14 @@
           "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
           "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.11.0/StarDock-3.11.0-unsigned.ipa",
           "size": 833340,
+          "minOSVersion": "15.0"
+        },
+        {
+          "version": "3.10.2",
+          "date": "2026-12-25T07:55:42Z",
+          "localizedDescription": "精选库进 App 内：三端「星坞精选」页逛/搜/一键导入，镜像兜底与哈希校验。含 LAN v2 加密联机、官方精选包加密、Android 正式签名。",
+          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.10.2/StarDock-3.10.1-unsigned.ipa",
+          "size": 828708,
           "minOSVersion": "15.0"
         },
         {
