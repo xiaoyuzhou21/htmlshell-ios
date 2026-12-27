@@ -125,7 +125,7 @@ public class UpdateCheckTest {
         check(cand.length == 6
                         && cand[0].startsWith(
                                 "https://cdn.jsdelivr.net/")
-                        && cand[4].startsWith(
+                        && cand[2].startsWith(
                                 "https://cdn.jsdmirror.com/")
                         && cand[5].startsWith(
                                 "https://raw.githubusercontent.com/"),
