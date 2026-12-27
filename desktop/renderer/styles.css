@@ -45,7 +45,18 @@ body {
 .glow-mint { background: radial-gradient(circle, var(--glow-mint) 0%, transparent 65%); bottom: -26vw; left: -12vw; }
 
 .glass-strong, .glass-soft { position: relative; border-radius: 24px; box-shadow: var(--glass-shadow), var(--glass-inner); }
-.glass-strong { background: var(--glass-strong-fill); backdrop-filter: blur(16px) saturate(165%) brightness(1.07); }
+.glass-strong { background: var(--glass-strong-fill);
+  backdrop-filter: blur(14px) saturate(170%) brightness(1.07) contrast(1.02); }
+/* 折射层：位移贴图让玻璃边缘的背景真正弯折（液态玻璃的标志
+   特征），只上强玻璃大面（弹窗/工具栏/坞/toast）；侧栏等软
+   玻璃用弱档。@supports 守卫：不支持 url() 滤镜的引擎保持
+   上面的 blur+saturate，不降级成无背景。节能/均衡档在下方
+   覆盖回纯 blur（位移是全屏离屏通道，成本最高）。 */
+@supports (backdrop-filter: url("#sd-refract")) {
+  .glass-strong { backdrop-filter: url("#sd-refract") blur(6px) saturate(170%) brightness(1.07); }
+  #sidebar.glass-soft, #toolbar.glass-soft {
+    backdrop-filter: url("#sd-refract-soft") blur(8px) saturate(160%) brightness(1.05); }
+}
 .glass-soft { background: var(--glass-soft-fill); backdrop-filter: blur(14px) saturate(160%) brightness(1.05); }
 .glass-strong::before, .glass-soft::before {
   content: ""; position: absolute; inset: 0; border-radius: inherit; padding: 1px;
@@ -55,7 +66,14 @@ body {
 }
 .glass-strong::after, .glass-soft::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit;
-  background: var(--sheen); pointer-events: none;
+  /* 静态斜射光泽 + 指针跟随的镜面高光（--mx/--my 由 app.js
+     写入；无指针时停在左上光源位）+ 底部环境反光。 */
+  background:
+    radial-gradient(420px circle at var(--mx, 18%) var(--my, 0%),
+      rgba(255,255,255,.20), rgba(255,255,255,.05) 42%, transparent 68%),
+    var(--sheen),
+    linear-gradient(0deg, rgba(127,231,196,.08), transparent 34%);
+  pointer-events: none;
 }
 .glass-strong > *, .glass-soft > * { position: relative; z-index: 1; }
 /* 小件玻璃（G-1）：按钮/图标钮/toast 与大卡同一套五色标描边+光泽，
@@ -69,7 +87,18 @@ body {
 }
 .btn-glass::after, .icon-btn::after, #toast::after {
   content: ""; position: absolute; inset: 0; border-radius: inherit;
-  background: var(--sheen); pointer-events: none; z-index: -1;
+  background:
+    radial-gradient(180px circle at var(--mx, 20%) var(--my, 0%),
+      rgba(255,255,255,.24), transparent 65%),
+    var(--sheen);
+  pointer-events: none; z-index: -1;
+}
+/* 色散边缘：上下边缘一丝冷/暖错位，模拟厚玻璃边缘分光。
+   只用 box-shadow 内描边，零额外图层。 */
+.glass-strong, .glass-soft {
+  box-shadow: var(--glass-shadow), var(--glass-inner),
+    inset 0 1.5px 0 rgba(190,240,255,.35),
+    inset 0 -1.5px 0 rgba(255,220,170,.22);
 }
 
 #app { display: flex; gap: 16px; height: 100%; padding: 16px; }
@@ -289,6 +318,7 @@ html[data-theme="light"] ::-webkit-scrollbar-thumb { background: rgba(27,36,71,.
  * 半径与面积涨）；节能档关模糊/动画/过渡、光晕减弱，玻璃靠
  * 填充+描边+光泽保持观感。性能档保持原样全特效。 */
 html[data-perf="balanced"] .glass-strong { backdrop-filter: blur(10px) saturate(150%) brightness(1.05); }
+html[data-perf="balanced"] #sidebar.glass-soft, html[data-perf="balanced"] #toolbar.glass-soft { backdrop-filter: blur(9px) saturate(145%) brightness(1.04); }
 html[data-perf="balanced"] .glass-soft { backdrop-filter: blur(9px) saturate(145%) brightness(1.04); }
 html[data-perf="balanced"] #toast { backdrop-filter: blur(10px) saturate(150%); }
 html[data-perf="energy"] .glass-strong,
@@ -369,3 +399,42 @@ html[data-theme="light"] .palette-foot kbd { background: rgba(10,15,36,.10); }
 #drop-title { font-size: 24px; font-weight: 750; margin-bottom: 8px; }
 #drop-detail { font-size: 14px; font-weight: 550; opacity: .9; }
 #drop-overlay.drop-unknown { border-color: var(--cream); background: rgba(77,64,14,.35); }
+
+/* ---- 布局重构（任务分层） ---- */
+.primary-actions { display: grid; grid-template-columns: 1.25fr 1fr; gap: 10px; }
+.primary-actions .btn { min-height: 52px; font-size: 15px; }
+.group-label { font-size: 12px; font-weight: 700; letter-spacing: .08em;
+  color: var(--text-2); margin-bottom: 8px; }
+.import-more .import-grid { grid-template-columns: 1fr 1fr; gap: 8px; }
+.import-more .hint { margin-top: 8px; font-size: 12px; }
+.section-head .manage-toggle { margin-left: auto; }
+.manage-toggle.active { outline: 2px solid rgba(127,231,196,.7); }
+#manage-panel { display: flex; flex-direction: column; gap: 8px; }
+.connect-zone { margin-top: auto; }
+.connect-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.connect-grid .lan-entry { justify-content: center; min-height: 48px;
+  padding: 10px 8px; font-size: 13px; }
+.connect-grid .lan-entry-state { margin-left: 0; }
+.stage-empty-alt { display: flex; gap: 10px; pointer-events: auto; }
+#sidebar { gap: 14px; overflow-y: auto; }
+.profile-list { min-height: 120px; }
+/* 触控/点击目标下限与大字友好：小按钮不小于 36px 高 */
+.btn-sm { min-height: 36px; }
+.icon-btn { width: 42px; height: 42px; }
+/* 降低透明度：玻璃退为近实心，文字对比优先（无障碍） */
+@media (prefers-reduced-transparency: reduce) {
+  .glass-strong, .glass-soft, .btn-glass, .icon-btn, #toast {
+    backdrop-filter: none; -webkit-backdrop-filter: none;
+    background: linear-gradient(160deg, rgba(22,32,74,.96), rgba(10,15,36,.97));
+  }
+  html[data-theme="light"] .glass-strong, html[data-theme="light"] .glass-soft,
+  html[data-theme="light"] .btn-glass, html[data-theme="light"] .icon-btn,
+  html[data-theme="light"] #toast {
+    background: linear-gradient(160deg, rgba(255,255,255,.97), rgba(232,238,252,.97));
+  }
+  .glass-strong::after, .glass-soft::after { background: none; }
+}
+@media (prefers-contrast: more) {
+  :root { --text-2: rgba(245,247,255,.85); --hairline: rgba(255,255,255,.35); }
+  html[data-theme="light"] { --text-2: #33406B; --hairline: rgba(27,36,71,.3); }
+}

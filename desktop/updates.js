@@ -124,25 +124,31 @@ function fetchLatestRelease(timeoutMs, getImpl) {
     getImpl ? (url, opts, cb) => getImpl(opts, cb) : null);
 }
 /* 竞速一轮：镜像优先 hedged 发出（staggerMs 间隔叠加），某源失败
- * 立即补发下一源；首个拿到桌面版本后 graceMs 内继续收集，取最高
- * 版本（镜像 CDN 缓存可能滞后，源站/API 的更新答案不能被漏掉）。
+ * 立即补发下一源；首个拿到桌面版本后立即补发其余全部源，graceMs
+ * 内继续收集取最高版本（镜像 CDN 缓存可能滞后数小时，源站/API 的
+ * 更新答案不能被漏掉——旧实现宽限 1.2s 小于交错链 4.2s，滞后镜像
+ * 先答「已最新」时源站根本没机会开口）。若最高版本仍不高于当前
+ * 版本（「已是最新版」结论），必须等全部源落定才下结论，上限
+ * confirmMs 封顶，绝不凭单个滞后镜像报已最新。
  * 源可达但无桌面版本字段 ≠ 已是最新版：绝不拿它当成功结果回
  * upToDate，只记入错误聚合，整轮无版本时抛错（上层可回 stale
  * 缓存并标注），避免「假安慰」。 */
 function raceUpdateRound(currentVersion, fetch, opts) {
   const staggerMs = opts.staggerMs == null ? 700 : opts.staggerMs;
   const graceMs = opts.graceMs == null ? 1200 : opts.graceMs;
+  const confirmMs = opts.confirmMs == null ? 6000 : opts.confirmMs;
   const pref = opts.pref || null;
   const ordered = netCore.orderByPref(UPDATE_SOURCES.map((x) => x.url), pref, opts.now)
     .map((url) => UPDATE_SOURCES.find((x) => x.url === url));
   return new Promise((resolve, reject) => {
     let next = 0, settled = false, inFlight = 0;
-    let best = null, reachableFallback = null, graceTimer = null, staggerTimer = null;
+    let best = null, reachableFallback = null, graceTimer = null, staggerTimer = null, confirmTimer = null;
     const errors = [];
     const finish = () => {
       if (settled) return;
       settled = true;
       if (graceTimer) clearTimeout(graceTimer);
+      if (confirmTimer) clearTimeout(confirmTimer);
       if (staggerTimer) clearTimeout(staggerTimer);
       if (best) return resolve(best);
       const err = new Error('update check failed (' + errors.join('; ') + ')');
@@ -155,7 +161,7 @@ function raceUpdateRound(currentVersion, fetch, opts) {
     };
     const maybeFinish = () => {
       if (settled) return;
-      if (best && graceMs === 0) return finish();
+      if (best && best.hasUpdate && graceMs === 0) return finish();
       if (best && next >= ordered.length && inFlight === 0) return finish();
       if (!best && next >= ordered.length && inFlight === 0) return finish();
     };
@@ -173,8 +179,16 @@ function raceUpdateRound(currentVersion, fetch, opts) {
         result.ms = Date.now() - started;
         if (result.latest) {
           if (!best || compareVersions(result.latest, best.latest) > 0) best = result;
-          if (!graceTimer && graceMs > 0) {
-            graceTimer = setTimeout(finish, graceMs);
+          // 首个有效答案后立即补发其余源：交错只为省请求，
+          // 不能让慢发出的源站/API 错过宽限窗口。
+          while (next < ordered.length) launch();
+          if (best.hasUpdate) {
+            if (!graceTimer && graceMs > 0) {
+              graceTimer = setTimeout(finish, graceMs);
+            }
+          } else if (!confirmTimer) {
+            // 「已最新」须全源确认；confirmMs 封顶防慢源无限拖。
+            confirmTimer = setTimeout(finish, confirmMs);
           }
         } else {
           if (!reachableFallback) reachableFallback = result;

@@ -9974,10 +9974,14 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     /**
      * One racing round: mirror-first sources launch staggered
      * (700ms apart, failure launches the next immediately);
-     * after the first determinate version, a 1200ms grace
-     * window collects slower routes and the highest version
-     * wins. Returns {best, reachableFallback, sourceUrl,
-     * bestMs, lastError}.
+     * after the first determinate version the remaining routes
+     * launch at once and a 1200ms grace window collects them,
+     * highest version wins (the stagger chain alone took 4.2s,
+     * so a lagging mirror answering "up to date" used to end
+     * the race before the origin was even asked). An
+     * "up to date" verdict additionally waits for every route
+     * to settle, capped at 6s. Returns {best,
+     * reachableFallback, sourceUrl, bestMs, lastError}.
      */
     private Object[] raceUpdateSources(String current) {
         String[] sources = UpdateCheck.orderedSources(
@@ -10017,13 +10021,6 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             return;
                         }
                     }
-                    if (firstBestAt[0] != 0
-                            && System.currentTimeMillis()
-                                    - firstBestAt[0] > 1200) {
-                        finished[0]++;
-                        lock.notifyAll();
-                        return;
-                    }
                     launched[0]++;
                 }
                 long started = System.currentTimeMillis();
@@ -10041,6 +10038,11 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                                     && firstBestAt[0] == 0) {
                                 firstBestAt[0] = System
                                         .currentTimeMillis();
+                                // Wake staggered routes: launch
+                                // the rest now so the origin/API
+                                // answer lands inside the grace
+                                // window instead of after it.
+                                lock.notifyAll();
                             }
                         }
                     }
@@ -10064,8 +10066,21 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             long hardDeadline = System.currentTimeMillis() + 20000;
             while (finished[0] < sources.length) {
                 long now = System.currentTimeMillis();
-                if (firstBestAt[0] != 0
-                        && now - firstBestAt[0] >= 1200) break;
+                if (firstBestAt[0] != 0) {
+                    UpdateCheck.UpdateInfo soFar =
+                            UpdateCheck.pickBest(results);
+                    boolean hasUpdate = soFar != null
+                            && UpdateCheck.compareVersions(
+                                    soFar.androidVersion, current) > 0;
+                    // Update found: grace window is enough.
+                    // "Up to date": every route must settle
+                    // (6s cap) -- one lagging mirror must not
+                    // hide a live update.
+                    if (hasUpdate
+                            && now - firstBestAt[0] >= 1200) break;
+                    if (!hasUpdate
+                            && now - firstBestAt[0] >= 6000) break;
+                }
                 if (now >= hardDeadline) break;
                 try {
                     lock.wait(100);

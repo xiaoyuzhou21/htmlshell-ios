@@ -54,7 +54,37 @@ jobs:
               "minOSVersion": "15.0",
           }
           versions = [v for v in app.get("versions", []) if v["version"] != version]
-          app["versions"] = [entry] + versions
+          # Backfill any missing recent releases (a release whose
+          # workflow run was skipped must not leave a hole) and
+          # keep the list sorted newest-first.
+          try:
+              rels = json.loads(subprocess.check_output(
+                  ["gh", "release", "list", "--limit", "30",
+                   "--json", "tagName,publishedAt"], text=True))
+              have = {v["version"] for v in versions} | {version}
+              for r in rels:
+                  tag = r["tagName"].lstrip("v")
+                  if tag in have or not re.fullmatch(r"\d+\.\d+\.\d+", tag):
+                      continue
+                  detail = json.loads(subprocess.check_output(
+                      ["gh", "release", "view", r["tagName"],
+                       "--json", "assets"], text=True))
+                  ipas = [x for x in detail["assets"]
+                          if x["name"].lower().endswith(".ipa")]
+                  if not ipas:
+                      continue
+                  versions.append({
+                      "version": tag,
+                      "date": r["publishedAt"],
+                      "localizedDescription": entry["localizedDescription"],
+                      "downloadURL": ipas[0]["url"],
+                      "size": ipas[0]["size"],
+                      "minOSVersion": "15.0",
+                  })
+          except Exception as e:
+              print(f"backfill skipped: {e}")
+          app["versions"] = sorted([entry] + versions,
+              key=lambda v: _vt(v["version"]), reverse=True)
           app["version"] = version
           app["versionDate"] = rel["publishedAt"]
           app["downloadURL"] = url

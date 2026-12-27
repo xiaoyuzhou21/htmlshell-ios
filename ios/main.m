@@ -1517,10 +1517,10 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
     }];
 }
 
-// MARK: Liquid Glass material (v3.3 攻坚)
-// 对照 Apple Liquid Glass 规范的 iOS 15 公开 API 近似实现。真·液态
-// 玻璃（iOS 26 UIGlassEffect）含实时折射/色散，iOS 15 无公开等价物；
-// 本实现逐项模拟其可感知的光学特征，全部只用公开 API：
+// MARK: Liquid Glass material (v3.3 攻坚, v3.25 系统玻璃)
+// iOS 26+ 运行时启用系统 UIGlassEffect（真折射/色散/自适应色调，
+// NSClassFromString 探测，旧 SDK 编译、旧系统自动回退）；iOS 15-25
+// 用下列公开 API 近似，逐项模拟可感知的光学特征：
 //  1) 半透明材质底：UIVisualEffectView systemMaterial/ultraThinMaterial
 //     + UIVibrancyEffect（背景透出、随深浅色自适应）；
 //  2) 背景色彩透出与饱和感：vibrancy 之上叠奶油黄->薄荷低透明对角
@@ -1556,6 +1556,8 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
     CAShapeLayer *_borderMask;
     CAShapeLayer *_innerEdge;       // secondary refraction edge
     UIBlurEffectStyle _style;
+    UIVisualEffect *_fallbackEffect; // pre-iOS26 material
+    BOOL _realGlass;                 // system UIGlassEffect active
 }
 - (instancetype)initWithRadius:(CGFloat)radius style:(UIBlurEffectStyle)style {
     if ((self = [super initWithFrame:CGRectZero])) {
@@ -1567,7 +1569,24 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
         self.layer.cornerCurve = kCACornerCurveContinuous;
         self.layer.masksToBounds = YES;
         UIBlurEffect *blur = [UIBlurEffect effectWithStyle:style];
+        _fallbackEffect = blur;
         _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+        // iOS 26 system Liquid Glass: real refraction/dispersion
+        // and content-adaptive tint from the OS. Runtime-detected
+        // so this still builds with older SDKs and falls back to
+        // the approximation below on iOS 15-25. Style 0 = regular.
+        Class glassCls = NSClassFromString(@"UIGlassEffect");
+        if (glassCls && [glassCls instancesRespondToSelector:
+                @selector(initWithStyle:)]) {
+            id effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
+                [glassCls alloc], @selector(initWithStyle:), 0);
+            if (effect) {
+                if ([effect respondsToSelector:@selector(setIsInteractive:)])
+                    [effect setValue:@NO forKey:@"isInteractive"];
+                _blurView.effect = effect;
+                _realGlass = YES;
+            }
+        }
         _blurView.userInteractionEnabled = NO;
         _blurView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                      UIViewAutoresizingFlexibleHeight;
@@ -1648,6 +1667,33 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
 - (void)applyGlassTier {
     _tier = HSGlassTier();
     HSGlassParams g = hs_perf_glass_params((int)_tier);
+    if (_realGlass && _tier < 2) {
+        if (_blurView.effect == _fallbackEffect) {
+            Class glassCls = NSClassFromString(@"UIGlassEffect");
+            id effect = glassCls ? ((id (*)(id, SEL, NSInteger))
+                objc_msgSend)([glassCls alloc],
+                    @selector(initWithStyle:), 0) : nil;
+            if (effect) _blurView.effect = effect;
+        }
+        // System glass supplies refraction/specular/rim itself;
+        // our approximation layers would double up and muddy it.
+        _blurView.hidden = NO;
+        _vibrantView.hidden = YES;
+        _tintLayer.hidden = YES;
+        _shadeLayer.hidden = YES;
+        _glossLayer.hidden = YES;
+        _borderLayer.hidden = YES;
+        _innerEdge.hidden = YES;
+        self.backgroundColor = UIColor.clearColor;
+        _lastLayoutBounds = CGRectNull;
+        [self setNeedsLayout];
+        return;
+    }
+    if (_realGlass && _tier >= 2) {
+        // Lite tier / Reduce Transparency: solid readable fill,
+        // no live refraction (accessibility + thermal budget).
+        _blurView.effect = _fallbackEffect;
+    }
     _blurView.hidden = !g.blur;
     _vibrantView.hidden = !g.vibrancy;
     _tintLayer.hidden = !g.tint;
@@ -1679,6 +1725,13 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
 - (void)setPressed:(BOOL)pressed {
     if (_pressed == pressed) return;
     _pressed = pressed;
+    if (_realGlass && _tier < 2) {
+        // System glass interactive bloom under touch.
+        id effect = _blurView.effect;
+        if ([effect respondsToSelector:@selector(setIsInteractive:)])
+            [effect setValue:@(pressed) forKey:@"isInteractive"];
+        return;
+    }
     // Glass under pressure: specular sheen blooms, rim brightens.
     [CATransaction begin];
     [CATransaction setAnimationDuration:UIAccessibilityIsReduceMotionEnabled() ? 0 : 0.16];
@@ -1795,8 +1848,8 @@ static UIImage *HSShareCardImage(NSString *name, NSString *author,
             CGRectInset(b, 0.6, 0.6) cornerRadius:MAX(0, r - 0.6)].CGPath;
         _innerEdge.path = [UIBezierPath bezierPathWithRoundedRect:
             CGRectInset(b, 1.8, 1.8) cornerRadius:MAX(0, r - 1.8)].CGPath;
-        _borderLayer.hidden = NO;
-        _innerEdge.hidden = NO;
+        _borderLayer.hidden = (_realGlass && _tier < 2);
+        _innerEdge.hidden = (_realGlass && _tier < 2);
     } else {
         _borderLayer.hidden = YES; // full-bleed glass (log page): no rim
         _innerEdge.hidden = YES;
@@ -4778,6 +4831,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSUInteger _updateRaceGeneration;
     NSString *_updateRaceCurrent;
     BOOL _updateRaceGraceArmed;
+    NSTimeInterval _updateRaceStartedAt;
     NSTimeInterval _lastPackageDenyToast; // v3.7 deny-toast throttle
     BOOL _sdKeepAwake;              // v3.12 window.StarDock.keepAwake
     NSTimeInterval _sdLastHaptic;   // haptics/vibrate rate limits
@@ -9686,9 +9740,11 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
 
 #pragma mark Update self-check (v3.6.1)
 
-// 国内便利更新竞速：镜像优先交错启动（0.7s 间隔叠加），失败的
-// 线路不阻塞其余线路；首个有效答案后留 1.2s 宽限收集慢线路，
-// 取最高版本（防 CDN 缓存滞后漏报）。整轮全失败弱网退避重试
+// 国内便利更新竞速：镜像优先交错启动（0.3s 间隔叠加），失败的
+// 线路不阻塞其余线路；首个有效答案后宽限收集慢线路取最高版本
+// （防 CDN 缓存滞后漏报；旧参数交错链 4.2s > 宽限 1.2s，滞后
+// 镜像先答「已最新」时源站尚未发出）。「已最新」结论须等全部
+// 线路落定（6s 封顶）。整轮全失败弱网退避重试
 // 一轮；仍失败回 7 天内离线缓存（标 stale，中文说明）。首启
 // 竞速即测速：最快线路记为优选，下次优先。Silent 只弹新版
 // 提醒；Manual 如实报最新/失败/上次结果。Waiters 共用一轮竞速。
@@ -9698,20 +9754,18 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     _updateRaceCurrent = currentVersion;
     _updateRaceResults = [NSMutableArray array];
     _updateRaceGraceArmed = NO;
+    _updateRaceStartedAt = NSDate.date.timeIntervalSince1970;
     NSArray<NSDictionary *> *sources = HSUpdateCheckSources();
     _updateRacePending = sources.count;
     NSUInteger generation = ++_updateRaceGeneration;
     for (NSUInteger i = 0; i < sources.count; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                (int64_t)(i * 0.7 * NSEC_PER_SEC)),
+                (int64_t)(i * 0.3 * NSEC_PER_SEC)),
                 dispatch_get_main_queue(), ^{
             if (generation != _updateRaceGeneration
                     || !_updateCheckInProgress) return;
-            // 已有有效答案且宽限将满：不再新发慢线路
-            if (_updateRaceGraceArmed && _updateRaceResults.count) {
-                if (_updateRacePending > 0) _updateRacePending--;
-                return;
-            }
+            // 全部线路都发出：宽限收集最高版本，已最新结论
+            // 等全落定，滞后镜像藏不住源站的新版。
             [self fetchUpdateCheckSource:i
                           currentVersion:currentVersion];
         });
@@ -9820,12 +9874,37 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             _updateRaceGraceArmed = YES;
             NSUInteger generation = _updateRaceGeneration;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)(1.2 * NSEC_PER_SEC)),
+                    (int64_t)(2.8 * NSEC_PER_SEC)),
                     dispatch_get_main_queue(), ^{
-                if (generation == _updateRaceGeneration
-                        && _updateCheckInProgress) {
-                    [self settleUpdateRace];
+                if (generation != _updateRaceGeneration
+                        || !_updateCheckInProgress) return;
+                // 最高版本仍不高于当前 = 「已最新」结论：等全部
+                // 线路落定再下结论，6s 封顶防慢源无限拖。
+                NSDictionary *best = nil;
+                for (NSDictionary *r in _updateRaceResults) {
+                    if (!best || HSCompareVersions(r[@"candidate"],
+                            best[@"candidate"]) == NSOrderedDescending)
+                        best = r;
                 }
+                BOOL hasUpdate = best && HSCompareVersions(
+                    best[@"candidate"], _updateRaceCurrent ?: @"")
+                    == NSOrderedDescending;
+                NSTimeInterval elapsed =
+                    NSDate.date.timeIntervalSince1970
+                    - _updateRaceStartedAt;
+                if (!hasUpdate && _updateRacePending > 0
+                        && elapsed < 6) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                            (int64_t)((6 - elapsed) * NSEC_PER_SEC)),
+                            dispatch_get_main_queue(), ^{
+                        if (generation == _updateRaceGeneration
+                                && _updateCheckInProgress) {
+                            [self settleUpdateRace];
+                        }
+                    });
+                    return;
+                }
+                [self settleUpdateRace];
             });
         }
     } else {

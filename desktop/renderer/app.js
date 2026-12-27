@@ -1808,6 +1808,50 @@
     } catch (err) { fail(err, 'import'); }
   }
 
+  /* 管理工具折叠：排序/筛选/批量默认收起，展开状态只存本机
+   * UI 偏好（localStorage），不碰配置数据；旧数据零迁移。 */
+  function bindManageToggle() {
+    const panel = $('manage-panel'), btn = $('btn-manage');
+    if (!panel || !btn) return;
+    let open = false;
+    try { open = localStorage.getItem('sd-ui-manage') === '1'; } catch (e) {}
+    const apply = () => {
+      panel.hidden = !open;
+      btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+      btn.classList.toggle('active', open);
+    };
+    apply();
+    btn.addEventListener('click', () => {
+      open = !open;
+      try { localStorage.setItem('sd-ui-manage', open ? '1' : '0'); } catch (e) {}
+      apply();
+    });
+  }
+  /* 液态玻璃指针高光：光源跟随指针在玻璃表面移动（--mx/--my
+   * 喂给 ::after 径向高光）。rAF 节流；减动效/节能档直接不绑，
+   * 只改 CSS 变量不触发布局。 */
+  function bindGlassSpecular() {
+    if (!document.addEventListener) return;
+    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    let raf = 0, last = null;
+    document.addEventListener('pointermove', (e) => {
+      const el = e.target && e.target.closest
+        ? e.target.closest('.glass-strong, .glass-soft, .btn-glass, .profile-card')
+        : null;
+      if (!el) return;
+      last = { el, x: e.clientX, y: e.clientY };
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        if (!last) return;
+        if (document.documentElement.dataset.perf === 'energy') return;
+        const r = last.el.getBoundingClientRect();
+        if (!r.width || !r.height) return;
+        last.el.style.setProperty('--mx', ((last.x - r.left) / r.width * 100).toFixed(1) + '%');
+        last.el.style.setProperty('--my', ((last.y - r.top) / r.height * 100).toFixed(1) + '%');
+      });
+    }, { passive: true });
+  }
   /* ---------------- 事件绑定 ---------------- */
   function bind() {
     bindModalKeys();
@@ -1825,6 +1869,10 @@
       openProfile(recent.id);
       renderSuspended();
     });
+    $('btn-stage-catalog').addEventListener('click', () => $('btn-catalog').click());
+    $('btn-stage-paste').addEventListener('click', () => openModal('paste-modal'));
+    bindManageToggle();
+    bindGlassSpecular();
     $('btn-import-html').addEventListener('click', () => importViaDialog('html'));
     $('btn-import-zip').addEventListener('click', () => importViaDialog('zip'));
     $('btn-import-folder').addEventListener('click', () => importViaDialog('folder'));

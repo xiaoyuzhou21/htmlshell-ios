@@ -113,6 +113,35 @@ const MANIFEST = {
     assert.strictEqual(r.latest, '1.2.4');
     assert.strictEqual(r.hasUpdate, true);
   });
+  await ok('③b 滞后镜像先答已最新时源站仍被问到（交错链不吞源站）', async () => {
+    // 生产参数量级：stagger 远大于 grace，旧实现宽限先满、
+    // raw 尚未发出就下「已最新」结论。修复后首答即补发全部源，
+    // 且已最新结论等全源落定。
+    const staleManifest = Object.assign({}, MANIFEST, { desktop: '1.2.3' });
+    const asked = [];
+    const fetchJson = async (url) => {
+      asked.push(url);
+      if (url.includes('cdn.jsdelivr.net')) return staleManifest;
+      if (url.includes('raw.githubusercontent.com')) {
+        await new Promise((res) => setTimeout(res, 30));
+        return MANIFEST;
+      }
+      throw new Error('down');
+    };
+    const r = await updates.checkForUpdate('1.2.3',
+      Object.assign({ fetchJson }, FAST, { staggerMs: 500, graceMs: 20, confirmMs: 2000 }));
+    assert.strictEqual(r.latest, '1.2.4');
+    assert.strictEqual(r.hasUpdate, true);
+    assert.ok(asked.some((u) => u.includes('raw.githubusercontent.com')),
+      'raw 源站必须被问到');
+  });
+  await ok('③c 全源一致已最新才报已最新', async () => {
+    const fetchJson = async () => Object.assign({}, MANIFEST, { desktop: '1.2.3' });
+    const r = await updates.checkForUpdate('1.2.3',
+      Object.assign({ fetchJson }, FAST, { staggerMs: 500, graceMs: 20, confirmMs: 2000 }));
+    assert.strictEqual(r.latest, '1.2.3');
+    assert.strictEqual(r.hasUpdate, false);
+  });
   await ok('镜像内容损坏（无 desktop）继续问其余线路，不误报', async () => {
     const r = await updates.checkForUpdate('1.2.2', Object.assign({
       fetchJson: fakeFetch({

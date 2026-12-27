@@ -31,21 +31,57 @@ dialog{border:1px solid rgba(255,255,255,.4);border-radius:24px;background:#1436
 dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
 .hash{word-break:break-all;font-size:11px;opacity:.65}
 .note{font-size:13px;line-height:1.65;opacity:.9}
+
+/* ---- 布局与液态玻璃（与桌面/移动端同口径） ---- */
+:root{--mx:18%;--my:0%}
+body{padding:calc(20px + env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(40px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left));
+ background:radial-gradient(60vw 60vw at 85% -10%,rgba(64,120,220,.35),transparent 65%),radial-gradient(55vw 55vw at -10% 105%,rgba(20,140,110,.30),transparent 65%),linear-gradient(160deg,#0b1e3a,#123a5e 55%,#0d2b45)}
+/* 粘性玻璃工具栏：搜索与分类滚动时常驻拇指区 */
+.toolbar{position:sticky;top:calc(8px + env(safe-area-inset-top));z-index:20;
+ border-radius:26px;padding:12px;margin-bottom:14px;
+ background:linear-gradient(135deg,rgba(255,255,255,.20),rgba(255,255,255,.08) 45%,rgba(127,231,196,.08));
+ backdrop-filter:blur(18px) saturate(1.7) brightness(1.06);-webkit-backdrop-filter:blur(18px) saturate(1.7) brightness(1.06);
+ box-shadow:0 16px 40px rgba(0,0,0,.32),inset 0 1px 0 rgba(255,255,255,.65),inset 0 -1px 0 rgba(255,255,255,.14),inset 1px 0 0 rgba(255,255,255,.22)}
+@supports (backdrop-filter:url("#sd-refract")){.toolbar{backdrop-filter:url("#sd-refract") blur(5px) saturate(1.7) brightness(1.06)}}
+.toolbar .bar{margin-bottom:0}
+.chip{min-height:44px;padding:10px 18px;transition:transform .18s cubic-bezier(.34,1.4,.64,1),background .15s}
+.chip:active{transform:scale(.96)}
+input[type=search],input[type=url]{min-height:48px}
+.card{position:relative;overflow:hidden;
+ background:linear-gradient(135deg,rgba(255,255,255,.17),rgba(255,255,255,.06) 45%,rgba(127,231,196,.06) 78%,rgba(255,233,168,.08));
+ box-shadow:0 14px 36px rgba(0,0,0,.30),inset 0 1px 0 rgba(255,255,255,.55),inset 0 -1px 0 rgba(255,255,255,.12),inset 1px 0 0 rgba(255,255,255,.20),inset 0 18px 30px -22px rgba(255,255,255,.5),inset 0 -20px 32px -22px rgba(4,16,32,.6);
+ transition:transform .22s cubic-bezier(.34,1.4,.64,1)}
+.card::before{content:"";position:absolute;inset:0;border-radius:inherit;padding:1px;pointer-events:none;
+ background:linear-gradient(140deg,rgba(255,255,255,.9),rgba(255,255,255,.32) 28%,rgba(255,255,255,.06) 52%,rgba(127,231,196,.42) 78%,rgba(255,233,168,.68));
+ -webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
+.card::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;
+ background:radial-gradient(340px circle at var(--mx) var(--my),rgba(255,255,255,.16),transparent 62%),linear-gradient(115deg,rgba(255,255,255,.22),rgba(255,255,255,.05) 30%,transparent 48%)}
+.card>*{position:relative;z-index:1}
+@media(hover:hover){.card:hover{transform:translateY(-3px)}}
+.btn{min-height:50px;border-radius:18px;box-shadow:inset 0 1px 0 rgba(255,255,255,.9),0 10px 24px rgba(255,201,92,.25);transition:transform .18s cubic-bezier(.34,1.4,.64,1)}
+.btn:active{transform:scale(.97)}
+.btn.ghost{box-shadow:inset 0 1px 0 rgba(255,255,255,.4)}
+:focus-visible{outline:2px solid #7fe7c4;outline-offset:2px}
+.repo-links{margin-top:26px;justify-content:center;opacity:.92}
+@media(max-width:560px){.grid{grid-template-columns:1fr}h1{font-size:25px}.bar .chip{flex:1}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}.card:hover{transform:none}}
+@media(prefers-reduced-transparency:reduce){.toolbar,.card,.chip,input[type=search],input[type=url]{backdrop-filter:none;-webkit-backdrop-filter:none;background:rgba(16,42,72,.97)}.card::after{background:none}}
 </style></head><body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><filter id="sd-refract" x="-5%" y="-5%" width="110%" height="110%"><feTurbulence type="fractalNoise" baseFrequency="0.012 0.02" numOctaves="2" seed="7" result="n"/><feGaussianBlur in="n" stdDeviation="6" result="s"/><feDisplacementMap in="SourceGraphic" in2="s" scale="22" xChannelSelector="R" yChannelSelector="G"/></filter></svg>
 <h1 id="t">⭐ 星坞精选</h1><div class="sub" id="sub">官方精选内容包 · 一键导入 · 仅官方渠道发布</div>
+<div class="toolbar"><div class="bar"><input type="search" id="q" placeholder="搜索名称 / 作者 / 简介">
+<button class="chip on" data-f="all">全部</button><button class="chip" data-f="flagship">🏆 旗舰</button>
+<button class="chip" data-f="lan">联机</button><button class="chip" data-f="solo">单机</button>
+<button class="chip" id="subscribeBtn" style="display:none" aria-hidden="true">🌐 订阅源</button><button class="chip" id="refresh">↻ 刷新</button></div></div>
+<div class="sources" id="sources"></div>
+<div id="storageWarn"></div><div id="delisted"></div>
+<div id="list" class="grid"></div><div id="state" class="state">正在加载精选目录…</div>
 <nav class="repo-links" aria-label="官方链接" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px">
 <a class="chip" style="text-decoration:none" href="https://github.com/xiaoyuzhou21/htmlshell-ios" target="_blank" rel="noopener noreferrer">⌂ 主仓库 GitHub</a>
 <a class="chip" style="text-decoration:none" href="https://github.com/xiaoyuzhou21/stardock-games" target="_blank" rel="noopener noreferrer">⭐ 精选仓库</a>
 <a class="chip" style="text-decoration:none" href="https://xiaoyuzhou21.github.io/htmlshell-ios/" target="_blank" rel="noopener noreferrer">⬇ 安装页</a>
 <a class="chip" style="text-decoration:none" href="https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/README.md" target="_blank" rel="noopener noreferrer">国内镜像（打不开 GitHub 时）</a>
 </nav>
-<div class="bar"><input type="search" id="q" placeholder="搜索名称 / 作者 / 简介">
-<button class="chip on" data-f="all">全部</button><button class="chip" data-f="flagship">🏆 旗舰</button>
-<button class="chip" data-f="lan">联机</button><button class="chip" data-f="solo">单机</button>
-<button class="chip" id="subscribeBtn" style="display:none" aria-hidden="true">🌐 订阅源</button><button class="chip" id="refresh">↻ 刷新</button></div>
-<div class="sources" id="sources"></div>
-<div id="storageWarn"></div><div id="delisted"></div>
-<div id="list" class="grid"></div><div id="state" class="state">正在加载精选目录…</div>
 <dialog id="dlg"></dialog>
 <script>
 'use strict';
@@ -77,6 +113,18 @@ if(EN){document.getElementById('t').textContent='⭐ StarDock Picks';
  document.getElementById('sub').textContent='Official picks · one-tap import · federated sources welcome';
  document.getElementById('q').placeholder='Search name / author';}
 const $=id=>document.getElementById(id);
+/* 液态玻璃指针高光：卡片镜面光随指针移动（rAF 节流、减动效不绑） */
+if(!matchMedia('(prefers-reduced-motion: reduce)').matches){
+ let raf=0,last=null;
+ document.addEventListener('pointermove',e=>{
+  const el=e.target.closest?e.target.closest('.card,.toolbar'):null;
+  if(!el)return;last={el,x:e.clientX,y:e.clientY};
+  if(raf)return;raf=requestAnimationFrame(()=>{raf=0;if(!last)return;
+   const r=last.el.getBoundingClientRect();if(!r.width)return;
+   last.el.style.setProperty('--mx',((last.x-r.left)/r.width*100)+'%');
+   last.el.style.setProperty('--my',((last.y-r.top)/r.height*100)+'%');});
+ },{passive:true});
+}
 const esc=s=>String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const CATNAME={party:'多人派对',tool:'高频工具',native:'原生能力展示'};
 const SENSITIVE=['network','camera','microphone','location'];
@@ -253,42 +301,65 @@ async function fetchJSON(url,timeoutMs,signal){
 }
 /* 多源竞速：首选线路先发，stagger 后未胜出叠加下一条，失败立即
    补发；attempt 返回真值胜出（假值/抛错=该源不可用，继续等其余）。
-   胜出即取消其余在途请求。整轮失败由调用方退避重试。 */
-function raceSources(urls,attempt,staggerMs){
+   胜出即取消其余在途请求。整轮失败由调用方退避重试。
+   opts.score(value)->number 时为「取最新」模式（目录/标记）：
+   首个胜出后立即补发其余线路，graceMs 内收集并取 score 最高者
+   ——镜像缓存可滞后数小时，首个胜出的旧目录会让已下架内容
+   复活；score 用 serial/updatedAt，旧目录输给新目录。 */
+function raceSources(urls,attempt,staggerMs,opts){
  const list=[...new Set(urls)];
+ const score=opts&&opts.score,graceMs=(opts&&opts.graceMs)||1500;
  return new Promise((resolve,reject)=>{
-  let next=0,inFlight=0,settled=false,stagger=null;
+  let next=0,inFlight=0,settled=false,stagger=null,grace=null,best=null;
   const ctrls=new Set(),errors=[];
   const finish=(fn,v)=>{if(settled)return;settled=true;
    if(stagger)clearTimeout(stagger);
+   if(grace)clearTimeout(grace);
    ctrls.forEach(c=>{try{c.abort();}catch(e){}});
    fn(v);};
+  const settleBest=()=>{if(best)finish(resolve,best);
+   else finish(reject,new Error('all-routes-failed'));};
   const launch=()=>{
    if(settled||next>=list.length)return;
    const url=list[next++];inFlight++;
    const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
    if(ctrl)ctrls.add(ctrl);
+   let counted=false;
    Promise.resolve().then(()=>attempt(url,ctrl?ctrl.signal:undefined))
-    .then(v=>{if(v)finish(resolve,{url,value:v});
-     else throw new Error('unusable');})
-    .catch(e=>{inFlight--;if(ctrl)ctrls.delete(ctrl);
+    .then(v=>{counted=true;inFlight--;if(ctrl)ctrls.delete(ctrl);
+     if(!v)throw new Error('unusable');
+     if(!score){finish(resolve,{url,value:v});return;}
+     const s=score(v);
+     if(!best||s>best.score)best={url,value:v,score:s};
+     while(next<list.length)launch();
+     if(!grace)grace=setTimeout(settleBest,graceMs);
+     if(inFlight===0&&next>=list.length)settleBest();})
+    .catch(e=>{if(!counted){counted=true;inFlight--;}
+     if(ctrl)ctrls.delete(ctrl);
      errors.push(hostLabel(url));
      if(settled)return;
      if(next<list.length)launch();
-     else if(inFlight===0)finish(reject,new Error('all-routes-failed'));});
+     else if(inFlight===0)settleBest();});
    if(stagger)clearTimeout(stagger);
-   if(next<list.length){stagger=setTimeout(launch,staggerMs||(weakNet()?2000:900));}
+   if(next<list.length&&!best){stagger=setTimeout(launch,staggerMs||(weakNet()?2000:900));}
   };
   if(!list.length)reject(new Error('no-routes'));else launch();
  });
 }
-async function raceWithRetry(urls,attempt,staggerMs){
+async function raceWithRetry(urls,attempt,staggerMs,opts){
  let err=null;
  for(let round=0;round<2;round++){
-  try{return await raceSources(urls,attempt,staggerMs);}
+  try{return await raceSources(urls,attempt,staggerMs,opts);}
   catch(e){err=e;if(round===0)await sleep(weakNet()?2000:700);}
  }
  throw err;
+}
+/* 目录新鲜度分数：serial 优先，其次 updatedAt；都没有记 0。 */
+function docScore(v){
+ const d=v&&v.doc?v.doc:v;
+ if(d&&Number.isSafeInteger(d.serial))return d.serial;
+ const t=d?Date.parse(d.updatedAt||''):NaN;
+ return Number.isFinite(t)?Math.floor(t/1000):0;
 }
 function canonical(o){
  if(o===null||typeof o!=='object')return JSON.stringify(o);
@@ -428,10 +499,10 @@ async function loadOfficial(){
   try{localStorage.setItem('sd-catalog-cache',JSON.stringify(data));
    localStorage.setItem('sd-catalog-cache-at',String(Date.now()));}catch(e){}
   recordDocSerial(data,'official-catalog',sig);
-  return{apps:list,label,online:true};
+  return{apps:list,label,online:true,doc:data};
  };
  try{
-  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'catalog.json')),attempt);
+  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'catalog.json')),attempt,undefined,{score:v=>docScore(v),graceMs:1500});
   return won.value;
  }catch(e){}
  /* 在线全被拦截或拉取失败：只用曾可信且复验仍过关的缓存 */
@@ -458,10 +529,10 @@ async function loadMarks(){
   if(!m||!Array.isArray(m.reviewed)||!Array.isArray(m.revoked))throw new Error('shape');
   const sig=await officialDocStatus(m,'official-marks');
   if(officialBlocked(sig)){marksSig=sig;throw new Error('blocked');}
-  return{m,sig};
+  return{m,sig,doc:m};
  };
  try{
-  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'marks.json')),attempt);
+  const won=await raceWithRetry(orderByPref(GAMES_MIRRORS.map(x=>x[2]+'marks.json')),attempt,undefined,{score:v=>docScore(v),graceMs:1500});
   marks=won.value.m;marksSig=won.value.sig;
   try{localStorage.setItem('sd-marks-cache',JSON.stringify(marks));}catch(e){}
   recordDocSerial(marks,'official-marks',marksSig);return;

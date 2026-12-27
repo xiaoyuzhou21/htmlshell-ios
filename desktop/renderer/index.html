@@ -7,6 +7,21 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
+<!-- 液态玻璃折射：SVG 位移贴图作用于 backdrop（Chromium/Electron
+     支持 backdrop-filter:url()）。边缘位移模拟玻璃折光；不支持的
+     平台自动退回 blur+saturate，不影响布局与交互。 -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <filter id="sd-refract" x="-5%" y="-5%" width="110%" height="110%">
+    <feTurbulence type="fractalNoise" baseFrequency="0.012 0.02" numOctaves="2" seed="7" result="noise"/>
+    <feGaussianBlur in="noise" stdDeviation="6" result="soft"/>
+    <feDisplacementMap in="SourceGraphic" in2="soft" scale="26" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+  <filter id="sd-refract-soft" x="-5%" y="-5%" width="110%" height="110%">
+    <feTurbulence type="fractalNoise" baseFrequency="0.01 0.016" numOctaves="2" seed="11" result="noise"/>
+    <feGaussianBlur in="noise" stdDeviation="8" result="soft"/>
+    <feDisplacementMap in="SourceGraphic" in2="soft" scale="14" xChannelSelector="R" yChannelSelector="G"/>
+  </filter>
+</svg>
 <div class="bg" aria-hidden="true"><span class="glow glow-blue"></span><span class="glow glow-mint"></span></div>
 
 <div id="app">
@@ -21,14 +36,22 @@
       <button id="btn-settings" class="icon-btn" data-i18n-title="settings" title="设置">⚙</button>
     </header>
 
-    <div class="import-grid">
+    <!-- 首屏任务分层：导入（自己的文件）与精选（现成的）是两个
+         主入口；其余导入方式降为次级组，不与主行动抢注意力。 -->
+    <div class="primary-actions">
       <button id="btn-import-html" class="btn btn-primary" data-i18n="importHtml">导入 HTML</button>
-      <button id="btn-import-zip" class="btn btn-glass" data-i18n="importZip">导入 ZIP 整站</button>
-      <button id="btn-import-folder" class="btn btn-glass" data-i18n="importFolder">导入文件夹</button>
-      <button id="btn-import-backup" class="btn btn-glass" data-i18n="importBackup">恢复完整备份</button>
-      <button id="btn-paste" class="btn btn-glass" data-i18n="pasteCode">粘贴代码</button>
+      <button id="btn-catalog" class="btn btn-glass">⭐ <span data-i18n="catalog">星坞精选</span></button>
     </div>
-    <p class="hint" data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</p>
+    <div class="import-more">
+      <div class="group-label" data-i18n="moreImport">其他导入方式</div>
+      <div class="import-grid">
+        <button id="btn-import-zip" class="btn btn-glass btn-sm" data-i18n="importZip">导入 ZIP 整站</button>
+        <button id="btn-import-folder" class="btn btn-glass btn-sm" data-i18n="importFolder">导入文件夹</button>
+        <button id="btn-paste" class="btn btn-glass btn-sm" data-i18n="pasteCode">粘贴代码</button>
+        <button id="btn-import-backup" class="btn btn-glass btn-sm" data-i18n="importBackup">恢复完整备份</button>
+      </div>
+      <p class="hint" data-i18n="dropHint">把 HTML / ZIP 文件拖到窗口里也能导入</p>
+    </div>
     <div id="recent-strip" class="recent-strip glass-soft" hidden>
       <div class="recent-strip-head">
         <span id="recent-strip-title">最近项目</span>
@@ -42,14 +65,19 @@
     </div>
 
     <div class="section-head">
-      <span data-i18n="profiles">多开配置</span>
+      <span data-i18n="myApps">我的应用</span>
       <span id="profile-count" class="count-pill">0</span>
+      <button id="btn-manage" class="btn btn-glass btn-sm manage-toggle" type="button"
+        aria-expanded="false" aria-controls="manage-panel" data-i18n="manage">管理</button>
     </div>
     <div class="library-tools">
       <div class="search-row">
         <input id="profile-search" class="input" type="search" autocomplete="off" spellcheck="false">
         <button id="btn-palette" class="btn btn-glass btn-sm" type="button"><span id="btn-palette-label">命令</span> <kbd id="btn-palette-kbd">Ctrl+K</kbd></button>
       </div>
+      <!-- 排序/筛选/批量是创作者管理工具：默认折叠，点「管理」
+           展开并记住选择；普通用户首屏只见搜索与列表。 -->
+      <div id="manage-panel" hidden>
       <div class="library-row">
         <select id="profile-sort" class="select">
           <option value="recent" data-i18n="sortRecent">最近更新</option>
@@ -68,6 +96,7 @@
         <button id="btn-select-visible" class="btn btn-glass btn-sm" data-i18n="selectAllVisible">全选可见</button>
         <button id="btn-clear-selection" class="btn btn-glass btn-sm" data-i18n="clearSelection">清空选择</button>
       </div>
+      </div>
     </div>
     <div id="batch-bar" class="batch-bar glass-soft" hidden>
       <span id="batch-count"></span>
@@ -85,18 +114,18 @@
       <p data-i18n="emptyShort">导入后会停靠在这里。</p>
     </div>
 
-    <button id="btn-catalog" class="btn btn-glass lan-entry">⭐ <span data-i18n="catalog">星坞精选</span></button>
-    <nav class="repo-links" aria-label="官方仓库与安装" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px">
-      <button class="btn btn-glass btn-sm" data-github="repo" data-i18n="githubRepo">主仓库 GitHub</button>
-      <button class="btn btn-glass btn-sm" data-github="games" data-i18n="gamesRepo">精选仓库</button>
-      <button class="btn btn-glass btn-sm" data-github="install" data-i18n="installPage">安装页</button>
-      <button class="btn btn-glass btn-sm" data-github="mirror" data-i18n="mirrorLink">国内镜像</button>
-    </nav>
-    <button id="btn-devpush" class="btn btn-glass lan-entry"><span data-i18n="sendToPhone">发送到手机</span></button>
-    <button id="btn-lan" class="btn btn-glass lan-entry">
-      <span class="lan-dot" id="lan-dot"></span><span data-i18n="lan">局域网联机</span>
-      <span id="lan-entry-state" class="lan-entry-state"></span>
-    </button>
+    <!-- 连接区沉底成对：发送到手机 / 局域网联机。仓库与安装
+         链接在设置里，不占首屏。 -->
+    <div class="connect-zone">
+      <div class="group-label" data-i18n="connect">连接</div>
+      <div class="connect-grid">
+        <button id="btn-devpush" class="btn btn-glass lan-entry"><span data-i18n="sendToPhone">发送到手机</span></button>
+        <button id="btn-lan" class="btn btn-glass lan-entry">
+          <span class="lan-dot" id="lan-dot"></span><span data-i18n="lan">局域网联机</span>
+          <span id="lan-entry-state" class="lan-entry-state"></span>
+        </button>
+      </div>
+    </div>
   </aside>
 
   <!-- 右侧：工具栏 + 舞台 + 控制台 + 挂起坞 -->
@@ -141,6 +170,10 @@
         <h2 id="stage-empty-title"></h2>
         <p id="stage-empty-body"></p>
         <button id="btn-stage-empty" class="btn btn-primary"></button>
+        <div class="stage-empty-alt">
+          <button id="btn-stage-catalog" class="btn btn-glass btn-sm" data-i18n="browsePicks">逛逛精选</button>
+          <button id="btn-stage-paste" class="btn btn-glass btn-sm" data-i18n="pasteInstead">粘贴代码导入</button>
+        </div>
       </div>
     </section>
 

@@ -44,7 +44,7 @@ jsDelivr 免费镜像 GitHub 仓库文件，内容与仓库同步一致：
 `text/plain`（纯文本）返回并带 `nosniff`，浏览器不会渲染成网页
 （2026-12-26 实测响应头确认），所以**它们只能镜像源文件/目录/包，
 不能当安装页/分享页的镜像站**。本站没有镜像站地址，谨防第三方仿冒站；
-真正的备选托管（Cloudflare Pages）见下方待办，需作者账号开通。
+备选托管方式见下文说明。
 
 页面体积也做了瘦身：安装/分享/邀请页图标由 1024px 原图（约 717KB）
 换成 224px 轻量图（约 10KB），安装页截图换 JPG 并懒加载，
@@ -68,9 +68,9 @@ GitHub Pages 在国内同样可能不稳定。页面内容都在仓库 `docs/` �
 可用 jsDelivr 看静态文件，或等网络恢复；关键链接（源地址、镜像地址）
 本文与 README 里都有，不依赖页面打开。
 
-## 备选方案：Cloudflare Pages（待办，需作者账号）
+## 备选托管：Cloudflare Pages（可选）
 
-零成本备选托管，**需作者本人注册 Cloudflare 账号后开通，尚未落地**：
+如需为安装页准备备选入口，可用 Cloudflare Pages 零成本托管（需维护者账号开通）：
 
 1. 注册 Cloudflare 账号 → Workers & Pages → Create → Pages →
    Connect to Git，选 `xiaoyuzhou21/htmlshell-ios`。
@@ -92,7 +92,7 @@ packages and repo static files (see table above); content is identical,
 speed in mainland China is not measured or guaranteed. Release assets
 (especially the ~80–100MB desktop DMG/EXE) are not mirrored — retry on a
 better network and verify SHA256. Cloudflare Pages is a documented fallback
-pending the author's account setup.
+as an optional fallback.
 
 ## 版本检查与内容下载兜底链（v3.9.4 起）
 
@@ -138,7 +138,6 @@ pending the author's account setup.
 | JSDMirror | `https://cdn.jsdmirror.com/gh/<仓库>@main/<路径>` |
 | jsDelivr Gcore 节点 | `https://gcore.jsdelivr.net/gh/<仓库>@main/<路径>` |
 | Statically | `https://cdn.statically.io/gh/<仓库>/main/<路径>` |
-| GitHack | `https://rawcdn.githack.com/<仓库>/main/<路径>` |
 | GitHub 源站 | `https://raw.githubusercontent.com/<仓库>/main/<路径>` |
 
 `<仓库>` 为 `xiaoyuzhou21/htmlshell-ios`（version.json / apps.json）或
@@ -166,25 +165,10 @@ python3 tools/mirror-fetch.py purge            # 发版 push 后刷新 jsDelivr 
   `7f3b2b4647ba37c0…`、IPA `645d41c5332b2df7…`、
   APK `e6922e1440d5951d…`。
 
-### 仍待作者拍板（需注册国内/第三方平台，未擅自开通）
+### 其他托管方式说明
 
-- **Gitee 镜像仓**：国内直连通常最稳，可镜像仓库文件甚至放安装包；
-  需作者注册 Gitee 账号并授权导入/同步，且大文件与流量有平台限额。
-- **Cloudflare Pages 备选托管**：见上文待办，需作者注册账号。
-- **国内对象存储 + CDN（阿里云 OSS / 腾讯云 COS 等）**：可真正镜像
-  桌面大包，但涉及实名、付费与（绑定自有域名时）备案，属长期投入，
-  前期不做。
-- 在以上任一落地前，桌面大包国内下载仍靠直连 + 断点续传工具兜底，
-  如实说明、不夸大。
-
-## 最便宜方案对比（2026-12-26 调研）
-
-| 方案 | 成本 | 免备案 | 说明 |
-| --- | --- | --- | --- |
-| 免费多镜像竞速（已配置） | 0 元 | 是 | jsDelivr 三节点 + Statically + JSDMirror 国内节点 + GitHub 源站，App 内自动竞速选最快、7 天优选线路记忆；只镜像仓库文件（目录/包/版本检查），不镜像 Release 大包与网页渲染 |
-| Cloudflare Pages 备选站 | 0 元 | 是 | 需作者注册账号开通（见上待办），可托管安装页/分享页镜像站 |
-| 香港小服务器（野草云/狗云等） | 约 25 元/月起，年付低至约 88 元/年起 | 是 | 自建镜像站/下载站，线路质量参差，需实测；价格以官网为准（2026-12 调研） |
-| 腾讯云/阿里云香港轻量 | 约 38–50 元/月 | 是（需实名） | 正规大厂，跨境质量官方不保障 |
-| 国内服务器 + 备案 | 约 30 元/月起 + 域名年费 | 否，需 ICP 备案 | 速度最好，备案耗时，量大再考虑 |
-
-结论：现阶段零成本多镜像竞速已够用；要自建站，先 25 元/月香港小机试一个月，或等合作方服务器。花钱注册需作者拍板，不擅自购买。
+- Gitee 镜像仓、Cloudflare Pages 备选站、对象存储 + CDN 等方式
+  都可作为补充入口，各有账号、限额与备案等前提；当前公开入口
+  以本文所列镜像与 GitHub 源站为准，未在本文列出的地址请勿轻信。
+- 桌面大包（DMG/EXE）不经上述镜像分发，下载后请核对 Release
+  中的 SHA256。

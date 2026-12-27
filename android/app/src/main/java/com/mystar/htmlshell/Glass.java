@@ -39,7 +39,13 @@ import android.graphics.drawable.StateListDrawable;
  *    into the straight edges like iOS continuous corners;
  *  - pressed state: brighter fill, stronger gloss and rim (glass under
  *    pressure catching more light), combined in MainActivity with a
- *    0.96 scale so taps feel like pressing into the material.
+ *    0.96 scale so taps feel like pressing into the material;
+ *  - chromatic fringe: a cool (mint) inner rim toward the light and
+ *    a warm (cream) one opposite, the colour split thick glass
+ *    edges show (dispersion cue), plus a narrow specular band
+ *    inside the broad sheen for a sharper mirror reflection.
+ *    Android has no system refraction material; the dock's real
+ *    RenderEffect backdrop blur (API 31+) is the closest base.
  *
  * Contrast rule: glass is only ever a surface. Text colours are chosen
  * by the caller against the *darkest/lightest* expected composite. The
@@ -333,6 +339,8 @@ final class Glass {
         private float glossShaderShift = Float.NaN;
         private LinearGradient innerShadowShader;
         private LinearGradient innerHighlightShader;
+        private LinearGradient fringeShader;
+        private Path cachedFringePath;
 
         GlassDrawable(Spec spec) {
             this.spec = spec;
@@ -378,6 +386,30 @@ final class Glass {
                 cachedInnerPath = null;
                 innerShadowShader = null;
                 innerHighlightShader = null;
+            }
+            // Chromatic fringe just inside the rim: mint toward
+            // the light (top-left), cream opposite (bottom-right).
+            float fringeInset = spec.strokePx * 1.1f;
+            RectF fr = new RectF(cachedRect.left + fringeInset,
+                    cachedRect.top + fringeInset,
+                    cachedRect.right - fringeInset,
+                    cachedRect.bottom - fringeInset);
+            if (fr.width() > 0 && fr.height() > 0
+                    && spec.glossAlpha > 0) {
+                cachedFringePath = squirclePath(fr,
+                        Math.max(0, spec.radiusPx - fringeInset));
+                float[] fe2 = gradientEnds(fr, 140f);
+                fringeShader = new LinearGradient(fe2[0], fe2[1],
+                        fe2[2], fe2[3],
+                        new int[]{Color.argb(90, 170, 240, 255),
+                                Color.argb(0, 170, 240, 255),
+                                Color.argb(0, 255, 220, 170),
+                                Color.argb(80, 255, 220, 170)},
+                        new float[]{0f, 0.35f, 0.65f, 1f},
+                        Shader.TileMode.CLAMP);
+            } else {
+                cachedFringePath = null;
+                fringeShader = null;
             }
         }
 
@@ -466,6 +498,12 @@ final class Glass {
             paint.setStrokeWidth(spec.strokePx);
             paint.setShader(rimShader);
             canvas.drawPath(path, paint);
+            // 5) Chromatic fringe inside the rim (dispersion cue).
+            if (cachedFringePath != null && fringeShader != null) {
+                paint.setStrokeWidth(spec.strokePx * 0.9f);
+                paint.setShader(fringeShader);
+                canvas.drawPath(cachedFringePath, paint);
+            }
             paint.setShader(null);
         }
 

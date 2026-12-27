@@ -264,7 +264,8 @@ const document = {
   createElement: (tag) => new El(tag),
   getElementById: (id) => docRoot.querySelectorAll('[id]').find((el) => el.id === id) || null,
   querySelectorAll: (sel) => docRoot.querySelectorAll(sel),
-  querySelector: (sel) => docRoot.querySelector(sel)
+  querySelector: (sel) => docRoot.querySelector(sel),
+  addEventListener: () => {}
 };
 const $ = (id) => document.getElementById(id);
 
@@ -296,7 +297,8 @@ const windowObj = {
   StarDockPerfCore: perfCore,
   StarDockWorkspace: workspaceCore,
   stardock: api,
-  addEventListener: () => {}
+  addEventListener: () => {},
+  matchMedia: () => ({ matches: false })
 };
 const sandbox = {
   window: windowObj,
@@ -307,6 +309,7 @@ const sandbox = {
   setInterval: () => 0,
   clearInterval: () => {},
   confirm: () => true,
+  localStorage: { _m: {}, getItem(k) { return this._m[k] ?? null; }, setItem(k, v) { this._m[k] = String(v); } },
   requestAnimationFrame: (cb) => { rafQueue.push(cb); return rafQueue.length; }
 };
 vm.createContext(sandbox);

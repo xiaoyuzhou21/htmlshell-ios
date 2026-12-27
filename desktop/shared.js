@@ -11,7 +11,7 @@
   var STRINGS = {
     zh: {
       appName: '星坞', appNameEn: 'STARDOCK',
-      myDock: '我的星坞', profiles: '多开配置', importHtml: '导入 HTML', importZip: '导入 ZIP 整站',
+      myDock: '我的星坞', profiles: '多开配置', myApps: '我的应用', moreImport: '其他导入方式', manage: '管理', connect: '连接', browsePicks: '逛逛精选', pasteInstead: '粘贴代码导入', importHtml: '导入 HTML', importZip: '导入 ZIP 整站',
       importFolder: '导入文件夹', importBackup: '恢复完整备份', pasteCode: '粘贴代码', dropHint: '把 HTML / ZIP 文件拖到窗口里也能导入',
       emptyTitle: '星坞还空着', emptyBody: '导入一个 HTML 文件或 ZIP 整站，它就会停靠在这里，随时打开。',
       emptyShort: '导入后会停靠在这里。', openRecent: '打开最近的配置',
@@ -68,7 +68,7 @@
     },
     en: {
       appName: 'StarDock', appNameEn: 'STARDOCK',
-      myDock: 'My StarDock', profiles: 'Profiles', importHtml: 'Import HTML', importZip: 'Import ZIP site',
+      myDock: 'My StarDock', profiles: 'Profiles', myApps: 'My apps', moreImport: 'More ways to import', manage: 'Manage', connect: 'Connect', browsePicks: 'Browse Picks', pasteInstead: 'Paste code instead', importHtml: 'Import HTML', importZip: 'Import ZIP site',
       importFolder: 'Import folder', importBackup: 'Restore full backup', pasteCode: 'Paste code', dropHint: 'You can also drag HTML / ZIP files into the window',
       emptyTitle: 'Your dock is empty', emptyBody: 'Import an HTML file or a ZIP site and it will dock here, ready to open anytime.',
       emptyShort: 'Imported sites dock here.', openRecent: 'Open most recent profile',
