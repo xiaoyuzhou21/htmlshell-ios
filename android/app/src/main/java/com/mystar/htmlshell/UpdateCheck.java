@@ -274,7 +274,7 @@ final class UpdateCheck {
     /**
      * Parse "1.5.1" / "v1.5" into numeric components, or null
      * when the string is not a version at all. Strict: the whole
-     * string must be dotted digits (2-4 components); any suffix
+     * string must be dotted digits (2-3 components); any suffix
      * ("1.5.1beta", "1.5.1-debug") rejects it so garbage never
      * truncates into a comparable version. Asset-name extraction
      * bounds its capture before calling this.
@@ -284,8 +284,8 @@ final class UpdateCheck {
         String s = version.trim();
         if (s.startsWith("v") || s.startsWith("V")) s = s.substring(1);
         if (s.isEmpty()) return null;
-        String[] parts = s.split("\\.");
-        if (parts.length == 0 || parts.length > 4) return null;
+        String[] parts = s.split("\\.", -1);
+        if (parts.length < 2 || parts.length > 3) return null;
         int[] out = new int[parts.length];
         for (int i = 0; i < parts.length; i++) {
             String p = parts[i].trim();
