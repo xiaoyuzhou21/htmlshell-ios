@@ -16,19 +16,19 @@
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-example-mobile.png",
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-desktop-home.png"
       ],
-      "size": 1054172,
+      "size": 1059171,
       "subtitle": "在 iPhone 上运行本地 HTML 的源码开放空壳 App（source-available，非商业许可：自用免费，商用需授权）",
       "tintColor": "0B2A4A",
       "version": "3.25.1",
-      "versionDate": "2026-12-27T18:59:28Z",
-      "versionDescription": "可靠性修复：精选已导入状态只认包标识并显示真实已装版本；更新竞速未全落定时不再假报已最新；ZIP、权限、深链与目录竞速安全收紧。",
+      "versionDate": "2026-12-27T19:26:17Z",
+      "versionDescription": "精选已导入状态（三端）：对账只认 catalogId/appId/manifestId 等包标识，不再按配置名猜测；已导入显示真实已装版本，确认前保持待确认，桌面定时对账不再误删待确认状态。",
       "versions": [
         {
           "version": "3.25.1",
-          "date": "2026-12-27T18:59:28Z",
-          "localizedDescription": "可靠性修复：精选已导入状态只认包标识并显示真实已装版本；更新竞速未全落定时不再假报已最新；ZIP、权限、深链与目录竞速安全收紧。",
+          "date": "2026-12-27T19:26:17Z",
+          "localizedDescription": "精选已导入状态（三端）：对账只认 catalogId/appId/manifestId 等包标识，不再按配置名猜测；已导入显示真实已装版本，确认前保持待确认，桌面定时对账不再误删待确认状态。",
           "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.25.1/StarDock-3.25.1-unsigned.ipa",
-          "size": 1054172,
+          "size": 1059171,
           "minOSVersion": "15.0"
         },
         {
