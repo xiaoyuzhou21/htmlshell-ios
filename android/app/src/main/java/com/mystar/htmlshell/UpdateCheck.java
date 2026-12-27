@@ -72,9 +72,9 @@ final class UpdateCheck {
     static final String[] UPDATE_SOURCE_URLS = {
             VERSION_JSON_JSDELIVR_URL,
             VERSION_JSON_FASTLY_URL,
+            VERSION_JSON_JSDMIRROR_URL,
             VERSION_JSON_GCORE_URL,
             VERSION_JSON_STATICALLY_URL,
-            VERSION_JSON_JSDMIRROR_URL,
             VERSION_JSON_RAW_URL,
             LATEST_RELEASE_API_URL,
     };
@@ -171,9 +171,9 @@ final class UpdateCheck {
                 return new String[]{
                     "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
+                    "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/" + path,
-                    "https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/" + path,
                     "https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/" + path,
                 };
             }

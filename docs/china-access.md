@@ -120,7 +120,7 @@ pending the author's account setup.
    再拉即为最新哈希）。
 2. **GitHub raw 直连不稳定**：同日实测 raw 拉 version.json 出现过
    13.66s（其余镜像 0.5–1.7s）；Statically 慢且偶有超时（8.9–21.4s），
-   只作靠后兜底；gcore 节点偶发断连。单一源都不可靠，必须竞速/切换。
+   只作靠后兜底；gcore 节点偶发断连（2026-12-27 复测三文件均断连、Statically 10.7–21.8s，JSDMirror 1.7–2.2s 且内容最新），故客户端竞速顺序把 JSDMirror 提前、gcore/Statically 降为靠后兜底（仍参与竞速）。单一源都不可靠，必须竞速/切换。
 3. **Release 大包无镜像**：桌面 DMG 约 102MB、EXE 约 82MB，jsDelivr
    不镜像 Release 资产、单文件上限也装不下。修法：断点续传下载工具
    （下），中断保留 `.part`、重跑同命令续传，下完自动核 SHA256。
@@ -135,10 +135,10 @@ pending the author's account setup.
 | --- | --- |
 | jsDelivr 主节点 | `https://cdn.jsdelivr.net/gh/<仓库>@main/<路径>` |
 | jsDelivr Fastly 节点 | `https://fastly.jsdelivr.net/gh/<仓库>@main/<路径>` |
+| JSDMirror | `https://cdn.jsdmirror.com/gh/<仓库>@main/<路径>` |
 | jsDelivr Gcore 节点 | `https://gcore.jsdelivr.net/gh/<仓库>@main/<路径>` |
 | Statically | `https://cdn.statically.io/gh/<仓库>/main/<路径>` |
 | GitHack | `https://rawcdn.githack.com/<仓库>/main/<路径>` |
-| JSDMirror | `https://cdn.jsdmirror.com/gh/<仓库>@main/<路径>` |
 | GitHub 源站 | `https://raw.githubusercontent.com/<仓库>/main/<路径>` |
 
 `<仓库>` 为 `xiaoyuzhou21/htmlshell-ios`（version.json / apps.json）或

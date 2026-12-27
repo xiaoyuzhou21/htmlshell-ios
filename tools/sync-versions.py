@@ -58,10 +58,10 @@ sub("ios/README.md", [(r"(# 星坞 StarDock v)[\d.]+( — (?:源码|Source))", r
 def _mirrors(repo, path):
     return [f"https://cdn.jsdelivr.net/gh/{repo}@main/{path}",
             f"https://fastly.jsdelivr.net/gh/{repo}@main/{path}",
+            f"https://cdn.jsdmirror.com/gh/{repo}@main/{path}",
             f"https://gcore.jsdelivr.net/gh/{repo}@main/{path}",
             f"https://cdn.statically.io/gh/{repo}/main/{path}",
             f"https://rawcdn.githack.com/{repo}/main/{path}",
-            f"https://cdn.jsdmirror.com/gh/{repo}@main/{path}",
             f"https://raw.githubusercontent.com/{repo}/main/{path}"]
 pathlib.Path("version.json").write_text(json.dumps({
     "tag": tag, "ios": ios, "android": android, "desktop": desktop,

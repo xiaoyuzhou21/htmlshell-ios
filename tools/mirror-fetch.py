@@ -30,10 +30,10 @@ UA = {"User-Agent": "StarDock-mirror-fetch/1.0 (+https://github.com/" + REPO + "
 MIRROR_TEMPLATES = [
     ("jsdelivr",   "https://cdn.jsdelivr.net/gh/{repo}@main/{path}"),
     ("jsdelivr-fastly", "https://fastly.jsdelivr.net/gh/{repo}@main/{path}"),
+    ("jsdmirror",  "https://cdn.jsdmirror.com/gh/{repo}@main/{path}"),
     ("jsdelivr-gcore",  "https://gcore.jsdelivr.net/gh/{repo}@main/{path}"),
     ("statically", "https://cdn.statically.io/gh/{repo}/main/{path}"),
     ("githack",    "https://rawcdn.githack.com/{repo}/main/{path}"),
-    ("jsdmirror",  "https://cdn.jsdmirror.com/gh/{repo}@main/{path}"),
     ("github-raw", "https://raw.githubusercontent.com/{repo}/main/{path}"),
 ]
 

@@ -56,9 +56,9 @@ dialog::backdrop{background:rgba(4,16,32,.6);backdrop-filter:blur(6px)}
 const GAMES_MIRRORS=[
  ['jsdelivr','国内镜像','https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/'],
  ['jsdelivr-fastly','国内镜像·备1','https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/'],
- ['jsdelivr-gcore','国内镜像·备2','https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/'],
- ['statically','国内镜像·备3','https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/'],
- ['jsdmirror','国内镜像·备4','https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/'],
+ ['jsdmirror','国内镜像·备2','https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/'],
+ ['jsdelivr-gcore','国内镜像·备3','https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/'],
+ ['statically','国内镜像·备4','https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/'],
  ['raw','GitHub 源站','https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/']];
 const mirrorBase=id=>GAMES_MIRRORS.find(x=>x[0]===id)[2];
 const MIRROR=mirrorBase('jsdelivr')+'catalog.json';
@@ -627,11 +627,17 @@ function render(){
   if(filter==='flagship'&&!a.flagship)return false;
   if(filter==='lan'&&!(a.lan&&a.lan.supported))return false;
   if(filter==='solo'&&a.lan&&a.lan.supported)return false;
-  return !q||(a.name+' '+a.author+' '+a.description+' '+a._sourceName).toLowerCase().includes(q);
+  const hay=(a.name+' '+a.author+' '+a.description+' '+(a.slug||'')+' '+a._sourceName
+   +' '+(a.lan&&a.lan.supported?'局域网联机 lan':'单机 solo')
+   +' '+(a._official&&a.flagship?'旗舰 flagship':'')).toLowerCase();
+  return !q||q.split(/\s+/).every(w=>hay.includes(w));
  }).sort((x,y)=>{
   const fx=x._official&&x.flagship&&Number.isSafeInteger(x.flagship.rank)?x.flagship.rank:99,
         fy=y._official&&y.flagship&&Number.isSafeInteger(y.flagship.rank)?y.flagship.rank:99;
-  return fx-fy;
+  if(fx!==fy)return fx-fy;
+  const gx=x._official&&x.featured?0:1,gy=y._official&&y.featured?0:1;
+  if(gx!==gy)return gx-gy;
+  return String(x.name).localeCompare(String(y.name),'zh-Hans-CN');
  });
  $('state').style.display=rows.length?'none':'block';
  if(!rows.length)$('state').textContent=EN?'No matches':(apps.length?'没有匹配的精选内容'

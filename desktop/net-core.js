@@ -8,14 +8,16 @@
  * 校验——本模块不放行任何内容，只决定从哪条线路拿。 */
 const GAMES_REPO = 'xiaoyuzhou21/stardock-games';
 const APP_REPO = 'xiaoyuzhou21/htmlshell-ios';
-/* jsDelivr 三个官方 CDN 节点 + Statically + GitHub 源站。
+/* jsDelivr 节点 + JSDMirror + Statically + GitHub 源站。
+ * 顺序按实测健康度：gcore 节点偶发断连、Statically 响应慢，
+ * 降为靠后兜底（仍参与竞速，不删除）；JSDMirror 提前。
  * 国内直连 raw/api 常慢或不通，CDN 节点互为备份。 */
 const MIRROR_HOSTS = [
   { id: 'jsdelivr', label: '国内镜像', gh: (repo, path) => 'https://cdn.jsdelivr.net/gh/' + repo + '@main/' + path },
   { id: 'jsdelivr-fastly', label: '国内镜像·备1', gh: (repo, path) => 'https://fastly.jsdelivr.net/gh/' + repo + '@main/' + path },
-  { id: 'jsdelivr-gcore', label: '国内镜像·备2', gh: (repo, path) => 'https://gcore.jsdelivr.net/gh/' + repo + '@main/' + path },
-  { id: 'statically', label: '国内镜像·备3', gh: (repo, path) => 'https://cdn.statically.io/gh/' + repo + '/main/' + path },
-  { id: 'jsdmirror', label: '国内镜像·备4', gh: (repo, path) => 'https://cdn.jsdmirror.com/gh/' + repo + '@main/' + path },
+  { id: 'jsdmirror', label: '国内镜像·备2', gh: (repo, path) => 'https://cdn.jsdmirror.com/gh/' + repo + '@main/' + path },
+  { id: 'jsdelivr-gcore', label: '国内镜像·备3', gh: (repo, path) => 'https://gcore.jsdelivr.net/gh/' + repo + '@main/' + path },
+  { id: 'statically', label: '国内镜像·备4', gh: (repo, path) => 'https://cdn.statically.io/gh/' + repo + '/main/' + path },
   { id: 'raw', label: 'GitHub 源站', gh: (repo, path) => 'https://raw.githubusercontent.com/' + repo + '/main/' + path }
 ];
 const PREF_TTL_MS = 7 * 24 * 3600 * 1000;

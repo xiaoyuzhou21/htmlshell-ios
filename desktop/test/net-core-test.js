@@ -18,11 +18,11 @@ const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
       'https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/packages/a.stardock');
     assert.strictEqual(c.length, 6);
     assert.ok(c[0].startsWith('https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/packages/'));
-    assert.ok(c[4].startsWith('https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/packages/'));
+    assert.ok(c[2].startsWith('https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/packages/'));
     assert.ok(c[5].startsWith('https://raw.githubusercontent.com/'));
     // 任一镜像形态展开结果一致（含 cdn.jsdmirror.com 形态）；第三方地址不造镜像
     assert.deepStrictEqual(net.mirrorCandidates(c[1]), c);
-    assert.deepStrictEqual(net.mirrorCandidates(c[4]), c);
+    assert.deepStrictEqual(net.mirrorCandidates(c[2]), c);
     assert.deepStrictEqual(net.mirrorCandidates(
       'https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/packages/a.stardock'), c);
     assert.deepStrictEqual(net.mirrorCandidates('https://example.com/a.stardock'),
@@ -98,7 +98,7 @@ const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
     for (const marker of ['raceWithRetry', 'sd-net-pref', 'renderFromCache',
       'sd-pkg-cache', 'pkgCacheGet', '首次启动已自动选择较快线路',
       '暂时连不上精选目录（已自动尝试多条镜像线路）',
-      'fastly.jsdelivr.net', 'gcore.jsdelivr.net', 'cdn.statically.io']) {
+      'fastly.jsdelivr.net', 'gcore.jsdelivr.net', 'cdn.statically.io', '旗舰 flagship']) {
       assert.ok(htmls.every((h) => h.includes(marker)), marker);
     }
   });

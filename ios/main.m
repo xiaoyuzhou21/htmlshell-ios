@@ -3632,9 +3632,9 @@ static NSArray<NSURL *> *HSMirrorCandidateURLs(NSURL *url) {
             for (NSString *base in @[
                     @"https://cdn.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
                     @"https://fastly.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
+                    @"https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/",
                     @"https://gcore.jsdelivr.net/gh/xiaoyuzhou21/stardock-games@main/",
                     @"https://cdn.statically.io/gh/xiaoyuzhou21/stardock-games/main/",
-                    @"https://cdn.jsdmirror.com/gh/xiaoyuzhou21/stardock-games@main/",
                     @"https://raw.githubusercontent.com/xiaoyuzhou21/stardock-games/main/"]) {
                 NSURL *cand = [NSURL URLWithString:
                     [base stringByAppendingString:path]];
@@ -3680,12 +3680,12 @@ static NSArray<NSDictionary *> *HSUpdateCheckSources(void) {
           @"url": kHSVersionJSONJSDelivrURL, @"kind": @"version"},
         @{@"name": @"jsdelivr-fastly",
           @"url": kHSVersionJSONFastlyURL, @"kind": @"version"},
+        @{@"name": @"jsdmirror",
+          @"url": kHSVersionJSONJSDMirrorURL, @"kind": @"version"},
         @{@"name": @"jsdelivr-gcore",
           @"url": kHSVersionJSONGcoreURL, @"kind": @"version"},
         @{@"name": @"statically",
           @"url": kHSVersionJSONStaticallyURL, @"kind": @"version"},
-        @{@"name": @"jsdmirror",
-          @"url": kHSVersionJSONJSDMirrorURL, @"kind": @"version"},
         @{@"name": @"raw",
           @"url": kHSVersionJSONRawURL, @"kind": @"version"},
         @{@"name": @"github-api",

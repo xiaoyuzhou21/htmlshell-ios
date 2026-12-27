@@ -71,7 +71,7 @@ const MANIFEST = {
   const FAST = { staggerMs: 5, graceMs: 30, rounds: 1, sleep: () => Promise.resolve(), rand: () => 0 };
   await ok('七源顺序为镜像优先、GitHub API 殿后，地址精确', () => {
     assert.deepStrictEqual(updates.UPDATE_SOURCES.map((x) => x.id),
-      ['jsdelivr', 'jsdelivr-fastly', 'jsdelivr-gcore', 'statically', 'jsdmirror', 'raw', 'github-api']);
+      ['jsdelivr', 'jsdelivr-fastly', 'jsdmirror', 'jsdelivr-gcore', 'statically', 'raw', 'github-api']);
     assert.strictEqual(updates.UPDATE_SOURCES[0].url,
       'https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json');
     assert.strictEqual(updates.UPDATE_SOURCES[6].url,
