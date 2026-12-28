@@ -68,6 +68,10 @@
     <string name="external_link_prompt">在其他 App 打开这个链接？\n%1$s</string>
     <string name="open">打开</string>
     <string name="page_error">页面加载失败（%1$s）。请检查导入文件后重新导入。</string>
+    <string name="resource_error_external">%1$s %2$s 加载失败（外链需联网，离线或网络不通时页面会缺样式）</string>
+    <string name="resource_error_local">%1$s %2$s 加载失败（包内可能缺这个文件）</string>
+    <string name="resource_kind_stylesheet">样式表</string>
+    <string name="resource_kind_script">脚本</string>
     <string name="incoming_import_prompt">把分享进来的文件导入到配置「%1$s」？</string>
     <string name="import_action">导入</string>
     <string name="guide_open_site">打开当前站点</string>
@@ -579,4 +583,5 @@
     <string name="link_mirror_repo">国内镜像</string>
     <string name="link_mirror_repo_short">国内镜像</string>
     <string name="link_mirror_repo_desc">打不开 GitHub 时经国内镜像看仓库说明</string>
+    <string name="network_resource_blocked">外链资源被网络权限拦截（%1$s 未在允许名单），页面可能缺样式</string>
 </resources>

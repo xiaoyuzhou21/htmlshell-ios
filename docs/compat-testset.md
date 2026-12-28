@@ -6,8 +6,8 @@
 > 标 🔍 的格子在收到回传报告前一律按未验证处理。回传一份报告，
 > 就能把对应格子从 🔍 升级为实测。
 
-配套自测页：[`examples/compat-lab/`](../examples/compat-lab/)（123 项：
-核心 59 / 可选 53 / 手工 11，12 类目）。本集在 97 项基线之上
+配套自测页：[`examples/compat-lab/`](../examples/compat-lab/)（141 项：
+核心 71 / 可选 59 / 手工 11，12 类目）。本集在 97 项基线之上
 扩充现代构建产物（import.meta.url / JSON 模块 / @layer / SVG
 asset / source map / modulepreload）、存储进阶（IndexedDB 索引 /
 大值 / BroadcastChannel / Blob URL）、媒体进阶（离线音频渲染 /
@@ -64,7 +64,7 @@ Chromium 无头 CDP 实时驱动，核心全 ✅、可选无 ❌ 才通过，CI 
 - 一项核心 ❌ 即视为该端兼容缺陷，按 §9 格式报 Issue；
   可选 ❌（非 ⚠️ 形态）同样报——降级形态错了也是 bug。
 
-## 4. 类目总览（12 类 / 123 项）
+## 4. 类目总览（12 类 / 141 项）
 
 | 类目 | 项数 | 覆盖 |
 |---|---|---|
@@ -76,7 +76,7 @@ Chromium 无头 CDP 实时驱动，核心全 ✅、可选无 ❌ 才通过，CI 
 | F 网络与文件 | 13 | fetch 相对/绝对/Range/Abort/流式、SPA 回退、上传体、上传、下载、WebSocket、断网、离线本地重取、Cache API 真写读删 |
 | G 媒体 | 11 | 视频/音频/图片格式矩阵、AudioContext 与离线渲染、音频解码、MSE、captureStream、HLS、MediaCapabilities、PiP 守卫 |
 | H 设备能力 | 14 | 定位/相机/麦克风、设备枚举、方向、分享、剪贴板、通知、振动、全屏、常亮、方向锁、Gamepad 守卫 |
-| I 构建产物 | 17 | Vite hashed asset、代码分割、React/Vue/Three 模式夹具、SPA 路由、中文文件名、图片/SVG asset、CSS @import 链与 :has/@layer、import.meta.url、JSON 模块、modulepreload、source map |
+| I 构建产物 | 35 | Vite hashed asset、代码分割、React/Vue/Three 模式夹具、SPA 路由、中文文件名、图片/SVG asset、CSS @import 链与 :has/@layer、import.meta.url、JSON 模块、modulepreload、source map |
 | J 规模与低内存 | 6 | 5MB Blob、1000 DOM、并发 fetch+大 JSON、内存档位报告、低内存探针、大包分档 |
 | K 生命周期与恢复 | 7 | visibility/pagehide、后台、在线状态、杀进程恢复、重载恢复、bfcache/pageshow、冻结/丢弃状态守卫 |
 | L 宿主与安全上下文 | 9 | isSecureContext、subtle、随机数、StarDock API、安全区、SW 守卫、origin 报告、子帧错误隔离、输入形态报告 |
@@ -190,6 +190,24 @@ PWA 列指「compat-lab 整站/单文件塞进 PWA 轻量版」的预期（见 �
 | `BLD-15` | SVG asset fetch+解析 | 核心 | fetch SVG asset 并 DOMParser 解析出图形节点 | ✅🔍 | ✅🔍 | ✅ | ❌ |
 | `BLD-16` | modulepreload 预加载 | 可选 | link rel=modulepreload 加载懒模块成功；无则降级动态 import | ⚠️🔍 | ✅🔍 | ✅ | ❌ |
 | `BLD-17` | source map 文件可达 | 核心 | assets/*.js.map 可 fetch 且为合法 v3 source map JSON | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `CSS-01` | 根绝对路径样式表 | 核心 | /assets/*.css 根绝对引用加载且生效 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `CSS-02` | 查询串样式表 | 核心 | style.css?v=123 带版本查询串加载且生效 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `CSS-03` | 大小写不敏感样式表 | 可选 | 引用大小写与文件名不一致时仍能加载 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `CSS-04` | 相对上级路径样式表 | 核心 | 子目录页 ../assets/*.css 加载且生效 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `CSS-05` | 中文空格文件名样式表 | 核心 | percent-encoding 的中文+空格 CSS 文件名加载且生效 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `CSS-06` | 外链样式表失败可见 | 核心 | 外链 CSS 加载失败触发 error 事件（宿主据此提示） | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `CSS-07` | 现代 CSS 特性报告 | 可选 | dvh/backdrop-filter/color-mix/nesting/container queries 支持度如实报告 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `CSS-08` | 缺失样式表 404 | 核心 | 不存在的 .css 返回 404 而非 SPA 回退 HTML | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `JS-01` | ES module .mjs 加载 | 核心 | module script 加载 .mjs 并执行（严格 MIME） | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `JS-02` | dynamic import | 核心 | import() 动态加载本地模块 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `JS-03` | top-level await | 可选 | 模块顶层 await；无则降级 async IIFE | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `JS-04` | classic Worker | 核心 | Worker 加载本地脚本并往返消息 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `JS-05` | blob Worker | 可选 | blob: Worker；无则降级主线程 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `JS-06` | eval/Function | 核心 | eval 与 new Function 可执行（壳不注入 CSP） | ✅🔍 | ✅🔍 | ✅ | ✅ |
+| `JS-07` | WASM 流式实例化 | 核心 | instantiateStreaming 本地 .wasm 并调用导出 | ✅🔍 | ✅🔍 | ✅ | ❌ |
+| `JS-08` | importmap 裸说明符 | 可选 | importmap 映射裸说明符；无则降级相对路径 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
+| `JS-09` | 外链脚本失败可见 | 核心 | 外链 script 失败触发 error 事件 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
+| `JS-10` | secure context/API 报告 | 可选 | isSecureContext/clipboard/subtle/share/SW 如实报告 | ⚠️🔍 | ✅🔍 | ✅ | ⚠️ |
 | `PERF-01` | 5MB Blob 生成+读取 | 核心 | 生成 5MB 并读回校验长度 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `PERF-02` | 1000 DOM 节点渲染 | 核心 | 批量建节点并完成一帧布局 | ✅🔍 | ✅🔍 | ✅ | ⚠️ |
 | `PERF-03` | deviceMemory/硬件并发报告 | 可选 | 如实报告设备内存档位与逻辑核数（无则未知） | ⚠️ | ⚠️🔍 | ⚠️ | ⚠️ |
@@ -318,7 +336,7 @@ localStorage 三者同法各验一次（页面自动项已验单配置读写，
 ## 10. 残余缺口（诚实清单）
 
 - **真机矩阵未系统跑**：本规范三端格子为代码预期（🔍），
-  尚无一端有完整 123 项实测报告入库。这是本集当前最大缺口，
+  尚无一端有完整 141 项实测报告入库。这是本集当前最大缺口，
   也是它公开的原因。已实测的只有无头 Chromium 对照组
   （`tools/run-compat-lab.py`，核心 59/59），它证明自测页与
   夹具本身成立，不证明任何一端宿主。
@@ -371,7 +389,7 @@ localStorage 三者同法各验一次（页面自动项已验单配置读写，
 ---
 
 English summary: This is StarDock's public compatibility test set —
-123 cases in 12 categories (59 core / 53 optional / 11 manual), runnable
+141 cases in 12 categories (71 core / 59 optional / 11 manual), runnable
 via `examples/compat-lab/` on iOS, Android, desktop and the PWA lite
 edition. Automatic cases truly execute (worker/WASM/IndexedDB/WebGL
 round-trips), permission-bound cases are manual-only, and core/optional/

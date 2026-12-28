@@ -266,8 +266,8 @@ Skill（`skills/stardock-mobile`、`skills/stardock-desktop`）
 
 ## 5. 兼容测试集（引用）
 
-内容兼容性以公开兼容测试集为准：123 项 / 12 类目
-（核心 59 / 可选 53 / 手工 11），自测页
+内容兼容性以公开兼容测试集为准：141 项 / 12 类目
+（核心 71 / 可选 59 / 手工 11），自测页
 `examples/compat-lab/`，规范与矩阵见
 [compat-testset.md](compat-testset.md)。Skill/MCP 交付的
 应用若用到测试集标 ⚠️/❌ 的能力，须做特性检测降级并在
@@ -307,8 +307,8 @@ package format via official channels only), infer a minimal
 permission set with file:line evidence before packing, require
 zero check errors before delivery, and always leave the phone
 import confirmation to the user. Content compatibility is
-defined by the public test set: 123 cases in 12 categories
-(59 core / 53 optional / 11 manual), see
+defined by the public test set: 141 cases in 12 categories
+(71 core / 59 optional / 11 manual), see
 [compat-testset.md](compat-testset.md). StarDock ships no
 built-in AI; Skills and MCP only hand norms and local tools to
 external AI clients.

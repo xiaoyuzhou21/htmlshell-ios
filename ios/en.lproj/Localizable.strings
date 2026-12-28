@@ -1036,3 +1036,8 @@
 "返回主界面" = "Back to Home";
 "这个页面属于另一个配置" = "This Page Belongs to Another Profile";
 "页面恢复状态指向其他配置，已清除并重新加载" = "Saved page state pointed at another profile; cleared and reloaded";
+"图片" = "Image";
+"%@ %@ 加载失败（外链需联网，离线或网络不通时页面会缺样式）" = "%@ %@ failed to load (external resources need network; offline pages lose styling)";
+"%@ %@ 加载失败（包内可能缺这个文件）" = "%@ %@ failed to load (the file may be missing from the package)";
+"样式表" = "Stylesheet";
+"脚本" = "Script";

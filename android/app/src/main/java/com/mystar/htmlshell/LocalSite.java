@@ -174,46 +174,15 @@ public class LocalSite {
                 return text(403, "Forbidden", "403");
             }
             String path = Uri.decode(request.getUrl().getPath());
+            // Windows-authored pages reference css\style.css;
+            // normalize separators (traversal checks still run
+            // in resolve()).
+            if (path != null) path = path.replace('\\', '/');
             if (path == null || path.equals("/")) path = "/" + (entry == null ? "index.html" : entry);
-            // Directory without trailing slash: 301 so relative
-            // references resolve against the directory, not parent.
-            String lastSeg = path.substring(path.lastIndexOf('/') + 1)
-                    .toLowerCase(Locale.ROOT);
-            if (!path.endsWith("/") && !lastSeg.startsWith("index.")) {
-                File dirCheck = resolve(path);
-                if (dirCheck != null && dirCheck.isFile()
-                        && dirCheck.getParentFile() != null
-                        && dirCheck.getName().toLowerCase(Locale.ROOT)
-                                .startsWith("index.")) {
-                    Map<String, String> h = new HashMap<>();
-                    h.put("Location", path + "/");
-                    h.put("Cross-Origin-Resource-Policy",
-                            "same-origin");
-                    return new WebResourceResponse("text/plain", null,
-                            301, "Moved", h,
-                            new ByteArrayInputStream(new byte[0]));
-                }
-            }
-            File file = resolve(path);
-            if (file == null || !file.isFile()) {
-                // SPA fallback: navigation requests only (Accept
-                // html), never /api/ or asset-like paths.
-                String last = path.substring(path.lastIndexOf('/') + 1);
-                String accept = hdrs.accept;
-                boolean nav = accept != null
-                        && accept.contains("text/html");
-                if (nav && !path.startsWith("/api/")
-                        && !last.matches(".*\\.[a-zA-Z0-9]{1,8}$")
-                        && entry != null) {
-                    file = resolve("/" + entry);
-                }
-            }
-            if (file == null || !file.isFile()) {
-                return text(404, "Not Found", "404 — " + path);
-            }
+            // CORS preflight before file resolution: a preflight
+            // to a missing/extensionless path used to 404, and
+            // Allow-Headers was too narrow for custom headers.
             if ("OPTIONS".equalsIgnoreCase(request.getMethod())) {
-                // Preflight: only the local origin itself may be
-                // reflected; anything else was refused above.
                 String allowOrigin =
                         BridgeGuard.corsAllowOrigin(requestOrigin);
                 if (allowOrigin == null) {
@@ -225,12 +194,126 @@ public class LocalSite {
                 headers.put("Vary", "Origin");
                 headers.put("Access-Control-Allow-Methods",
                         "GET, HEAD, OPTIONS");
-                headers.put("Access-Control-Allow-Headers",
-                        "Content-Type, Range");
+                headers.put("Access-Control-Allow-Headers", "*");
                 headers.put("Content-Length", "0");
                 return new WebResourceResponse("text/plain", null, 204,
                         "No Content", headers,
                         new ByteArrayInputStream(new byte[0]));
+            }
+            // Directory without trailing slash: 301 so relative
+            // references resolve against the directory, not parent.
+            String lastSeg = path.substring(path.lastIndexOf('/') + 1)
+                    .toLowerCase(Locale.ROOT);
+            if (!path.endsWith("/") && !lastSeg.startsWith("index.")) {
+                File dirCheck = resolve(path);
+                if (dirCheck != null && dirCheck.isFile()
+                        && dirCheck.getParentFile() != null
+                        && dirCheck.getName().toLowerCase(Locale.ROOT)
+                                .startsWith("index.")) {
+                    Map<String, String> h = new HashMap<>();
+                    // Encode segments (Chinese dir names) and
+                    // keep the query (?theme=dark) across the
+                    // redirect; a raw decoded Location breaks
+                    // header construction / drops parameters.
+                    StringBuilder loc = new StringBuilder();
+                    for (String seg : path.split("/")) {
+                        if (!seg.isEmpty()) {
+                            loc.append('/').append(Uri.encode(seg));
+                        }
+                    }
+                    loc.append('/');
+                    String query = request.getUrl().getQuery();
+                    if (query != null && !query.isEmpty()) {
+                        loc.append('?').append(query);
+                    }
+                    h.put("Location", loc.toString());
+                    h.put("Cache-Control", "no-cache");
+                    h.put("Cross-Origin-Resource-Policy",
+                            "same-origin");
+                    return new WebResourceResponse("text/plain", null,
+                            301, "Moved", h,
+                            new ByteArrayInputStream(new byte[0]));
+                }
+            }
+            File file = resolve(path);
+            boolean spaFallback = false;
+            if (file == null || !file.isFile()) {
+                // SPA fallback: navigation requests only (Accept
+                // html), never /api/ or asset-like paths.
+                String last = path.substring(path.lastIndexOf('/') + 1);
+                String accept = hdrs.accept;
+                boolean nav = accept != null
+                        && accept.contains("text/html");
+                if (nav && !path.startsWith("/api/")
+                        && !last.matches(".*\\.[a-zA-Z0-9]{1,8}$")
+                        && entry != null) {
+                    file = resolve("/" + entry);
+                    spaFallback = file != null && file.isFile();
+                }
+            }
+            if (file == null || !file.isFile()) {
+                // Entry-directory fallback: entry dist/index.html
+                // + root-absolute /assets/x.css resolves to the
+                // site root and 404s (whole page unstyled).
+                // Retry under the entry folder; real root files
+                // already won above.
+                if (entry != null && entry.contains("/")) {
+                    String entryDir = entry.substring(
+                            0, entry.lastIndexOf('/'));
+                    File retry = resolve("/" + entryDir + path);
+                    if (retry != null && retry.isFile()) file = retry;
+                }
+            }
+            if (file == null || !file.isFile()) {
+                return text(404, "Not Found", "404 — " + path);
+            }
+            if (spaFallback && file.length() <= 2L * 1024 * 1024
+                    && !path.equals("/") && entry != null
+                    && !path.equals("/" + entry)) {
+                // SPA deep route: relative asset refs would
+                // resolve under the deep path and 404. Inject
+                // <base> to the entry directory (align iOS)
+                // when the page has none of its own.
+                try {
+                    String html = new String(
+                            java.nio.file.Files.readAllBytes(
+                                    file.toPath()),
+                            StandardCharsets.UTF_8);
+                    if (!html.toLowerCase(Locale.ROOT)
+                            .contains("<base")) {
+                        int head = html.toLowerCase(Locale.ROOT)
+                                .indexOf("<head");
+                        int close = head >= 0
+                                ? html.indexOf('>', head) : -1;
+                        if (close >= 0) {
+                            String entryDir = entry.contains("/")
+                                    ? "/" + entry.substring(0,
+                                            entry.lastIndexOf('/'))
+                                            + "/"
+                                    : "/";
+                            html = html.substring(0, close + 1)
+                                    + "<base href=\"" + entryDir
+                                    + "\">"
+                                    + html.substring(close + 1);
+                            Map<String, String> h = new HashMap<>();
+                            h.put("Content-Type",
+                                    "text/html; charset=UTF-8");
+                            h.put("Cache-Control", "no-store");
+                            h.put("X-Content-Type-Options",
+                                    "nosniff");
+                            byte[] body = html.getBytes(
+                                    StandardCharsets.UTF_8);
+                            h.put("Content-Length",
+                                    String.valueOf(body.length));
+                            return new WebResourceResponse(
+                                    "text/html", "UTF-8", 200, "OK",
+                                    h, new ByteArrayInputStream(
+                                            body));
+                        }
+                    }
+                } catch (Throwable ignored) {
+                    // fall through to normal serve
+                }
             }
             return fileResponse(file, hdrs);
         } catch (Throwable e) {
@@ -365,7 +448,12 @@ public class LocalSite {
         String mime = mimeOf(file.getName());
         long len = file.length();
         long modified = file.lastModified();
-        String etag = etagOf(len, modified);
+        // Small files: content-hash ETag (see etagOfBytes) and
+        // reuse the bytes for the body-cache path below.
+        byte[] smallBytes = len <= 2L * 1024 * 1024
+                ? readFully(file, (int) len) : null;
+        String etag = smallBytes != null
+                ? etagOfBytes(smallBytes) : etagOf(len, modified);
         Map<String, String> headers = new HashMap<>();
         headers.put("Accept-Ranges", "bytes");
         // Local files only change on re-import, which clears the
@@ -405,8 +493,16 @@ public class LocalSite {
             }
         }
 
+        // Sniff CSS/JS/JSON too: forcing UTF-8 on a GBK
+        // stylesheet garbles Chinese class names / font names /
+        // content strings while ASCII rules keep working --
+        // "部分 CSS 没生效". Transport charset outranks the
+        // stylesheet's own @charset, so it must be right.
         boolean sniffCharset = isHtmlMime(mime)
-                || "text/plain".equals(mime);
+                || "text/plain".equals(mime)
+                || "text/css".equals(mime)
+                || mime.contains("javascript")
+                || mime.contains("json");
         String encoding = mime.startsWith("text/")
                 || mime.contains("javascript") || mime.contains("json")
                 ? "UTF-8" : null;
@@ -419,6 +515,13 @@ public class LocalSite {
         String cacheKey = file.getPath();
         CachedBody cached = len <= bodyCacheMaxFile
                 ? bodyCache.get(cacheKey) : null;
+        if (cached != null && smallBytes != null
+                && !etagOfBytes(cached.bytes).equals(etag)) {
+            // Same size+mtime, different content (re-import):
+            // never serve the stale body.
+            bodyCache.remove(cacheKey);
+            cached = null;
+        }
         if (cached != null && cached.length == len
                 && cached.modified == modified) {
             if (range != null && range.startsWith("bytes=")) {
@@ -443,7 +546,8 @@ public class LocalSite {
         if (len <= bodyCacheMaxFile) {
             // Read once into RAM, cache, and serve the same bytes:
             // the next load of this asset skips the file entirely.
-            byte[] bytes = readFully(file, (int) len);
+            byte[] bytes = smallBytes != null ? smallBytes
+                    : readFully(file, (int) len);
             if (bytes != null) {
                 String enc = sniffCharset && bytes.length > 0
                         ? sniffCharset(bytes,
@@ -556,6 +660,21 @@ public class LocalSite {
                 + Long.toHexString(modifiedMillis) + "\"";
     }
 
+    /** Content-hash validator for small files: size+mtime alone
+     *  collides after re-import (ZIP extraction preserves the
+     *  archive mtime), so a same-length edited stylesheet kept
+     *  the old ETag and WebView served stale CSS on 304.
+     *  FNV-1a is a cache validator, not a security hash. */
+    static String etagOfBytes(byte[] bytes) {
+        long hash = 0xcbf29ce484222325L;
+        for (byte b : bytes) {
+            hash ^= (b & 0xFFL);
+            hash *= 0x100000001b3L;
+        }
+        return "\"" + bytes.length + "-"
+                + String.format(Locale.ROOT, "%016x", hash) + "\"";
+    }
+
     // 1.8.2: SimpleDateFormat construction per request was pure
     // allocation on the page-load path; one per thread instead
     // (format objects are not thread-safe, requests are not
@@ -584,6 +703,10 @@ public class LocalSite {
 
     private static final Pattern META_CHARSET = Pattern.compile(
             "(?i)<meta[^>]+charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9_\\-]+)");
+    // CSS @charset must be the very first rule; anchor it so a
+    // comment/string mentioning charset cannot hijack decoding.
+    private static final Pattern CSS_CHARSET = Pattern.compile(
+            "(?i)^\\s*@charset\\s+[\"']([A-Za-z0-9_\\-]+)[\"']");
 
     /**
      * Charset sniffing aligned with iOS: BOM > meta declaration >
@@ -611,6 +734,11 @@ public class LocalSite {
         Matcher m = META_CHARSET.matcher(ascii);
         if (m.find()) {
             String declared = normalizeCharset(m.group(1));
+            if (declared != null) return declared;
+        }
+        Matcher cm = CSS_CHARSET.matcher(ascii);
+        if (cm.find()) {
+            String declared = normalizeCharset(cm.group(1));
             if (declared != null) return declared;
         }
         return isValidUtf8(head, length) ? "UTF-8" : "GB18030";
@@ -762,8 +890,26 @@ public class LocalSite {
             case "webmanifest": return "application/manifest+json";
             case "md": return "text/markdown";
             case "csv": return "text/csv";
-            case "css": return "text/css";
-            case "js": case "mjs": return "text/javascript";
+            case "css": case "scss": case "sass": case "less":
+            case "styl": return "text/css";
+            case "js": case "mjs": case "cjs": case "jsx":
+            case "tsx": case "mts": case "cts":
+                return "text/javascript";
+            case "shtml": return "text/html";
+            case "eot": return "application/vnd.ms-fontobject";
+            case "svgz": return "image/svg+xml";
+            case "cur": return "image/x-icon";
+            case "jfif": return "image/jpeg";
+            case "yaml": case "yml": return "application/yaml";
+            case "ics": return "text/calendar";
+            case "vcf": return "text/vcard";
+            case "epub": return "application/epub+zip";
+            case "usdz": return "model/vnd.usdz+zip";
+            case "ktx2": return "image/ktx2";
+            case "aif": case "aiff": return "audio/aiff";
+            case "caf": return "audio/x-caf";
+            case "ogv": return "video/ogg";
+            case "oga": return "audio/ogg";
             case "json": case "map": return "application/json";
             case "png": return "image/png";
             case "bmp": return "image/bmp";

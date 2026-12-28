@@ -362,7 +362,7 @@ int main(int argc, char **argv) {
               "rejected archive leaves no extracted files");
     }
 
-    // v3.25.2 audit: pre-planted symlink parent inside the
+    // v3.25.3 audit: pre-planted symlink parent inside the
     // extraction root must be refused (lstat), and the write must
     // not escape to the symlink target.
     {
@@ -389,7 +389,7 @@ int main(int argc, char **argv) {
         check(rc != 0 && access(escaped, F_OK) != 0,
               "pre-planted symlink parent rejected, no escape write");
     }
-    // v3.25.2 audit: single-entry compression-ratio cap
+    // v3.25.3 audit: single-entry compression-ratio cap
     // (>16MiB declared at >100:1) and empty archive rejection.
     {
         entry_spec e = base;

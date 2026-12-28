@@ -1,0 +1,5 @@
+/* Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial 1.0.0
+   CSS path-resolution fixture (CSS-01..CSS-04): the same file is
+   requested via root-absolute path, query string, case-mismatched
+   name and percent-encoded name; every route must apply. */
+.compat-lab-css-paths { color: rgb(126, 226, 168); }

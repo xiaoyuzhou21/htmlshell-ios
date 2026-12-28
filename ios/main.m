@@ -2052,7 +2052,11 @@ static NSString *MIMETypeForPath(NSString *path) {
     dispatch_once(&once, ^{
         map = @{
             @"html": @"text/html", @"htm": @"text/html", @"xhtml": @"application/xhtml+xml",
-            @"css": @"text/css", @"js": @"text/javascript", @"mjs": @"text/javascript",
+            @"css": @"text/css", @"scss": @"text/css", @"sass": @"text/css",
+            @"less": @"text/css", @"styl": @"text/css",
+            @"js": @"text/javascript", @"mjs": @"text/javascript",
+            @"jsx": @"text/javascript", @"tsx": @"text/javascript",
+            @"mts": @"text/javascript", @"cts": @"text/javascript",
             @"json": @"application/json", @"map": @"application/json",
             @"txt": @"text/plain", @"md": @"text/plain", @"csv": @"text/csv",
             @"xml": @"application/xml", @"svg": @"image/svg+xml",
@@ -2068,6 +2072,8 @@ static NSString *MIMETypeForPath(NSString *path) {
             @"flac": @"audio/flac", @"vtt": @"text/vtt", @"srt": @"application/x-subrip",
             @"woff": @"font/woff", @"woff2": @"font/woff2",
             @"ttf": @"font/ttf", @"otf": @"font/otf",
+            @"eot": @"application/vnd.ms-fontobject",
+            @"svgz": @"image/svg+xml",
             @"pdf": @"application/pdf", @"wasm": @"application/wasm",
             @"glb": @"model/gltf-binary", @"gltf": @"model/gltf+json",
             @"zip": @"application/zip", @"gz": @"application/gzip",
@@ -2098,7 +2104,10 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
         ![mime isEqualToString:@"image/svg+xml"]) return nil;
     NSFileHandle *h = [NSFileHandle fileHandleForReadingAtPath:path];
     if (!h) return nil;
-    NSData *head = [h readDataOfLength:4096];
+    NSData *head = [h readDataOfLength:16384];
+    // Whether more bytes follow: the UTF-8 validity check below
+    // must tolerate the head ending mid-character.
+    BOOL truncated = [h readDataOfLength:1].length > 0;
     [h closeFile];
     const unsigned char *b = head.bytes;
     if (head.length >= 3 && b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) return @"utf-8";
@@ -2106,23 +2115,55 @@ static NSString *HSCharsetForFile(NSString *path, NSString *mime) {
                              (b[0] == 0xFE && b[1] == 0xFF))) return @"utf-16";
     NSString *latin = [[NSString alloc] initWithData:head
                                             encoding:NSISOLatin1StringEncoding];
-    static NSRegularExpression *re;
+    // Declared charset, anchored to real declarations only: a
+    // CSS @charset rule at the very start of the file, or an
+    // HTML <meta charset=...>. The old unanchored charset=
+    // scan matched comments/strings (content:"charset=utf-16")
+    // and shipped that as the transport charset, which outranks
+    // @charset and killed the whole stylesheet; it also never
+    // matched the real @charset "gbk" syntax (no '=').
+    static NSRegularExpression *cssRe;
+    static NSRegularExpression *metaRe;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        re = [NSRegularExpression
-            regularExpressionWithPattern:@"charset\\s*=\\s*[\"']?([A-Za-z0-9._-]+)"
+        cssRe = [NSRegularExpression
+            regularExpressionWithPattern:@"^\\s*@charset\\s+[\"']([A-Za-z0-9._-]+)[\"']"
+                                 options:NSRegularExpressionCaseInsensitive
+                                   error:nil];
+        metaRe = [NSRegularExpression
+            regularExpressionWithPattern:@"<meta[^>]+charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9._-]+)"
                                  options:NSRegularExpressionCaseInsensitive
                                    error:nil];
     });
+    NSRegularExpression *re = [mime isEqualToString:@"text/css"] ? cssRe : metaRe;
     NSTextCheckingResult *m = [re firstMatchInString:latin options:0
                                                range:NSMakeRange(0, latin.length)];
     if (m && m.numberOfRanges > 1) {
         NSString *declared = [[latin substringWithRange:[m rangeAtIndex:1]] lowercaseString];
         if ([declared isEqualToString:@"gb2312"] || [declared isEqualToString:@"gbk"] ||
             [declared isEqualToString:@"gb18030"]) return @"gb18030";
-        return declared;
+        // Whitelist: never ship an arbitrary label as transport
+        // charset (unknown labels make the browser drop/replace
+        // decoding unpredictably).
+        static NSSet *known;
+        static dispatch_once_t knownOnce;
+        dispatch_once(&knownOnce, ^{
+            known = [NSSet setWithObjects:@"utf-8", @"utf8", @"big5",
+                     @"shift_jis", @"shift-jis", @"euc-jp", @"euc-kr",
+                     @"iso-8859-1", @"windows-1252", @"iso-8859-2",
+                     @"windows-1250", @"koi8-r", @"utf-16", nil];
+        });
+        if ([known containsObject:declared])
+            return [declared isEqualToString:@"utf8"] ? @"utf-8" : declared;
     }
-    if ([[NSString alloc] initWithData:head encoding:NSUTF8StringEncoding]) return @"utf-8";
+    // UTF-8 validity, tolerating a multi-byte character cut by
+    // the head boundary (trim up to 3 trailing bytes when the
+    // file continues past the head).
+    NSData *probe = head;
+    if (truncated && probe.length > 3)
+        probe = [head subdataWithRange:NSMakeRange(0, head.length - 3)];
+    if ([[NSString alloc] initWithData:probe encoding:NSUTF8StringEncoding])
+        return @"utf-8";
     return @"gb18030";
 }
 // Charset sniffing re-reads the file head + runs a regex on every
@@ -2343,7 +2384,11 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
         headers:(NSDictionary *)headers body:(NSData *)body {
     if ([self isStopped:task]) return;
     NSMutableDictionary *h = [headers mutableCopy];
-    if (!h[@"Content-Length"]) h[@"Content-Length"] = @(body.length).stringValue;
+    // 204/304 are null-body statuses: a Content-Length: 0 on a
+    // 304 is non-conformant (RFC 9110 requires it to equal the
+    // 200 length when present) and can poison cache entries.
+    if (!h[@"Content-Length"] && status != 204 && status != 304)
+        h[@"Content-Length"] = @(body.length).stringValue;
     NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc]
         initWithURL:url statusCode:status HTTPVersion:@"HTTP/1.1" headerFields:h];
     @try {
@@ -2392,6 +2437,41 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     if (url.port != nil ||
         (self.expectedHost.length &&
          ![url.host.lowercaseString isEqualToString:self.expectedHost.lowercaseString])) {
+        // Protocol-relative URLs (//cdn.example.com/a.css) inherit
+        // the page scheme, so on an app:// page they resolve to
+        // app://cdn.example.com/a.css and used to die here as a
+        // silent 403 -- the classic "CSS 没生效" for pages copied
+        // from the web. A dotted host (or localhost) is never a
+        // profile origin (those are p-<8hex>), so redirect to the
+        // https URL the author meant; no local file is served.
+        NSString *host = url.host.lowercaseString ?: @"";
+        BOOL profileLike = [host hasPrefix:@"p-"] && host.length == 10;
+        BOOL externalLike = [host containsString:@"."] ||
+            [host isEqualToString:@"localhost"];
+        if (!profileLike && externalLike &&
+            ([method isEqualToString:@"GET"] ||
+             [method isEqualToString:@"HEAD"])) {
+            BOOL localDev = [host isEqualToString:@"localhost"] ||
+                [host isEqualToString:@"127.0.0.1"];
+            NSURLComponents *target =
+                [NSURLComponents componentsWithURL:url
+                           resolvingAgainstBaseURL:NO];
+            target.scheme = localDev ? @"http" : @"https";
+            NSString *location = target.URL.absoluteString;
+            if (location.length) {
+                [self respond:task url:url status:302
+                      headers:@{@"Location": location,
+                                @"Content-Type": @"text/plain; charset=utf-8",
+                                @"Cache-Control": @"no-store",
+                                // CORS-mode requests (module/
+                                // fetch/SRI) check every redirect
+                                // hop; without ACAO the hop
+                                // itself blocks the load.
+                                @"Access-Control-Allow-Origin": @"*"}
+                         body:nil];
+                return;
+            }
+        }
         NSString *dest = [task.request
             valueForHTTPHeaderField:@"Sec-Fetch-Dest"];
         NSString *accept = [task.request
@@ -2459,8 +2539,18 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
         [self respond:task url:url status:204 headers:cors body:nil];
         return;
     }
-    NSString *relativePath = url.path ?: @"/";
-    relativePath = [relativePath stringByRemovingPercentEncoding] ?: relativePath;
+    // Decode exactly once: url.path is already percent-decoded,
+    // so take the encoded form and decode it ourselves. The old
+    // double decode broke files whose names literally contain
+    // %XX (a%20b.css referenced as a%2520b.css). Backslashes
+    // from Windows-authored pages normalize to slashes.
+    NSString *encodedPath = [NSURLComponents componentsWithURL:url
+                                        resolvingAgainstBaseURL:NO]
+                                .percentEncodedPath ?: @"/";
+    NSString *relativePath =
+        [encodedPath stringByRemovingPercentEncoding] ?: encodedPath;
+    relativePath = [relativePath stringByReplacingOccurrencesOfString:@"\\"
+                                                           withString:@"/"];
     if (relativePath.length == 0) relativePath = @"/";
 
     NSString *root = [self.rootDirectory stringByStandardizingPath];
@@ -2495,17 +2585,99 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
             [NSCharacterSet URLPathAllowedCharacterSet]];
         [self respond:task url:url status:301
               headers:@{@"Location": encoded ?: location,
-                        @"Content-Type": @"text/plain; charset=utf-8"}
+                        @"Content-Type": @"text/plain; charset=utf-8",
+                        @"Cache-Control": @"no-cache"}
                  body:nil];
         return;
     }
     if (exists && isDirectory) {
-        filePath = [filePath stringByAppendingPathComponent:@"index.html"];
+        NSString *dirPath = filePath;
+        filePath = [dirPath stringByAppendingPathComponent:@"index.html"];
         exists = [fm fileExistsAtPath:filePath isDirectory:&isDirectory] && !isDirectory;
+        if (!exists) {
+            filePath = [dirPath stringByAppendingPathComponent:@"index.htm"];
+            exists = [fm fileExistsAtPath:filePath isDirectory:&isDirectory] && !isDirectory;
+        }
     }
     if ([relativePath isEqualToString:@"/"]) {
         filePath = [root stringByAppendingPathComponent:@"index.html"];
         exists = [fm fileExistsAtPath:filePath isDirectory:&isDirectory] && !isDirectory;
+        if (!exists) {
+            filePath = [root stringByAppendingPathComponent:@"index.htm"];
+            exists = [fm fileExistsAtPath:filePath isDirectory:&isDirectory] && !isDirectory;
+        }
+    }
+    // Case-insensitive filename fallback: sites authored on
+    // Windows/macOS routinely reference Style.css while the file
+    // is style.css (or the reverse). APFS usually hides this,
+    // but a case-sensitive volume or a renamed import turns it
+    // into a silent stylesheet 404. Match the last component
+    // case-insensitively inside the same directory (still under
+    // the root; the symlink guard below re-checks the result).
+    if (!exists) {
+        // Walk segment by segment from the root (mirrors the
+        // Android resolver), matching each component
+        // case-insensitively when the exact name is absent.
+        NSString *cur = root;
+        BOOL walkOK = YES;
+        for (NSString *seg in relativePath.pathComponents) {
+            if ([seg isEqualToString:@"/"] || [seg isEqualToString:@"."])
+                continue;
+            if ([seg isEqualToString:@".."]) { walkOK = NO; break; }
+            NSString *exact = [cur stringByAppendingPathComponent:seg];
+            if ([fm fileExistsAtPath:exact]) { cur = exact; continue; }
+            NSString *hit = nil;
+            for (NSString *entry in
+                 [fm contentsOfDirectoryAtPath:cur error:nil]) {
+                if ([entry caseInsensitiveCompare:seg] ==
+                    NSOrderedSame) {
+                    hit = [cur stringByAppendingPathComponent:entry];
+                    break;
+                }
+            }
+            if (!hit) { walkOK = NO; break; }
+            cur = hit;
+        }
+        if (walkOK) {
+            BOOL candDir = NO;
+            if ([fm fileExistsAtPath:cur isDirectory:&candDir] &&
+                !candDir) {
+                filePath = cur;
+                exists = YES;
+            }
+        }
+    }
+    // Entry-directory fallback: build output often lands in a
+    // subfolder (dist/index.html) while the page references
+    // root-absolute /assets/index-xxx.css, which resolves to
+    // the site root and 404s -- whole page unstyled. When the
+    // exact path misses, retry under a top-level folder that
+    // contains an index page (the entry folder). Real root
+    // files always win; this only runs on a miss.
+    if (!exists && relativePath.pathExtension.length) {
+        for (NSString *entry in
+             [fm contentsOfDirectoryAtPath:root error:nil]) {
+            NSString *sub = [root stringByAppendingPathComponent:entry];
+            BOOL subDir = NO;
+            if (![fm fileExistsAtPath:sub isDirectory:&subDir] || !subDir)
+                continue;
+            if (![fm fileExistsAtPath:
+                    [sub stringByAppendingPathComponent:@"index.html"]] &&
+                ![fm fileExistsAtPath:
+                    [sub stringByAppendingPathComponent:@"index.htm"]])
+                continue;
+            NSString *candidate = [[sub
+                stringByAppendingPathComponent:relativePath]
+                stringByStandardizingPath];
+            BOOL candDir = NO;
+            if ([candidate hasPrefix:[sub stringByAppendingString:@"/"]] &&
+                [fm fileExistsAtPath:candidate isDirectory:&candDir] &&
+                !candDir) {
+                filePath = candidate;
+                exists = YES;
+                break;
+            }
+        }
     }
     // Symlink escape guard: resolved path must stay under resolved root.
     if (exists) {
@@ -2519,6 +2691,7 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
         }
         filePath = real;
     }
+    BOOL spaFallbackUsed = NO;
     if (!exists) {
         // SPA fallback: extensionless navigation -> index.html.
         NSString *accept = [task.request valueForHTTPHeaderField:@"Accept"] ?: @"";
@@ -2527,6 +2700,8 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
             relativePath.pathExtension.length == 0 &&
             ![relativePath hasPrefix:@"/api/"]) {
             NSString *indexPath = [root stringByAppendingPathComponent:@"index.html"];
+            if (![fm fileExistsAtPath:indexPath])
+                indexPath = [root stringByAppendingPathComponent:@"index.htm"];
             // Same symlink-escape check as the direct path: an
             // index.html symlink pointing outside the site must
             // not be served through the fallback either.
@@ -2536,6 +2711,7 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
                  [real hasPrefix:[rootReal stringByAppendingString:@"/"]])) {
                 filePath = real;
                 exists = YES;
+                spaFallbackUsed = YES;
             }
         }
     }
@@ -2546,11 +2722,13 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
                 NSLocalizedString(@"<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>找不到页面</title><style>body{font-family:-apple-system,sans-serif;background:#0b0d14;color:#f2ead2;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100dvh;margin:0;padding:24px;text-align:center}h1{font-size:22px}p{color:#b9c0d8;font-size:14px;word-break:break-all}button{margin:8px;padding:12px 22px;border-radius:14px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:#f2ead2;font-size:15px}</style></head><body><h1>404 · 找不到这个页面</h1><p>%@</p><div><button onclick=\"history.back()\">返回上一页</button><button onclick=\"location.href='/index.html'\">回站点首页</button></div></body></html>", nil),
                 [relativePath stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"]];
             [self respond:task url:url status:404
-                  headers:@{@"Content-Type": @"text/html; charset=utf-8"}
+                  headers:@{@"Content-Type": @"text/html; charset=utf-8",
+                            @"Cache-Control": @"no-store"}
                      body:[html dataUsingEncoding:NSUTF8StringEncoding]];
         } else {
             [self respond:task url:url status:404
-                  headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
+                  headers:@{@"Content-Type": @"text/plain; charset=utf-8",
+                            @"Cache-Control": @"no-store"}
                      body:[[NSString stringWithFormat:NSLocalizedString(@"404 Not Found: %@", nil), relativePath]
                               dataUsingEncoding:NSUTF8StringEncoding]];
         }
@@ -2560,10 +2738,73 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     NSDictionary *attrs = [fm attributesOfItemAtPath:filePath error:nil];
     unsigned long long fileSize = [attrs[NSFileSize] unsignedLongLongValue];
     NSDate *modified = attrs[NSFileModificationDate];
-    NSString *etag = [NSString stringWithFormat:@"\"%llu-%.0f\"",
-                      fileSize, modified.timeIntervalSince1970 * 1000];
+    // ETag must change when content changes. Size+mtime alone
+    // collides after a re-import: ZIP extraction preserves the
+    // archive mtime, so an edited stylesheet of the same byte
+    // length kept the old ETag and WebKit served the stale CSS
+    // from cache (304) -- "改了 CSS 没生效". Small files (the
+    // css/js/html class) get a content hash in the ETag; large
+    // media keeps size+mtime+inode.
+    NSString *etag = nil;
+    if (fileSize <= 2 * 1024 * 1024) {
+        NSFileHandle *probeHandle =
+            [NSFileHandle fileHandleForReadingAtPath:filePath];
+        NSData *probe = [probeHandle readDataOfLength:(NSUInteger)fileSize];
+        [probeHandle closeFile];
+        if (probe.length == fileSize) {
+            uint64_t hash = 1469598103934665603ULL;
+            const unsigned char *bytes = probe.bytes;
+            for (NSUInteger i = 0; i < probe.length; i++) {
+                hash ^= bytes[i];
+                hash *= 1099511628211ULL;
+            }
+            etag = [NSString stringWithFormat:@"\"%llu-%016llx\"",
+                        fileSize, (unsigned long long)hash];
+        }
+    }
+    if (!etag) {
+        etag = [NSString stringWithFormat:@"\"%llu-%.0f-%llu\"",
+                    fileSize, modified.timeIntervalSince1970 * 1000,
+                    [attrs[NSFileSystemFileNumber] unsignedLongLongValue]];
+    }
     NSString *mime = MIMETypeForPath(filePath);
     BOOL isHTML = [mime isEqualToString:@"text/html"];
+
+    // SPA fallback at a deep route (/user/123) serves the root
+    // index under the deep URL, so relative asset references
+    // (href="style.css") resolve under /user/ and 404 -- page
+    // renders unstyled on refresh/direct entry. Inject
+    // <base href="/"> (only when the page has no <base> of its
+    // own) so relative references resolve from the site root,
+    // matching how the page behaves at "/".
+    if (spaFallbackUsed && isHTML && fileSize <= 2 * 1024 * 1024 &&
+        ![relativePath isEqualToString:@"/"]) {
+        NSString *html = [NSString stringWithContentsOfFile:filePath
+                                                   encoding:NSUTF8StringEncoding
+                                                      error:nil];
+        if (html &&
+            [html rangeOfString:@"<base"
+                        options:NSCaseInsensitiveSearch].location == NSNotFound) {
+            NSRange head = [html rangeOfString:@"<head"
+                                       options:NSCaseInsensitiveSearch];
+            if (head.location != NSNotFound) {
+                NSRange close = [html rangeOfString:@">"
+                                            options:0
+                                              range:NSMakeRange(head.location,
+                                                  html.length - head.location)];
+                if (close.location != NSNotFound) {
+                    html = [html stringByReplacingCharactersInRange:
+                                NSMakeRange(close.location + 1, 0)
+                                withString:@"<base href=\"/\">"];
+                    [self respond:task url:url status:200 headers:@{
+                        @"Content-Type": @"text/html; charset=utf-8",
+                        @"Cache-Control": @"no-store",
+                    } body:[html dataUsingEncoding:NSUTF8StringEncoding]];
+                    return;
+                }
+            }
+        }
+    }
 
     // Guide page: inject profile name + bridge token placeholders.
     if (self.guideToken.length && isHTML &&
@@ -2623,8 +2864,22 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     // Conditional requests.
     NSString *ifNoneMatch = [task.request valueForHTTPHeaderField:@"If-None-Match"];
     if (ifNoneMatch && [ifNoneMatch containsString:etag]) {
-        [self respond:task url:url status:304
-              headers:@{@"ETag": etag} body:nil];
+        // Refresh cache/COI headers on 304 too, or toggling
+        // cross-origin isolation leaves stale headers stuck
+        // to the cached entry.
+        NSMutableDictionary *h304 = [@{@"ETag": etag,
+            @"Cache-Control": @"no-cache"} mutableCopy];
+        NSString *reqOrigin304 =
+            [task.request valueForHTTPHeaderField:@"Origin"];
+        if (reqOrigin304.length &&
+            [reqOrigin304 hasPrefix:@"app://"])
+            h304[@"Access-Control-Allow-Origin"] = reqOrigin304;
+        if (self.crossOriginIsolation) {
+            h304[@"Cross-Origin-Opener-Policy"] = @"same-origin";
+            h304[@"Cross-Origin-Embedder-Policy"] = @"require-corp";
+            h304[@"Cross-Origin-Resource-Policy"] = @"same-origin";
+        }
+        [self respond:task url:url status:304 headers:h304 body:nil];
         return;
     }
 
@@ -2706,7 +2961,18 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
         headers[@"Cross-Origin-Embedder-Policy"] = @"require-corp";
         headers[@"Cross-Origin-Resource-Policy"] = @"same-origin";
     }
-    if ([url.query containsString:@"download=1"]) {
+    // Exact download=1 parameter only: substring matching made
+    // style.css?download=10 (or ?x=download=1) an attachment,
+    // so the stylesheet was downloaded instead of applied.
+    BOOL downloadParam = NO;
+    for (NSURLQueryItem *item in
+         [NSURLComponents componentsWithURL:url
+                    resolvingAgainstBaseURL:NO].queryItems) {
+        if ([item.name isEqualToString:@"download"] &&
+            [item.value isEqualToString:@"1"])
+            downloadParam = YES;
+    }
+    if (downloadParam) {
         headers[@"Content-Disposition"] = [NSString stringWithFormat:
             @"attachment; filename=\"%@\"", filePath.lastPathComponent];
     }
@@ -4883,6 +5149,7 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSTimeInterval _sdLastVibrate;
     NSUInteger _sdVibrateGeneration; // cancels scheduled vibrate pulses
     NSTimeInterval _sdLastOpenExternal;
+    NSTimeInterval _lastResourceErrorToast; // stylesheet/script load-failure toast throttle
     NSTimeInterval _lastShareCardTime;
     NSString *_lastPackageDenyPermission;
     // Permission-gate fast path: cached effective mask for
@@ -6968,20 +7235,29 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     "try{if(!navigator.canShare){navigator.canShare=function(d){"
     "return !!(d&&(d.title||d.text||d.url||d.files));};}}catch(e){}"
     // Notification/vibrate/SW guards: silent degradation, no crash
-    "try{if(!('Notification' in window)){window.Notification={"
-    "permission:'denied',requestPermission:function(){"
-    "return Promise.resolve('denied');}};}}catch(e){}"
+    "try{if(!('Notification' in window)){"
+    "window.Notification=function(){};"
+    "window.Notification.permission='denied';"
+    "window.Notification.requestPermission=function(){"
+    "return Promise.resolve('denied');};}}catch(e){}"
     "try{if(!navigator.vibrate){navigator.vibrate=function(p){"
     "post({action:'sdVibrate',pattern:p});return true;};}}catch(e){}"
     "try{if('serviceWorker' in navigator){"
     "var __sdReg=navigator.serviceWorker.register.bind(navigator.serviceWorker);"
     "navigator.serviceWorker.register=function(){"
-    "return __sdReg.apply(null,arguments).catch(function(){return{"
-    "scope:location.href,update:function(){return Promise.resolve();},"
-    "unregister:function(){return Promise.resolve(true);},"
-    "addEventListener:function(){},removeEventListener:function(){}};});};}}catch(e){}"
+    "return __sdReg.apply(null,arguments).catch(function(){return "
+    "{scope:location.href,active:null,installing:null,waiting:null,update:function(){return Promise.resolve();},unregister:function(){return Promise.resolve(true);},addEventListener:function(){},removeEventListener:function(){}};});};"
+    // serviceWorker.ready must not hang forever when SW cannot
+    // register on the custom scheme: race it with a fake
+    // registration so await-ready init code proceeds.
+    "try{var __sdReady=navigator.serviceWorker.ready;"
+    "Object.defineProperty(navigator.serviceWorker,'ready',{get:function(){"
+    "return Promise.race([__sdReady,new Promise(function(res){"
+    "setTimeout(function(){res({scope:location.href,active:null,installing:null,waiting:null,update:function(){return Promise.resolve();},unregister:function(){return Promise.resolve(true);},addEventListener:function(){},removeEventListener:function(){}});},3000);})]);}});}catch(e){}"
+    "}}catch(e){}"
     // window.open/_blank: external http(s) via native, local in-page
-    "try{window.open=function(u){try{var url=u?new URL(u,location.href):null;"
+    "try{window.open=function(u){try{if(!u||u==='about:blank')return window;"
+    "var url=new URL(u,location.href);"
     "if(url&&/^https?:$/.test(url.protocol)){post({action:'sdOpenExternal',url:url.href});return null;}"
     "if(url){location.href=url.href;return window;}}catch(e){}return null;};}catch(e){}"
     // clipboard polyfill (custom scheme may not be a secure context)
@@ -7331,6 +7607,48 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
         initWithSource:[self injectedScript]
          injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
       forMainFrameOnly:NO]];
+    // Resource-failure diagnostics at documentStart: a stylesheet
+    // or script that 404s / fails to reach its CDN otherwise
+    // fails silently and the page just looks unstyled ("CSS 没
+    // 生效") with no clue why. Capture-phase error events are
+    // the only signal; report at most 5 distinct URLs per page
+    // to native, which logs them and toasts once in a while.
+    // Read-only: never touches page DOM or styles.
+    NSString *resourceProbe =
+        @"(function(){if(location.protocol!=='app:')return;"
+        "var seen={},sent=0;"
+        "addEventListener('error',function(e){try{"
+        "var t=e.target;if(!t||!t.tagName)return;"
+        "var tag=t.tagName.toUpperCase();"
+        "if(tag!=='LINK'&&tag!=='SCRIPT'&&tag!=='IMG')return;"
+        "var url=t.href||t.src||'';if(!url||seen[url]||sent>=5)return;"
+        "seen[url]=1;sent++;"
+        "var kind=tag==='LINK'?'stylesheet':tag==='SCRIPT'?'script':'image';"
+        "window.webkit.messageHandlers.shellBridge.postMessage("
+        "{action:'sdResourceError',kind:kind,url:String(url).slice(0,512)});"
+        "}catch(_){}},true);"
+        // Uncaught JS errors / unhandled rejections: log-only
+        // (no toast) so a dead script leaves a trace in the dev
+        // log instead of a silently inert page. Capped at 5.
+        "var jsSent=0;"
+        "addEventListener('error',function(e){try{"
+        "if(e.target&&e.target.tagName)return;"
+        "if(jsSent>=5)return;jsSent++;"
+        "window.webkit.messageHandlers.shellBridge.postMessage("
+        "{action:'sdResourceError',kind:'jserror',"
+        "url:String(e.message||'error').slice(0,512)});"
+        "}catch(_){}});"
+        "addEventListener('unhandledrejection',function(e){try{"
+        "if(jsSent>=5)return;jsSent++;"
+        "var r=e.reason;"
+        "window.webkit.messageHandlers.shellBridge.postMessage("
+        "{action:'sdResourceError',kind:'jserror',"
+        "url:String((r&&r.message)||r||'rejection').slice(0,512)});"
+        "}catch(_){}});})();";
+    [config.userContentController addUserScript:[[WKUserScript alloc]
+        initWithSource:resourceProbe
+         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+      forMainFrameOnly:YES]];
 
     self.webView = [[WKWebView alloc] initWithFrame:self.view.bounds
                                       configuration:config];
@@ -14218,10 +14536,12 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         [self authorizePermission:@"clipboard" forUse:YES
                        completion:^(BOOL granted) {
             BOOL ok = NO;
-            if (granted && text.length) {
+            if (granted && text) {
+                // Empty string is a valid write (clears).
                 UIPasteboard.generalPasteboard.string = text;
-                ok = [UIPasteboard.generalPasteboard.string
-                    isEqualToString:text];
+                ok = text.length == 0 ||
+                    [UIPasteboard.generalPasteboard.string
+                        isEqualToString:text];
             }
             if (clipID && [self isLocalProfileURL:self.webView.URL]) {
                 NSString *js = [NSString stringWithFormat:
@@ -14392,6 +14712,39 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
         if (pageID) {
             NSNumber *sdID = [self registerSdReplyPageID:pageID];
             if (sdID) [self replyStarDockID:sdID ok:YES];
+        }
+    } else if ([action isEqualToString:@"sdResourceError"] && mainFrame) {
+        // Stylesheet/script/image failed to load (missing local
+        // file, unreachable CDN, offline). Log every one for the
+        // dev-log handoff; toast at most once a minute so a page
+        // with many broken assets does not spam, and name the
+        // likely cause instead of leaving an unstyled mystery.
+        NSString *kind = HSStringValue(body[@"kind"], 32) ?: @"resource";
+        NSString *urlString = HSStringValue(body[@"url"], 512) ?: @"";
+        NSURL *failed = [NSURL URLWithString:urlString];
+        HSLog(@"resource load failed kind=%@ url=%@", kind, urlString);
+        if ([kind isEqualToString:@"jserror"]) {
+            // Page JS error: dev-log trace only, never toast.
+        } else {
+        NSTimeInterval nowTs = NSDate.date.timeIntervalSince1970;
+        if (nowTs - _lastResourceErrorToast > 60) {
+            _lastResourceErrorToast = nowTs;
+            BOOL external = [failed.scheme isEqualToString:@"http"] ||
+                [failed.scheme isEqualToString:@"https"];
+            NSString *what = [kind isEqualToString:@"stylesheet"]
+                ? NSLocalizedString(@"样式表", nil)
+                : [kind isEqualToString:@"script"]
+                    ? NSLocalizedString(@"脚本", nil)
+                    : NSLocalizedString(@"图片", nil);
+            NSString *name = failed.lastPathComponent.length
+                ? failed.lastPathComponent : (failed.host ?: urlString);
+            [self showToast:[NSString stringWithFormat:
+                external
+                    ? NSLocalizedString(@"%@ %@ 加载失败（外链需联网，离线或网络不通时页面会缺样式）", nil)
+                    : NSLocalizedString(@"%@ %@ 加载失败（包内可能缺这个文件）", nil),
+                what, name]
+                    success:NO];
+        }
         }
     } else if ([action isEqualToString:@"sdOpenExternal"] && mainFrame) {
         // http/https only, 1s throttle, system confirm shows the

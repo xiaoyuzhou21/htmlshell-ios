@@ -21,7 +21,9 @@ let partitionCache = null;
 const identity = require('./identity-core.js');
 /* Virtual secure origin for imported sites (file:// breaks modules/
  * fetch/workers). sdock://p-<profileId>/... per partition session. */
-try { protocol.registerSchemesAsPrivileged([{ scheme: 'sdock', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }]); } catch (e) {}
+// allowServiceWorkers: PWA-style sites precache JS/CSS via SW;
+// without it registration silently fails on desktop only.
+try { protocol.registerSchemesAsPrivileged([{ scheme: 'sdock', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true, allowServiceWorkers: true } }]); } catch (e) {}
 const sdockSessions = new Set();
 function ensureSiteProtocol(partition) {
   if (!partition || sdockSessions.has(partition)) return;
@@ -95,6 +97,28 @@ function ensureSiteProtocol(partition) {
       });
     ses.protocol.handle('sdock', async (request) => {
       try {
+        /* 协议相对 URL（//cdn.example.com/a.css）继承页面 scheme，
+         * 在 sdock:// 页里解析成 sdock://cdn.example.com/...，
+         * 旧版直接 403 静默无样式。带点主机永不是配置源
+         * （p-<id>），302 到作者本意的 https；不服务本地文件。 */
+        {
+          const u0 = new URL(request.url);
+          const host = u0.hostname.toLowerCase();
+          const profileLike = host.startsWith('p-');
+          const externalLike = host.includes('.') || host === 'localhost';
+          if (!profileLike && externalLike &&
+              (request.method === 'GET' || request.method === 'HEAD')) {
+            const localDev = host === 'localhost' || host === '127.0.0.1';
+            u0.protocol = localDev ? 'http:' : 'https:';
+            // ACAO on the hop: CORS-mode requests (module/
+            // fetch/SRI) check every redirect.
+            return new Response(null, { status: 302, headers: {
+              Location: u0.toString(),
+              'Access-Control-Allow-Origin': '*',
+              'Cache-Control': 'no-store'
+            } });
+          }
+        }
         /* 跨配置隔离：本 session 只能读自己 partition 的配置源，
          * 知道他人 profileId 也读不到其站点文件。 */
         if (!identity.sdockRequestAllowed(partition, request.url)) {
@@ -104,7 +128,7 @@ function ensureSiteProtocol(partition) {
         const id = identity.parseSdockUrl(request.url).profileId;
         const prof = findProfile(id);
         if (!prof) return new Response('unknown profile', { status: 404 });
-        const headers = {}; request.headers.forEach((v, k) => { headers[k] = v; });
+        const headers = { method: request.method, query: new URL(request.url).search }; request.headers.forEach((v, k) => { headers[k] = v; });
         if (u.pathname === '/__stardock__/backup.html') {
           // 完整备份采集/恢复专用空白页：同源但不运行站点代码
           return new Response('<!doctype html><title>StarDock backup</title>',
@@ -115,7 +139,14 @@ function ensureSiteProtocol(partition) {
               { allowedOrigin: identity.profileOrigin(id) })
           : siteProtocol.serveSiteFile(siteDir(id), prof.entry, u.pathname, headers,
               { allowedOrigin: identity.profileOrigin(id) });
-        const body = r.body !== undefined ? r.body : fs.createReadStream(r.file, { start: r.start, end: r.end });
+        // 204/304 must carry a null body: Response throws on a
+        // body with a null-body status, which turned every
+        // conditional revalidation into a 500 (repeat loads of
+        // unchanged CSS/JS broke instead of using cache).
+        const nullBody = r.status === 204 || r.status === 304;
+        const body = nullBody ? null
+          : r.body !== undefined ? r.body
+          : fs.createReadStream(r.file, { start: r.start, end: r.end });
         return new Response(body, { status: r.status, headers: r.headers });
       } catch (e) { return new Response('500', { status: 500 }); }
     });
@@ -1191,6 +1222,13 @@ function createWindow() {
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;
+    // Align with mobile: sdock:// is a secure scheme, so
+    // Chromium mixed-content rules silently blocked http://
+    // stylesheet/script subresources that load fine on
+    // iOS/Android ("桌面独有 CSS 没生效"). The content is the
+    // user's own imported site; network permission gates
+    // still apply per profile.
+    webPreferences.allowRunningInsecureContent = true;
     webPreferences.backgroundThrottling =
       perfResolved().policy.backgroundThrottling;
     webPreferences.preload = path.join(__dirname, 'guest-preload.js');

@@ -384,6 +384,7 @@ public class MainActivity extends Activity implements ShellBridge.Host {
     // 1.6 .stardock permission gates: last denial toast time, so a
     // page hammering a denied API cannot spam toasts.
     private long lastPkgDenyToastAt = 0;
+    private long lastResourceErrorToastAt = 0;
     private volatile long lastNetworkDenyLogAt = 0;
     private String pendingGeoOrigin;
     /** Manual/QR import in flight (UI-thread owned). DevPush
@@ -1538,11 +1539,12 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         WebView w = new WebView(this);
         WebSettings s = w.getSettings();
         s.setJavaScriptEnabled(true);
-        // 1.6: a .stardock package that did not declare "storage"
-        // gets no DOM storage / Web SQL; plain imports keep the
-        // legacy always-on behaviour.
-        boolean storageAllowed = pkgAllows(
-                PackageManifest.PERM_STORAGE);
+        // Storage is baseline on all three ends (desktop/iOS
+        // never gate it): disabling DOM storage makes
+        // localStorage access throw and whole apps white-screen
+        // at startup for a missing declaration. The declaration
+        // remains informational in the permission UI.
+        boolean storageAllowed = true;
         s.setDomStorageEnabled(storageAllowed);
         s.setDatabaseEnabled(storageAllowed);
         s.setAllowFileAccess(false);
@@ -1580,10 +1582,13 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         } catch (Throwable ignored) {
         }
         if (Build.VERSION.SDK_INT >= 33) {
-            // Let Chromium darken web content with the system theme
-            // instead of the shell forcing anything.
+            // No algorithmic darkening: Chromium recoloring a
+            // light-designed page under system dark mode looks
+            // exactly like "CSS 没生效/串色", and iOS/desktop
+            // never do it. Pages opt into dark via
+            // prefers-color-scheme / color-scheme themselves.
             try {
-                s.setAlgorithmicDarkeningAllowed(true);
+                s.setAlgorithmicDarkeningAllowed(false);
             } catch (Throwable ignored) {
             }
         }
@@ -1610,6 +1615,31 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                     if (now - lastNetworkDenyLogAt > 5000) {
                         lastNetworkDenyLogAt = now;
                         log("pkg denied network " + req.getUrl());
+                    }
+                    // Visible diagnosis: a blocked CDN stylesheet
+                    // otherwise reads as "CSS 没生效". Toast at
+                    // most once a minute, naming the host (the
+                    // classic miss is fonts.gstatic.com when only
+                    // fonts.googleapis.com was allowlisted).
+                    String deniedPath = String.valueOf(
+                            req.getUrl().getPath()).toLowerCase(
+                            java.util.Locale.ROOT);
+                    if ((deniedPath.endsWith(".css")
+                            || deniedPath.endsWith(".js")
+                            || deniedPath.endsWith(".mjs")
+                            || deniedPath.endsWith(".wasm")
+                            || deniedPath.endsWith(".json")
+                            || deniedPath.endsWith(".woff2")
+                            || deniedPath.endsWith(".woff"))
+                            && now - lastResourceErrorToastAt > 60_000L) {
+                        lastResourceErrorToastAt = now;
+                        String host = String.valueOf(
+                                req.getUrl().getHost());
+                        runOnUiThread(() -> Toast.makeText(
+                                MainActivity.this,
+                                getString(R.string.network_resource_blocked,
+                                        host),
+                                Toast.LENGTH_LONG).show());
                     }
                     return new WebResourceResponse("text/plain",
                             "UTF-8", 403, "Forbidden", null,
@@ -1731,9 +1761,81 @@ public class MainActivity extends Activity implements ShellBridge.Host {
                             String.valueOf(error.getDescription()));
                     log("page error: " + error.getDescription() + " url=" + req.getUrl());
                     Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                    return;
                 }
+                // Subresource failures used to be silent: a missing
+                // stylesheet or unreachable CDN just left the page
+                // unstyled ("CSS 没生效") with no clue. Log all,
+                // toast stylesheet/script failures at most once a
+                // minute, naming the likely cause.
+                Uri failed = req.getUrl();
+                String path = failed == null ? "" : String.valueOf(failed.getPath());
+                String lower = path.toLowerCase(java.util.Locale.ROOT);
+                boolean stylesheet = lower.endsWith(".css");
+                boolean script = lower.endsWith(".js")
+                        || lower.endsWith(".mjs");
+                if (!stylesheet && !script) return;
+                log("resource error: " + error.getDescription()
+                        + " url=" + failed);
+                long now = System.currentTimeMillis();
+                if (now - lastResourceErrorToastAt < 60_000L) return;
+                lastResourceErrorToastAt = now;
+                String name = failed.getLastPathSegment();
+                if (name == null || name.isEmpty()) {
+                    name = String.valueOf(failed.getHost());
+                }
+                boolean external = failed.getHost() != null
+                        && !LocalSite.HOST.equals(failed.getHost());
+                String msg = getString(external
+                                ? R.string.resource_error_external
+                                : R.string.resource_error_local,
+                        getString(stylesheet
+                                ? R.string.resource_kind_stylesheet
+                                : R.string.resource_kind_script),
+                        name);
+                Toast.makeText(MainActivity.this, msg,
+                        Toast.LENGTH_LONG).show();
             }
 
+
+            @Override
+            public void onReceivedHttpError(WebView view,
+                    WebResourceRequest req,
+                    android.webkit.WebResourceResponse errorResponse) {
+                // A 404 stylesheet/script is the same silent
+                // "CSS 没生效" as a network failure; route it
+                // through the same throttled diagnostic.
+                if (req.isForMainFrame()) return;
+                Uri failed = req.getUrl();
+                String path = failed == null ? ""
+                        : String.valueOf(failed.getPath());
+                String lower = path.toLowerCase(java.util.Locale.ROOT);
+                boolean stylesheet = lower.endsWith(".css");
+                boolean script = lower.endsWith(".js")
+                        || lower.endsWith(".mjs");
+                if (!stylesheet && !script) return;
+                log("resource http error: "
+                        + errorResponse.getStatusCode()
+                        + " url=" + failed);
+                long now = System.currentTimeMillis();
+                if (now - lastResourceErrorToastAt < 60_000L) return;
+                lastResourceErrorToastAt = now;
+                String name = failed.getLastPathSegment();
+                if (name == null || name.isEmpty()) {
+                    name = String.valueOf(failed.getHost());
+                }
+                boolean external = failed.getHost() != null
+                        && !LocalSite.HOST.equals(failed.getHost());
+                String msg = getString(external
+                                ? R.string.resource_error_external
+                                : R.string.resource_error_local,
+                        getString(stylesheet
+                                ? R.string.resource_kind_stylesheet
+                                : R.string.resource_kind_script),
+                        name);
+                Toast.makeText(MainActivity.this, msg,
+                        Toast.LENGTH_LONG).show();
+            }
 
             @Override
             public void onReceivedSslError(WebView view,
@@ -1838,6 +1940,20 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         });
 
         w.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onConsoleMessage(
+                    android.webkit.ConsoleMessage msg) {
+                // Page JS errors leave a dev-log trace (log-only,
+                // no toast) instead of a silently inert page.
+                if (msg != null && msg.messageLevel()
+                        == android.webkit.ConsoleMessage.MessageLevel.ERROR) {
+                    log("page js error: " + msg.message()
+                            + " @" + msg.sourceId() + ":"
+                            + msg.lineNumber());
+                }
+                return true;
+            }
+
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
                 boolean wasLoading = loading;
@@ -11763,10 +11879,10 @@ public class MainActivity extends Activity implements ShellBridge.Host {
         });
     }
 
-    /** Re-apply the storage gate to a live WebView after import. */
+    /** Storage stays baseline-on (see configureWebView). */
     private void applyPackageStorageSettings() {
         if (web == null) return;
-        boolean allowed = pkgAllows(PackageManifest.PERM_STORAGE);
+        boolean allowed = true;
         web.getSettings().setDomStorageEnabled(allowed);
         web.getSettings().setDatabaseEnabled(allowed);
         CookieManager.getInstance().setAcceptCookie(allowed);
@@ -16331,10 +16447,16 @@ public class MainActivity extends Activity implements ShellBridge.Host {
             + "try{if('serviceWorker' in navigator){"
             + "var register=navigator.serviceWorker.register.bind(navigator.serviceWorker);"
             + "navigator.serviceWorker.register=function(){"
-            + "return register.apply(null,arguments).catch(function(){return{scope:location.href,update:function(){return Promise.resolve();},unregister:function(){return Promise.resolve(true);},addEventListener:function(){},removeEventListener:function(){}};});};}}catch(e){}"
+            + "return register.apply(null,arguments).catch(function(){return {scope:location.href,active:null,installing:null,waiting:null,update:function(){return Promise.resolve();},unregister:function(){return Promise.resolve(true);},addEventListener:function(){},removeEventListener:function(){}};});};"
+            + "try{var __sdReady=navigator.serviceWorker.ready;"
+            + "Object.defineProperty(navigator.serviceWorker,'ready',{get:function(){"
+            + "return Promise.race([__sdReady,new Promise(function(res){"
+            + "setTimeout(function(){res({scope:location.href,active:null,installing:null,waiting:null,update:function(){return Promise.resolve();},unregister:function(){return Promise.resolve(true);},addEventListener:function(){},removeEventListener:function(){}});},3000);})]);}});}catch(e){}"
+            + "}}catch(e){}"
             + "try{if(!('Notification' in window)){"
-            + "window.Notification={permission:'denied',"
-            + "requestPermission:function(){return Promise.resolve('denied');}};}}catch(e){}"
+            + "window.Notification=function(){};"
+            + "window.Notification.permission='denied';"
+            + "window.Notification.requestPermission=function(){return Promise.resolve('denied');};}}catch(e){}"
             + "try{if(navigator.vibrate){var vibrate=navigator.vibrate.bind(navigator);"
             + "navigator.vibrate=function(p){try{return vibrate(p);}catch(e){return false;}};}}catch(e){}"
             // Content capability API v2: window.StarDock from the

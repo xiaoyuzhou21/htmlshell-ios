@@ -39,7 +39,7 @@ input[type=file]{margin:6px 0}
 核心项与可选项分开计分，手工项不计入自动兼容率——不拿降级和未测凑数。</p>
 <script>
 // Copyright © 2026 xiaoyuzhou21 / 星坞 StarDock — PolyForm Noncommercial 1.0.0
-// Compat Lab v3.1: 123 cases / 12 categories. Registry ids are stable and must
+// Compat Lab v3.1: 141 cases / 12 categories. Registry ids are stable and must
 // stay in sync with docs/compat-testset.md (tools/check-compat-lab.py gates it).
 // Levels: core = must work for ordinary content; opt = feature-detect + degrade;
 // manual = needs permission prompt or human judgement, never auto-triggered.
@@ -154,6 +154,24 @@ var REGISTRY = [
 ['BLD-15','I','SVG asset fetch+解析','core','fetch SVG asset 并 DOMParser 解析出图形节点'],
 ['BLD-16','I','modulepreload 预加载','opt','link rel=modulepreload 加载懒模块成功；无则降级动态 import'],
 ['BLD-17','I','source map 文件可达','core','assets/*.js.map 可 fetch 且为合法 v3 source map JSON'],
+['CSS-01','I','根绝对路径样式表','core','/assets/*.css 根绝对引用加载且生效（桌面构建常见）'],
+['CSS-02','I','查询串样式表','core','style.css?v=123 带版本查询串加载且生效'],
+['CSS-03','I','大小写不敏感样式表','opt','引用大小写与文件名不一致时仍能加载（Windows/macOS 习惯）'],
+['CSS-04','I','相对上级路径样式表','core','子目录页 ../assets/*.css 加载且生效'],
+['CSS-05','I','中文空格文件名样式表','core','percent-encoding 的中文+空格 CSS 文件名加载且生效'],
+['CSS-06','I','外链样式表失败可见','core','外链 CSS 加载失败必须触发 error 事件（宿主据此提示，不静默无样式）'],
+['CSS-07','I','现代 CSS 特性报告','opt','dvh/backdrop-filter/color-mix/nesting/container queries 支持度如实报告'],
+['CSS-08','I','缺失样式表 404','core','不存在的 .css 返回 404 而非 SPA 回退 HTML（否则静默无样式难排查）'],
+['JS-01','I','ES module .mjs 加载','core','module script 加载 .mjs 并执行（严格 MIME 检查）'],
+['JS-02','I','dynamic import','core','import() 动态加载本地模块成功'],
+['JS-03','I','top-level await','opt','模块顶层 await 可用；无则降级 async IIFE'],
+['JS-04','I','classic Worker','core','Worker 加载本地脚本并往返消息'],
+['JS-05','I','blob Worker','opt','blob: URL Worker 可建；无则降级主线程'],
+['JS-06','I','eval/Function','core','eval 与 new Function 可执行（壳不注入 CSP 拦截）'],
+['JS-07','I','WASM 流式实例化','core','instantiateStreaming 本地 .wasm 并调用导出函数'],
+['JS-08','I','importmap 裸说明符','opt','importmap 映射裸说明符到本地模块；无则降级相对路径'],
+['JS-09','I','外链脚本失败可见','core','外链 script 加载失败触发 error 事件（宿主可据此提示）'],
+['JS-10','I','secure context/API 报告','opt','isSecureContext 与 clipboard/crypto.subtle/share 可用性如实报告'],
 ['PERF-01','J','5MB Blob 生成+读取','core','生成 5MB 并读回校验长度'],
 ['PERF-02','J','1000 DOM 节点渲染','core','批量建节点并完成一帧布局'],
 ['PERF-03','J','deviceMemory/硬件并发报告','opt','如实报告设备内存档位与逻辑核数（无则未知）'],
@@ -182,6 +200,15 @@ function pass(d){return{s:'pass',d:d||''};}
 function warn(d){return{s:'warn',d:d||''};}
 function fail(d){return{s:'fail',d:d||''};}
 function guard(name,present,detail){return present?pass(detail||'存在'):warn(name+' 不存在，须特性检测降级');}
+function cssProbe(href,cls){return new Promise(function(res){
+  var l=document.createElement('link');l.rel='stylesheet';l.href=href;
+  l.onload=function(){var el=document.createElement('div');el.className=cls;
+    document.body.appendChild(el);
+    var col=getComputedStyle(el).color;el.remove();l.remove();
+    res(col==='rgb(126, 226, 168)'?pass(href+' 生效 '+col)
+      :warn(href+' 已加载但样式未生效 '+col));};
+  l.onerror=function(){l.remove();res(fail(href+' 加载失败'));};
+  document.head.appendChild(l);});}
 function withTimeout(p,ms){return Promise.race([p,new Promise(function(_,rej){
   setTimeout(function(){rej(new Error('超时 '+ms+'ms'));},ms);})]);}
 function workerRoundTrip(worker,msg){
@@ -912,6 +939,138 @@ var RUN = {
     return map.version===3&&Array.isArray(map.sources)
       ?pass('source map 可达且为 v3（sources='+map.sources.length+'）')
       :fail('source map 形状异常');});},
+'CSS-01':function(){return cssProbe('/assets/css-paths.css','compat-lab-css-paths');},
+'CSS-02':function(){return cssProbe('assets/css-paths.css?v=20261228','compat-lab-css-paths');},
+'CSS-03':function(){return cssProbe('assets/CSS-Paths.CSS','compat-lab-css-paths')
+  .then(function(r){return r&&r[0]==='pass'?r
+    :warn('大小写不一致未兜底（静态托管无此能力；星坞三端已兜底）');});},
+'CSS-04':function(){return new Promise(function(res){
+  var f=document.createElement('iframe');f.style.display='none';
+  f.onload=function(){try{
+    var el=f.contentDocument.getElementById('t');
+    var col=el?f.contentWindow.getComputedStyle(el).color:'';
+    res(col==='rgb(126, 226, 168)'?pass('../ 上级路径样式生效 '+col)
+      :warn('../ 样式未生效 '+col));}
+    catch(e){res(warn('子目录页不可读 '+e.message));}
+    f.remove();};
+  f.onerror=function(){f.remove();res(fail('子目录页加载失败'));};
+  f.src='sub/index.html';document.body.appendChild(f);});},
+'CSS-05':function(){return cssProbe(encodeURI('assets/样式 中文.css'),'compat-lab-css-zh');},
+'CSS-06':function(){return new Promise(function(res){
+  var l=document.createElement('link');l.rel='stylesheet';
+  var done=false;
+  l.onerror=function(){if(!done){done=true;l.remove();
+    res(pass('外链样式失败触发 error 事件（宿主可据此提示）'));}};
+  l.onload=function(){if(!done){done=true;l.remove();
+    res(warn('外链样式意外加载成功（网络可达该域名）'));}};
+  setTimeout(function(){if(!done){done=true;l.remove();
+    res(warn('外链样式 8s 无 error/load（静默挂起，宿主需超时诊断）'));}},8000);
+  l.href='https://css-compat-probe.invalid/style.css';
+  document.head.appendChild(l);});},
+'CSS-07':function(){
+  var feats=[['dvh','height:100dvh'],['backdrop-filter','backdrop-filter:blur(4px)'],
+    ['-webkit-backdrop-filter','-webkit-backdrop-filter:blur(4px)'],
+    ['color-mix','color:color-mix(in srgb,red,blue)'],
+    ['oklch','color:oklch(0.7 0.1 200)'],[':has','selector(:has(*))'],
+    ['@layer','at-rule(@layer)'],['container','container-type:inline-size'],
+    ['nesting','selector(&)'],['light-dark','color:light-dark(red,blue)']];
+  var out=feats.map(function(f){
+    var ok=false;try{ok=CSS.supports(f[1]);}catch(e){}
+    return f[0]+'='+(ok?'Y':'N');}).join(' ');
+  return pass('特性支持度 '+out);},
+'CSS-08':function(){
+  return fetch('assets/definitely-missing.css').then(function(r){
+    return r.status===404?pass('缺失 .css 返回 404')
+      :fail('缺失 .css 返回 '+r.status+'（SPA 回退误吞会静默无样式）');});},
+'JS-01':function(){return import('./assets/mod.mjs').then(function(m){
+  return m.answer===42&&m.default()==='mod-ok'
+    ?pass('.mjs module 加载执行正常'):fail('.mjs 内容异常');})
+  .catch(function(e){return fail('.mjs 加载失败 '+e.message);});},
+'JS-02':function(){return import('./assets/mod.mjs?dyn=1').then(function(m){
+  return m.answer===42?pass('dynamic import 正常'):fail('dynamic import 内容异常');})
+  .catch(function(e){return fail('dynamic import 失败 '+e.message);});},
+'JS-03':function(){return new Promise(function(res){
+  var s=document.createElement('script');s.type='module';
+  window.__tlaProbe=function(v){res(v===7?pass('top-level await 可用')
+    :warn('top-level await 结果异常 '+v));};
+  s.textContent='const v=await Promise.resolve(7);window.__tlaProbe(v);';
+  s.onerror=function(){res(warn('top-level await 不支持，降级 async IIFE'));};
+  document.head.appendChild(s);
+  setTimeout(function(){res(warn('top-level await 无响应（旧引擎降级）'));},3000);});},
+'JS-04':function(){return new Promise(function(res){
+  var w;try{w=new Worker('assets/worker.js');}
+  catch(e){res(fail('Worker 构造失败 '+e.message));return;}
+  var done=false;
+  w.onmessage=function(e){if(!done){done=true;w.terminate();
+    res(e.data==='echo:ping'?pass('classic Worker 往返正常')
+      :fail('Worker 回包异常 '+e.data));}};
+  w.onerror=function(e){if(!done){done=true;w.terminate();
+    res(fail('Worker 加载失败 '+(e.message||'error')));}};
+  w.postMessage('ping');
+  setTimeout(function(){if(!done){done=true;w.terminate();
+    res(fail('Worker 5s 无响应'));}},5000);});},
+'JS-05':function(){return new Promise(function(res){
+  var w;try{
+    var blob=new Blob(['self.onmessage=function(e){self.postMessage("blob:"+e.data)}'],
+      {type:'text/javascript'});
+    w=new Worker(URL.createObjectURL(blob));}
+  catch(e){res(warn('blob Worker 不可用，降级主线程 '+e.message));return;}
+  var done=false;
+  w.onmessage=function(e){if(!done){done=true;w.terminate();
+    res(e.data==='blob:ping'?pass('blob Worker 往返正常')
+      :warn('blob Worker 回包异常 '+e.data));}};
+  w.onerror=function(){if(!done){done=true;w.terminate();
+    res(warn('blob Worker 加载失败，降级主线程'));}};
+  w.postMessage('ping');
+  setTimeout(function(){if(!done){done=true;w.terminate();
+    res(warn('blob Worker 无响应，降级主线程'));}},5000);});},
+'JS-06':function(){try{
+  var a=eval('1+2');var b=new Function('return 3')();
+  return a===3&&b===3?pass('eval/Function 可执行')
+    :fail('eval/Function 结果异常');}
+  catch(e){return fail('eval/Function 被拦截 '+e.message);}},
+'JS-07':function(){
+  if(!window.WebAssembly)return fail('WebAssembly 不存在');
+  var run=function(inst){var add=inst.exports.add;
+    return add&&add(20,22)===42?pass('WASM 实例化并调用 add=42')
+      :fail('WASM 导出异常');};
+  if(WebAssembly.instantiateStreaming){
+    return WebAssembly.instantiateStreaming(fetch('assets/tiny.wasm'),{})
+      .then(function(r){return run(r.instance);})
+      .catch(function(e){return fail('instantiateStreaming 失败 '+e.message);});}
+  return fetch('assets/tiny.wasm').then(function(r){return r.arrayBuffer();})
+    .then(function(buf){return WebAssembly.instantiate(buf,{});})
+    .then(function(r){return warn('无 instantiateStreaming，ArrayBuffer 降级 '+
+      (r.instance.exports.add(20,22)===42?'正常':'异常'));});},
+'JS-08':function(){return new Promise(function(res){
+  if(!HTMLScriptElement.supports||!HTMLScriptElement.supports('importmap')){
+    res(warn('importmap 不支持，裸说明符需降级相对路径'));return;}
+  var m=document.createElement('script');m.type='importmap';
+  m.textContent=JSON.stringify({imports:{'compat-mod':'./assets/mod.mjs'}});
+  document.head.appendChild(m);
+  import('compat-mod').then(function(mod){
+    res(mod.answer===42?pass('importmap 裸说明符解析正常')
+      :warn('importmap 解析内容异常'));})
+  .catch(function(e){res(warn('importmap 注入后 import 失败（可能已有 importmap） '
+    +e.message));});});},
+'JS-09':function(){return new Promise(function(res){
+  var s=document.createElement('script');var done=false;
+  s.onerror=function(){if(!done){done=true;s.remove();
+    res(pass('外链脚本失败触发 error 事件（宿主可据此提示）'));}};
+  s.onload=function(){if(!done){done=true;s.remove();
+    res(warn('外链脚本意外加载成功（网络可达该域名）'));}};
+  setTimeout(function(){if(!done){done=true;s.remove();
+    res(warn('外链脚本 8s 无 error/load（静默挂起）'));}},8000);
+  s.src='https://js-compat-probe.invalid/app.js';
+  document.head.appendChild(s);});},
+'JS-10':function(){
+  var out=['secure='+window.isSecureContext,
+    'clipboard='+(!!(navigator.clipboard&&navigator.clipboard.writeText)),
+    'subtle='+(!!(window.crypto&&crypto.subtle)),
+    'share='+(!!navigator.share),
+    'sw='+('serviceWorker' in navigator),
+    'broadcast='+('BroadcastChannel' in window)].join(' ');
+  return pass('API 可用性 '+out);},
 'LIFE-07':function(){
   var discarded=document.wasDiscarded;
   var ok=false;

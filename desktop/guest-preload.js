@@ -178,6 +178,21 @@ const starDockApi = createStarDock({
 if (BRIDGE_ALLOWED) {
   try { contextBridge.exposeInMainWorld('StarDock', starDockApi); }
   catch (e) { try { window.StarDock = starDockApi; } catch (e2) {} }
+  // navigator.share polyfill (Electron has none; mobile ends
+  // polyfill it): copy text/url to clipboard as the desktop
+  // equivalent so share buttons do something instead of
+  // throwing. Injected into the main world before page scripts.
+  try {
+    const { webFrame } = require('electron');
+    webFrame.executeJavaScript(
+      "try{if(!navigator.share){navigator.share=function(d){d=d||{};" +
+      "var s=[d.title,d.text,d.url].filter(Boolean).join(' ');" +
+      "if(navigator.clipboard&&navigator.clipboard.writeText)" +
+      "return navigator.clipboard.writeText(s);" +
+      "return Promise.resolve();};}" +
+      "if(!navigator.canShare){navigator.canShare=function(d){" +
+      "return !!(d&&(d.title||d.text||d.url));};}}catch(e){}");
+  } catch (e) {}
 }
 
 /* 向宿主要 appVersion + 有效权限集（撤销后宿主亦会主动推送） */

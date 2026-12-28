@@ -14,7 +14,10 @@ const path = require('path');
 const MIME = {
   html: 'text/html', htm: 'text/html', xhtml: 'application/xhtml+xml',
   shtml: 'text/html', js: 'text/javascript', mjs: 'text/javascript',
-  cjs: 'text/javascript', css: 'text/css', json: 'application/json',
+  cjs: 'text/javascript', jsx: 'text/javascript', tsx: 'text/javascript',
+  mts: 'text/javascript', cts: 'text/javascript',
+  css: 'text/css', scss: 'text/css', sass: 'text/css',
+  less: 'text/css', styl: 'text/css', json: 'application/json',
   map: 'application/json', webmanifest: 'application/manifest+json',
   wasm: 'application/wasm', svg: 'image/svg+xml', png: 'image/png',
   jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif',
@@ -34,7 +37,11 @@ const MIME = {
   yml: 'application/yaml', ics: 'text/calendar', vcf: 'text/vcard',
   epub: 'application/epub+zip', glb: 'model/gltf-binary',
   gltf: 'model/gltf+json', usdz: 'model/vnd.usdz+zip',
-  ktx2: 'image/ktx2', m3u8: 'application/vnd.apple.mpegurl',
+  ktx2: 'image/ktx2', cur: 'image/x-icon', svgz: 'image/svg+xml',
+  m4v: 'video/x-m4v', avi: 'video/x-msvideo', vtt: 'text/vtt',
+  srt: 'application/x-subrip', obj: 'model/obj', stl: 'model/stl',
+  zip: 'application/zip', gz: 'application/gzip', tar: 'application/x-tar',
+  m3u8: 'application/vnd.apple.mpegurl',
   ts: 'video/mp2t', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
@@ -43,20 +50,50 @@ function mimeOf(name) {
   const ext = String(name).split('.').pop().toLowerCase();
   return MIME[ext] || 'application/octet-stream';
 }
+/* ETag: size+mtime collides after re-import (ZIP extraction
+ * preserves archive mtime; same-length edited CSS kept the old
+ * validator and the renderer served stale styles on 304).
+ * Small files carry a content hash; large media keeps
+ * size+mtime+inode. FNV-1a is a cache validator, not security. */
+function etagOf(file, stat) {
+  if (stat.size <= 2 * 1024 * 1024) {
+    try {
+      const buf = fs.readFileSync(file);
+      if (buf.length === stat.size) {
+        let hash = 0xcbf29ce484222325n;
+        for (const b of buf) {
+          hash ^= BigInt(b);
+          hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
+        }
+        return '"' + stat.size + '-' + hash.toString(16).padStart(16, '0') + '"';
+      }
+    } catch (e) { /* fall through to stat validator */ }
+  }
+  return '"' + stat.size + '-' + Math.floor(stat.mtimeMs) + '-' + (stat.ino || 0) + '"';
+}
 function sniffCharset(buf) {
   if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) return 'utf-8';
+  // UTF-16 BOM (align iOS/Android): without this a UTF-16
+  // HTML/JS file was misjudged gb18030 and garbled.
+  if (buf.length >= 2 && ((buf[0] === 0xff && buf[1] === 0xfe)
+      || (buf[0] === 0xfe && buf[1] === 0xff))) return 'utf-16';
   const head = buf.subarray(0, Math.min(buf.length, 16384)).toString('latin1');
-  const m = head.match(/<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)/i)
+  // Anchored declarations only: CSS @charset at file start or
+  // HTML <meta charset>; a comment/string mentioning charset=
+  // must not hijack transport decoding.
+  const m = head.match(/^\s*@charset\s+["']([\w-]+)["']/i)
+    || head.match(/<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)/i)
     || head.match(/<\?xml[^>]+encoding\s*=\s*["']([\w-]+)["']/i);
   if (m) {
     const cs = m[1].toLowerCase();
-    if (/^(utf-?8|gbk|gb18030|gb2312|big5|shift_jis|euc-kr|iso-8859-1|windows-1252)$/.test(cs)) {
+    if (/^(utf-?8|gbk|gb18030|gb2312|big5|shift_jis|euc-jp|euc-kr|utf-16|iso-8859-1|windows-1252)$/.test(cs)) {
       return cs === 'gb2312' || cs === 'gbk' ? 'gb18030' : cs;
     }
   }
   try {
+    // Tolerate a multi-byte character cut by the head boundary.
     new TextDecoder('utf-8', { fatal: true }).decode(
-      buf.subarray(0, Math.max(0, Math.min(buf.length, 8192) - 3)));
+      buf.subarray(0, Math.max(0, Math.min(buf.length, 16384) - 3)));
     return 'utf-8';
   } catch (e) { return 'gb18030'; }
 }
@@ -89,12 +126,28 @@ function resolveInRoot(root, rel) {
  * 读取——旧版通配 * 让任何源都能读本配置站点文件。 */
 function serveSiteFile(root, entry, urlPath, headers, options) {
   headers = headers || {};
+  // CORS preflight (align iOS): answer before file resolution.
+  if (String(headers.method || '').toUpperCase() === 'OPTIONS') {
+    const reqOrigin = headers.origin || headers.Origin;
+    const allowedOrigin = options && options.allowedOrigin;
+    if (!allowedOrigin || reqOrigin !== allowedOrigin) {
+      return { status: 403, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        body: Buffer.from('403') };
+    }
+    return { status: 204, headers: {
+      'Access-Control-Allow-Origin': allowedOrigin,
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': '*',
+      'Access-Control-Max-Age': '86400', Vary: 'Origin',
+      'Content-Length': '0' }, body: Buffer.alloc(0) };
+  }
   let rel = decodeURIComponent(urlPath || '/').replace(/\\/g, '/');
   if (rel === '/' || rel === '') rel = '/' + (entry || 'index.html');
   let file = resolveInRoot(root, rel);
+  let spaFallback = false;
   if (file && fs.statSync(file).isDirectory()) {
     if (!rel.endsWith('/')) {
-      return { status: 301, headers: { Location: rel + '/' }, body: Buffer.alloc(0) };
+      return { status: 301, headers: { Location: rel.split('/').map(encodeURIComponent).join('/') + '/' + (headers.query || ''), 'Cache-Control': 'no-cache' }, body: Buffer.alloc(0) };
     }
     file = resolveInRoot(root, rel + 'index.html')
       || resolveInRoot(root, rel + 'index.htm')
@@ -106,34 +159,71 @@ function serveSiteFile(root, entry, urlPath, headers, options) {
     const isNav = accept.includes('text/html') && !rel.startsWith('/api/');
     if (isNav && entry && !/\.[a-z0-9]{1,8}$/i.test(last)) {
       file = resolveInRoot(root, '/' + entry);
+      spaFallback = true;
+    }
+  }
+  if ((!file || !fs.existsSync(file) || fs.statSync(file).isDirectory())
+      && entry && entry.includes('/')) {
+    // Entry in a subfolder (dist/index.html) + root-absolute
+    // /assets/x.css: retry under the entry folder.
+    const entryDir = entry.slice(0, entry.lastIndexOf('/'));
+    const retry = resolveInRoot(root, '/' + entryDir + rel);
+    if (retry && fs.existsSync(retry) && !fs.statSync(retry).isDirectory()) {
+      file = retry;
     }
   }
   if (!file || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
-    return { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+    return { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store' },
       body: Buffer.from('404 — ' + rel) };
   }
   const stat = fs.statSync(file);
   const mime = mimeOf(file);
+  // SPA deep-route fallback: relative asset refs would resolve
+  // under the deep path and 404; inject <base> to the entry
+  // directory (align iOS) when the page has none of its own.
+  if (spaFallback && mime === 'text/html' && stat.size <= 2 * 1024 * 1024
+      && rel !== '/' && rel !== '/' + entry) {
+    try {
+      let html = fs.readFileSync(file, 'utf8');
+      if (!/<base[\s>]/i.test(html)) {
+        const entryDir = entry.includes('/')
+          ? '/' + entry.slice(0, entry.lastIndexOf('/')) + '/' : '/';
+        const headEnd = html.search(/<head[^>]*>/i);
+        if (headEnd >= 0) {
+          const insertAt = html.indexOf('>', headEnd) + 1;
+          html = html.slice(0, insertAt) + '<base href="' + entryDir + '">'
+            + html.slice(insertAt);
+          return { status: 200, headers: {
+            'Content-Type': 'text/html; charset=utf-8',
+            'Cache-Control': 'no-store' },
+            body: Buffer.from(html) };
+        }
+      }
+    } catch (e) { /* fall through to normal serve */ }
+  }
   // ETag 再验证：no-cache 仍每次回源，但未改文件回 304 省正文
   // 流式传输（大资源/媒体显著）；ETag 只含 size+mtime，不泄路径。
-  const etag = '"' + stat.size + '-' + Math.floor(stat.mtimeMs) + '"';
+  const etag = etagOf(file, stat);
   const out = {
     'Content-Type': mime,
     'Cache-Control': 'no-cache',
     'Accept-Ranges': 'bytes',
     'ETag': etag
   };
-  const inm = headers['if-none-match'] || headers['If-None-Match'];
-  if (inm && !headers.range && !headers.Range &&
-      String(inm).split(',').map((x) => x.trim()).includes(etag)) {
-    return { status: 304, headers: out, body: Buffer.alloc(0), etag };
-  }
   const reqOrigin = headers.origin || headers.Origin;
   const allowedOrigin = options && options.allowedOrigin;
   if (allowedOrigin && reqOrigin === allowedOrigin) {
     out['Access-Control-Allow-Origin'] = allowedOrigin;
     out['Access-Control-Allow-Methods'] = 'GET, HEAD, OPTIONS';
     out['Vary'] = 'Origin';
+  }
+  const inm = headers['if-none-match'] || headers['If-None-Match'];
+  if (inm && !headers.range && !headers.Range &&
+      String(inm).split(',').map((x) => x.trim()).includes(etag)) {
+    // 304 carries ACAO too: module scripts are CORS-mode and
+    // a bare 304 can fail the CORS check on repeat loads.
+    return { status: 304, headers: out, body: Buffer.alloc(0), etag };
   }
   if (/^(text\/|application\/(json|javascript|xml|xhtml))/.test(mime)
       || mime.includes('javascript')) {
@@ -224,6 +314,7 @@ function createSiteService(opts) {
         const rootPrefix = root.endsWith(path.sep) ? root : root + path.sep;
         if (stat && stat.isFile() && stat.size === hit.size &&
             Math.floor(stat.mtimeMs) === Math.floor(hit.mtimeMs) &&
+            (!hit.etag || etagOf(hit.file, stat) === hit.etag) &&
             (hit.file === root || hit.file.startsWith(rootPrefix))) {
           cache.delete(key); cache.set(key, hit); // LRU 刷新
           st.hits++;
@@ -237,7 +328,7 @@ function createSiteService(opts) {
     st.served++;
     if (r.status === 304) st.notModified++;
     if (r.status === 200 && r.file) {
-      put(key, { file: r.file, size: r.size, mtimeMs: r.mtimeMs,
+      put(key, { file: r.file, size: r.size, mtimeMs: r.mtimeMs, etag: r.etag,
                  contentType: r.headers['Content-Type'], at: Date.now() });
     } else if (r.status === 404 && negativeTtlMs > 0) {
       put(key, { negative: true, at: Date.now() });
@@ -245,7 +336,7 @@ function createSiteService(opts) {
     return r;
   }
   function buildResponse(hit, stat, headers, allowedOrigin) {
-    const etag = '"' + stat.size + '-' + Math.floor(stat.mtimeMs) + '"';
+    const etag = etagOf(hit.file, stat);
     const out = { 'Content-Type': hit.contentType, 'Cache-Control': 'no-cache',
                   'Accept-Ranges': 'bytes', 'ETag': etag };
     const reqOrigin = headers.origin || headers.Origin;
@@ -330,4 +421,4 @@ function createSiteService(opts) {
   return { serve, serveAsync, invalidate, configure, stats };
 }
 
-module.exports = { MIME, mimeOf, sniffCharset, resolveInRoot, serveSiteFile, createSiteService };
+module.exports = { MIME, mimeOf, sniffCharset, resolveInRoot, serveSiteFile, createSiteService, etagOf };

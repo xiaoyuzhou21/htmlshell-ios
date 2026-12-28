@@ -68,6 +68,10 @@
     <string name="external_link_prompt">Open this link in another app?\n%1$s</string>
     <string name="open">Open</string>
     <string name="page_error">Page failed to load (%1$s). Check the imported files and try Import again.</string>
+    <string name="resource_error_external">%1$s %2$s failed to load (external resources need network; offline pages lose styling)</string>
+    <string name="resource_error_local">%1$s %2$s failed to load (the file may be missing from the package)</string>
+    <string name="resource_kind_stylesheet">Stylesheet</string>
+    <string name="resource_kind_script">Script</string>
     <string name="incoming_import_prompt">Import the shared file into profile “%1$s”?</string>
     <string name="import_action">Import</string>
     <string name="guide_open_site">Open current site</string>
@@ -579,4 +583,5 @@
     <string name="link_mirror_repo">Mirror</string>
     <string name="link_mirror_repo_short">Mirror</string>
     <string name="link_mirror_repo_desc">Read the repo via a mirror if GitHub is unreachable</string>
+    <string name="network_resource_blocked">External resource blocked by network permission (%1$s not allowlisted); the page may lose styling</string>
 </resources>

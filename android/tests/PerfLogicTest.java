@@ -255,6 +255,18 @@ public class PerfLogicTest {
                 "etag stable");
         check(!LocalSite.etagOf(100, 200).equals(LocalSite.etagOf(100, 201)),
                 "etag changes with mtime");
+        // Content-hash ETag: same length, different bytes (the
+        // re-import stale-CSS collision) must differ.
+        check(!LocalSite.etagOfBytes(".a{color:red} "
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8))
+                .equals(LocalSite.etagOfBytes(".a{color:tan} "
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8))),
+                "etagOfBytes changes with content");
+        check(LocalSite.etagOfBytes(new byte[]{1, 2, 3})
+                .equals(LocalSite.etagOfBytes(new byte[]{1, 2, 3})),
+                "etagOfBytes stable");
+        check("text/css".equals(LocalSite.mimeOf("STYLE.CSS")),
+                "css mime case-insensitive ext");
         check("application/manifest+json".equals(
                 LocalSite.mimeOf("app.webmanifest")), "webmanifest mime");
         check("audio/aac".equals(LocalSite.mimeOf("a.aac")), "aac mime");

@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.25.3 — CSS+JS 兼容性专项 (iOS 3.25.3 + Android 1.23.3 + 桌面 1.17.3)
+
+- 修复（iOS/桌面）：协议相对外链 `//cdn…/x.css`（国内 CDN 与 iconfont 示例常见写法）此前被解析成本地地址并静默 403，整表样式失效；现在自动改走 https 加载（本机地址走 http），本地文件与配置隔离不变
+- 修复（三端）：重新导入/覆盖更新后旧 CSS 粘住——ETag 改为内容哈希（≤2MB 文件），大小与时间戳相同但内容已改的样式表不再被 304/缓存误判为未变
+- 修复（三端）：入口在子目录（如 dist/index.html）且页面引用根绝对路径 `/assets/x.css` 时整页无样式——根路径未命中时自动到入口目录下查找，真实根文件优先
+- 修复（iOS）：文件名大小写与引用不一致（Style.css vs style.css）自动兜底匹配；目录索引补 index.htm；SPA 深层路由刷新时相对样式路径不再 404；反斜杠路径、含 %XX 字面序列的文件名、目录跳转缓存头修正
+- 修复（编码）：CSS 的 `@charset "gbk"` 现在被正确识别（此前 iOS 解析不到、Android 强制 UTF-8），GBK 样式表的中文类名/字体名/content 不再乱码失效；注释或字符串里出现 charset= 不再劫持整表解码；大文件头部截断不再误判编码
+- 修复（Android）：系统深色模式下不再算法反转改写页面颜色（与 iOS/桌面一致，页面自己决定深色）；外链样式被网络权限拦截时给出可见提示并点名域名（如 fonts.gstatic.com 漏配）
+- 修复（桌面）：条件请求 304 构造必抛错变 500 已修；http 外链样式表不再被混合内容拦截（与移动端口径一致，网络权限仍生效）；目录跳转保留查询参数并编码中文目录名
+- 诊断（三端）：样式表/脚本/图片加载失败不再静默——iOS/Android 给出节流提示说明可能原因（外链需联网/包内缺文件），开发日志同步记录
+- 兼容补齐：.scss/.less 等样式扩展名、.eot/.svgz 字体、.jsx/.tsx 脚本等 MIME 补全（三端对齐）；CORS 预检三端统一；`?download=10` 不再误伤样式表
+- JS 兼容（同专项）：协议相对外链脚本与样式同修且重定向跳带 CORS 头（module/fetch/SRI 不再被重定向跳拦）；.mjs/.jsx/.tsx/.mts/.cts 脚本 MIME 三端补齐（module 严格 MIME 检查不再误杀）；GBK 编码 JS 同 CSS 正确解码、桌面补 UTF-16 识别；桌面 ServiceWorker 注册放行（PWA 预缓存 JS/CSS 不再静默失败），iOS/Android 的 SW 假 registration 补全 serviceWorker.ready 不再永久挂起 PWA 初始化；Android 未声明 storage 不再关 DOM storage 崩站（三端统一基线）；Android/桌面 SPA 深路由相对脚本同 iOS 注入 base 修复；桌面补 navigator.share（复制到剪贴板）；Notification 假对象改构造器形态、window.open('') 不再导航走自己、clipboard 空字符串写入不再必拒；304 补 CORS 头；页面未捕获 JS 错误进开发日志（不弹窗），死脚本不再无迹可查
+- 测试：compat-lab 新增 CSS-01~08 与 JS-01~10（module/dynamic import/top-level await/Worker/blob Worker/eval/WASM/importmap/外链脚本失败/API 报告）语料，测试集扩至 141 项；新增 iOS CSS 兼容回归、桌面 ETag/304 回归、Android ETag/MIME 断言
+- 数据兼容：不改配置与存储结构，覆盖安装保留全部数据；限制只针对真问题，不回退配置隔离
+- 未验证：三端真机 CSS 场景（协议相对 CDN、GBK 样式表、dist 入口）待实测；旧 iOS 的现代 CSS 特性上限由系统 WebKit 决定（见 docs/compatibility.zh-CN.md）
+
 ## v3.25.2 — 常规更新 (iOS 3.25.2 + Android 1.23.2 + 桌面 1.17.2)
 
 - 修复（iOS）：打开自己的 HTML 时若页面地址属于另一个配置（复制的 app:// 链接、切换前保存的恢复状态、快捷方式落地时序等），不再整页显示「403 已拒绝：跨配置访问」死页——自动切换到那个配置并打开所请求的页面（各自独立存储不变，数据不串）；指向已删除/不存在配置的链接会说明情况并给出返回主界面/回当前站点首页的入口
