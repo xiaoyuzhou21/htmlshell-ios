@@ -2380,13 +2380,43 @@ static NSString *HSSuggestedProfileNameForHTMLText(NSString *html) {
     NSString *method = task.request.HTTPMethod.uppercaseString ?: @"GET";
     // Host must be this profile's origin; cross-profile reads are refused.
     // An explicit port is a different origin (app://host:port), never
-    // the profile origin: the port must be nil.
+    // the profile origin: the port must be nil. Subresource reads stay
+    // a plain 403 (isolation), but a document navigation that lands
+    // here (restored history, a copied app:// link, a page linking to
+    // another profile's origin) must never be a bare-text dead page:
+    // serve a friendly page with a way back. Main-frame navigations
+    // to another existing profile are normally intercepted earlier
+    // in decidePolicyForNavigationAction and aligned by switching
+    // profiles; this page is the safety net for every other path
+    // (popups, back/forward restore, unknown/deleted profiles).
     if (url.port != nil ||
         (self.expectedHost.length &&
          ![url.host.lowercaseString isEqualToString:self.expectedHost.lowercaseString])) {
-        [self respond:task url:url status:403
-              headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
-                 body:[NSLocalizedString(@"403 已拒绝：跨配置访问", nil) dataUsingEncoding:NSUTF8StringEncoding]];
+        NSString *dest = [task.request
+            valueForHTTPHeaderField:@"Sec-Fetch-Dest"];
+        NSString *accept = [task.request
+            valueForHTTPHeaderField:@"Accept"] ?: @"";
+        BOOL documentLike = [dest isEqualToString:@"document"] ||
+            [dest isEqualToString:@"iframe"] ||
+            [accept containsString:@"text/html"];
+        if (documentLike && self.expectedHost.length) {
+            NSString *home = [NSString stringWithFormat:
+                @"app://%@/index.html?__sd_home=1",
+                self.expectedHost.lowercaseString];
+            NSString *site = [NSString stringWithFormat:
+                @"app://%@/index.html?__sd_site=1",
+                self.expectedHost.lowercaseString];
+            NSString *html = [NSString stringWithFormat:
+                NSLocalizedString(@"<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>这个页面属于另一个配置</title><style>body{font-family:-apple-system,sans-serif;background:#0b0d14;color:#f2ead2;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100dvh;margin:0;padding:24px;text-align:center}h1{font-size:22px}p{color:#b9c0d8;font-size:14px;line-height:1.6;word-break:break-all}a{display:inline-block;margin:8px;padding:12px 22px;border-radius:14px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:#f2ead2;font-size:15px;text-decoration:none}</style></head><body><h1>这个页面属于另一个配置</h1><p>它不在当前配置里（可能已被删除，或链接来自另一个配置）。你的站点和数据都还在，从下面回去即可。</p><div><a href=\"%@\" target=\"_top\">返回主界面</a><a href=\"%@\" target=\"_top\">回当前站点首页</a></div></body></html>", nil),
+                home, site];
+            [self respond:task url:url status:403
+                  headers:@{@"Content-Type": @"text/html; charset=utf-8"}
+                     body:[html dataUsingEncoding:NSUTF8StringEncoding]];
+        } else {
+            [self respond:task url:url status:403
+                  headers:@{@"Content-Type": @"text/plain; charset=utf-8"}
+                     body:[NSLocalizedString(@"403 已拒绝：跨配置访问", nil) dataUsingEncoding:NSUTF8StringEncoding]];
+        }
         return;
     }
     // CORS / cross-site subresources: only this profile's own local
@@ -5099,6 +5129,21 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     NSString *shortID = [compact substringToIndex:MIN((NSUInteger)8, compact.length)];
     return [NSString stringWithFormat:@"p-%@", shortID.lowercaseString];
 }
+// Reverse of hostForProfileID: which existing profile owns this
+// app:// host, or nil (deleted profile / foreign link). Used to
+// align a top-level navigation that points at another profile by
+// switching to it instead of serving a cross-profile 403 dead page.
+- (NSString *)profileIDForHost:(NSString *)host {
+    NSString *needle = host.lowercaseString;
+    if (!needle.length) return nil;
+    for (NSDictionary *p in self.profiles) {
+        NSString *pid = p[@"id"];
+        if ([pid isKindOfClass:NSString.class] &&
+            [[self hostForProfileID:pid] isEqualToString:needle])
+            return pid;
+    }
+    return nil;
+}
 - (BOOL)isValidProfileID:(NSString *)pid {
     return pid.length == 36 &&
            [[NSUUID alloc] initWithUUIDString:pid] != nil;
@@ -7369,9 +7414,16 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
     }
     if (!profile) return;
     NSURL *url = self.webView.URL;
+    // An app:// URL is only this profile's restore point when its
+    // host is this profile's origin. Saving another profile's URL
+    // (or a cross-profile error page) here poisoned the next open:
+    // history restored straight back into the 403 dead page.
     if (url && ([url.scheme isEqualToString:@"http"] ||
                 [url.scheme isEqualToString:@"https"] ||
-                ([url.scheme isEqualToString:@"app"] && !self.guideShowing))) {
+                ([url.scheme isEqualToString:@"app"] && !self.guideShowing &&
+                 url.port == nil &&
+                 [url.host.lowercaseString isEqualToString:
+                     [self hostForProfileID:self.currentProfileID]]))) {
         profile[@"lastURL"] = url.absoluteString;
         NSData *state = self.webView.interactionState;
         if (state && state.length <= 4 * 1024 * 1024) {
@@ -7619,8 +7671,37 @@ static NSDictionary *HSUpdateInfoFromVersionJSONData(NSData *data) {
             state = nil;
         }
         if (state && self.webView.URL) {
-            [self dockScheduleAfterLoad];
-            return;
+            NSURL *restored = self.webView.URL;
+            // A restore point saved by an older build may point at
+            // another profile's origin (the cross-profile 403 dead
+            // page). Never restore into it: drop the saved state
+            // and fall through to the site index / lastURL below.
+            if ([restored.scheme isEqualToString:@"app"] &&
+                (restored.port != nil ||
+                 ![restored.host.lowercaseString isEqualToString:
+                      [self hostForProfileID:self.currentProfileID]])) {
+                HSLog(NSLocalizedString(@"页面恢复状态指向其他配置，已清除并重新加载", nil));
+                [self clearSavedPageStateForProfileID:
+                    self.currentProfileID];
+                for (NSMutableDictionary *p in self.profiles) {
+                    if ([p[@"id"] isEqualToString:self.currentProfileID]) {
+                        [p removeObjectForKey:@"interactionState"];
+                        NSString *saved = p[@"lastURL"];
+                        NSURL *savedURL = saved.length
+                            ? [NSURL URLWithString:saved] : nil;
+                        if ([savedURL.scheme isEqualToString:@"app"] &&
+                            ![savedURL.host.lowercaseString
+                                isEqualToString:[self
+                                    hostForProfileID:
+                                        self.currentProfileID]])
+                            [p removeObjectForKey:@"lastURL"];
+                    }
+                }
+                [self saveProfiles];
+            } else {
+                [self dockScheduleAfterLoad];
+                return;
+            }
         }
     }
     NSString *lastURL = profile[@"lastURL"];
@@ -12878,6 +12959,99 @@ static UIButton *HSGhostButton(NSString *title, NSString *symbol);
     if (webView != self.webView && !isPopup) {
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
+    }
+    // Cross-profile app:// navigation alignment (main web view).
+    // A top-level navigation to another profile's origin -- a page
+    // linking to a copied app:// URL, restored history from before
+    // a switch, a shortcut/deep link landing mid-switch -- used to
+    // be allowed here and then die as a bare "403 跨配置访问" page
+    // in the scheme handler, and the dead URL was even saved as
+    // this profile's restore point. Now: another existing profile
+    // means switch to it (its own root/host/data store, so
+    // localStorage never crosses) and open the requested page
+    // there; an unknown/deleted profile explains itself with a
+    // way back; a subframe may never navigate into another
+    // profile (isolation unchanged). The __sd_home/__sd_site
+    // markers are the friendly error page's way-back buttons.
+    if (webView == self.webView && [scheme isEqualToString:@"app"]) {
+        NSString *currentHost =
+            [self hostForProfileID:self.currentProfileID];
+        BOOL mainFrame = !navigationAction.targetFrame ||
+            navigationAction.targetFrame.isMainFrame;
+        if (mainFrame && url.port == nil &&
+            [url.host.lowercaseString isEqualToString:currentHost] &&
+            ([url.query isEqualToString:@"__sd_home=1"] ||
+             [url.query isEqualToString:@"__sd_site=1"])) {
+            decisionHandler(WKNavigationActionPolicyCancel);
+            if ([url.query isEqualToString:@"__sd_home=1"])
+                [self loadGuideHomePage];
+            else
+                [self goHome];
+            return;
+        }
+        if (![url.host.lowercaseString isEqualToString:currentHost] ||
+            url.port != nil) {
+            if (!mainFrame) {
+                decisionHandler(WKNavigationActionPolicyCancel);
+                return;
+            }
+            NSString *targetID = [self profileIDForHost:url.host];
+            decisionHandler(WKNavigationActionPolicyCancel);
+            if (!targetID) {
+                UIAlertController *alert = [UIAlertController
+                    alertControllerWithTitle:
+                        NSLocalizedString(@"这个页面属于另一个配置", nil)
+                    message:NSLocalizedString(@"它不在当前配置里（可能已被删除，或链接来自另一个星坞）。你的站点和数据都还在，从下面回去即可。", nil)
+                    preferredStyle:UIAlertControllerStyleAlert];
+                __weak typeof(self) weakSelf = self;
+                [alert addAction:[UIAlertAction
+                    actionWithTitle:NSLocalizedString(@"返回主界面", nil)
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+                        [weakSelf loadGuideHomePage];
+                    }]];
+                [alert addAction:[UIAlertAction
+                    actionWithTitle:NSLocalizedString(@"回当前站点首页", nil)
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *a) {
+                        [weakSelf goHome];
+                    }]];
+                [alert addAction:[UIAlertAction
+                    actionWithTitle:NSLocalizedString(@"取消", nil)
+                    style:UIAlertActionStyleCancel handler:nil]];
+                [[self topmostViewController]
+                    presentViewController:alert animated:YES
+                               completion:nil];
+                return;
+            }
+            if (self.importInProgress) {
+                [self showToast:NSLocalizedString(@"导入正在进行，等完成后再打开那个配置的页面", nil)
+                        success:NO];
+                return;
+            }
+            // Normalize away any explicit port; keep path/query/
+            // fragment so the user lands on the page they asked for.
+            NSURLComponents *components =
+                [NSURLComponents componentsWithURL:url
+                           resolvingAgainstBaseURL:NO];
+            components.port = nil;
+            NSURL *targetURL = components.URL;
+            if ([targetID isEqualToString:self.currentProfileID]) {
+                [self.webView loadRequest:
+                    [NSURLRequest requestWithURL:targetURL]];
+                return;
+            }
+            __weak typeof(self) weakSelf = self;
+            [self switchToProfileID:targetID completion:^{
+                __strong typeof(weakSelf) self2 = weakSelf;
+                if (!self2 ||
+                    ![targetID isEqualToString:self2.currentProfileID])
+                    return;
+                [self2.webView loadRequest:
+                    [NSURLRequest requestWithURL:targetURL]];
+            }];
+            return;
+        }
     }
     // Main web view and popups share the profile's navigation
     // policy (network permission + allowlist, http setting,
