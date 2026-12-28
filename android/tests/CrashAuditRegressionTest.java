@@ -230,7 +230,7 @@ public class CrashAuditRegressionTest {
                 "PKG_DUPLICATE_ENTRY"),
                 "case-colliding entries rejected at peek");
 
-        // v3.25.1: ./ and // spellings collide with plain names.
+        // v3.25.2: ./ and // spellings collide with plain names.
         File dotDup = new File(dir, "dotdup.zip");
         writeZip(dotDup, new String[][]{
                 {"./index.html", "a"}, {"index.html", "b"}});
