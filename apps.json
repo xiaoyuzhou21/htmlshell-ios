@@ -7,7 +7,7 @@
       },
       "bundleIdentifier": "com.mystar.htmlshell",
       "developerName": "xiaoyuzhou21",
-      "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.25.2/StarDock-3.25.2-unsigned.ipa",
+      "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.25.1/StarDock-3.25.1-unsigned.ipa",
       "iconURL": "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/icon-1024.png",
       "localizedDescription": "星坞默认是空的：App 内导入单个 .html 或整站 .zip / .stardock，全解析直接打开；App 内多开、单独存储；液态玻璃悬窗；屏幕适配；LAN v2 加密局域网联机（试验性）；App 内星坞精选库一键导入。中文默认，中英双语。未签名 IPA，需用自己的证书或免费 Apple ID 自签（Feather / SideStore / AltStore / KSign 均可添加本源）。",
       "name": "星坞 StarDock",
@@ -16,21 +16,13 @@
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-example-mobile.png",
         "https://raw.githubusercontent.com/xiaoyuzhou21/htmlshell-ios/main/assets/shot-desktop-home.png"
       ],
-      "size": 988204,
+      "size": 1059171,
       "subtitle": "在 iPhone 上运行本地 HTML 的源码开放空壳 App（source-available，非商业许可：自用免费，商用需授权）",
       "tintColor": "0B2A4A",
-      "version": "3.25.2",
-      "versionDate": "2026-12-28T01:28:42Z",
-      "versionDescription": "修复打开自己的 HTML 时整页显示「403 已拒绝：跨配置访问」：页面地址属于另一个配置时自动切换到那个配置并打开所请求的页面（独立存储不变）；指向已删除配置的链接给出返回入口；旧的跨配置恢复状态自动清除，不再每次重开都回到死页。",
+      "version": "3.25.1",
+      "versionDate": "2026-12-27T19:26:17Z",
+      "versionDescription": "精选已导入状态（三端）：对账只认 catalogId/appId/manifestId 等包标识，不再按配置名猜测；已导入显示真实已装版本，确认前保持待确认，桌面定时对账不再误删待确认状态。",
       "versions": [
-        {
-          "version": "3.25.2",
-          "date": "2026-12-28T01:28:42Z",
-          "localizedDescription": "修复打开自己的 HTML 时整页显示「403 已拒绝：跨配置访问」：页面地址属于另一个配置时自动切换到那个配置并打开所请求的页面（独立存储不变）；指向已删除配置的链接给出返回入口；旧的跨配置恢复状态自动清除，不再每次重开都回到死页。",
-          "downloadURL": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/download/v3.25.2/StarDock-3.25.2-unsigned.ipa",
-          "size": 988204,
-          "minOSVersion": "15.0"
-        },
         {
           "version": "3.25.1",
           "date": "2026-12-27T19:26:17Z",

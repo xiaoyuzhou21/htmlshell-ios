@@ -1,9 +1,9 @@
 {
-  "tag": "v3.25.2",
-  "ios": "3.25.2",
-  "android": "1.23.2",
-  "desktop": "1.17.2",
-  "releaseUrl": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.25.2",
+  "tag": "v3.25.1",
+  "ios": "3.25.1",
+  "android": "1.23.1",
+  "desktop": "1.17.1",
+  "releaseUrl": "https://github.com/xiaoyuzhou21/htmlshell-ios/releases/tag/v3.25.1",
   "mirrors": {
     "version": [
       "https://cdn.jsdelivr.net/gh/xiaoyuzhou21/htmlshell-ios@main/version.json",
